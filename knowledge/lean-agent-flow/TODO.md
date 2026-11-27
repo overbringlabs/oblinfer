@@ -38,7 +38,8 @@ question: What is pending
 
 Ordered. Each row names its prerequisite; none is free to start out of order.
 
-| **Batch verify attention shape** | ⚪ | A 258k verify step costs 3.1x one token, so speculation loses at depth. Pairs of queries at the 16-dim shape; gate is 1.6x. | `todo/20261126_batch-attention-shape.md` |
+| **Batched verify under TP** | 🔴 | TP is the default and its verify loops n single steps, so speculation earns nothing in the shipped mode. Target n=4 at 32k within 1.6x one token. | `todo/20261126_batch-attention-shape.md` |
+| **Prefill as batched GEMM** | 🟡 | 150 tok/s against llama.cpp's 6,300-6,900. Prefill is the decode path today: one token at a time, 2.2 GB of weights re-read per prompt token. Investigation running. | `todo/20261128_prefill-gemm.md` |
 | **Accept loop and draft count** | ⚪ | T-20261126-01 closes. GDN checkpoint and batched chain are landed; alpha to 8 is measured; the count should be adaptive (alpha_i > 0.15). | `todo/20261126_accept-loop.md` |
 | **Attention staging gap** | ⚪ | Exchange or band plan touched anyway. 1.7 ms/token, 27% of the attention term, diagnosed only by subtraction. | `todo/20261126_attn-staging-gap.md` |
 | **Card 1 idle 88%** | ⚪ | After the retune, if card 1's duty is under 50%. Pipeline layers first, route-on-card-1 second, dense move third. | `todo/20261126_card1-idle.md` |

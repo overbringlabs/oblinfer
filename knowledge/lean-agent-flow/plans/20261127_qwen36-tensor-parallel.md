@@ -145,3 +145,31 @@ Both landed and are committed. What they change in this plan:
 So the remaining order is unchanged but the numbers moved: the ring integration into the decoder (three slots on
 three streams — 9.2 µs at today's single-stream shape, which is 1.56 ms a token, still above the 1 ms gate), then the
 output-axis layout, then the accept loop.
+
+## Tensor parallel is the default (2026-11-28, `ed9c56e`)
+
+The head partition turned out to be cleaner than this document assumed: the pack is **16 query heads over 2 KV
+heads**, 8 per KV head, not 24/4 — so card d owns query heads [8d, 8d+8) and KV head d, one each, no remainder. The
+cache splits one head per card with **nothing crossing the link**: no q, no new row, no state, no output half, and
+the per-layer `kTpMid` broadcast is deleted rather than moved, because `o_proj`'s input plane is already exactly one
+KV head's query heads.
+
+| depth | ep tok/s | tp tok/s | tp attention term | ep attention term |
+|---|---|---|---|---|
+| 1024 | 158.5 | **166.2** | 0.78 ms | 0.71-1.56 |
+| 32768 | 144.7 | **158.8** | 1.03 | 1.27 |
+| 98304 | 126.8 | **141.2** | 1.60 | 1.96 |
+| 258048 | 104.4-108.0 | **118.7** | 2.95 | 3.28 |
+
+Direct A/B at 258048 on one binary: bands off 92.7 → head plan 118.5 (+28%), attention 5.60 → 2.95. VRAM is now
+symmetric as well: 2.87 GiB free per card at 258048, against 1.44 / 5.70 under ep. The default follows the topology
+rule, with `QWEN35MOE_SPLIT_MODE=ep` kept for an unequal pair, a card behind a PCH at x4, or VRAM too asymmetric to
+halve every tensor.
+
+## Why prefill is two orders of magnitude behind, in one line
+
+Prefill is the decode path. A prompt is ingested by calling `step()` once per token, so each prompt token re-reads
+all 2.2 GB of weights: at 1k, 6.0 ms per token, i.e. ~167 tok/s and 1 TFLOP/s of useful work. llama.cpp packs 512
+tokens into one ubatch, reads the weights once per ubatch and runs GEMMs on tensor cores: 7,100 tokens in 1.06 s is
+~40 TFLOP/s. The 40x is the ratio of those two numbers, and it is a batching difference, not a kernel-quality one.
+An investigation is running for the ranked hypotheses and the achievable target.
