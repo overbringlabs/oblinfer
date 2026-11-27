@@ -18,12 +18,13 @@
 //
 // The planner takes the actual byte sizes and stored shapes of the checkpoint's tensors (read from
 // the safetensors headers at load time) and never assumes a scale dtype, the same contract as the
-// MoE pack's planner. Until the checkpoint is on disk, derived_tensor_size produces those sizes
+// MoE pack's planner. Until the checkpoint is on disk, derived_tensor_sizes produces those sizes
 // from the name, the shape's dimensions and the quantization layout this repository decodes
 // (native/src/kernels/quant/gemv.h): FP8 one byte per value plus one F32 tensor scale; NVFP4 two
-// values per byte plus an e4m3 block scale per 16 plus one F32 tensor scale. Two assumptions are
-// pinned there and re-verified against the headers when they arrive: the row counts of in_proj_a
-// (value heads) and in_proj_b (key heads), and the GDN norm's width (value channels).
+// values per byte plus an e4m3 block scale per 16 plus one F32 tensor scale; plain tensors BF16.
+// The DaisyRose headers verified every pinned assumption on 2026-11-27 (in_proj_a/b row counts, the
+// GDN norm's head_dim width, BF16 A_log/dt_bias, mtp.fc's 2x-hidden reduction): the derived whole
+// matches the stored text bytes at 19.558 GiB to the byte.
 //
 // The 333-tensor vision tower classifies but is not placed: text runs skip it deliberately.
 // KV cache and GDN recurrent state are runtime allocations, not weight arena; the plan reports the

@@ -21,19 +21,20 @@ std::optional<std::vector<std::uint64_t>> base_shape(const TensorName& n) {
     case Projection::OProj: return std::vector<std::uint64_t>{u(S::HIDDEN), u(S::Q_DIM)};
     case Projection::InQkv: return std::vector<std::uint64_t>{u(S::LIN_CONV_DIM), u(S::HIDDEN)};
     case Projection::InZ: return std::vector<std::uint64_t>{u(S::LIN_VALUE_DIM_TOT), u(S::HIDDEN)};
-    // Phase 1 re-verifies against the headers: in_proj_a carries one row per value head, in_proj_b
-    // one per key head (the GDN gate params), and the GDN norm runs over the value channels.
-    case Projection::InA: return std::vector<std::uint64_t>{u(S::LIN_VALUE_HEADS), u(S::HIDDEN)};
-    case Projection::InB: return std::vector<std::uint64_t>{u(LIN_KEY_HEADS), u(S::HIDDEN)};
+    // Header-verified on DaisyRose 2026-11-27: in_proj_a and in_proj_b both carry one row per value
+    // head (the GDN gate params), the GDN norm weight is one value-head_dim (shared per head), and
+    // A_log/dt_bias are BF16 [value heads]. mtp.fc reduces over the embedding|hidden concat.
+    case Projection::InA:
+    case Projection::InB: return std::vector<std::uint64_t>{u(S::LIN_VALUE_HEADS), u(S::HIDDEN)};
     case Projection::OutProj: return std::vector<std::uint64_t>{u(S::HIDDEN), u(S::LIN_VALUE_DIM_TOT)};
     case Projection::Conv1d: return std::vector<std::uint64_t>{u(S::LIN_CONV_DIM), 1, CONV_K};
     case Projection::ALog:
     case Projection::DtBias: return std::vector<std::uint64_t>{u(S::LIN_VALUE_HEADS)};
-    case Projection::GdnNorm: return std::vector<std::uint64_t>{u(S::LIN_VALUE_DIM_TOT)};
+    case Projection::GdnNorm: return std::vector<std::uint64_t>{u(LIN_VALUE_DIM)};
     case Projection::GateProj:
     case Projection::UpProj: return std::vector<std::uint64_t>{u(S::INTERMEDIATE), u(S::HIDDEN)};
     case Projection::DownProj: return std::vector<std::uint64_t>{u(S::HIDDEN), u(S::INTERMEDIATE)};
-    case Projection::MtpFc: return std::vector<std::uint64_t>{u(S::HIDDEN), u(S::HIDDEN)};
+    case Projection::MtpFc: return std::vector<std::uint64_t>{u(S::HIDDEN), u(2 * S::HIDDEN)};
     case Projection::NormIn:
     case Projection::NormOut:
     case Projection::FinalNorm:
@@ -133,10 +134,10 @@ std::optional<std::vector<TensorSize>> derived_tensor_sizes(std::span<const std:
           ts.bytes = rows * cols;
         }
       } else {
-        const std::uint64_t element =
-            (parsed->projection == Projection::ALog || parsed->projection == Projection::DtBias) ? 4 : 2;
+        // Plain tensors are BF16 — header-verified on DaisyRose 2026-11-27, A_log and dt_bias
+        // included (the 35B MoE checkpoint keeps those two FP32; this export does not).
         ts.shape = *base;
-        ts.bytes = prod(*base) * element;
+        ts.bytes = prod(*base) * 2;
       }
     } else if (parsed->artifact == Artifact::WeightScale) {
       if (nvfp4) {

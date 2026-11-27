@@ -214,7 +214,7 @@ int main(int argc, char** argv) {
   // The derived sizes are the gate's arithmetic. The text-only arena must land near the
   // checkpoint's published size minus the vision tower (NV-3.6 / DaisyRose 21.92 GB, QAD 19.90 GB
   // published, both carrying the 333-tensor tower this inventory skips), within the plain-tensor
-  // dtype assumptions (a/b, conv, norms bf16; A_log/dt_bias fp32).
+  // dtype rule (all BF16, header-verified on DaisyRose; mtp.fc at 2x-hidden columns included).
   {
     std::string error;
     const auto native = qwen::derived_tensor_sizes(names(false, false), &error);
