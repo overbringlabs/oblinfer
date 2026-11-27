@@ -55,6 +55,8 @@ constexpr std::uint64_t kKvBytesOnFirst = static_cast<std::uint64_t>(
 
 // Theoretical read bandwidth of `device` in bytes/s: the driver's peak memory clock (kHz) times the bus width,
 // two transfers per clock. Zero when the driver reports neither, which sends the split back to free memory.
+}  // namespace
+
 std::uint64_t device_bandwidth(int cuda_device) {
   int clock_khz = 0, bus_bits = 0;
   if (cudaDeviceGetAttribute(&clock_khz, cudaDevAttrMemoryClockRate, cuda_device) != cudaSuccess) return 0;
@@ -62,8 +64,6 @@ std::uint64_t device_bandwidth(int cuda_device) {
   if (clock_khz <= 0 || bus_bits <= 0) return 0;
   return std::uint64_t(clock_khz) * 1000ull * 2ull * std::uint64_t(bus_bits) / 8ull;
 }
-
-}  // namespace
 
 std::string with_expert(const std::string& name, int expert) {
   std::size_t begin = 0;
@@ -153,7 +153,9 @@ bool upload_text_model(const std::filesystem::path& snapshot_dir, bool include_m
                  split, EXPERTS - split, double(fit.bandwidth[0]) / 1e9, double(fit.bandwidth[1]) / 1e9,
                  double(fit.room[0]) / (1u << 20), double(fit.room[1]) / (1u << 20), decision.ideal,
                  decision.fit_low, decision.fit_high,
-                 decision.bandwidth_balanced ? "" : " (the fit holds it below the bandwidth split)");
+                 decision.bandwidth_balanced ? ""
+                 : decision.bandwidth_symmetric ? " (the two cards read alike, so halves)"
+                                                : " (the fit holds it below the bandwidth split)");
     std::fflush(stderr);
   }
   split = std::clamp(split, 0, EXPERTS);

@@ -47,6 +47,10 @@ struct TextArena {
 // as given, so a split that does not fit fails at the allocation. Returns false and fills `error` when the
 // directory is not a safetensors checkpoint, a tensor name is unknown, the placement is malformed, or an
 // allocation fails.
+// Peak DRAM bandwidth from the device attributes (memory clock x bus width), 0 when a query fails. The split
+// policy and the KV band cut both need the same number, so it is public rather than file-local.
+std::uint64_t device_bandwidth(int cuda_device);
+
 bool upload_text_model(const std::filesystem::path& snapshot_dir, bool include_mtp, int experts_on_first,
                        TextArena* out, std::string* error);
 

@@ -287,6 +287,12 @@ bool Decoder::init(const TextArena& arena, int max_pos, std::string* error) {
     if (const char* r = std::getenv("QWEN35MOE_KV_BAND_RATIO")) {
       kv_band_ratio_ = float(std::atof(r));
       if (!(kv_band_ratio_ > 0.0f)) throw std::runtime_error(std::string("QWEN35MOE_KV_BAND_RATIO must be > 0, got ") + r);
+    } else if (dev1_ != dev0_) {
+      // The cut follows the two cards' bandwidth ratio, which reproduced both measured boxes: 896/448 wanted 2.0,
+      // and a matching pair wants 1.0 (measured at 258048: 79.7 tok/s at 2.0 against 86.5 at 1.0, +8%).
+      const std::uint64_t bw0 = device_bandwidth(dev0_);
+      const std::uint64_t bw1 = device_bandwidth(dev1_);
+      if (bw0 > 0 && bw1 > 0) kv_band_ratio_ = std::clamp(float(bw0) / float(bw1), 1.0f, 3.0f);
     }
     if (kv_bands_on_ && dev1_ == dev0_) {
       std::fprintf(stderr, "[qwen35moe] KV bands idle: one device holds both bands\n");
@@ -1794,7 +1800,13 @@ void Decoder::body(int token, int pos, bool captured) {
   }
 
   check(dense::rms_norm(x_, f32("model.language_model.norm.weight", true), h_, HIDDEN, EPS, s_), "final norm");
-  nvfp4_gemv("lm_head", h_, logits_, VOCAB, HIDDEN);
+  // The batched kernel beats the single-row one at n = 1 (0.370 against 0.608 ms for the same 286 MB, 773 against
+  // 470 GB/s), so the trunk's own head goes through it. Same weights, same arithmetic, different row blocking.
+  check(kernels::nvfp4_gemv_batch({static_cast<const std::uint8_t*>(ptr("lm_head.weight")),
+                                   static_cast<const std::uint8_t*>(ptr("lm_head.weight_scale")),
+                                   scalar("lm_head.weight_scale_2", 1.0f), h_, logits_, VOCAB, HIDDEN, 1},
+                                  s_),
+        "lm_head");
 }
 
 bool Decoder::step(int token, int pos, int* next_token, std::string* error) {

@@ -187,11 +187,13 @@ ExpertSplit plan_expert_split(const ExpertFit& fit) {
 
   const std::uint64_t bw0 = fit.bandwidth[0];
   const std::uint64_t bw1 = fit.bandwidth[1];
-  // Within a fifth the two cards read alike, and the bandwidth split then moves fewer experts than the
-  // free-memory mismatch it would create; the room proportional split fills both spans instead.
+  // Within a fifth the two cards read alike. Then the split follows the bandwidth like any other, which on matching
+  // cards is halves: measured on 2x 5070 Ti, 118/138, 128/128, 136/120, 141/115 and 148/108 all land within 0.4% of
+  // each other at 258048, so the tie goes to the split that reads as intended and leaves the fit clamp to protect
+  // the spans. Weighting by free room instead handed the second card 146 experts on two identical cards.
   out.bandwidth_symmetric = bw0 == 0 || bw1 == 0 || std::max(bw0, bw1) * 5 < std::min(bw0, bw1) * 6;
-  const std::uint64_t weight0 = out.bandwidth_symmetric ? fit.room[0] : bw0;
-  const std::uint64_t weight1 = out.bandwidth_symmetric ? fit.room[1] : bw1;
+  const std::uint64_t weight0 = bw0 == 0 ? 1 : bw0;
+  const std::uint64_t weight1 = bw1 == 0 ? 1 : bw1;
   const std::uint64_t total = weight0 + weight1;
   out.ideal = total == 0 ? 0 : int(std::min<std::uint64_t>(
                                       EXPERTS, (std::uint64_t(EXPERTS) * weight0 + total / 2) / total));
