@@ -11,10 +11,17 @@ get here".
 
 ## In flight
 
-- (none)
+- `qwen35moe` tp step through ExchangeRing: per-card post_sum, slots/streams, tp-output gather, ep/tp table
+  (agent tp-ring, claim live on the board)
 
 ## Last completed
 
+- 2026-11-27: `qwen38` dense 27B handoff (plan 20261127_qwen38-27b-handoff), Phase 0 host-only: the name
+  classifier takes all three NVFP4 exports — 2194/2194 (NV-3.6, DaisyRose) and 2304/2304 (QAD), 0 rejected,
+  MTP variant detected (native, native, grafted) — and the two-span tensor-parallel placement is equal to the
+  byte per span: 8.231 / 7.314 GB weights, 0.073 GB GDN state, 131 / 130 per-token sums, 333 vision tensors
+  skipped, config dims equal to `Shape27` on all three. A 16 GB card keeps ~7.7 GB for KV. Phase 1 (the ~20 GB
+  checkpoint download, DaisyRose preferred per plan §6) waits on the owner's go.
 - 2026-11-26: `qwen35moe` (Qwen3.6-35B-A3B) on supra, now 2x 5070 Ti: **258,048 tok/s 87.9** (11.4 ms),
   1k 159.2, short 160.1, prefill ~150, ctx 262,144 at 85.5. llama.cpp reference on the same weights is
   51.74 at 258k, so 1.70x. Route: graphs + 16 dims/lane, banded KV with a bandwidth-derived cut, depth-scaled
@@ -30,11 +37,13 @@ get here".
 
 ## Needs a decision
 
+- `qwen38` Phase 1 go: the ~20 GB checkpoint download (DaisyRose preferred per plan §6), then load + parity
+  against llama.cpp on supra.
 - Second 5070 Ti when it lands: re-measure; even split stays honest. No code required for the bar.
 
 ## In-flight claims
 
-- (none)
+- tp-ring: `native/src/arch/qwen35moe/model/{decoder,collective}.{h,cu}` (IN_FLIGHT live)
 
 ## Journal
 
