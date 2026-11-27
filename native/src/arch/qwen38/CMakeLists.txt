@@ -16,3 +16,9 @@ target_compile_definitions(qwen38_data INTERFACE INGINE_QWEN38_SHAPE=${INGINE_QW
 
 add_library(qwen38_data_check OBJECT model/model_data_check.cpp)
 target_link_libraries(qwen38_data_check PRIVATE qwen38_data)
+
+# Host-only tensor-name classifier: compiled on every build so it cannot rot, and not linked into
+# ingine-serve. The model_qwen38_names test links it.
+add_library(qwen38_names OBJECT model/tensor_names.cpp)
+target_include_directories(qwen38_names PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(qwen38_names PRIVATE qwen38_data)

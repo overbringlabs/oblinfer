@@ -105,3 +105,10 @@ ingine_add_test(NAME model_qwen35moe_dflash SOURCES test_qwen35moe_dflash.cpp
                 LIBS qwen35moe_dflash qwen35moe_dflash_kernels qwen35moe_batch ingine_kernels_quant
                      ingine_core CUDA::cudart
                 GPU ORACLE TIMEOUT 3600)
+
+# The qwen38 dense-hybrid name classifier: both published MTP variants (native 15-tensor head and the
+# QAD grafted 11) and the QAD per-layer NVFP4/FP8 split of the GDN projections classify onto the same
+# typed keys, the layer kinds and the MTP variant are detected, and every foreign name is rejected.
+# With a names file argument it checks a real export's inventory line by line. Host only: no GPU, no
+# model files.
+ingine_add_test(NAME model_qwen38_names SOURCES test_qwen38_names.cpp LIBS qwen38_names TIMEOUT 120)
