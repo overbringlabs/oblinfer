@@ -1,0 +1,668 @@
+// Cross-card partial exchange bench for the tensor-parallel step
+// (knowledge/lean-agent-flow/plans/20261127_qwen36-tensor-parallel.md).
+//
+// A tensor-parallel decode reduces one activation block per matmul: a Qwen3.6 layer reduces 3-4 matmuls and its
+// MoE block 4 more, so a token is ~170-290 rounds of 8-48 KB across two cards with no P2P link. Today that is
+// TwoCardSum (model/collective.h): D2H into pinned host memory, H2D back out, one add kernel per card, 16.24 us
+// eager and 25.47 us captured. This bench prices the alternatives on the same box, in one harness, so the
+// exchange that decides the architecture is chosen by measurement.
+//
+// Variants. Every variant is timed over `rounds` rounds after a warm-up, and every timed round is checked
+// against a host reference of that round's own inputs, so a fast-but-wrong variant cannot win.
+//
+//   v1  today: TwoCardSum's eager path - 2 D2H + 2 H2D + 2 add kernels + 4 events per round.
+//   v2  D2H-only ring, host-ordered: one kernel per card writes its partial into its half of a mapped host ring
+//       (fire and forget), then the consumer kernel reads the peer's half straight out of host memory over
+//       PCIe and adds it. No H2D, no separate add kernel; the host records one event and enqueues one wait per
+//       card for the cross-card edge.
+//   v3  v2 with device-side ordering: the consumer spins on a tag published in the ring, so the host enqueues
+//       no event operation at all.
+//   v4  zerocopy fused: a single mapped buffer, one kernel per card that writes its own half, publishes its
+//       tag, spins for the peer's tag, reads the peer's half and writes local + peer. One launch per card, no
+//       events, no host operation after the launches.
+//   v5  v4 with `depth` ring slots on `depth` streams per card, so consecutive rounds overlap: the pipeline
+//       question for a layer whose q/k/v partials are independent.
+//   floor  the pure cudaMemcpyAsync cost of one D2H and one H2D of the same block through pinned memory, and
+//       one NCCL all-reduce over the pair when NCCL is available. Both are references, not candidates.
+//
+// Payloads are the fused bucket of the split model: 2048 floats (8 KB, one activation row), 8192 (32 KB) and
+// 12288 (48 KB).
+//
+//   bench_exchange [payload_bytes|0=all] [rounds] [name-filter]
+//
+// Exits 77 on any device other than two sm_120 cards, like the other GPU benches here.
+
+#include "arch/qwen35moe/model/collective.h"
+
+#include <cuda_runtime.h>
+#if defined(BENCH_EXCHANGE_NCCL)
+#include <nccl.h>
+#endif
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstddef>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace {
+
+using ingine::arch::qwen35moe::TwoCardSum;
+
+constexpr int kThreads = 1024;
+constexpr int kSlots = 4;        // ring slots and distinct input sets (TwoCardSum allows at most four)
+constexpr int kMaxRounds = 512;  // one output buffer per timed round, so every round is checked
+constexpr int kWarmup = 16;
+constexpr int kStreams = 3;      // per card, for the ring-depth variant
+
+#define CK(x)                                                                                                  \
+  do {                                                                                                         \
+    cudaError_t e_ = (x);                                                                                      \
+    if (e_ != cudaSuccess) {                                                                                   \
+      std::fprintf(stderr, "%s:%d %s: %s\n", __FILE__, __LINE__, #x, cudaGetErrorString(e_));                  \
+      std::exit(1);                                                                                            \
+    }                                                                                                          \
+  } while (0)
+
+// ---- inputs ---------------------------------------------------------------------------------------------
+// Every value is a multiple of 1/8 with magnitude <= 1.125, so a round's sum is exact in fp32 whatever the
+// order of the adds: the reference check is exact, not approximate.
+float host_value(int card, int set, int j) {
+  return 0.125f * static_cast<float>(1 + ((j * (set + 3) + 5 * card) % 9));
+}
+
+float host_ref(int set, int j) { return host_value(0, set, j) + host_value(1, set, j); }
+
+// ---- device kernels -------------------------------------------------------------------------------------
+
+// Reads of the peer's half must not be served from a cache: the peer wrote system memory through PCIe.
+__device__ __forceinline__ float4 ld_peer(const float* p) {
+  return __ldcv(reinterpret_cast<const float4*>(p));
+}
+
+// Write-through, so the half is in system memory when the fence below is reached.
+__device__ __forceinline__ void st_host(float* p, float4 v) {
+  __stwt(reinterpret_cast<float4*>(p), v);
+}
+
+// Producer: this card's partial into its half of the host ring, then publish the round's tag.
+__global__ __launch_bounds__(kThreads) void post_partial(const float* __restrict__ local, float* host_half,
+                                                         volatile int* flag, int n, int tag) {
+  const int stride = gridDim.x * blockDim.x * 4;
+  for (int i = (blockIdx.x * blockDim.x + threadIdx.x) * 4; i < n; i += stride) {
+    st_host(host_half + i, *reinterpret_cast<const float4*>(local + i));
+  }
+  __threadfence_system();
+  __syncthreads();
+  if (threadIdx.x == 0) *flag = tag;
+}
+
+// Consumer whose ordering the host already enqueued: one event wait in front of this launch.
+__global__ __launch_bounds__(kThreads) void sum_peer(const float* __restrict__ local, const float* host_peer,
+                                                     float* __restrict__ out, int n) {
+  __threadfence_system();
+  const int stride = gridDim.x * blockDim.x * 4;
+  for (int i = (blockIdx.x * blockDim.x + threadIdx.x) * 4; i < n; i += stride) {
+    const float4 a = *reinterpret_cast<const float4*>(local + i);
+    const float4 b = ld_peer(host_peer + i);
+    *reinterpret_cast<float4*>(out + i) = make_float4(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w);
+  }
+}
+
+// Consumer that waits on the peer's tag itself, so the host never enqueues a synchronisation.
+__global__ __launch_bounds__(kThreads) void sum_peer_spin(const float* __restrict__ local, const float* host_peer,
+                                                          volatile int* flag, float* __restrict__ out, int n,
+                                                          int tag) {
+  if (threadIdx.x == 0) {
+    while (*flag != tag) __nanosleep(64);
+  }
+  __syncthreads();
+  __threadfence_system();
+  const int stride = gridDim.x * blockDim.x * 4;
+  for (int i = (blockIdx.x * blockDim.x + threadIdx.x) * 4; i < n; i += stride) {
+    const float4 a = *reinterpret_cast<const float4*>(local + i);
+    const float4 b = ld_peer(host_peer + i);
+    *reinterpret_cast<float4*>(out + i) = make_float4(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w);
+  }
+}
+
+// v4/v5: one launch per card does the whole round - publish, wait, read the peer, add.
+__global__ __launch_bounds__(kThreads) void fused_exchange(const float* __restrict__ local, float* host_own,
+                                                           const float* host_peer, volatile int* own_flag,
+                                                           volatile int* peer_flag, float* __restrict__ out, int n,
+                                                           int tag) {
+  const int stride = gridDim.x * blockDim.x * 4;
+  for (int i = (blockIdx.x * blockDim.x + threadIdx.x) * 4; i < n; i += stride) {
+    st_host(host_own + i, *reinterpret_cast<const float4*>(local + i));
+  }
+  __threadfence_system();
+  __syncthreads();
+  if (threadIdx.x == 0) *own_flag = tag;
+
+  if (threadIdx.x == 0) {
+    while (*peer_flag != tag) __nanosleep(64);
+  }
+  __syncthreads();
+  __threadfence_system();
+  for (int i = (blockIdx.x * blockDim.x + threadIdx.x) * 4; i < n; i += stride) {
+    const float4 a = *reinterpret_cast<const float4*>(local + i);
+    const float4 b = ld_peer(host_peer + i);
+    *reinterpret_cast<float4*>(out + i) = make_float4(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w);
+  }
+}
+
+// ---- state ----------------------------------------------------------------------------------------------
+struct Row {
+  std::string name;
+  std::string sync;  // what the round needs from the host: "events", "launches", "none"
+  double gpu_us = -1.0;
+  double host_us = -1.0;
+  double max_diff = -1.0;
+  bool pass = false;
+};
+
+struct State {
+  int dev[2] = {0, 1};
+  int n = 0;
+  int bytes = 0;
+  int rounds = 0;
+  int tag = 0;
+
+  float* in[2][kSlots] = {};
+  float* out[2][kMaxRounds] = {};
+  float* warm[2] = {};
+  cudaStream_t stream[2][kStreams] = {};
+  cudaEvent_t sent[2][kSlots] = {};
+
+  float* ring_host = nullptr;  // [slot][card] halves of n floats
+  float* ring_dev = nullptr;
+  int* flag_host = nullptr;  // [slot][card]
+  int* flag_dev = nullptr;
+
+  TwoCardSum today;
+
+  float* half(int card, int slot) const { return ring_dev + std::size_t(slot * 2 + card) * n; }
+  volatile int* flag(int card, int slot) const { return reinterpret_cast<volatile int*>(flag_dev + slot * 2 + card); }
+  int src(int r) const { return r % kSlots; }  // the input set a round reads
+};
+
+void release_state(State& s) {
+  int current = 0;
+  cudaGetDevice(&current);
+  s.today.release();
+  for (int c = 0; c < 2; ++c) {
+    cudaSetDevice(s.dev[c]);
+    for (int k = 0; k < kSlots; ++k) {
+      if (s.in[c][k]) cudaFree(s.in[c][k]);
+      s.in[c][k] = nullptr;
+      if (s.sent[c][k]) cudaEventDestroy(s.sent[c][k]);
+      s.sent[c][k] = nullptr;
+    }
+    for (int r = 0; r < kMaxRounds; ++r) {
+      if (s.out[c][r]) cudaFree(s.out[c][r]);
+      s.out[c][r] = nullptr;
+    }
+    if (s.warm[c]) cudaFree(s.warm[c]);
+    s.warm[c] = nullptr;
+    for (int j = 0; j < kStreams; ++j) {
+      if (s.stream[c][j]) cudaStreamDestroy(s.stream[c][j]);
+      s.stream[c][j] = nullptr;
+    }
+  }
+  if (s.ring_host) cudaFreeHost(s.ring_host);
+  s.ring_host = s.ring_dev = nullptr;
+  if (s.flag_host) cudaFreeHost(s.flag_host);
+  s.flag_host = s.flag_dev = nullptr;
+  cudaSetDevice(current);
+}
+
+bool init_state(State& s, int n, int rounds, std::string* error) {
+  s.n = n;
+  s.bytes = n * 4;
+  s.rounds = std::min(rounds, kMaxRounds);
+  if (s.rounds < 1) {
+    *error = "rounds must be positive";
+    return false;
+  }
+
+  // One mapped host buffer serves v2-v5: slot s, card c's half at (s * 2 + c) * n. Under UVA the same address
+  // is a device pointer on both cards, which is what makes a peer read a plain load.
+  const std::size_t ring_bytes = std::size_t(kSlots) * 2 * std::size_t(n) * sizeof(float);
+  if (cudaHostAlloc(reinterpret_cast<void**>(&s.ring_host), ring_bytes,
+                    cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
+    *error = "mapped host ring allocation failed";
+    return false;
+  }
+  if (cudaHostAlloc(reinterpret_cast<void**>(&s.flag_host), std::size_t(kSlots) * 2 * sizeof(int),
+                    cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
+    *error = "mapped host flag allocation failed";
+    return false;
+  }
+  std::memset(s.ring_host, 0, ring_bytes);
+  for (int i = 0; i < kSlots * 2; ++i) s.flag_host[i] = 0;
+  if (cudaHostGetDevicePointer(reinterpret_cast<void**>(&s.ring_dev), s.ring_host, 0) != cudaSuccess ||
+      cudaHostGetDevicePointer(reinterpret_cast<void**>(&s.flag_dev), s.flag_host, 0) != cudaSuccess) {
+    *error = "mapped host memory has no device alias";
+    return false;
+  }
+
+  std::vector<float> staging(n);
+  for (int c = 0; c < 2; ++c) {
+    if (cudaSetDevice(s.dev[c]) != cudaSuccess) {
+      *error = "cannot select device " + std::to_string(s.dev[c]);
+      return false;
+    }
+    for (int k = 0; k < kSlots; ++k) {
+      for (int j = 0; j < n; ++j) staging[j] = host_value(c, k, j);
+      if (cudaMalloc(reinterpret_cast<void**>(&s.in[c][k]), std::size_t(n) * sizeof(float)) != cudaSuccess) {
+        *error = "input allocation failed";
+        return false;
+      }
+      if (cudaMemcpy(s.in[c][k], staging.data(), s.bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+        *error = "input upload failed";
+        return false;
+      }
+    }
+    for (int r = 0; r < kMaxRounds; ++r) {
+      if (cudaMalloc(reinterpret_cast<void**>(&s.out[c][r]), std::size_t(n) * sizeof(float)) != cudaSuccess) {
+        *error = "output allocation failed";
+        return false;
+      }
+    }
+    if (cudaMalloc(reinterpret_cast<void**>(&s.warm[c]), std::size_t(n) * sizeof(float)) != cudaSuccess) {
+      *error = "warm-up allocation failed";
+      return false;
+    }
+    for (int j = 0; j < kStreams; ++j) {
+      if (cudaStreamCreateWithFlags(&s.stream[c][j], cudaStreamNonBlocking) != cudaSuccess) {
+        *error = "stream creation failed";
+        return false;
+      }
+    }
+    for (int k = 0; k < kSlots; ++k) {
+      if (cudaEventCreateWithFlags(&s.sent[c][k], cudaEventDisableTiming) != cudaSuccess) {
+        *error = "event creation failed";
+        return false;
+      }
+    }
+  }
+  if (!s.today.init(s.dev[0], s.dev[1], 1, n, kSlots, error)) return false;
+  return true;
+}
+
+// v1 adds the peer into the block in place, so its output buffer has to start as this card's own partial. Every
+// other variant writes its output from scratch, and zeroing makes a round that never ran show up as a diff.
+void prepare_outputs(State& s, bool in_place) {
+  std::vector<float> staging(s.n);
+  for (int c = 0; c < 2; ++c) {
+    CK(cudaSetDevice(s.dev[c]));
+    for (int r = 0; r < s.rounds; ++r) {
+      float* out = s.out[c][r];
+      if (!in_place) {
+        CK(cudaMemset(out, 0, s.bytes));
+        continue;
+      }
+      const int set = s.src(r);
+      for (int j = 0; j < s.n; ++j) staging[j] = host_value(c, set, j);
+      CK(cudaMemcpy(out, staging.data(), s.bytes, cudaMemcpyHostToDevice));
+    }
+    const int set = s.src(0);
+    if (in_place) {
+      for (int j = 0; j < s.n; ++j) staging[j] = host_value(c, set, j);
+      CK(cudaMemcpy(s.warm[c], staging.data(), s.bytes, cudaMemcpyHostToDevice));
+    } else {
+      CK(cudaMemset(s.warm[c], 0, s.bytes));
+    }
+  }
+}
+
+double max_diff_from_reference(State& s) {
+  std::vector<float> got(s.n);
+  double worst = 0.0;
+  for (int c = 0; c < 2; ++c) {
+    CK(cudaSetDevice(s.dev[c]));
+    for (int r = 0; r < s.rounds; ++r) {
+      CK(cudaMemcpy(got.data(), s.out[c][r], s.bytes, cudaMemcpyDeviceToHost));
+      const int set = s.src(r);
+      for (int j = 0; j < s.n; ++j) worst = std::max(worst, double(std::fabs(got[j] - host_ref(set, j))));
+    }
+  }
+  return worst;
+}
+
+// One variant run: warm-up, then `rounds` timed rounds, then the reference check over every timed round.
+// `enqueue` gets (round, ring slot, stream index, tag, this card's output, peer card's output) and is expected to
+// pass `s.out[0][round]` / `s.out[1][round]` for timed rounds.
+template <typename Enqueue>
+Row run_variant(State& s, const char* name, const char* sync, int depth, int streams, bool in_place,
+                Enqueue&& enqueue) {
+  Row row{name, sync};
+  prepare_outputs(s, in_place);
+
+  for (int r = 0; r < kWarmup; ++r) enqueue(r, 0, 0, ++s.tag, s.warm[0], s.warm[1]);
+
+  cudaEvent_t t0[2][kStreams], t1[2][kStreams];
+  for (int c = 0; c < 2; ++c) {
+    CK(cudaSetDevice(s.dev[c]));
+    for (int j = 0; j < streams; ++j) {
+      CK(cudaEventCreate(&t0[c][j]));
+      CK(cudaEventCreate(&t1[c][j]));
+      CK(cudaEventRecord(t0[c][j], s.stream[c][j]));
+    }
+  }
+
+  const auto host0 = std::chrono::steady_clock::now();
+  for (int r = 0; r < s.rounds; ++r) {
+    const int idx = r % streams;
+    enqueue(r, r % depth, idx, ++s.tag, s.out[0][r], s.out[1][r]);
+  }
+  const auto host1 = std::chrono::steady_clock::now();
+
+  double ms = 0.0;
+  for (int c = 0; c < 2; ++c) {
+    CK(cudaSetDevice(s.dev[c]));
+    for (int j = 0; j < streams; ++j) {
+      CK(cudaEventRecord(t1[c][j], s.stream[c][j]));
+      CK(cudaEventSynchronize(t1[c][j]));
+      float pair_ms = 0.0f;
+      CK(cudaEventElapsedTime(&pair_ms, t0[c][j], t1[c][j]));
+      ms = std::max(ms, double(pair_ms));
+      cudaEventDestroy(t0[c][j]);
+      cudaEventDestroy(t1[c][j]);
+    }
+  }
+
+  row.gpu_us = ms * 1000.0 / s.rounds;
+  row.host_us = std::chrono::duration<double, std::micro>(host1 - host0).count() / s.rounds;
+  row.max_diff = max_diff_from_reference(s);
+  row.pass = row.max_diff == 0.0;
+  return row;
+}
+
+// v1: the shipped primitive, eager. Two halves interleaved the way the decoder issues them.
+Row run_today(State& s, int depth, const char* label) {
+  return run_variant(s, label, "events", depth, 1, true, [&](int r, int slot, int, int, float* o0, float* o1) {
+    (void)r;
+    CK(cudaSetDevice(s.dev[0]));
+    CK(s.today.post_eager(0, slot, o0, 1, s.stream[0][0]));
+    CK(cudaSetDevice(s.dev[1]));
+    CK(s.today.post_eager(1, slot, o1, 1, s.stream[1][0]));
+    CK(cudaSetDevice(s.dev[0]));
+    CK(s.today.reduce_eager(0, slot, o0, 1, s.stream[0][0]));
+    CK(cudaSetDevice(s.dev[1]));
+    CK(s.today.reduce_eager(1, slot, o1, 1, s.stream[1][0]));
+  });
+}
+
+// v2: kernel D2H into the mapped ring, one event per card carries the cross-card edge, consumer reads the
+// peer's half out of host memory and adds it in place of a separate add kernel.
+Row run_event_ring(State& s, int depth) {
+  return run_variant(s, "v2 d2h ring, host event", "events", depth, 1, false,
+                     [&](int r, int slot, int, int tag, float* o0, float* o1) {
+                       const int set = s.src(r);
+                       CK(cudaSetDevice(s.dev[0]));
+                       post_partial<<<1, kThreads, 0, s.stream[0][0]>>>(s.in[0][set], s.half(0, slot),
+                                                                       s.flag(0, slot), s.n, tag);
+                       CK(cudaEventRecord(s.sent[0][slot], s.stream[0][0]));
+                       CK(cudaSetDevice(s.dev[1]));
+                       post_partial<<<1, kThreads, 0, s.stream[1][0]>>>(s.in[1][set], s.half(1, slot),
+                                                                       s.flag(1, slot), s.n, tag);
+                       CK(cudaEventRecord(s.sent[1][slot], s.stream[1][0]));
+                       CK(cudaSetDevice(s.dev[0]));
+                       CK(cudaStreamWaitEvent(s.stream[0][0], s.sent[1][slot], 0));
+                       sum_peer<<<1, kThreads, 0, s.stream[0][0]>>>(s.in[0][set], s.half(1, slot), o0, s.n);
+                       CK(cudaSetDevice(s.dev[1]));
+                       CK(cudaStreamWaitEvent(s.stream[1][0], s.sent[0][slot], 0));
+                       sum_peer<<<1, kThreads, 0, s.stream[1][0]>>>(s.in[1][set], s.half(0, slot), o1, s.n);
+                     });
+}
+
+// v3: the same two kernels, but the consumer spins on the ring tag, so the round has no host-issued wait.
+Row run_flag_ring(State& s, int depth) {
+  return run_variant(s, "v3 d2h ring, device flag", "none", depth, 1, false,
+                     [&](int r, int slot, int, int tag, float* o0, float* o1) {
+                       const int set = s.src(r);
+                       CK(cudaSetDevice(s.dev[0]));
+                       post_partial<<<1, kThreads, 0, s.stream[0][0]>>>(s.in[0][set], s.half(0, slot),
+                                                                       s.flag(0, slot), s.n, tag);
+                       sum_peer_spin<<<1, kThreads, 0, s.stream[0][0]>>>(s.in[0][set], s.half(1, slot),
+                                                                        s.flag(1, slot), o0, s.n, tag);
+                       CK(cudaSetDevice(s.dev[1]));
+                       post_partial<<<1, kThreads, 0, s.stream[1][0]>>>(s.in[1][set], s.half(1, slot),
+                                                                       s.flag(1, slot), s.n, tag);
+                       sum_peer_spin<<<1, kThreads, 0, s.stream[1][0]>>>(s.in[1][set], s.half(0, slot),
+                                                                        s.flag(0, slot), o1, s.n, tag);
+                     });
+}
+
+// v4/v5: one mapped buffer, one kernel per card, `depth` ring slots on `depth` streams.
+Row run_zerocopy(State& s, int depth, const char* label) {
+  return run_variant(s, label, "none", depth, depth, false,
+                     [&](int r, int slot, int idx, int tag, float* o0, float* o1) {
+                       const int set = s.src(r);
+                       CK(cudaSetDevice(s.dev[0]));
+                       fused_exchange<<<1, kThreads, 0, s.stream[0][idx]>>>(s.in[0][set], s.half(0, slot),
+                                                                           s.half(1, slot), s.flag(0, slot),
+                                                                           s.flag(1, slot), o0, s.n, tag);
+                       CK(cudaSetDevice(s.dev[1]));
+                       fused_exchange<<<1, kThreads, 0, s.stream[1][idx]>>>(s.in[1][set], s.half(1, slot),
+                                                                           s.half(0, slot), s.flag(1, slot),
+                                                                           s.flag(0, slot), o1, s.n, tag);
+                     });
+}
+
+// The floor: one D2H and one H2D of the same block through pinned memory, and the D2H content checked against
+// the same host reference so the floor is not a silent no-op.
+Row run_copy_floor(State& s) {
+  Row row{"floor 1x D2H + 1x H2D (pinned)", "memcpy", 0.0};
+  void* pin = nullptr;
+  CK(cudaHostAlloc(&pin, s.bytes, cudaHostAllocDefault));
+  float* dev = nullptr;
+  cudaEvent_t t0, t1;
+  CK(cudaSetDevice(s.dev[0]));
+  CK(cudaMalloc(reinterpret_cast<void**>(&dev), s.bytes));
+  CK(cudaEventCreate(&t0));
+  CK(cudaEventCreate(&t1));
+
+  for (int i = 0; i < kWarmup; ++i) {
+    CK(cudaMemcpyAsync(pin, s.in[0][0], s.bytes, cudaMemcpyDeviceToHost, s.stream[0][0]));
+    CK(cudaMemcpyAsync(dev, pin, s.bytes, cudaMemcpyHostToDevice, s.stream[0][0]));
+  }
+  const auto host0 = std::chrono::steady_clock::now();
+  CK(cudaEventRecord(t0, s.stream[0][0]));
+  for (int i = 0; i < s.rounds; ++i) {
+    CK(cudaMemcpyAsync(pin, s.in[0][0], s.bytes, cudaMemcpyDeviceToHost, s.stream[0][0]));
+    CK(cudaMemcpyAsync(dev, pin, s.bytes, cudaMemcpyHostToDevice, s.stream[0][0]));
+  }
+  const auto host1 = std::chrono::steady_clock::now();
+  CK(cudaEventRecord(t1, s.stream[0][0]));
+  CK(cudaEventSynchronize(t1));
+  float ms = 0.0f;
+  CK(cudaEventElapsedTime(&ms, t0, t1));
+  row.gpu_us = double(ms) * 1000.0 / s.rounds;
+  row.host_us = std::chrono::duration<double, std::micro>(host1 - host0).count() / s.rounds;
+
+  // The last D2H landed in `pin` and the last H2D read it, so the copy path is exercised end to end.
+  const float* got = static_cast<const float*>(pin);
+  double worst = 0.0;
+  for (int j = 0; j < s.n; ++j) worst = std::max(worst, double(std::fabs(got[j] - host_value(0, 0, j))));
+  row.max_diff = worst;
+  row.pass = worst == 0.0;
+
+  cudaEventDestroy(t0);
+  cudaEventDestroy(t1);
+  cudaFree(dev);
+  cudaFreeHost(pin);
+  return row;
+}
+
+#if defined(BENCH_EXCHANGE_NCCL)
+// What the same round would cost through NCCL if our pinned-staged exchange were replaced by one. Fails into a
+// skipped row on any NCCL error, because a reference is not worth a fight.
+//
+// One thread per rank: a first collective on rank 0 does the connection setup with rank 1, and a single thread
+// calling the two ranks in turn deadlocks there.
+Row run_nccl(State& s) {
+  Row row{"ref ncclAllReduce (2 ranks)", "nccl", 0.0};
+  ncclComm_t comms[2] = {nullptr, nullptr};
+  int devices[2] = {s.dev[0], s.dev[1]};
+  if (ncclCommInitAll(comms, 2, devices) != ncclSuccess) {
+    row.name += " - unavailable";
+    return row;
+  }
+  struct Rank {
+    int dev = 0;
+    ncclComm_t comm = nullptr;
+    float* in = nullptr;
+    float* out = nullptr;
+    int n = 0;
+    int bytes = 0;
+    int rounds = 0;
+    double ms = -1.0;
+    bool ok = false;
+  };
+  Rank ranks[2];
+  for (int c = 0; c < 2; ++c) {
+    ranks[c] = Rank{s.dev[c], comms[c], nullptr, nullptr, s.n, s.bytes, s.rounds};
+    CK(cudaSetDevice(s.dev[c]));
+    CK(cudaMalloc(reinterpret_cast<void**>(&ranks[c].in), std::size_t(s.bytes)));
+    CK(cudaMalloc(reinterpret_cast<void**>(&ranks[c].out), std::size_t(s.bytes)));
+    CK(cudaMemcpy(ranks[c].in, s.in[c][0], s.bytes, cudaMemcpyDeviceToDevice));
+  }
+  auto run_rank = [](Rank& r) {
+    if (cudaSetDevice(r.dev) != cudaSuccess) return;
+    cudaStream_t stream = nullptr;
+    if (cudaStreamCreate(&stream) != cudaSuccess) return;
+    for (int i = 0; i < kWarmup; ++i) {
+      if (ncclAllReduce(r.in, r.out, r.n, ncclFloat, ncclSum, r.comm, stream) != ncclSuccess) return;
+    }
+    cudaEvent_t t0, t1;
+    cudaEventCreate(&t0);
+    cudaEventCreate(&t1);
+    cudaEventRecord(t0, stream);
+    for (int i = 0; i < r.rounds; ++i) {
+      if (ncclAllReduce(r.in, r.out, r.n, ncclFloat, ncclSum, r.comm, stream) != ncclSuccess) return;
+    }
+    cudaEventRecord(t1, stream);
+    cudaEventSynchronize(t1);
+    float ms = 0.0f;
+    cudaEventElapsedTime(&ms, t0, t1);
+    r.ms = ms;
+    r.ok = true;
+    cudaEventDestroy(t0);
+    cudaEventDestroy(t1);
+    cudaStreamDestroy(stream);
+  };
+  std::thread peer(run_rank, std::ref(ranks[1]));
+  run_rank(ranks[0]);
+  peer.join();
+  if (!ranks[0].ok || !ranks[1].ok) {
+    row.name += " - unavailable";
+  } else {
+    row.gpu_us = std::max(ranks[0].ms, ranks[1].ms) * 1000.0 / s.rounds;
+    std::vector<float> got(s.n);
+    CK(cudaSetDevice(s.dev[0]));
+    CK(cudaMemcpy(got.data(), ranks[0].out, s.bytes, cudaMemcpyDeviceToHost));
+    double worst = 0.0;
+    for (int j = 0; j < s.n; ++j) worst = std::max(worst, double(std::fabs(got[j] - host_ref(0, j))));
+    row.max_diff = worst;
+    row.pass = worst == 0.0;
+  }
+  for (int c = 0; c < 2; ++c) {
+    CK(cudaSetDevice(s.dev[c]));
+    cudaFree(ranks[c].in);
+    cudaFree(ranks[c].out);
+    ncclCommDestroy(comms[c]);
+  }
+  return row;
+}
+#endif
+
+void print_row(const Row& row) {
+  if (row.gpu_us < 0.0) {
+    std::printf("  %-34s %-9s %s\n", row.name.c_str(), row.sync.c_str(), "not run");
+    std::fflush(stdout);
+    return;
+  }
+  std::printf("  %-34s %-9s %8.2f %8.2f %9.1f   %-6s %s\n", row.name.c_str(), row.sync.c_str(), row.gpu_us,
+              row.host_us, row.max_diff, row.sync == "none" ? "no" : "yes", row.pass ? "PASS" : "FAIL");
+  std::fflush(stdout);
+}
+
+bool wanted(const std::string& filter, const char* name) {
+  return filter.empty() || std::string(name).find(filter) != std::string::npos;
+}
+
+void run_payload(int n, int rounds, const std::string& filter) {
+  State s;
+  std::string error;
+  if (!init_state(s, n, rounds, &error)) {
+    std::printf("payload %d B: %s\n", n * 4, error.c_str());
+    release_state(s);
+    return;
+  }
+
+  std::printf("\npayload %d B (%d floats), %d rounds, %d warm-up rounds, supra 2x RTX 5070 Ti (sm_120, x8/x8, "
+              "no P2P)\n",
+              s.bytes, s.n, s.rounds, kWarmup);
+  std::printf("  %-34s %-9s %8s %8s %9s   %-6s %s\n", "variant", "sync", "us/round", "host us", "max|diff|",
+              "host", "check");
+  std::fflush(stdout);
+
+  if (wanted(filter, "floor")) print_row(run_copy_floor(s));
+  if (wanted(filter, "v1 today D=1")) print_row(run_today(s, 1, "v1 today D=1"));
+  if (wanted(filter, "v1 today D=4")) print_row(run_today(s, 4, "v1 today D=4"));
+  if (wanted(filter, "v2 ")) print_row(run_event_ring(s, 1));
+  if (wanted(filter, "v3 ")) print_row(run_flag_ring(s, 1));
+  if (wanted(filter, "v4 ")) print_row(run_zerocopy(s, 1, "v4 zerocopy fused D=1"));
+  if (wanted(filter, "v5 ")) print_row(run_zerocopy(s, 3, "v5 zerocopy fused D=3"));
+#if defined(BENCH_EXCHANGE_NCCL)
+  if (wanted(filter, "nccl")) print_row(run_nccl(s));
+#endif
+  std::fflush(stdout);
+  release_state(s);
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  std::setvbuf(stdout, nullptr, _IOLBF, 0);  // a hung round is diagnosed from what was printed before it
+  const int payload = argc > 1 ? std::atoi(argv[1]) : 0;
+  const int rounds = argc > 2 ? std::atoi(argv[2]) : 200;
+  const std::string filter = argc > 3 ? argv[3] : "";
+
+  int devices = 0;
+  if (cudaGetDeviceCount(&devices) != cudaSuccess || devices < 2) {
+    std::printf("skip: two CUDA devices required, %d visible\n", devices);
+    return 77;
+  }
+  cudaDeviceProp prop[2];
+  for (int c = 0; c < 2; ++c) cudaGetDeviceProperties(&prop[c], c);
+  std::printf("supra: %s (sm_%d%d, %d MiB, bus %02x:%02x) + %s (sm_%d%d, %d MiB, bus %02x:%02x)\n", prop[0].name,
+              prop[0].major, prop[0].minor, int(prop[0].totalGlobalMem >> 20), prop[0].pciBusID >> 8,
+              prop[0].pciBusID & 0xff, prop[1].name, prop[1].major, prop[1].minor,
+              int(prop[1].totalGlobalMem >> 20), prop[1].pciBusID >> 8, prop[1].pciBusID & 0xff);
+  if (prop[0].major != 12 || prop[1].major != 12) {
+    std::printf("skip: kernels target sm_120\n");
+    return 77;
+  }
+  int peer01 = 0, peer10 = 0;
+  cudaDeviceCanAccessPeer(&peer01, 0, 1);
+  cudaDeviceCanAccessPeer(&peer10, 1, 0);
+  std::printf("P2P 0->1 %d, 1->0 %d (a peer read of host memory is the only cross-card path)\n", peer01, peer10);
+  std::printf("floor reference: cudaMemcpyAsync through pinned host memory, one D2H and one H2D per round\n");
+
+  if (payload > 0) {
+    run_payload(payload / 4, rounds, filter);
+  } else {
+    run_payload(2048, rounds, filter);
+    run_payload(8192, rounds, filter);
+    run_payload(12288, rounds, filter);
+  }
+  return 0;
+}

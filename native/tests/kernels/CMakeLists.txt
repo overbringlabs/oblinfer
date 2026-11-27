@@ -104,3 +104,19 @@ if(TARGET qwen35moe_attn)
   ingine_add_test(NAME kernels_qwen35moe_attn_bands SOURCES test_qwen35moe_attn_bands.cu
                   LIBS qwen35moe_attn CUDA::cudart ORACLE TIMEOUT 600)
 endif()
+
+# Cross-card partial exchange bench (the tensor-parallel decision, plans/20261127_qwen36-tensor-parallel.md):
+# today's TwoCardSum against the zero-copy variants, the pinned memcpy floor, and NCCL when it is installed.
+# Needs two sm_120 cards; exits with code 77 otherwise. Run manually on supra.
+if(TARGET qwen35moe_collective)
+  ingine_add_test(NAME bench_exchange SOURCES bench_exchange.cu
+                  LIBS qwen35moe_collective CUDA::cudart GPU TIMEOUT 600)
+  find_path(BENCH_EXCHANGE_NCCL_INCLUDE nccl.h)
+  find_library(BENCH_EXCHANGE_NCCL_LIBRARY nccl)
+  if(BENCH_EXCHANGE_NCCL_INCLUDE AND BENCH_EXCHANGE_NCCL_LIBRARY)
+    target_include_directories(bench_exchange PRIVATE ${BENCH_EXCHANGE_NCCL_INCLUDE})
+    # NCCL needs one thread per rank, so the reference links the thread library as well
+    target_link_libraries(bench_exchange PRIVATE ${BENCH_EXCHANGE_NCCL_LIBRARY} Threads::Threads)
+    target_compile_definitions(bench_exchange PRIVATE BENCH_EXCHANGE_NCCL=1)
+  endif()
+endif()
