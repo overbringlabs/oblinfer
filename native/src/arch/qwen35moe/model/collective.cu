@@ -265,15 +265,24 @@ __global__ __launch_bounds__(kRingThreads) void exchange_gather_kernel(ExchangeS
                                                                        const float* __restrict__ own,
                                                                        int own_begin, int own_count,
                                                                        int peer_begin, int peer_count,
+                                                                       int groups, int stride,
                                                                        float* __restrict__ out) {
   exchange_acquire(slot);
-  store_host(slot.own, own, own_count);
+  for (int g = 0; g < groups; ++g) {
+    store_host(slot.own + std::size_t(g) * std::size_t(own_count), own + std::size_t(g) * std::size_t(own_count),
+               own_count);
+  }
   exchange_publish(slot);
   exchange_wait_peer(slot);
-  const int stride = gridDim.x * blockDim.x;
+  const int step = gridDim.x * blockDim.x;
   const int base = blockIdx.x * blockDim.x + threadIdx.x;
-  for (int i = base; i < own_count; i += stride) out[own_begin + i] = own[i];
-  for (int i = base; i < peer_count; i += stride) out[peer_begin + i] = __ldcv(slot.peer + i);
+  for (int g = 0; g < groups; ++g) {
+    const float* mine = own + std::size_t(g) * std::size_t(own_count);
+    const float* theirs = slot.peer + std::size_t(g) * std::size_t(peer_count);
+    float* dst = out + std::size_t(g) * std::size_t(stride);
+    for (int i = base; i < own_count; i += step) dst[own_begin + i] = mine[i];
+    for (int i = base; i < peer_count; i += step) dst[peer_begin + i] = __ldcv(theirs + i);
+  }
   exchange_release_peer(slot);
 }
 
@@ -454,23 +463,29 @@ cudaError_t ExchangeRing::post_sum(int card, int slot, const float* partial, flo
 
 cudaError_t ExchangeRing::post_gather(int card, int slot, const float* own, const GatherShape& shape, float* out,
                                       cudaStream_t stream) {
+  return post_gather_blocks(card, slot, own, 1, shape.total, shape, out, stream);
+}
+
+cudaError_t ExchangeRing::post_gather_blocks(int card, int slot, const float* own, int groups, int stride,
+                                             const GatherShape& shape, float* out, cudaStream_t stream) {
   if (!own || !out) return cudaErrorInvalidValue;
   cudaError_t status = check_target(card, slot);
   if (status != cudaSuccess) return status;
-  if (shape.total < 1) return cudaErrorInvalidValue;
+  if (shape.total < 1 || groups < 1 || stride < 1) return cudaErrorInvalidValue;
   for (int d = 0; d < 2; ++d) {
-    if (shape.begin[d] < 0 || shape.count[d] < 0 || shape.begin[d] + shape.count[d] > shape.total) {
+    if (shape.begin[d] < 0 || shape.count[d] < 0 || shape.begin[d] + shape.count[d] > stride) {
       return cudaErrorInvalidValue;
     }
-    if (shape.count[d] > cols_) return cudaErrorInvalidValue;
+    if (shape.count[d] * groups > cols_) return cudaErrorInvalidValue;
   }
   const int low = std::min(shape.begin[0] + shape.count[0], shape.begin[1] + shape.count[1]);
   const int high = std::max(shape.begin[0], shape.begin[1]);
   if (high < low) return cudaErrorInvalidValue;
   const int peer = 1 - card;
   const int n = std::max(shape.count[0], shape.count[1]);
-  exchange_gather_kernel<<<ring_blocks(std::max(1, n)), kRingThreads, 0, stream>>>(
-      view(card, slot), own, shape.begin[card], shape.count[card], shape.begin[peer], shape.count[peer], out);
+  exchange_gather_kernel<<<ring_blocks(std::max(1, n * groups)), kRingThreads, 0, stream>>>(
+      view(card, slot), own, shape.begin[card], shape.count[card], shape.begin[peer], shape.count[peer], groups,
+      stride, out);
   return cudaGetLastError();
 }
 

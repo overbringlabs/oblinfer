@@ -144,19 +144,23 @@ class Decoder {
   //
   // Under `QWEN35MOE_SPLIT_MODE=tp` every weight tensor keeps all of its rows on both spans and half of its
   // columns (placement.h, SplitAxis::Input): a matmul is y_partial = W[rows, my columns] @ x[my columns], and
-  // the two partials are summed by TwoCardSum. Activations are therefore replicated: norms, residuals and the
-  // GDN recurrence run on both cards, and every split matmul leaves its partial in a contiguous staging block
-  // that one collective reduces in place. `TpMatmul` is that matrix's per-span view, resolved once at init so
-  // the per-token path does no name lookup.
+  // the two partials are summed by one exchange round. Under `tp-output` each span owns whole output rows
+  // instead, and the round assembles the vector. Activations are replicated either way: norms, residuals and the
+  // GDN recurrence run on both cards. `TpMatmul` is a matrix's per-span view, resolved once at init so the
+  // per-token path does no name lookup.
   struct TpMatmul {
     const std::uint8_t* w[2] = {nullptr, nullptr};
     const std::uint8_t* s[2] = {nullptr, nullptr};  // block scales (NVFP4 only)
     float scale = 1.0f;                             // per-tensor weight scale
     int rows = 0;                                   // output rows, both spans alike
     int cols = 0;                                   // input width of the whole tensor
-    int span_cols[2] = {0, 0};                      // this span's logical column range
-    int span_begin[2] = {0, 0};
-    bool split = false;                             // false: replicated, no reduction
+    int span_cols[2] = {0, 0};                      // this span's logical input columns
+    int span_begin[2] = {0, 0};                     // first input column this span reads
+    int out_begin[2] = {0, 0};                      // output rows this span computes, and where they start
+    int out_rows[2] = {0, 0};                       // (Output axis only; the rest compute every row)
+    bool split = false;                             // false: replicated, no round
+    bool output = false;                            // true: the round gathers, false: it sums
+    [[nodiscard]] bool nvfp4() const noexcept { return s[0] != nullptr; }
   };
 
   // One span's view of a MoE layer's routed-expert block. Every expert of the layer sits in the same stride on
@@ -166,8 +170,10 @@ class Decoder {
     std::int64_t stride = 0;
     std::int64_t gate_w = 0, up_w = 0, down_w = 0;
     std::int64_t gate_s = 0, up_s = 0, down_s = 0;
-    int gate_cols = 0, gate_begin = 0;  // this span's logical columns of gate/up, and where they start
-    int down_cols = 0, down_begin = 0;  // the same for down, over the intermediate width
+    int gate_cols = 0, gate_begin = 0;   // this span's logical columns of gate/up, and where they start
+    int down_cols = 0, down_h_begin = 0;  // the same for down, over the intermediate width
+    int row_begin = 0, row_count = MOE_INTER;      // the output rows of gate/up this span computes
+    int down_row_begin = 0, down_row_count = HIDDEN;  // the same for down
   };
 
   struct TpLayer {
@@ -232,20 +238,37 @@ class Decoder {
   TpMatmul tp_matmul(const std::string& base, int rows, int cols, bool nvfp4);
   void alloc_span_acts(int d);
 
-  // One collective over the whole staging block of `bucket`: both spans post their partials and both add the
-  // peer's, so the block holds the sum on each card (collective.h's order: post(0), post(1), reduce(0),
-  // reduce(1), all enqueued before either stream drains).
-  void tp_sum(int bucket);
-  // The same handshake used as a one-way copy: card 0 posts its row, card 1 posts zeros, and both reduces leave
-  // card 0's row on both cards. Used once per full-attention layer to give card 1 the mixer output the split
-  // `o_proj` needs.
+  // ---- the step's exchange: collective.h's ExchangeRing ----
+  //
+  // One round is one launch per card: the card's partial goes into its ring slot, the launch waits for the
+  // peer's fill and adds it in place (or gathers it). The cross-card edge is a flag in mapped host memory, so no
+  // event is recorded, nothing is baked into a graph, and a round rides the card's own step stream - the slot
+  // count and the streams are in decoder.cu's measurement note.
+  void tp_exchange_init();
+  void tp_exchange_free();
+  // This span's plane of one matmul into `y`, on `st`: `rows` wide, reading `x` from the span's first column.
+  void tp_gemv(int card, const TpMatmul& m, const float* x, float* y, int rows, cudaStream_t st);
+  // One matmul of the step: this span's plane, then the round that leaves the whole output at `block + offset`
+  // on both cards.
+  void tp_mm(int card, const TpMatmul& m, const float* x, float* block, int offset);
+  // A round whose payload is not a matmul's output: this card's partial at `block` is summed in place.
+  void tp_sum_round(int card, float* block, int n);
+  // The output-axis equivalent for a block that is `groups` intervals of `stride` floats: this span holds its
+  // own `count` rows of each interval and both cards end with every interval whole in `out`. The routed
+  // experts' gate/up block is sixteen intervals, the down block and every dense matmul just one.
+  void tp_gather_rows(int card, const float* own, int groups, int stride, const int begin[2], const int count[2],
+                      float* out);
+  // The same handshake used as a one-way copy: card 0 gathers its own row and card 1 gathers it from the peer,
+  // so both end with card 0's block. Used once per full-attention layer to give card 1 the mixer output the
+  // split `o_proj` needs.
   void tp_broadcast(int bucket);
   void tp_body(int token, int pos);
   void tp_linear_layer(int l, int pos);
   void tp_full_layer(int l, int pos);
   void tp_moe(int l);
   void tp_step_batch(const int* ids, int n, int pos, int* next_tokens);
-  // QWEN35MOE_TP_COLLTEST: prices one collective round eager and captured. Measurement only.
+  // QWEN35MOE_TP_COLLTEST=N: prices one round at every payload width the call sites use, N rounds each.
+  // Measurement only.
   void tp_collective_probe(int rounds);
   void tp_gdn_copies(bool save);
 
@@ -536,21 +559,24 @@ class Decoder {
 
   // ---- tensor-parallel state ----
   //
-  // Under tp the step is not captured: every stage runs on both cards and each collective is a four-call
-  // handshake that switches the host thread's device, which a capture cannot hold (the same reason a two-card
-  // band plan stays eager, decode_graph.h). The collectives are sized per width, one instance each, and a
-  // group's partials are written straight into the instance's staging block.
+  // Under tp the step is not captured: every stage runs on both cards and each round switches the host
+  // thread's device, which a capture cannot hold (the same reason a two-card band plan stays eager,
+  // decode_graph.h).
   bool tp_ = false;
+  // SplitAxis::Output: every round gathers and no matmul sums. Exact but slower than the input-axis layout
+  // (supra, 1024 positions: 8.99 against 6.40 ms a token), so it stays a mode and not the default.
+  bool tp_output_ = false;
   TpLayer tp_layers_[LAYERS];
   Acts acts_[2];                       // [0] aliases the members below, [1] exists only under tp
-  float* coll_stage_[2][4] = {};       // [span][width bucket]: contiguous partials, one collective each
-  int coll_slot_[4] = {0, 0, 0, 0};
-  TwoCardSum coll_[4];                 // indexed by width bucket: 2048, 4096, 9216, 12288
+  float* tp_stage_[2][4] = {};         // [span][width bucket]: the block a round moves, summed or gathered in it
+  static constexpr int kTpRingCols = 12288;  // the widest payload one round moves
+  ExchangeRing tp_ring_;
+  bool tp_nocoll_ = false;             // QWEN35MOE_TP_NOCOLL: price the step without its exchange
+  float* tp_own_[2] = {nullptr, nullptr};  // [span]: the output rows this span computed, before a gather
   const __nv_bfloat16* tp_embed_[2] = {nullptr, nullptr};
   const float* tp_final_norm_[2] = {nullptr, nullptr};
   TpMatmul tp_lm_head_;
-  float* tp_zero_ = nullptr;  // [4096] zeros on span 1: the broadcast posts this as the receiver's partial
-  int tp_collectives_ = 0;                  // count of collectives enqueued, reported once
+  int tp_collectives_ = 0;             // count of rounds enqueued, reported once
 };
 
 }  // namespace ingine::arch::qwen35moe

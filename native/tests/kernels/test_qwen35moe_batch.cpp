@@ -3,7 +3,8 @@
 //
 //   batch_gemv   fp8 / nvfp4 / bf16 GEMVs over n rows   vs their FP64 host mirror, n = 1 vs kernels/quant
 //   batch_moe    dedup + per-unique-expert gate/up/down vs the FP64 host mirror, n = 1 vs fused_moe_apply
-//   batch_attn   n queries over one KV cache            vs the FP64 host mirror, n = 1 vs decode_attention
+//   batch_attn   n queries over one KV cache            vs the FP64 host mirror, n = 1 vs decode_attention,
+//                                                       in the whole-cache and the one-KV-head layout
 //   batch_gdn    n staged delta-rule updates            vs the FP64 host mirror, n = 1 vs gdn_recurrent_step
 //
 // Everything here runs on synthetic bytes at the checkpoint's shapes, so the numerics are checked without a
@@ -486,8 +487,8 @@ void test_batch_moe() {
 
 // ------------------------------------------------------------------- attention
 
-void fill_cache(void* base, bk::KvType type, int max_pos, Rng& rng) {
-  const std::size_t values = std::size_t(max_pos) * bk::ATTN_KV_HEADS * bk::ATTN_HEAD_DIM;
+void fill_cache(void* base, bk::KvType type, int max_pos, Rng& rng, int kv_heads = bk::ATTN_KV_HEADS) {
+  const std::size_t values = std::size_t(max_pos) * kv_heads * bk::ATTN_HEAD_DIM;
   if (type == bk::KvType::Bf16) {
     std::vector<__nv_bfloat16> h(values);
     for (auto& v : h) v = float_to_bf16(float(rng.normal()) * 0.6f);
@@ -499,8 +500,8 @@ void fill_cache(void* base, bk::KvType type, int max_pos, Rng& rng) {
   std::vector<__half> scales(values / bk::KV_BLOCK);
   for (auto& s : scales) s = __float2half(float(rng.uniform(0.01, 0.4)));
   INGINE_TEST_CUDA(cudaMemcpy(base, v.data(), v.size(), cudaMemcpyHostToDevice));
-  INGINE_TEST_CUDA(cudaMemcpy(static_cast<std::int8_t*>(base) + values, scales.data(), scales.size() * 2,
-                              cudaMemcpyHostToDevice));
+  INGINE_TEST_CUDA(cudaMemcpy(static_cast<std::int8_t*>(base) + bk::kv_value_bytes(type, values), scales.data(),
+                              scales.size() * 2, cudaMemcpyHostToDevice));
 }
 
 // QWEN35MOE_BATCH_ATTN_BENCH=<rows> times one card's verify attention over that many cache rows: the shipped
@@ -751,6 +752,221 @@ void test_batch_attn() {
   cudaFree(dother);
 }
 
+// The one-KV-head layout of the head split (kv_bands.h): the cache addresses [rows, 1, HEAD_DIM] and stores
+// only the head kv_head_base names, while k_new / v_new keep both heads. That is what the head-plan decoder
+// hands the batch kernels, and the store's block count has to follow it: a grid of n * ATTN_KV_HEADS writes a
+// second head's worth past a one-head row, which is out of bounds, not merely wrong.
+void test_batch_attn_head_layout() {
+  Rng rng(5150);
+  const int nmax = bk::BATCH_MAX;
+  const int half = bk::ATTN_HEADS / bk::ATTN_KV_HEADS;  // query heads behind one KV head
+  const std::size_t qn = std::size_t(nmax) * bk::ATTN_HEADS * bk::ATTN_HEAD_DIM;
+  const std::size_t kn = std::size_t(nmax) * bk::ATTN_KV_HEADS * bk::ATTN_HEAD_DIM;
+  float *dq = nullptr, *dk = nullptr, *dv = nullptr, *dout = nullptr, *dother = nullptr;
+  INGINE_TEST_CUDA(cudaMalloc(&dq, qn * 4));
+  INGINE_TEST_CUDA(cudaMalloc(&dk, kn * 4));
+  INGINE_TEST_CUDA(cudaMalloc(&dv, kn * 4));
+  INGINE_TEST_CUDA(cudaMalloc(&dout, qn * 4));
+  INGINE_TEST_CUDA(cudaMalloc(&dother, qn * 4));
+  std::vector<float> hq(qn), hk(kn), hv(kn);
+  for (auto& v : hq) v = float(rng.normal());
+  for (auto& v : hk) v = float(rng.normal()) * 0.7f;
+  for (auto& v : hv) v = float(rng.normal()) * 0.7f;
+  INGINE_TEST_CUDA(cudaMemcpy(dq, hq.data(), qn * 4, cudaMemcpyHostToDevice));
+  INGINE_TEST_CUDA(cudaMemcpy(dk, hk.data(), kn * 4, cudaMemcpyHostToDevice));
+  INGINE_TEST_CUDA(cudaMemcpy(dv, hv.data(), kn * 4, cudaMemcpyHostToDevice));
+
+  const int depths[] = {1, 9, 64, 133, 300};
+  const int max_pos = 384;
+  for (int dt = 0; dt < 5; ++dt) {
+    const int pos0 = depths[dt] - 1;
+    const int splits = pos0 + 1 < 64 ? 1 : 7;
+    for (int ty = 0; ty < 2; ++ty) {
+      const bk::KvType type = ty == 0 ? bk::KvType::Q8_0 : bk::KvType::Bf16;
+      // Both KV-head bases, so the cache's own head slot 0 is fed from k_new's head 1 as well.
+      for (int base = 0; base < bk::ATTN_KV_HEADS; ++base) {
+        void *kc = nullptr, *vc = nullptr, *k2 = nullptr, *v2 = nullptr;
+        const std::size_t cb = bk::kv_cache_bytes(type, max_pos, 1);
+        INGINE_TEST_CUDA(cudaMalloc(&kc, cb));
+        INGINE_TEST_CUDA(cudaMalloc(&vc, cb));
+        INGINE_TEST_CUDA(cudaMalloc(&k2, cb));
+        INGINE_TEST_CUDA(cudaMalloc(&v2, cb));
+        fill_cache(kc, type, max_pos, rng, 1);
+        fill_cache(vc, type, max_pos, rng, 1);
+        INGINE_TEST_CUDA(cudaMemcpy(k2, kc, cb, cudaMemcpyDeviceToDevice));
+        INGINE_TEST_CUDA(cudaMemcpy(v2, vc, cb, cudaMemcpyDeviceToDevice));
+
+        bk::BatchSplitState* partial = nullptr;
+        INGINE_TEST_CUDA(cudaMalloc(&partial, sizeof(bk::BatchSplitState) * bk::ATTN_HEADS * splits));
+        std::vector<std::uint8_t> hkc(cb), hvc(cb);
+        INGINE_TEST_CUDA(cudaMemcpy(hkc.data(), kc, cb, cudaMemcpyDeviceToHost));
+        INGINE_TEST_CUDA(cudaMemcpy(hvc.data(), vc, cb, cudaMemcpyDeviceToHost));
+        std::vector<float> ref_out(qn), got(qn);
+        std::vector<std::uint8_t> rkc, rvc;
+
+        for (int nn = 1; nn <= nmax; ++nn) {
+          bk::BatchAttnArgs a;
+          a.q = dq;
+          a.k_new = dk;
+          a.v_new = dv;
+          a.k_cache = kc;
+          a.v_cache = vc;
+          a.kv_type_k = type;
+          a.kv_type_v = type;
+          a.out = dout;
+          a.pos0 = pos0;
+          a.max_pos = max_pos;
+          a.partial = partial;
+          a.splits = splits;
+          a.n = nn;
+          a.kv_heads = 1;
+          a.kv_head_base = base;
+          a.head_begin = base * half;
+          a.head_count = half;
+          // Zeroed first, so a write outside the launch's head window shows up in the comparison below.
+          std::fill(got.begin(), got.end(), 1.0f);
+          INGINE_TEST_CUDA(cudaMemset(dout, 0, qn * 4));
+          check(bk::batch_attention(a, nullptr) == cudaSuccess,
+                "batch_attention one-head cache launch n=" + std::to_string(nn) + " depth=" +
+                    std::to_string(pos0 + 1) + " base=" + std::to_string(base));
+          INGINE_TEST_CUDA(cudaDeviceSynchronize());
+          INGINE_TEST_CUDA(cudaMemcpy(got.data(), dout, qn * 4, cudaMemcpyDeviceToHost));
+
+          rkc = hkc;
+          rvc = hvc;
+          std::fill(ref_out.begin(), ref_out.end(), 0.0f);
+          bk::BatchAttnArgs r = a;
+          r.q = hq.data();
+          r.k_new = hk.data();
+          r.v_new = hv.data();
+          r.k_cache = rkc.data();
+          r.v_cache = rvc.data();
+          r.out = ref_out.data();
+          bk::batch_attention_cpu(r);
+          // The launch's own head window, measured the way the whole-cache case measures its block. The other
+          // heads of the block are untouched by this launch and must still read exactly zero, which is the
+          // out-of-window check the zeroed buffer carries.
+          std::vector<float> gw(std::size_t(nn) * half * bk::ATTN_HEAD_DIM), rw(gw.size());
+          bool outside_untouched = true;
+          for (int t = 0; t < nn; ++t) {
+            for (int hh = 0; hh < bk::ATTN_HEADS; ++hh) {
+              const std::size_t at = (std::size_t(t) * bk::ATTN_HEADS + hh) * bk::ATTN_HEAD_DIM;
+              if (hh >= base * half && hh < (base + 1) * half) {
+                const std::size_t dst = (std::size_t(t) * half + (hh - base * half)) * bk::ATTN_HEAD_DIM;
+                std::copy_n(got.begin() + at, bk::ATTN_HEAD_DIM, gw.begin() + dst);
+                std::copy_n(ref_out.begin() + at, bk::ATTN_HEAD_DIM, rw.begin() + dst);
+              } else {
+                for (int d = 0; d < bk::ATTN_HEAD_DIM; ++d) outside_untouched &= got[at + d] == 0.0f;
+              }
+            }
+          }
+          double rms = 0.0;
+          const double ratio = worst_ratio(gw, rw, gw.size(), &rms);
+          check(outside_untouched, "batch_attention one-head cache n=" + std::to_string(nn) +
+                                       " base=" + std::to_string(base) + " writes only its own heads");
+          check(ratio <= 1e-5, "batch_attention one-head cache n=" + std::to_string(nn) + " depth=" +
+                                   std::to_string(pos0 + 1) + " kv=" + (ty == 0 ? "q8_0" : "bf16") +
+                                   " base=" + std::to_string(base) + " vs FP64: ratio=" + std::to_string(ratio) +
+                                   " rms=" + std::to_string(rms));
+        }
+
+        // n = 1 against the shipped single-token flash decode in the same one-head layout.
+        {
+          bk::BatchAttnArgs a;
+          a.q = dq;
+          a.k_new = dk;
+          a.v_new = dv;
+          a.k_cache = kc;
+          a.v_cache = vc;
+          a.kv_type_k = type;
+          a.kv_type_v = type;
+          a.out = dout;
+          a.pos0 = pos0;
+          a.max_pos = max_pos;
+          a.partial = partial;
+          a.splits = splits;
+          a.n = 1;
+          a.kv_heads = 1;
+          a.kv_head_base = base;
+          a.head_begin = base * half;
+          a.head_count = half;
+          INGINE_TEST_CUDA(cudaMemset(dout, 0, qn * 4));
+          INGINE_TEST_CUDA(cudaMemset(dother, 0, qn * 4));
+          INGINE_TEST_CUDA(cudaDeviceSynchronize());
+          check(bk::batch_attention(a, nullptr) == cudaSuccess,
+                "batch_attention one-head cache launch n=1 base=" + std::to_string(base));
+          INGINE_TEST_CUDA(cudaDeviceSynchronize());
+
+          bk::DecodeAttnArgs d;
+          d.q = dq;
+          d.k_new = dk;
+          d.v_new = dv;
+          d.k_cache = k2;
+          d.v_cache = v2;
+          d.kv_type_k = type;
+          d.kv_type_v = type;
+          d.out = dother;
+          d.pos = pos0;
+          d.max_pos = max_pos;
+          d.splits = splits;
+          d.partial = reinterpret_cast<bk::SplitState*>(partial);
+          d.kv_heads = 1;
+          d.kv_head_base = base;
+          d.head_begin = base * half;
+          d.head_count = half;
+          check(bk::decode_attention(d, nullptr) == cudaSuccess,
+                "decode_attention one-head cache launch (single-token ref) base=" + std::to_string(base));
+          INGINE_TEST_CUDA(cudaDeviceSynchronize());
+
+          const std::size_t row = std::size_t(bk::ATTN_HEADS) * bk::ATTN_HEAD_DIM;
+          std::vector<float> mine(row), theirs(row);
+          INGINE_TEST_CUDA(cudaMemcpy(mine.data(), dout, row * 4, cudaMemcpyDeviceToHost));
+          INGINE_TEST_CUDA(cudaMemcpy(theirs.data(), dother, row * 4, cudaMemcpyDeviceToHost));
+          double rms = 0.0;
+          const double ratio = worst_ratio(mine, theirs, row, &rms);
+          check(ratio <= 1e-5, "batch_attention one-head cache n=1 equals decode_attention: base=" +
+                                   std::to_string(base) + " depth=" + std::to_string(pos0 + 1) +
+                                   " ratio=" + std::to_string(ratio) + " rms=" + std::to_string(rms));
+        }
+        cudaFree(partial);
+        cudaFree(kc);
+        cudaFree(vc);
+        cudaFree(k2);
+        cudaFree(v2);
+      }
+    }
+  }
+
+  // A head range the cache does not hold is refused before any launch: the cache holds slot 0 only, and heads
+  // 8..15 group onto head 1.
+  {
+    bk::BatchAttnArgs bad;
+    bad.q = dq;
+    bad.k_new = dk;
+    bad.v_new = dv;
+    bad.k_cache = dout;
+    bad.v_cache = dout;
+    bad.out = dout;
+    bad.pos0 = 0;
+    bad.max_pos = 8;
+    bad.n = 1;
+    bad.splits = 1;
+    bad.kv_heads = 1;
+    bad.kv_head_base = 0;
+    bad.head_begin = half;
+    bad.head_count = half;
+    bad.partial = reinterpret_cast<bk::BatchSplitState*>(dout);
+    check(bk::batch_attention(bad, nullptr) == cudaErrorInvalidValue,
+          "batch_attention rejects a head range outside the cache's KV heads");
+  }
+
+  cudaFree(dq);
+  cudaFree(dk);
+  cudaFree(dv);
+  cudaFree(dout);
+  cudaFree(dother);
+}
+
 // ----------------------------------------------------------------- delta rule
 
 void test_batch_gdn() {
@@ -897,6 +1113,7 @@ int main() {
   test_gemvs();
   test_batch_moe();
   test_batch_attn();
+  test_batch_attn_head_layout();
   test_batch_gdn();
   std::printf("%s (%ld checks)\n", ok_all ? "ALL PASS" : "FAILURES PRESENT", checks_run);
   return ok_all ? 0 : 1;

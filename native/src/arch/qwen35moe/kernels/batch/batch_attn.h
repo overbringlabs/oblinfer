@@ -20,8 +20,10 @@
 // `cache_rows` its length (the block-scale array of the block formats starts after that many rows' values).
 //
 // Same contract as the pack's other attention entry points: FP32 q / k_new / v_new in, cache bytes in `KvType`
-// (BF16, q8_0 or q4_0, position-major [rows, ATTN_KV_HEADS, ATTN_HEAD_DIM]), no allocation, no synchronisation,
-// and a head range so the two cards can each attend the KV heads they host.
+// (BF16, q8_0 or q4_0, position-major [rows, kv_heads, ATTN_HEAD_DIM]), no allocation, no synchronisation,
+// and a head range so the two cards can each attend the KV heads they host. `kv_heads` / `kv_head_base` are the
+// single-token kernel's fields with the same meaning: one whole cache holds both KV heads, a cache that holds a
+// single KV head (one band of a head split, kv_bands.h) sets kv_heads = 1 and kv_head_base to the head it owns.
 #pragma once
 
 #include <cstdint>
@@ -45,7 +47,7 @@ struct BatchAttnArgs {
   const float* q = nullptr;        // [n, ATTN_HEADS, ATTN_HEAD_DIM], post q_norm and rotary
   const float* k_new = nullptr;    // [n, ATTN_KV_HEADS, ATTN_HEAD_DIM]
   const float* v_new = nullptr;    // [n, ATTN_KV_HEADS, ATTN_HEAD_DIM]
-  void* k_cache = nullptr;         // [cache_rows, ATTN_KV_HEADS, ATTN_HEAD_DIM] in kv_type_k
+  void* k_cache = nullptr;         // [cache_rows, kv_heads, ATTN_HEAD_DIM] in kv_type_k
   void* v_cache = nullptr;         // same, in kv_type_v
   KvType kv_type_k = KvType::Bf16;
   KvType kv_type_v = KvType::Bf16;
@@ -54,6 +56,12 @@ struct BatchAttnArgs {
   int max_pos = 0;                 // capacity the block may reach (pos0 + n <= max_pos)
   int pos_begin = 0;               // global position of the cache's own row 0 (a band offset; 0 for a full cache)
   int cache_rows = -1;             // rows the cache holds; -1 means max_pos
+  // KV heads per cache row, and the absolute index of the head a cache's row 0 holds. A cache that holds one KV
+  // head (one band of a head split) sets kv_heads = 1 and kv_head_base to the head it owns; the row layout is
+  // then [rows, kv_heads, ATTN_HEAD_DIM], so every cache index and the store's block count are shared with the
+  // whole-cache case. k_new / v_new stay [n, ATTN_KV_HEADS, ATTN_HEAD_DIM]: the store picks the head it owns.
+  int kv_heads = ATTN_KV_HEADS;
+  int kv_head_base = 0;
   int head_begin = 0;
   int head_count = ATTN_HEADS;
   BatchSplitState* partial = nullptr;  // [head_count, splits]; required (this path is always split-K)

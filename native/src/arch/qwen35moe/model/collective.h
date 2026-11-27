@@ -253,6 +253,12 @@ class ExchangeRing {
   cudaError_t post_sum(int card, int slot, const float* partial, float* acc, int n, cudaStream_t stream);
   cudaError_t post_gather(int card, int slot, const float* own, const GatherShape& shape, float* out,
                           cudaStream_t stream);
+  // The same round for a payload that is `groups` intervals of `stride` floats: this card holds [groups] blocks of
+  // its own `count[card]` floats, one per interval, and both cards end with every interval whole in `out`. The
+  // routed experts' gate/up block is sixteen such intervals — the eight selected experts' gate rows, then their
+  // up rows — which one contiguous range per card cannot express.
+  cudaError_t post_gather_blocks(int card, int slot, const float* own, int groups, int stride,
+                                 const GatherShape& shape, float* out, cudaStream_t stream);
 
   static constexpr int kDefaultSlots = 3;
 

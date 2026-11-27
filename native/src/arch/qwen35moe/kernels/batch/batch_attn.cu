@@ -163,11 +163,12 @@ struct KvStage {
 
 // The lane's sixteen dims of the row at global position `pos`, for every cache format: one aligned sixteen-,
 // eight- or four-byte read per side, the width the q8_0 / q4_0 / bf16 layouts allow for sixteen dims. `band` is
-// the global position of the cache's own row 0, so a banded cache indexes its rows from there.
+// the global position of the cache's own row 0, so a banded cache indexes its rows from there; `kh` is the
+// head's slot inside that cache, already offset by the cache's `kv_head_base`.
 template <KvType TK, KvType TV>
-__device__ __forceinline__ void load_kv(const std::uint64_t cache_values, int band, int kh, int d0, int pos,
-                                        const void* k_cache, const void* v_cache, KvStage& s) {
-  const std::size_t at = (std::size_t(pos - band) * ATTN_KV_HEADS + kh) * kDim + d0;
+__device__ __forceinline__ void load_kv(const std::uint64_t cache_values, int band, int kh, int kv_heads, int d0,
+                                        int pos, const void* k_cache, const void* v_cache, KvStage& s) {
+  const std::size_t at = (std::size_t(pos - band) * kv_heads + kh) * kDim + d0;
 
   if constexpr (TK == KvType::Q8_0) {
     const int4 r = *reinterpret_cast<const int4*>(kv_q8_values(const_cast<void*>(k_cache)) + at);
@@ -262,23 +263,25 @@ __device__ __forceinline__ void stream_step(const KvStage& in, bool live, float 
   }
 }
 
-// Store one new row into the cache's own window: grid (n * ATTN_KV_HEADS), one block per (position, KV head),
-// 256 threads over the 256 dims. One warp per 32-value block for the block formats, one thread per dim for
-// bf16, so the block scale and the values it covers never leave the warp. A band that does not hold the row
-// has nothing to write, and the band that holds it stores it.
+// Store one new row into the cache's own window: grid (n * kv_heads), one block per (position, KV head slot of
+// the cache), 256 threads over the 256 dims. One warp per 32-value block for the block formats, one thread per
+// dim for bf16, so the block scale and the values it covers never leave the warp. A band that does not hold the
+// row has nothing to write, and the band that holds it stores it. The cache row holds the head's slot, the
+// source row holds the absolute head: a one-head cache stores `kv_head_base`'s row of k_new / v_new.
 template <KvType TYPE>
 __global__ __launch_bounds__(kDim) void batch_kv_store_kernel(const BatchAttnArgs args, int side) {
-  const int t = blockIdx.x / ATTN_KV_HEADS;
-  const int h = blockIdx.x % ATTN_KV_HEADS;
+  const int t = blockIdx.x / args.kv_heads;
+  const int h_slot = blockIdx.x % args.kv_heads;
+  const int h = args.kv_head_base + h_slot;
   const float* in = (side == 0 ? args.k_new : args.v_new) + std::size_t(t) * kNewRow + h * kDim;
   void* dst = side == 0 ? args.k_cache : args.v_cache;
   const int pos = args.pos0 + t;
   if (pos < args.pos_begin || pos >= args.pos_begin + args.cache_rows) return;
   const int row = pos - args.pos_begin;
-  const std::uint64_t values = std::uint64_t(args.cache_rows) * ATTN_KV_HEADS * kDim;
+  const std::uint64_t values = std::uint64_t(args.cache_rows) * args.kv_heads * kDim;
 
   if constexpr (TYPE == KvType::Bf16) {
-    const std::size_t at = (std::size_t(row) * ATTN_KV_HEADS + h) * kDim + threadIdx.x;
+    const std::size_t at = (std::size_t(row) * args.kv_heads + h_slot) * kDim + threadIdx.x;
     static_cast<__nv_bfloat16*>(dst)[at] = __float2bfloat16(in[threadIdx.x]);
     return;
   }
@@ -292,7 +295,7 @@ __global__ __launch_bounds__(kDim) void batch_kv_store_kernel(const BatchAttnArg
     for (int off = 16; off > 0; off >>= 1) vmax = fmaxf(vmax, __shfl_down_sync(0xffffffffu, vmax, off));
     vmax = __shfl_sync(0xffffffffu, vmax, 0);
     const float d = vmax > 0.0f ? vmax / 127.0f : 1.0f;
-    const std::size_t at = (std::size_t(row) * ATTN_KV_HEADS + h) * kDim + base_d;
+    const std::size_t at = (std::size_t(row) * args.kv_heads + h_slot) * kDim + base_d;
     if (lane == 0) const_cast<__half*>(kv_q8_scales(dst, values))[at / KV_BLOCK] = __float2half(d);
     kv_q8_values(dst)[at + lane] = std::int8_t(__float2int_rn(v / d));
   } else {
@@ -307,7 +310,7 @@ __global__ __launch_bounds__(kDim) void batch_kv_store_kernel(const BatchAttnArg
     for (int off = 16; off > 0; off >>= 1) vmax = fmaxf(vmax, __shfl_down_sync(0xffffffffu, vmax, off));
     vmax = __shfl_sync(0xffffffffu, vmax, 0);
     const float d = vmax > 0.0f ? vmax / 8.0f : 1.0f;
-    const std::size_t at = (std::size_t(row) * ATTN_KV_HEADS + h) * kDim + base_d;
+    const std::size_t at = (std::size_t(row) * args.kv_heads + h_slot) * kDim + base_d;
     if (lane == 0) const_cast<__half*>(kv_q4_scales(dst, values))[at / KV_BLOCK] = __float2half(d);
     if (packs) {
       kv_q4_values(dst)[at / 2 + lane] = std::uint8_t(kv_q4_nibble(v0, d) | (kv_q4_nibble(v1, d) << 4));
@@ -322,13 +325,13 @@ template <KvType TK, KvType TV, int PAIR>
 __global__ __launch_bounds__(kDim, 2) void batch_verify_kernel(const BatchAttnArgs args) {
   const int h_local = int(blockIdx.x) * PAIR;
   const int h0 = args.head_begin + h_local;
-  const int kh = h0 / kGroup;  // PAIR divides the group, so every head of the block shares one KV head
+  const int kh = h0 / kGroup - args.kv_head_base;  // slot of the head this block groups onto, inside this cache
   const int split = blockIdx.y;
   const int warp = threadIdx.x >> 5;
   const int lane = threadIdx.x & 31;
   const int sub = lane / kPosLanes;             // which of the warp's two streams this lane is on
   const int d0 = (lane % kPosLanes) * kLaneDims;  // this lane's sixteen dims, the same in both streams
-  const std::uint64_t cache_values = std::uint64_t(args.cache_rows) * ATTN_KV_HEADS * kDim;
+  const std::uint64_t cache_values = std::uint64_t(args.cache_rows) * args.kv_heads * kDim;
 
   // The column grid is cut from pos and splits alone, as the single-token kernel cuts it, so the splits a
   // caller asks for mean the same thing here as there. A band runs only the part of its column it holds, and
@@ -395,14 +398,27 @@ __global__ __launch_bounds__(kDim, 2) void batch_verify_kernel(const BatchAttnAr
   const int visible = max(0, min(rows, args.pos0 - lo));
   KvStage stage;
   if (args.n > 1) {
+    // A lane here carries one query, so a warp step advances one row; two rows are staged before either is used
+    // so a step's waits overlap the arithmetic of the row already loaded, the way the decode shape's two
+    // position streams do. The rows are applied in the same order as one at a time, so the sums are unchanged.
+    KvStage stage2;
     int i = warp;
+    for (; i + kWarps < visible; i += 2 * kWarps) {
+      load_kv<TK, TV>(cache_values, args.pos_begin, kh, args.kv_heads, d0, lo + i, args.k_cache, args.v_cache,
+                      stage);
+      load_kv<TK, TV>(cache_values, args.pos_begin, kh, args.kv_heads, d0, lo + i + kWarps, args.k_cache,
+                      args.v_cache, stage2);
+      stream_step<TK, TV, PAIR>(stage, !dead, scale, s);
+      stream_step<TK, TV, PAIR>(stage2, !dead, scale, s);
+    }
     for (; i < visible; i += kWarps) {
-      load_kv<TK, TV>(cache_values, args.pos_begin, kh, d0, lo + i, args.k_cache, args.v_cache, stage);
+      load_kv<TK, TV>(cache_values, args.pos_begin, kh, args.kv_heads, d0, lo + i, args.k_cache, args.v_cache,
+                      stage);
       stream_step<TK, TV, PAIR>(stage, !dead, scale, s);
     }
     for (; i < rows; i += kWarps) {
       const int p = lo + i;
-      load_kv<TK, TV>(cache_values, args.pos_begin, kh, d0, p, args.k_cache, args.v_cache, stage);
+      load_kv<TK, TV>(cache_values, args.pos_begin, kh, args.kv_heads, d0, p, args.k_cache, args.v_cache, stage);
       stream_step<TK, TV, PAIR>(stage, !dead && p <= args.pos0 + t, scale, s);
     }
   } else {
@@ -412,15 +428,15 @@ __global__ __launch_bounds__(kDim, 2) void batch_verify_kernel(const BatchAttnAr
     for (; i < visible; i += kStepPos) {
       const int row = i + sub;
       const bool in = row < rows;
-      load_kv<TK, TV>(cache_values, args.pos_begin, kh, d0, lo + (in ? row : rows - 1), args.k_cache,
-                      args.v_cache, stage);
+      load_kv<TK, TV>(cache_values, args.pos_begin, kh, args.kv_heads, d0, lo + (in ? row : rows - 1),
+                      args.k_cache, args.v_cache, stage);
       stream_step<TK, TV, PAIR>(stage, in, scale, s);
     }
     for (; i < rows; i += kStepPos) {
       const int row = i + sub;
       const bool in = row < rows;
-      load_kv<TK, TV>(cache_values, args.pos_begin, kh, d0, lo + (in ? row : rows - 1), args.k_cache,
-                      args.v_cache, stage);
+      load_kv<TK, TV>(cache_values, args.pos_begin, kh, args.kv_heads, d0, lo + (in ? row : rows - 1),
+                      args.k_cache, args.v_cache, stage);
       stream_step<TK, TV, PAIR>(stage, in && lo + row <= args.pos0, scale, s);
     }
   }
@@ -630,7 +646,17 @@ bool valid_core(const BatchAttnArgs& args) {
   // A query block may sit outside this cache entirely — that is a band whose positions are all above the query,
   // and it contributes the empty state. What it may not do is read or write outside the cache, which the row
   // clip in the store and verify kernels enforces.
-  return args.head_begin >= 0 && args.head_count > 0 && args.head_count <= ATTN_HEADS - args.head_begin;
+  // The cache holds `kv_heads` heads from `kv_head_base` up, and every query head of the range groups onto one
+  // of them; a range whose heads group onto a head the cache does not hold would index below slot 0 or past the
+  // last one.
+  if (args.kv_heads < 1 || args.kv_heads > ATTN_KV_HEADS) return false;
+  if (args.kv_head_base < 0 || args.kv_head_base + args.kv_heads > ATTN_KV_HEADS) return false;
+  if (!(args.head_begin >= 0 && args.head_count > 0 && args.head_count <= ATTN_HEADS - args.head_begin)) {
+    return false;
+  }
+  const int first = args.head_begin / kGroup - args.kv_head_base;
+  const int last = (args.head_begin + args.head_count - 1) / kGroup - args.kv_head_base;
+  return first >= 0 && last < args.kv_heads;
 }
 
 // The split path additionally needs somewhere to put one state per (head, split).
@@ -655,7 +681,7 @@ int head_pairing(const BatchAttnArgs& args) {
 
 #define INGINE_BATCH_STORE(TYPE, SIDE)                                                                   \
   do {                                                                                                   \
-    batch_kv_store_kernel<TYPE><<<args.n * ATTN_KV_HEADS, kDim, 0, stream>>>(args, SIDE);                  \
+    batch_kv_store_kernel<TYPE><<<args.n * args.kv_heads, kDim, 0, stream>>>(args, SIDE);                 \
   } while (0)
 
 }  // namespace
@@ -740,21 +766,23 @@ cudaError_t qk_norm_rope_rows(const QkNormRopeRowsArgs& args, cudaStream_t strea
 
 namespace {
 
-// Host mirror of the store kernel, per side, so the reference reads exactly the bytes the device wrote.
-void store_side_cpu(const float* src, void* dst, KvType type, int row, int h, int cache_rows) {
+// Host mirror of the store kernel, per side, so the reference reads exactly the bytes the device wrote. `h` is
+// the absolute KV head in src, `slot` its index inside the cache row.
+void store_side_cpu(const float* src, void* dst, KvType type, int row, int h, int slot, int kv_heads,
+                    int cache_rows) {
   if (type == KvType::Bf16) {
     for (int d = 0; d < kDim; ++d) {
-      const std::size_t at = (std::size_t(row) * ATTN_KV_HEADS + h) * kDim + d;
+      const std::size_t at = (std::size_t(row) * kv_heads + slot) * kDim + d;
       static_cast<__nv_bfloat16*>(dst)[at] = __float2bfloat16(src[h * kDim + d]);
     }
     return;
   }
-  const std::uint64_t values = std::uint64_t(cache_rows) * ATTN_KV_HEADS * kDim;
+  const std::uint64_t values = std::uint64_t(cache_rows) * kv_heads * kDim;
   for (int block = 0; block < kDim / KV_BLOCK; ++block) {
     float vmax = 0.0f;
     for (int i = 0; i < KV_BLOCK; ++i) vmax = std::max(vmax, std::fabs(src[h * kDim + block * KV_BLOCK + i]));
     const float d = vmax > 0.0f ? vmax / 127.0f : 1.0f;
-    const std::size_t at = (std::size_t(row) * ATTN_KV_HEADS + h) * kDim + block * KV_BLOCK;
+    const std::size_t at = (std::size_t(row) * kv_heads + slot) * kDim + block * KV_BLOCK;
     if (type == KvType::Q8_0) {
       const_cast<__half*>(kv_q8_scales(dst, values))[at / KV_BLOCK] = __float2half(d);
       for (int i = 0; i < KV_BLOCK; ++i) {
@@ -787,15 +815,18 @@ double read_cpu(const void* base, KvType type, std::size_t index, std::uint64_t 
 void batch_attention_cpu(const BatchAttnArgs& in) {
   const BatchAttnArgs args = normalised(in);
   if (!valid_core(args)) return;
-  const std::uint64_t values = std::uint64_t(args.cache_rows) * ATTN_KV_HEADS * kDim;
+  const std::uint64_t values = std::uint64_t(args.cache_rows) * args.kv_heads * kDim;
   for (int t = 0; t < args.n; ++t) {
     const int pos = args.pos0 + t;
     if (pos < args.pos_begin || pos >= args.pos_begin + args.cache_rows) continue;
     const float* kn = args.k_new + std::size_t(t) * kNewRow;
     const float* vn = args.v_new + std::size_t(t) * kNewRow;
-    for (int h = 0; h < ATTN_KV_HEADS; ++h) {
-      store_side_cpu(kn, args.k_cache, args.kv_type_k, pos - args.pos_begin, h, args.cache_rows);
-      store_side_cpu(vn, args.v_cache, args.kv_type_v, pos - args.pos_begin, h, args.cache_rows);
+    for (int slot = 0; slot < args.kv_heads; ++slot) {
+      const int h = args.kv_head_base + slot;
+      store_side_cpu(kn, args.k_cache, args.kv_type_k, pos - args.pos_begin, h, slot, args.kv_heads,
+                     args.cache_rows);
+      store_side_cpu(vn, args.v_cache, args.kv_type_v, pos - args.pos_begin, h, slot, args.kv_heads,
+                     args.cache_rows);
     }
   }
 
@@ -806,12 +837,12 @@ void batch_attention_cpu(const BatchAttnArgs& in) {
     score.assign(std::size_t(limit) + 1, 0.0);
     for (int hh = 0; hh < args.head_count; ++hh) {
       const int h = args.head_begin + hh;
-      const int kh = h / kGroup;
+      const int kh = h / kGroup - args.kv_head_base;
       const float* q = args.q + (std::size_t(t) * ATTN_HEADS + h) * kDim;
       double m = -INFINITY;
       for (int p = args.pos_begin; p <= limit; ++p) {
         double dot = 0.0;
-        const std::size_t row = (std::size_t(p - args.pos_begin) * ATTN_KV_HEADS + kh) * kDim;
+        const std::size_t row = (std::size_t(p - args.pos_begin) * args.kv_heads + kh) * kDim;
         for (int d = 0; d < kDim; ++d) {
           dot += double(q[d]) * read_cpu(args.k_cache, args.kv_type_k, row + d, values);
         }
@@ -826,7 +857,7 @@ void batch_attention_cpu(const BatchAttnArgs& in) {
       for (int d = 0; d < kDim; ++d) {
         double acc = 0.0;
         for (int p = args.pos_begin; p <= limit; ++p) {
-          const std::size_t row = (std::size_t(p - args.pos_begin) * ATTN_KV_HEADS + kh) * kDim;
+          const std::size_t row = (std::size_t(p - args.pos_begin) * args.kv_heads + kh) * kDim;
           acc += score[std::size_t(p)] * read_cpu(args.v_cache, args.kv_type_v, row + d, values);
         }
         args.out[(std::size_t(t) * ATTN_HEADS + h) * kDim + d] = float(acc / sum);
