@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstring>
 
 namespace ingine::arch::qwen35moe {
 namespace {
@@ -181,6 +182,296 @@ cudaError_t TwoCardSum::reduce_eager(int card, int slot, float* partial, int row
   if ((status = reduce(card, slot, partial, rows, stream)) != cudaSuccess) return status;
   // This card has the peer's partial in its scratch now; the peer may overwrite that slot next round.
   return cudaEventRecord(taken_[1 - card][slot], stream);
+}
+
+// -------------------------------------------------------------------------------------------------- ring
+
+namespace {
+
+constexpr int kRingThreads = 1024;
+
+// One block for an activation block. A block is the unit that pays the system fence and the flag poll, and both
+// are PCIe round trips: sixteen blocks cost sixteen of each and measure 10x a round with one. The widest block
+// the tensor-parallel step moves is 12288 floats (48 KB), which one block of 1024 threads carries at write
+// bandwidth; a verify block of several rows spills to a few blocks, one per 12288 floats.
+int ring_blocks(int n) {
+  const int blocks = (n + 12288 - 1) / 12288;
+  return std::max(1, std::min(8, blocks));
+}
+
+// Producer stores: write-through, so by the fence in exchange_publish they are in system memory.
+__device__ __forceinline__ void store_host(float* dst, const float* src, int n) {
+  const int stride = gridDim.x * blockDim.x * 4;
+  const int vec = n & ~3;
+  for (int i = (blockIdx.x * blockDim.x + threadIdx.x) * 4; i < vec; i += stride) {
+    __stwt(reinterpret_cast<float4*>(dst + i), *reinterpret_cast<const float4*>(src + i));
+  }
+  const int tail = gridDim.x * blockDim.x;
+  for (int i = vec + blockIdx.x * blockDim.x + threadIdx.x; i < n; i += tail) __stwt(dst + i, src[i]);
+}
+
+// Consumer add: the peer's block is system memory written by the other card, so the read bypasses the cache.
+__device__ __forceinline__ void add_peer(const float* peer, float* acc, int n) {
+  const int stride = gridDim.x * blockDim.x * 4;
+  const int vec = n & ~3;
+  for (int i = (blockIdx.x * blockDim.x + threadIdx.x) * 4; i < vec; i += stride) {
+    const float4 a = *reinterpret_cast<const float4*>(acc + i);
+    const float4 b = __ldcv(reinterpret_cast<const float4*>(peer + i));
+    *reinterpret_cast<float4*>(acc + i) = make_float4(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w);
+  }
+  const int tail = gridDim.x * blockDim.x;
+  for (int i = vec + blockIdx.x * blockDim.x + threadIdx.x; i < n; i += tail) acc[i] += __ldcv(peer + i);
+}
+
+__global__ __launch_bounds__(kRingThreads) void post_kernel(ExchangeSlot slot, const float* __restrict__ partial,
+                                                            int n) {
+  exchange_acquire(slot);
+  store_host(slot.own, partial, n);
+  exchange_publish(slot);
+}
+
+__global__ __launch_bounds__(kRingThreads) void sum_kernel(ExchangeSlot slot, float* __restrict__ acc, int n) {
+  exchange_wait_peer(slot);
+  add_peer(slot.peer, acc, n);
+  exchange_release_peer(slot);
+}
+
+// `out + begin` is not required to be 16-byte aligned (a split may fall anywhere), so the ranges move as
+// scalars; at these widths the transfer is PCIe-bound either way.
+__global__ __launch_bounds__(kRingThreads) void gather_kernel(ExchangeSlot slot, const float* __restrict__ own,
+                                                              int own_begin, int own_count, int peer_begin,
+                                                              int peer_count, float* __restrict__ out) {
+  exchange_wait_peer(slot);
+  const int stride = gridDim.x * blockDim.x;
+  const int base = blockIdx.x * blockDim.x + threadIdx.x;
+  for (int i = base; i < own_count; i += stride) out[own_begin + i] = own[i];
+  for (int i = base; i < peer_count; i += stride) out[peer_begin + i] = __ldcv(slot.peer + i);
+  exchange_release_peer(slot);
+}
+
+// Both halves of a round in one launch: publish, wait for the peer, add.
+__global__ __launch_bounds__(kRingThreads) void exchange_sum_kernel(ExchangeSlot slot,
+                                                                    const float* __restrict__ partial,
+                                                                    float* __restrict__ acc, int n) {
+  exchange_acquire(slot);
+  store_host(slot.own, partial, n);
+  exchange_publish(slot);
+  exchange_wait_peer(slot);
+  add_peer(slot.peer, acc, n);
+  exchange_release_peer(slot);
+}
+
+__global__ __launch_bounds__(kRingThreads) void exchange_gather_kernel(ExchangeSlot slot,
+                                                                       const float* __restrict__ own,
+                                                                       int own_begin, int own_count,
+                                                                       int peer_begin, int peer_count,
+                                                                       float* __restrict__ out) {
+  exchange_acquire(slot);
+  store_host(slot.own, own, own_count);
+  exchange_publish(slot);
+  exchange_wait_peer(slot);
+  const int stride = gridDim.x * blockDim.x;
+  const int base = blockIdx.x * blockDim.x + threadIdx.x;
+  for (int i = base; i < own_count; i += stride) out[own_begin + i] = own[i];
+  for (int i = base; i < peer_count; i += stride) out[peer_begin + i] = __ldcv(slot.peer + i);
+  exchange_release_peer(slot);
+}
+
+unsigned int* flags_at(unsigned int* flags, int direction, int slot, int slots, int kind) {
+  return flags + (std::size_t(direction) * std::size_t(slots) + std::size_t(slot)) * 2 + kind;
+}
+
+}  // namespace
+
+ExchangeRing::~ExchangeRing() { release(); }
+
+bool ExchangeRing::init(int device0, int device1, int cols, int slots, std::string* error) {
+  release();
+  if (cols < 4 || cols % 4 != 0) return fail(error, "ring: cols must be a positive multiple of four");
+  if (slots < 1 || slots > kMaxSlots) return fail(error, "ring: bad slot count");
+  int current = 0;
+  if (cudaGetDevice(&current) != cudaSuccess) return fail(error, "ring: no current device");
+
+  device_[0] = device0;
+  device_[1] = device1;
+  cols_ = cols;
+  slots_ = slots;
+
+  const std::size_t bytes = std::size_t(slots) * std::size_t(cols) * sizeof(float);
+  for (int d = 0; d < 2; ++d) {
+    // One mapped buffer per direction, ported so both contexts see the same address.
+    if (cudaHostAlloc(reinterpret_cast<void**>(&slot_host_[d]), bytes,
+                      cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
+      release();
+      if (cudaSetDevice(current) != cudaSuccess) { /* nothing better to do */ }
+      return fail(error, "ring: mapped staging allocation failed");
+    }
+    if (cudaHostGetDevicePointer(reinterpret_cast<void**>(&slot_dev_[d]), slot_host_[d], 0) != cudaSuccess) {
+      release();
+      if (cudaSetDevice(current) != cudaSuccess) { /* nothing better to do */ }
+      return fail(error, "ring: mapped staging has no device alias");
+    }
+    std::memset(slot_host_[d], 0, bytes);
+    if (cudaSetDevice(device_[d]) != cudaSuccess) {
+      release();
+      if (cudaSetDevice(current) != cudaSuccess) { /* nothing better to do */ }
+      return fail(error, "ring: cannot select device " + std::to_string(device_[d]));
+    }
+    if (cudaMalloc(reinterpret_cast<void**>(&arrived_[d]), std::size_t(slots) * sizeof(unsigned int)) !=
+        cudaSuccess) {
+      release();
+      if (cudaSetDevice(current) != cudaSuccess) { /* nothing better to do */ }
+      return fail(error, "ring: device " + std::to_string(device_[d]) + " counter allocation failed");
+    }
+    if (cudaMemset(arrived_[d], 0, std::size_t(slots) * sizeof(unsigned int)) != cudaSuccess) {
+      release();
+      if (cudaSetDevice(current) != cudaSuccess) { /* nothing better to do */ }
+      return fail(error, "ring: counter reset failed");
+    }
+  }
+  const std::size_t flag_bytes = std::size_t(2) * std::size_t(slots) * 2 * sizeof(unsigned int);
+  if (cudaHostAlloc(reinterpret_cast<void**>(&flags_host_), flag_bytes,
+                    cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
+    release();
+    if (cudaSetDevice(current) != cudaSuccess) { /* nothing better to do */ }
+    return fail(error, "ring: mapped flag allocation failed");
+  }
+  if (cudaHostGetDevicePointer(reinterpret_cast<void**>(&flags_dev_), flags_host_, 0) != cudaSuccess) {
+    release();
+    if (cudaSetDevice(current) != cudaSuccess) { /* nothing better to do */ }
+    return fail(error, "ring: mapped flags have no device alias");
+  }
+  std::memset(flags_host_, 0, flag_bytes);
+  if (cudaSetDevice(current) != cudaSuccess) {
+    release();
+    return fail(error, "ring: cannot restore the current device");
+  }
+  return true;
+}
+
+void ExchangeRing::release() {
+  int current = -1;
+  const bool have_current = cudaGetDevice(&current) == cudaSuccess;
+  for (int d = 0; d < 2; ++d) {
+    if (arrived_[d]) {
+      if (device_[d] >= 0) cudaSetDevice(device_[d]);
+      cudaFree(arrived_[d]);
+      arrived_[d] = nullptr;
+    }
+    if (slot_host_[d]) {
+      cudaFreeHost(slot_host_[d]);
+      slot_host_[d] = nullptr;
+    }
+    slot_dev_[d] = nullptr;
+    device_[d] = -1;
+  }
+  if (flags_host_) {
+    cudaFreeHost(flags_host_);
+    flags_host_ = nullptr;
+  }
+  flags_dev_ = nullptr;
+  cols_ = 0;
+  slots_ = 0;
+  if (have_current && current >= 0) cudaSetDevice(current);
+}
+
+ExchangeSlot ExchangeRing::view(int card, int slot) const noexcept {
+  ExchangeSlot view;
+  if (!ready() || card < 0 || card > 1 || slot < 0 || slot >= slots_) return view;
+  const int peer = 1 - card;
+  const std::size_t offset = std::size_t(slot) * std::size_t(cols_);
+  view.own = slot_dev_[card] + offset;
+  view.peer = slot_dev_[peer] + offset;
+  view.posted = flags_at(flags_dev_, card, slot, slots_, 0);
+  view.taken = flags_at(flags_dev_, card, slot, slots_, 1);
+  view.peer_posted = flags_at(flags_dev_, peer, slot, slots_, 0);
+  view.peer_taken = flags_at(flags_dev_, peer, slot, slots_, 1);
+  view.arrived = arrived_[card] + slot;
+  return view;
+}
+
+cudaError_t ExchangeRing::check_target(int card, int slot) const {
+  if (!ready()) return cudaErrorInvalidValue;
+  if (card < 0 || card > 1) return cudaErrorInvalidDevice;
+  if (slot < 0 || slot >= slots_) return cudaErrorInvalidValue;
+  int current = -1;
+  if (cudaGetDevice(&current) != cudaSuccess) return cudaGetLastError();
+  // Silently writing another card's slot, or waiting on the wrong pair of flags, is the one failure this API
+  // cannot let through.
+  if (current != device_[card]) return cudaErrorInvalidDevice;
+  return cudaSuccess;
+}
+
+cudaError_t ExchangeRing::post(int card, int slot, const float* partial, int n, cudaStream_t stream) {
+  if (!partial) return cudaErrorInvalidValue;
+  cudaError_t status = check_target(card, slot);
+  if (status != cudaSuccess) return status;
+  if (n < 1 || n > cols_) return cudaErrorInvalidValue;
+  post_kernel<<<ring_blocks(n), kRingThreads, 0, stream>>>(view(card, slot), partial, n);
+  return cudaGetLastError();
+}
+
+cudaError_t ExchangeRing::sum(int card, int slot, float* acc, int n, cudaStream_t stream) {
+  if (!acc) return cudaErrorInvalidValue;
+  cudaError_t status = check_target(card, slot);
+  if (status != cudaSuccess) return status;
+  if (n < 1 || n > cols_) return cudaErrorInvalidValue;
+  sum_kernel<<<ring_blocks(n), kRingThreads, 0, stream>>>(view(card, slot), acc, n);
+  return cudaGetLastError();
+}
+
+cudaError_t ExchangeRing::gather(int card, int slot, const float* own, const GatherShape& shape, float* out,
+                                 cudaStream_t stream) {
+  if (!own || !out) return cudaErrorInvalidValue;
+  cudaError_t status = check_target(card, slot);
+  if (status != cudaSuccess) return status;
+  if (shape.total < 1) return cudaErrorInvalidValue;
+  for (int d = 0; d < 2; ++d) {
+    if (shape.begin[d] < 0 || shape.count[d] < 0 || shape.begin[d] + shape.count[d] > shape.total) {
+      return cudaErrorInvalidValue;
+    }
+    if (shape.count[d] > cols_) return cudaErrorInvalidValue;
+  }
+  const int low = std::min(shape.begin[0] + shape.count[0], shape.begin[1] + shape.count[1]);
+  const int high = std::max(shape.begin[0], shape.begin[1]);
+  if (high < low) return cudaErrorInvalidValue;  // the two ranges overlap
+  const int peer = 1 - card;
+  const int n = std::max(shape.count[0], shape.count[1]);
+  gather_kernel<<<ring_blocks(std::max(1, n)), kRingThreads, 0, stream>>>(
+      view(card, slot), own, shape.begin[card], shape.count[card], shape.begin[peer], shape.count[peer], out);
+  return cudaGetLastError();
+}
+
+cudaError_t ExchangeRing::post_sum(int card, int slot, const float* partial, float* acc, int n,
+                                   cudaStream_t stream) {
+  if (!partial || !acc) return cudaErrorInvalidValue;
+  cudaError_t status = check_target(card, slot);
+  if (status != cudaSuccess) return status;
+  if (n < 1 || n > cols_) return cudaErrorInvalidValue;
+  exchange_sum_kernel<<<ring_blocks(n), kRingThreads, 0, stream>>>(view(card, slot), partial, acc, n);
+  return cudaGetLastError();
+}
+
+cudaError_t ExchangeRing::post_gather(int card, int slot, const float* own, const GatherShape& shape, float* out,
+                                      cudaStream_t stream) {
+  if (!own || !out) return cudaErrorInvalidValue;
+  cudaError_t status = check_target(card, slot);
+  if (status != cudaSuccess) return status;
+  if (shape.total < 1) return cudaErrorInvalidValue;
+  for (int d = 0; d < 2; ++d) {
+    if (shape.begin[d] < 0 || shape.count[d] < 0 || shape.begin[d] + shape.count[d] > shape.total) {
+      return cudaErrorInvalidValue;
+    }
+    if (shape.count[d] > cols_) return cudaErrorInvalidValue;
+  }
+  const int low = std::min(shape.begin[0] + shape.count[0], shape.begin[1] + shape.count[1]);
+  const int high = std::max(shape.begin[0], shape.begin[1]);
+  if (high < low) return cudaErrorInvalidValue;
+  const int peer = 1 - card;
+  const int n = std::max(shape.count[0], shape.count[1]);
+  exchange_gather_kernel<<<ring_blocks(std::max(1, n)), kRingThreads, 0, stream>>>(
+      view(card, slot), own, shape.begin[card], shape.count[card], shape.begin[peer], shape.count[peer], out);
+  return cudaGetLastError();
 }
 
 }  // namespace ingine::arch::qwen35moe

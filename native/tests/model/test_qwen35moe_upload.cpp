@@ -1,6 +1,9 @@
 // End-to-end load of the real checkpoint through plan_placement, and the proofs of the tensor-parallel
 // placement: one arena, every text tensor streamed in; the split matmul equal to the unsplit one on real weights
 // for both layouts; the plan's per-span totals; and the two-card sum on both cards, eager and inside a graph.
+// Also the zero-copy ring on its own (collective.h, ExchangeRing): exactness at every payload, slot reuse past
+// the ring depth, the same round inside a graph per card, and the gather at a split that is not a multiple of
+// two. Those checks need two cards but no checkpoint, and `QWEN35MOE_RING_ONLY=1` stops after them.
 // Runs only when QWEN35MOE_SNAPSHOT points at the snapshot directory (the checkpoint is 23 GB, so it is not
 // part of a default test run). Verifies the uploaded bytes, then byte-compares a dense tensor and one expert's
 // gate weights against the files.
@@ -118,6 +121,304 @@ bool split_policy_checks() {
   s = qwen::plan_expert_split(fit);
   report("no room", !s.fits, s);
 
+  return ok;
+}
+
+// ------------------------------------------------------------------- the zero-copy ring (collective.h)
+
+// Every value is a multiple of 1/8, so a round's sum is exact whatever the order of the adds.
+float ring_value(int card, int set, int j) {
+  return 0.125f * static_cast<float>(1 + ((j * (set + 2) + 5 * card) % 9));
+}
+
+bool ring_exact_case(qwen::ExchangeRing* ring, int n, int rounds, const char* tag) {
+  constexpr int kSets = 3;
+  float* in[2][kSets] = {};
+  float* acc[2] = {nullptr, nullptr};
+  cudaStream_t stream[2] = {nullptr, nullptr};
+  std::vector<float> host[2][kSets];
+  std::vector<float> got(n);
+  bool ok = true;
+  for (int c = 0; c < 2; ++c) {
+    if (cudaSetDevice(c) != cudaSuccess) {
+      std::printf("FAIL %s: cannot select device %d\n", tag, c);
+      return false;
+    }
+    for (int s = 0; s < kSets; ++s) {
+      host[c][s].resize(std::size_t(n));
+      for (int j = 0; j < n; ++j) host[c][s][std::size_t(j)] = ring_value(c, s, j);
+      if (cudaMalloc(reinterpret_cast<void**>(&in[c][s]), std::size_t(n) * sizeof(float)) != cudaSuccess ||
+          cudaMemcpy(in[c][s], host[c][s].data(), std::size_t(n) * sizeof(float), cudaMemcpyHostToDevice) !=
+              cudaSuccess) {
+        std::printf("FAIL %s: input setup on card %d\n", tag, c);
+        return false;
+      }
+    }
+    if (cudaMalloc(reinterpret_cast<void**>(&acc[c]), std::size_t(n) * sizeof(float)) != cudaSuccess ||
+        cudaStreamCreateWithFlags(&stream[c], cudaStreamNonBlocking) != cudaSuccess) {
+      std::printf("FAIL %s: output setup on card %d\n", tag, c);
+      return false;
+    }
+  }
+
+  // More rounds than slots, each reading a different input set, so slot reuse is what the round exercises.
+  for (int r = 0; r < rounds && ok; ++r) {
+    const int set = r % kSets;
+    const int slot = r % ring->slots();
+    for (int c = 0; c < 2; ++c) {
+      cudaSetDevice(c);
+      // The consumer adds the peer's partial into this buffer in place, so it starts as this card's own.
+      cudaMemcpyAsync(acc[c], in[c][set], std::size_t(n) * sizeof(float), cudaMemcpyDeviceToDevice, stream[c]);
+      ok &= ring->post(c, slot, in[c][set], n, stream[c]) == cudaSuccess;
+      ok &= ring->sum(c, slot, acc[c], n, stream[c]) == cudaSuccess;
+    }
+    for (int c = 0; c < 2; ++c) {
+      cudaSetDevice(c);
+      cudaStreamSynchronize(stream[c]);
+    }
+    for (int c = 0; c < 2 && ok; ++c) {
+      cudaSetDevice(c);
+      cudaMemcpy(got.data(), acc[c], std::size_t(n) * sizeof(float), cudaMemcpyDeviceToHost);
+      float worst = 0.0f;
+      for (int j = 0; j < n; ++j) {
+        const float want = ring_value(0, set, j) + ring_value(1, set, j);
+        worst = std::max(worst, std::fabs(got[std::size_t(j)] - want));
+      }
+      if (worst != 0.0f) {
+        std::printf("  %s round %d card %d: max |diff| %.3g\n", tag, r, c, double(worst));
+        ok = false;
+      }
+    }
+  }
+  std::printf("%s %s: %d floats, %d rounds over %d slots, exact on both cards\n", ok ? "PASS" : "FAIL", tag, n,
+              rounds, ring->slots());
+
+  for (int c = 0; c < 2; ++c) {
+    cudaSetDevice(c);
+    for (int s = 0; s < kSets; ++s) {
+      if (in[c][s]) cudaFree(in[c][s]);
+    }
+    if (acc[c]) cudaFree(acc[c]);
+    if (stream[c]) cudaStreamDestroy(stream[c]);
+  }
+  cudaSetDevice(0);
+  return ok;
+}
+
+// The output-axis layout: card 0 owns [0, count0) and card 1 the rest, which is not a multiple of two when
+// count0 != count1. Both cards must end with the whole vector.
+bool ring_gather_case(qwen::ExchangeRing* ring, int total, int count0, const char* tag) {
+  const int count[2] = {count0, total - count0};
+  qwen::GatherShape shape;
+  shape.total = total;
+  shape.begin[0] = 0;
+  shape.count[0] = count[0];
+  shape.begin[1] = count[0];
+  shape.count[1] = count[1];
+  float* own[2] = {nullptr, nullptr};
+  float* out[2] = {nullptr, nullptr};
+  cudaStream_t stream[2] = {nullptr, nullptr};
+  bool ok = true;
+  for (int c = 0; c < 2; ++c) {
+    std::vector<float> staging(static_cast<std::size_t>(std::max(1, count[c])));
+    for (int j = 0; j < count[c]; ++j) staging[std::size_t(j)] = ring_value(c, 0, j);
+    cudaSetDevice(c);
+    if (cudaMalloc(reinterpret_cast<void**>(&own[c]), std::size_t(std::max(1, count[c])) * sizeof(float)) !=
+            cudaSuccess ||
+        cudaMalloc(reinterpret_cast<void**>(&out[c]), std::size_t(total) * sizeof(float)) != cudaSuccess ||
+        cudaMemcpy(own[c], staging.data(), std::size_t(std::max(1, count[c])) * sizeof(float),
+                   cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaStreamCreateWithFlags(&stream[c], cudaStreamNonBlocking) != cudaSuccess) {
+      std::printf("FAIL %s: setup on card %d\n", tag, c);
+      return false;
+    }
+  }
+  for (int r = 0; r < 3; ++r) {
+    for (int c = 0; c < 2; ++c) {
+      cudaSetDevice(c);
+      ok &= ring->post(c, r % ring->slots(), own[c], count[c], stream[c]) == cudaSuccess;
+      ok &= ring->gather(c, r % ring->slots(), own[c], shape, out[c], stream[c]) == cudaSuccess;
+    }
+    for (int c = 0; c < 2; ++c) {
+      cudaSetDevice(c);
+      cudaStreamSynchronize(stream[c]);
+    }
+    std::vector<float> got(static_cast<std::size_t>(total));
+    float worst = 0.0f;
+    for (int c = 0; c < 2; ++c) {
+      cudaSetDevice(c);
+      cudaMemcpy(got.data(), out[c], std::size_t(total) * sizeof(float), cudaMemcpyDeviceToHost);
+      for (int j = 0; j < total; ++j) {
+        const int card = j < count[0] ? 0 : 1;
+        const int local = j < count[0] ? j : j - count[0];
+        worst = std::max(worst, std::fabs(got[std::size_t(j)] - ring_value(card, 0, local)));
+      }
+    }
+    if (worst != 0.0f) {
+      std::printf("  %s round %d: max |diff| %.3g\n", tag, r, double(worst));
+      ok = false;
+    }
+  }
+  std::printf("%s %s: %d + %d of %d floats, both cards whole and exact\n", ok ? "PASS" : "FAIL", tag, count[0],
+              count[1], total);
+  for (int c = 0; c < 2; ++c) {
+    cudaSetDevice(c);
+    if (own[c]) cudaFree(own[c]);
+    if (out[c]) cudaFree(out[c]);
+    if (stream[c]) cudaStreamDestroy(stream[c]);
+  }
+  cudaSetDevice(0);
+  return ok;
+}
+
+// The capture the header promises: post and sum are kernel launches with no host operation, so each card's
+// half is captured in its own stream, the two graphs are launched with no edge between them, and the flags
+// make the round work on every replay.
+bool ring_capture_case(qwen::ExchangeRing* ring, int n, const char* tag) {
+  constexpr int kReplays = 3;
+  float* in[2] = {nullptr, nullptr};
+  float* acc[2] = {nullptr, nullptr};
+  cudaStream_t stream[2] = {nullptr, nullptr};
+  cudaGraphExec_t exec[2] = {nullptr, nullptr};
+  cudaGraph_t graph[2] = {nullptr, nullptr};
+  bool ok = true;
+  std::vector<float> got(n);
+  for (int c = 0; c < 2; ++c) {
+    std::vector<float> staging(static_cast<std::size_t>(n));
+    for (int j = 0; j < n; ++j) staging[std::size_t(j)] = ring_value(c, 0, j);
+    cudaSetDevice(c);
+    if (cudaMalloc(reinterpret_cast<void**>(&in[c]), std::size_t(n) * sizeof(float)) != cudaSuccess ||
+        cudaMalloc(reinterpret_cast<void**>(&acc[c]), std::size_t(n) * sizeof(float)) != cudaSuccess ||
+        cudaMemcpy(in[c], staging.data(), std::size_t(n) * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaStreamCreateWithFlags(&stream[c], cudaStreamNonBlocking) != cudaSuccess) {
+      std::printf("FAIL %s: setup on card %d\n", tag, c);
+      return false;
+    }
+  }
+  for (int c = 0; c < 2; ++c) {
+    cudaSetDevice(c);
+    if (cudaStreamBeginCapture(stream[c], cudaStreamCaptureModeThreadLocal) != cudaSuccess ||
+        ring->post(c, 0, in[c], n, stream[c]) != cudaSuccess ||
+        ring->sum(c, 0, acc[c], n, stream[c]) != cudaSuccess ||
+        cudaStreamEndCapture(stream[c], &graph[c]) != cudaSuccess ||
+        cudaGraphInstantiate(&exec[c], graph[c], 0) != cudaSuccess) {
+      std::printf("FAIL %s: card %d capture\n", tag, c);
+      return false;
+    }
+  }
+  for (int r = 0; r < kReplays && ok; ++r) {
+    // Fresh inputs into the baked pointers; the graph reads them when it runs, not when it was captured.
+    for (int c = 0; c < 2; ++c) {
+      std::vector<float> staging(static_cast<std::size_t>(n));
+      for (int j = 0; j < n; ++j) staging[std::size_t(j)] = ring_value(c, r + 1, j);
+      cudaSetDevice(c);
+      cudaMemcpyAsync(in[c], staging.data(), std::size_t(n) * sizeof(float), cudaMemcpyHostToDevice, stream[c]);
+      cudaMemcpyAsync(acc[c], in[c], std::size_t(n) * sizeof(float), cudaMemcpyDeviceToDevice, stream[c]);
+      cudaStreamSynchronize(stream[c]);
+      cudaGraphLaunch(exec[c], stream[c]);
+    }
+    for (int c = 0; c < 2; ++c) {
+      cudaSetDevice(c);
+      cudaStreamSynchronize(stream[c]);
+    }
+    for (int c = 0; c < 2 && ok; ++c) {
+      cudaSetDevice(c);
+      cudaMemcpy(got.data(), acc[c], std::size_t(n) * sizeof(float), cudaMemcpyDeviceToHost);
+      float worst = 0.0f;
+      for (int j = 0; j < n; ++j) {
+        const float want = ring_value(0, r + 1, j) + ring_value(1, r + 1, j);
+        worst = std::max(worst, std::fabs(got[std::size_t(j)] - want));
+      }
+      if (worst != 0.0f) {
+        std::printf("  %s replay %d card %d: max |diff| %.3g\n", tag, r, c, double(worst));
+        ok = false;
+      }
+    }
+  }
+  std::printf("%s %s: %d replays, one graph per card, no cross-graph edge\n", ok ? "PASS" : "FAIL", tag, kReplays);
+  for (int c = 0; c < 2; ++c) {
+    cudaSetDevice(c);
+    if (exec[c]) cudaGraphExecDestroy(exec[c]);
+    if (graph[c]) cudaGraphDestroy(graph[c]);
+    if (in[c]) cudaFree(in[c]);
+    if (acc[c]) cudaFree(acc[c]);
+    if (stream[c]) cudaStreamDestroy(stream[c]);
+  }
+  cudaSetDevice(0);
+  return ok;
+}
+
+// Two cards, no checkpoint: every payload the tensor-parallel step uses, a round cost at decode width, and the
+// gather at a split that is not a multiple of two.
+bool ring_checks() {
+  qwen::ExchangeRing ring;
+  std::string error;
+  constexpr int kWidest = 12288;
+  constexpr int kSlots = 3;
+  if (!ring.init(0, 1, kWidest, kSlots, &error)) {
+    std::printf("FAIL ring init: %s\n", error.c_str());
+    return false;
+  }
+  bool ok = true;
+  for (int n : {2048, 4096, 8192, 9216, 12288}) ok &= ring_exact_case(&ring, n, 7, "ring sum");
+  ok &= ring_gather_case(&ring, 7, 4, "ring gather 4+3");
+  ok &= ring_gather_case(&ring, 8191, 4096, "ring gather 4096+4095");
+  ok &= ring_capture_case(&ring, 8192, "ring captured");
+
+  // One round at decode width, both calls and the drain: what the eager decoder pays per collective.
+  constexpr int kRounds = 200;
+  const int n = 2048;
+  float* pa = nullptr;
+  float* pb = nullptr;
+  cudaStream_t s0 = nullptr;
+  cudaStream_t s1 = nullptr;
+  std::vector<float> a(std::size_t(n), 1.0f);
+  cudaSetDevice(0);
+  cudaMalloc(reinterpret_cast<void**>(&pa), std::size_t(n) * sizeof(float));
+  cudaMemcpy(pa, a.data(), std::size_t(n) * sizeof(float), cudaMemcpyHostToDevice);
+  cudaStreamCreateWithFlags(&s0, cudaStreamNonBlocking);
+  cudaSetDevice(1);
+  cudaMalloc(reinterpret_cast<void**>(&pb), std::size_t(n) * sizeof(float));
+  cudaMemcpy(pb, a.data(), std::size_t(n) * sizeof(float), cudaMemcpyHostToDevice);
+  cudaStreamCreateWithFlags(&s1, cudaStreamNonBlocking);
+  cudaSetDevice(0);
+  for (int r = 0; r < 20; ++r) {  // warm-up
+    ring.post(0, r % kSlots, pa, n, s0);
+    ring.sum(0, r % kSlots, pa, n, s0);
+    cudaSetDevice(1);
+    ring.post(1, r % kSlots, pb, n, s1);
+    ring.sum(1, r % kSlots, pb, n, s1);
+    cudaSetDevice(0);
+  }
+  cudaSetDevice(0);
+  cudaStreamSynchronize(s0);
+  cudaSetDevice(1);
+  cudaStreamSynchronize(s1);
+  cudaSetDevice(0);
+  const auto started = std::chrono::steady_clock::now();
+  for (int r = 0; r < kRounds; ++r) {
+    cudaSetDevice(0);
+    ring.post(0, r % kSlots, pa, n, s0);
+    ring.sum(0, r % kSlots, pa, n, s0);
+    cudaSetDevice(1);
+    ring.post(1, r % kSlots, pb, n, s1);
+    ring.sum(1, r % kSlots, pb, n, s1);
+  }
+  cudaSetDevice(0);
+  cudaStreamSynchronize(s0);
+  cudaSetDevice(1);
+  cudaStreamSynchronize(s1);
+  cudaSetDevice(0);
+  const double us = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count() * 1e6 / kRounds;
+  std::printf("INFO one ring round, 2048 floats, both cards and the drain: %.2f us\n", us);
+  cudaSetDevice(0);
+  cudaFree(pa);
+  cudaStreamDestroy(s0);
+  cudaSetDevice(1);
+  cudaFree(pb);
+  cudaStreamDestroy(s1);
+  cudaSetDevice(0);
+  ring.release();
   return ok;
 }
 
@@ -303,9 +604,11 @@ bool collective_checks() {
     sum.reduce_eager(1, r % 2, pb, 1, s1);
   }
   cudaSetDevice(0);
+  cudaSetDevice(0);
   cudaStreamSynchronize(s0);
   cudaSetDevice(1);
   cudaStreamSynchronize(s1);
+  cudaSetDevice(0);
   const double us = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count() * 1e6 / kRounds;
   std::printf("INFO one eager 2048-float round, both cards and the drain: %.2f us\n", us);
   cudaSetDevice(0);
@@ -874,6 +1177,18 @@ bool expert_parallel_checks(const char* snapshot) {
 
 int main() {
   if (!split_policy_checks()) return 1;
+
+  // The ring needs two cards and no checkpoint, so it runs before the snapshot gate and under the sanitizer.
+  if (have_two_cards()) {
+    if (!ring_checks()) return 1;
+    if (std::getenv("QWEN35MOE_RING_ONLY")) {
+      std::printf("ALL PASS\n");
+      return 0;
+    }
+  } else if (std::getenv("QWEN35MOE_RING_ONLY")) {
+    std::printf("FAIL ring: two sm_120 cards required\n");
+    return 1;
+  }
 
   const char* snapshot = std::getenv("QWEN35MOE_SNAPSHOT");
   if (!snapshot) {

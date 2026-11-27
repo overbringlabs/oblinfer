@@ -14,7 +14,9 @@
 //   v2  D2H-only ring, host-ordered: one kernel per card writes its partial into its half of a mapped host ring
 //       (fire and forget), then the consumer kernel reads the peer's half straight out of host memory over
 //       PCIe and adds it. No H2D, no separate add kernel; the host records one event and enqueues one wait per
-//       card for the cross-card edge.
+//       card for the cross-card edge. It has no acknowledgement, so with one slot the peer can fill the slot
+//       before the other card has read it: its own exactness check fails on roughly one run in three at 8 KB.
+//       That is the defect the ring's TAKEN counter exists to remove; v2 is kept as the reference it was.
 //   v3  v2 with device-side ordering: the consumer spins on a tag published in the ring, so the host enqueues
 //       no event operation at all.
 //   v4  zerocopy fused: a single mapped buffer, one kernel per card that writes its own half, publishes its
@@ -22,11 +24,17 @@
 //       events, no host operation after the launches.
 //   v5  v4 with `depth` ring slots on `depth` streams per card, so consecutive rounds overlap: the pipeline
 //       question for a layer whose q/k/v partials are independent.
+//   v6  the shipped primitive, ExchangeRing (model/collective.h): one post launch and one sum launch per card,
+//       both mapped host memory and device-side counters, no event and no host operation in the round.
+//   v7  the same ring used as a gather: each card posts its half of the output and the consumer assembles.
 //   floor  the pure cudaMemcpyAsync cost of one D2H and one H2D of the same block through pinned memory, and
 //       one NCCL all-reduce over the pair when NCCL is available. Both are references, not candidates.
 //
 // Payloads are the fused bucket of the split model: 2048 floats (8 KB, one activation row), 8192 (32 KB) and
-// 12288 (48 KB).
+// 12288 (48 KB). The production section at the end prices the shape the engine actually runs: a GEMV-like
+// kernel at 2048 output rows against 2048 input columns, FP8 and NVFP4, whose producer is either the matmul's
+// own epilogue or a second post launch - and the exchange on top of it. Its inputs make every partial sum an
+// exact multiple of 1/8, so its max|diff| is exact like the rest.
 //
 //   bench_exchange [payload_bytes|0=all] [rounds] [name-filter]
 //
@@ -34,6 +42,7 @@
 
 #include "arch/qwen35moe/model/collective.h"
 
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #if defined(BENCH_EXCHANGE_NCCL)
 #include <nccl.h>
@@ -52,6 +61,9 @@
 
 namespace {
 
+using ingine::arch::qwen35moe::ExchangeRing;
+using ingine::arch::qwen35moe::ExchangeSlot;
+using ingine::arch::qwen35moe::GatherShape;
 using ingine::arch::qwen35moe::TwoCardSum;
 
 constexpr int kThreads = 1024;
@@ -185,6 +197,7 @@ struct State {
   int* flag_dev = nullptr;
 
   TwoCardSum today;
+  ExchangeRing ring;
 
   float* half(int card, int slot) const { return ring_dev + std::size_t(slot * 2 + card) * n; }
   volatile int* flag(int card, int slot) const { return reinterpret_cast<volatile int*>(flag_dev + slot * 2 + card); }
@@ -195,6 +208,7 @@ void release_state(State& s) {
   int current = 0;
   cudaGetDevice(&current);
   s.today.release();
+  s.ring.release();
   for (int c = 0; c < 2; ++c) {
     cudaSetDevice(s.dev[c]);
     for (int k = 0; k < kSlots; ++k) {
@@ -292,6 +306,7 @@ bool init_state(State& s, int n, int rounds, std::string* error) {
     }
   }
   if (!s.today.init(s.dev[0], s.dev[1], 1, n, kSlots, error)) return false;
+  if (!s.ring.init(s.dev[0], s.dev[1], n, ExchangeRing::kDefaultSlots, error)) return false;
   return true;
 }
 
@@ -321,15 +336,24 @@ void prepare_outputs(State& s, bool in_place) {
   }
 }
 
-double max_diff_from_reference(State& s) {
+// What a variant's output should hold: the sum of the two cards' partials, or - for the gather - the
+// concatenation of card 0's half and card 1's half.
+enum class Ref { Sum, Gather };
+
+double max_diff_from_reference(State& s, Ref ref) {
   std::vector<float> got(s.n);
   double worst = 0.0;
+  const int half = s.n / 2;
   for (int c = 0; c < 2; ++c) {
     CK(cudaSetDevice(s.dev[c]));
     for (int r = 0; r < s.rounds; ++r) {
       CK(cudaMemcpy(got.data(), s.out[c][r], s.bytes, cudaMemcpyDeviceToHost));
       const int set = s.src(r);
-      for (int j = 0; j < s.n; ++j) worst = std::max(worst, double(std::fabs(got[j] - host_ref(set, j))));
+      for (int j = 0; j < s.n; ++j) {
+        const float want = ref == Ref::Sum ? host_ref(set, j)
+                                           : host_value(j < half ? 0 : 1, set, j < half ? j : j - half);
+        worst = std::max(worst, double(std::fabs(got[j] - want)));
+      }
     }
   }
   return worst;
@@ -339,7 +363,7 @@ double max_diff_from_reference(State& s) {
 // `enqueue` gets (round, ring slot, stream index, tag, this card's output, peer card's output) and is expected to
 // pass `s.out[0][round]` / `s.out[1][round]` for timed rounds.
 template <typename Enqueue>
-Row run_variant(State& s, const char* name, const char* sync, int depth, int streams, bool in_place,
+Row run_variant(State& s, const char* name, const char* sync, int depth, int streams, bool in_place, Ref ref,
                 Enqueue&& enqueue) {
   Row row{name, sync};
   prepare_outputs(s, in_place);
@@ -379,14 +403,15 @@ Row run_variant(State& s, const char* name, const char* sync, int depth, int str
 
   row.gpu_us = ms * 1000.0 / s.rounds;
   row.host_us = std::chrono::duration<double, std::micro>(host1 - host0).count() / s.rounds;
-  row.max_diff = max_diff_from_reference(s);
+  row.max_diff = max_diff_from_reference(s, ref);
   row.pass = row.max_diff == 0.0;
   return row;
 }
 
 // v1: the shipped primitive, eager. Two halves interleaved the way the decoder issues them.
 Row run_today(State& s, int depth, const char* label) {
-  return run_variant(s, label, "events", depth, 1, true, [&](int r, int slot, int, int, float* o0, float* o1) {
+  return run_variant(s, label, "events", depth, 1, true, Ref::Sum,
+                     [&](int r, int slot, int, int, float* o0, float* o1) {
     (void)r;
     CK(cudaSetDevice(s.dev[0]));
     CK(s.today.post_eager(0, slot, o0, 1, s.stream[0][0]));
@@ -402,7 +427,7 @@ Row run_today(State& s, int depth, const char* label) {
 // v2: kernel D2H into the mapped ring, one event per card carries the cross-card edge, consumer reads the
 // peer's half out of host memory and adds it in place of a separate add kernel.
 Row run_event_ring(State& s, int depth) {
-  return run_variant(s, "v2 d2h ring, host event", "events", depth, 1, false,
+  return run_variant(s, "v2 d2h ring, host event", "events", depth, 1, false, Ref::Sum,
                      [&](int r, int slot, int, int tag, float* o0, float* o1) {
                        const int set = s.src(r);
                        CK(cudaSetDevice(s.dev[0]));
@@ -424,7 +449,7 @@ Row run_event_ring(State& s, int depth) {
 
 // v3: the same two kernels, but the consumer spins on the ring tag, so the round has no host-issued wait.
 Row run_flag_ring(State& s, int depth) {
-  return run_variant(s, "v3 d2h ring, device flag", "none", depth, 1, false,
+  return run_variant(s, "v3 d2h ring, device flag", "none", depth, 1, false, Ref::Sum,
                      [&](int r, int slot, int, int tag, float* o0, float* o1) {
                        const int set = s.src(r);
                        CK(cudaSetDevice(s.dev[0]));
@@ -442,7 +467,7 @@ Row run_flag_ring(State& s, int depth) {
 
 // v4/v5: one mapped buffer, one kernel per card, `depth` ring slots on `depth` streams.
 Row run_zerocopy(State& s, int depth, const char* label) {
-  return run_variant(s, label, "none", depth, depth, false,
+  return run_variant(s, label, "none", depth, depth, false, Ref::Sum,
                      [&](int r, int slot, int idx, int tag, float* o0, float* o1) {
                        const int set = s.src(r);
                        CK(cudaSetDevice(s.dev[0]));
@@ -453,6 +478,34 @@ Row run_zerocopy(State& s, int depth, const char* label) {
                        fused_exchange<<<1, kThreads, 0, s.stream[1][idx]>>>(s.in[1][set], s.half(1, slot),
                                                                            s.half(0, slot), s.flag(1, slot),
                                                                            s.flag(0, slot), o1, s.n, tag);
+                     });
+}
+
+// v6/v7: the shipped ExchangeRing. One post and one consumer launch per card, ordered by the ring's own
+// counters in mapped host memory; the host does nothing inside the round. With `depth` slots on `depth`
+// streams the producer's acknowledgement (the peer's read of the same slot) is depth rounds behind, so
+// consecutive rounds overlap; at depth 1 it serialises the two cards' halves.
+Row run_ring(State& s, int depth, bool gather) {
+  GatherShape shape;
+  shape.total = s.n;
+  shape.begin[0] = 0;
+  shape.count[0] = s.n / 2;
+  shape.begin[1] = s.n / 2;
+  shape.count[1] = s.n - s.n / 2;
+  char name[64];
+  std::snprintf(name, sizeof name, "v%d ring post+%s D=%d", gather ? 7 : 6, gather ? "gather" : "sum", depth);
+  return run_variant(s, name, "none", depth, depth, !gather, gather ? Ref::Gather : Ref::Sum,
+                     [&](int r, int slot, int idx, int, float* o0, float* o1) {
+                       const int set = s.src(r);
+                       const int n = gather ? s.n / 2 : s.n;  // each card posts its own half of a gather
+                       CK(cudaSetDevice(s.dev[0]));
+                       CK(s.ring.post(0, slot, s.in[0][set], n, s.stream[0][idx]));
+                       CK(gather ? s.ring.gather(0, slot, s.in[0][set], shape, o0, s.stream[0][idx])
+                                 : s.ring.sum(0, slot, o0, s.n, s.stream[0][idx]));
+                       CK(cudaSetDevice(s.dev[1]));
+                       CK(s.ring.post(1, slot, s.in[1][set], n, s.stream[1][idx]));
+                       CK(gather ? s.ring.gather(1, slot, s.in[1][set], shape, o1, s.stream[1][idx])
+                                 : s.ring.sum(1, slot, o1, s.n, s.stream[1][idx]));
                      });
 }
 
@@ -499,6 +552,412 @@ Row run_copy_floor(State& s) {
   cudaFree(dev);
   cudaFreeHost(pin);
   return row;
+}
+
+// ---- production shape -----------------------------------------------------------------------------------
+//
+// The producers above are one block that writes what it computed from a device buffer. In the engine the
+// producer is the matmul: a GEMV at the production width over the split weight plane, one warp per row as the
+// shipped kernels are shaped, and its epilogue has to put the partial in the ring. Three forms are priced on
+// the same weights, because the engine can run any of them:
+//
+//   local     the GEMV alone - the baseline a round is added to
+//   post      the GEMV, then the ring's post launch and its consumer: two extra launches per card
+//   epilogue  the GEMV's own epilogue writes each row straight into the slot (scattered 4-byte stores)
+//   fused     the GEMV, then one ring launch per card that publishes and consumes (post_sum / post_gather)
+//
+// plus the consumer, sum or gather. The sum layout gives each card 1024 of the 2048 input columns and every
+// row; the gather layout gives each card all 2048 columns and half the rows, which is what the output-axis
+// split needs. Every weight is an e4m3/e2m1 code of one of {0, 0.5, 1, 1.5, 2, 3, 4, 6} and x is a power of
+// two per column, so every partial sum is an exact multiple of 1/8 below 2^24: the checks are exact.
+
+constexpr int kHidden = 2048;
+constexpr int kProdBuckets[] = {2048, 4096, 8192, 9216, 12288};
+constexpr int kProdForms = 4;
+
+// Defined with the table above; declared here because the production rows use the same printer and filter.
+void print_row(const Row& row);
+bool wanted(const std::string& filter, const char* name);
+
+// e4m3 codes of {0, 0.5, 1, 1.5, 2, 3, 4, 6}; the e2m1 code of a value is its index.
+constexpr std::uint8_t kFp8Code[8] = {0x00, 0x30, 0x38, 0x3C, 0x40, 0x44, 0x48, 0x4C};
+constexpr float kWeightValue[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
+constexpr float kXValue[4] = {1.0f, 0.5f, 0.25f, 2.0f};
+
+int weight_index(int row, int col) { return (row * 7 + col * 3) % 8; }
+
+// The checkpoint's two weight formats as kernels/quant/gemv.cu decodes them: one 16-bit word holds two e4m3
+// codes (low byte first), one byte holds two e2m1 codes (even column low).
+__device__ __forceinline__ uint32_t f16x2_from_e4m3x2(std::uint16_t v) {
+  uint32_t r;
+  asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(r) : "h"(v));
+  return r;
+}
+
+__device__ __forceinline__ uint32_t f16x2_from_e2m1x2(std::uint8_t b) {
+  uint32_t r;
+  const std::uint32_t w = b;
+  asm("{\n.reg .b8 b0, b1, b2, b3;\nmov.b32 {b0, b1, b2, b3}, %1;\ncvt.rn.f16x2.e2m1x2 %0, b0;\n}"
+      : "=r"(r)
+      : "r"(w));
+  return r;
+}
+
+__device__ __forceinline__ float2 halves2(uint32_t h2) {
+  const __half2 v = *reinterpret_cast<const __half2*>(&h2);
+  return make_float2(__low2float(v), __high2float(v));
+}
+
+__device__ __forceinline__ float warp_sum(float v) {
+  for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffffu, v, off);
+  return v;
+}
+
+struct ProdGemv {
+  const std::uint8_t* w = nullptr;
+  const std::uint8_t* scales = nullptr;  // NVFP4 block scales; null for FP8
+  const float* x = nullptr;
+  float* y = nullptr;
+  int rows = 0;
+  int cols = 0;
+};
+
+// One warp per row, the shipped decode shape, with the optional ring epilogue: acquire after the dot product
+// so the wait hides behind the compute, then the row's value to the device result and to the slot.
+template <bool kNvfp4, bool kPost>
+__global__ __launch_bounds__(256) void prod_gemv(ProdGemv a, ExchangeSlot slot) {
+  const int row = blockIdx.x * 8 + (threadIdx.x >> 5);
+  const int lane = threadIdx.x & 31;
+  float acc = 0.0f;
+  if (row < a.rows) {
+    if (kNvfp4) {
+      const int bytes = a.cols / 2;
+      const std::uint8_t* w = a.w + std::size_t(row) * bytes;
+      const std::uint8_t* s = a.scales + std::size_t(row) * (a.cols / 16);
+      for (int j = lane; j < bytes; j += 32) {
+        const float2 v = halves2(f16x2_from_e2m1x2(w[j]));
+        const float block = halves2(f16x2_from_e4m3x2(s[j / 8])).x;
+        acc += (v.x * a.x[2 * j] + v.y * a.x[2 * j + 1]) * block;
+      }
+    } else {
+      const int pairs = a.cols / 2;
+      const std::uint8_t* w = a.w + std::size_t(row) * a.cols;
+      for (int j = lane; j < pairs; j += 32) {
+        const std::uint16_t code = std::uint16_t(w[2 * j]) | (std::uint16_t(w[2 * j + 1]) << 8);
+        const float2 v = halves2(f16x2_from_e4m3x2(code));
+        acc += v.x * a.x[2 * j] + v.y * a.x[2 * j + 1];
+      }
+    }
+    acc = warp_sum(acc);
+  }
+  if (kPost) exchange_acquire(slot);
+  if (row < a.rows && lane == 0) {
+    a.y[row] = acc;
+    if (kPost) ingine::arch::qwen35moe::exchange_store(slot.own + row, acc);
+  }
+  if (kPost) exchange_publish(slot);
+}
+
+struct Plane {
+  std::vector<std::uint8_t> w;
+  std::vector<std::uint8_t> s;
+};
+
+void fill_plane(Plane& p, bool nvfp4, int row_begin, int rows, int col_begin, int cols) {
+  const int row_bytes = nvfp4 ? cols / 2 : cols;
+  p.w.assign(std::size_t(rows) * std::size_t(row_bytes), 0);
+  for (int r = 0; r < rows; ++r) {
+    std::uint8_t* row = p.w.data() + std::size_t(r) * std::size_t(row_bytes);
+    if (!nvfp4) {
+      // weight_index advances by 3 per column, so a row is an eight-byte pattern repeated.
+      std::uint8_t pattern[8];
+      for (int c = 0; c < 8; ++c) pattern[c] = kFp8Code[weight_index(row_begin + r, col_begin + c)];
+      for (int c = 0; c < cols; c += 8) std::memcpy(row + c, pattern, 8);
+    } else {
+      // Two codes per byte and an advance of 6 per byte, so the byte pattern repeats every four.
+      std::uint8_t pattern[4];
+      for (int j = 0; j < 4; ++j) {
+        const std::uint8_t lo = std::uint8_t(weight_index(row_begin + r, col_begin + 2 * j));
+        const std::uint8_t hi = std::uint8_t(weight_index(row_begin + r, col_begin + 2 * j + 1));
+        pattern[j] = std::uint8_t(lo | (hi << 4));
+      }
+      for (int j = 0; j < cols / 2; j += 4) std::memcpy(row + j, pattern, 4);
+    }
+  }
+  if (nvfp4) p.s.assign(std::size_t(rows) * std::size_t(cols / 16), 0x38);  // block scale 1.0
+}
+
+// The whole row's dot product: the eight-column period repeats kHidden / 8 times, and every partial sum is exact.
+std::vector<float> whole_reference(int rows) {
+  std::vector<float> ref(static_cast<std::size_t>(rows));
+  for (int r = 0; r < rows; ++r) {
+    double one = 0.0;
+    for (int c = 0; c < 8; ++c) one += double(kWeightValue[weight_index(r, c)]) * double(kXValue[c % 4]);
+    ref[std::size_t(r)] = float(one * (kHidden / 8));
+  }
+  return ref;
+}
+
+struct Prod {
+  int dev[2] = {0, 1};
+  ExchangeRing ring;
+  cudaStream_t stream[2][kStreams] = {};
+  float* x[2] = {nullptr, nullptr};  // [card]: the replicated activation, kHidden floats
+  // One result block per card and stream: with several rounds in flight the GEMV and the exchange of different
+  // rounds must not share a buffer.
+  float* y[2][kStreams] = {};
+  float* out[2][kStreams] = {};
+};
+
+bool init_prod(Prod& p, std::string* error) {
+  for (int c = 0; c < 2; ++c) {
+    if (cudaSetDevice(p.dev[c]) != cudaSuccess) {
+      *error = "cannot select device " + std::to_string(p.dev[c]);
+      return false;
+    }
+    if (cudaMalloc(reinterpret_cast<void**>(&p.x[c]), std::size_t(kHidden) * sizeof(float)) != cudaSuccess) {
+      *error = "production buffer allocation failed";
+      return false;
+    }
+    for (int j = 0; j < kStreams; ++j) {
+      if (cudaMalloc(reinterpret_cast<void**>(&p.y[c][j]), std::size_t(kProdBuckets[4]) * sizeof(float)) !=
+              cudaSuccess ||
+          cudaMalloc(reinterpret_cast<void**>(&p.out[c][j]), std::size_t(kProdBuckets[4]) * sizeof(float)) !=
+              cudaSuccess) {
+        *error = "production buffer allocation failed";
+        return false;
+      }
+    }
+    std::vector<float> x(kHidden);
+    for (int j = 0; j < kHidden; ++j) x[std::size_t(j)] = kXValue[j % 4];
+    if (cudaMemcpy(p.x[c], x.data(), std::size_t(kHidden) * sizeof(float), cudaMemcpyHostToDevice) !=
+        cudaSuccess) {
+      *error = "activation upload failed";
+      return false;
+    }
+    for (int j = 0; j < kStreams; ++j) {
+      if (cudaStreamCreateWithFlags(&p.stream[c][j], cudaStreamNonBlocking) != cudaSuccess) {
+        *error = "production stream creation failed";
+        return false;
+      }
+    }
+  }
+  return p.ring.init(p.dev[0], p.dev[1], kProdBuckets[4], ExchangeRing::kDefaultSlots, error);
+}
+
+void release_prod(Prod& p) {
+  int current = 0;
+  cudaGetDevice(&current);
+  p.ring.release();
+  for (int c = 0; c < 2; ++c) {
+    cudaSetDevice(p.dev[c]);
+    if (p.x[c]) cudaFree(p.x[c]);
+    p.x[c] = nullptr;
+    for (int j = 0; j < kStreams; ++j) {
+      if (p.y[c][j]) cudaFree(p.y[c][j]);
+      if (p.out[c][j]) cudaFree(p.out[c][j]);
+      p.y[c][j] = p.out[c][j] = nullptr;
+      if (p.stream[c][j]) cudaStreamDestroy(p.stream[c][j]);
+      p.stream[c][j] = nullptr;
+    }
+  }
+  cudaSetDevice(current);
+}
+
+// form 0 local, 1 post launch, 2 GEMV epilogue, 3 fused publish-and-consume; the consumer follows 1, 2 and 3.
+template <bool kNvfp4>
+void prod_round(Prod& p, int card, cudaStream_t stream, int slot, const ProdGemv& a, int form, bool gather,
+                const GatherShape& shape, float* out) {
+  const int blocks = (a.rows + 7) / 8;
+  if (form == 0) {
+    prod_gemv<kNvfp4, false><<<blocks, 256, 0, stream>>>(a, ExchangeSlot{});
+    return;
+  }
+  if (form == 3) {
+    prod_gemv<kNvfp4, false><<<blocks, 256, 0, stream>>>(a, ExchangeSlot{});
+    if (gather) {
+      CK(p.ring.post_gather(card, slot, a.y, shape, out, stream));
+    } else {
+      CK(p.ring.post_sum(card, slot, a.y, a.y, a.rows, stream));
+    }
+    return;
+  }
+  if (form == 2) {
+    prod_gemv<kNvfp4, true><<<blocks, 256, 0, stream>>>(a, p.ring.view(card, slot));
+  } else {
+    prod_gemv<kNvfp4, false><<<blocks, 256, 0, stream>>>(a, ExchangeSlot{});
+    CK(p.ring.post(card, slot, a.y, a.rows, stream));
+  }
+  if (gather) {
+    CK(p.ring.gather(card, slot, a.y, shape, out, stream));
+  } else {
+    CK(p.ring.sum(card, slot, a.y, a.rows, stream));
+  }
+}
+
+template <typename Enqueue>
+void prod_time(Prod& p, int rounds, int depth, double* gpu_us, double* host_us, Enqueue&& enqueue) {
+  for (int r = 0; r < kWarmup; ++r) enqueue(r % depth);
+
+  cudaEvent_t t0[2][kStreams], t1[2][kStreams];
+  for (int c = 0; c < 2; ++c) {
+    CK(cudaSetDevice(p.dev[c]));
+    for (int j = 0; j < depth; ++j) {
+      CK(cudaEventCreate(&t0[c][j]));
+      CK(cudaEventCreate(&t1[c][j]));
+      CK(cudaEventRecord(t0[c][j], p.stream[c][j]));
+    }
+  }
+  const auto host0 = std::chrono::steady_clock::now();
+  for (int r = 0; r < rounds; ++r) enqueue(r % depth);
+  const auto host1 = std::chrono::steady_clock::now();
+
+  double ms = 0.0;
+  for (int c = 0; c < 2; ++c) {
+    CK(cudaSetDevice(p.dev[c]));
+    for (int j = 0; j < depth; ++j) {
+      CK(cudaEventRecord(t1[c][j], p.stream[c][j]));
+      CK(cudaEventSynchronize(t1[c][j]));
+      float pair_ms = 0.0f;
+      CK(cudaEventElapsedTime(&pair_ms, t0[c][j], t1[c][j]));
+      ms = std::max(ms, double(pair_ms));
+      cudaEventDestroy(t0[c][j]);
+      cudaEventDestroy(t1[c][j]);
+    }
+  }
+  *gpu_us = ms * 1000.0 / rounds;
+  *host_us = std::chrono::duration<double, std::micro>(host1 - host0).count() / rounds;
+}
+
+double prod_diff(Prod& p, int width, bool gather, int form, const std::vector<float>& ref) {
+  const int rows = width / 2;
+  std::vector<float> first(std::size_t(width), 0.0f);
+  std::vector<float> second(std::size_t(width), 0.0f);
+  double worst = 0.0;
+  if (gather) {
+    for (int c = 0; c < 2; ++c) {
+      CK(cudaSetDevice(p.dev[c]));
+      CK(cudaMemcpy(first.data(), form == 0 ? p.y[c][0] : p.out[c][0], std::size_t(width) * sizeof(float),
+                    cudaMemcpyDeviceToHost));
+      // A local GEMV holds only this card's half, at output rows [c * rows, (c + 1) * rows).
+      const int offset = form == 0 ? c * rows : 0;
+      const int count = form == 0 ? rows : width;
+      for (int r = 0; r < count; ++r) {
+        worst = std::max(worst, double(std::fabs(first[std::size_t(r)] - ref[std::size_t(offset + r)])));
+      }
+    }
+    return worst;
+  }
+  CK(cudaSetDevice(p.dev[0]));
+  CK(cudaMemcpy(first.data(), p.y[0][0], std::size_t(width) * sizeof(float), cudaMemcpyDeviceToHost));
+  CK(cudaSetDevice(p.dev[1]));
+  CK(cudaMemcpy(second.data(), p.y[1][0], std::size_t(width) * sizeof(float), cudaMemcpyDeviceToHost));
+  for (int r = 0; r < width; ++r) {
+    const float got = form == 0 ? first[std::size_t(r)] + second[std::size_t(r)] : first[std::size_t(r)];
+    worst = std::max(worst, double(std::fabs(got - ref[std::size_t(r)])));
+    if (form != 0) {
+      worst = std::max(worst, double(std::fabs(second[std::size_t(r)] - ref[std::size_t(r)])));
+    }
+  }
+  return worst;
+}
+
+void run_prod_combo(Prod& p, int width, bool nvfp4, bool gather, int rounds, const std::vector<float>& ref,
+                    const std::string& filter) {
+  const int rows = gather ? width / 2 : width;  // rows this card computes
+  const int cols = gather ? kHidden : kHidden / 2;
+  const char* dtype = nvfp4 ? "nvfp4" : "fp8";
+  const char* layout = gather ? "gather" : "sum";
+
+  Plane plane[2];
+  std::uint8_t* w[2] = {nullptr, nullptr};
+  std::uint8_t* s[2] = {nullptr, nullptr};
+  for (int c = 0; c < 2; ++c) {
+    const int row_begin = gather ? c * rows : 0;
+    const int col_begin = gather ? 0 : c * cols;
+    fill_plane(plane[c], nvfp4, row_begin, rows, col_begin, cols);
+    CK(cudaSetDevice(p.dev[c]));
+    CK(cudaMalloc(reinterpret_cast<void**>(&w[c]), plane[c].w.size()));
+    CK(cudaMemcpy(w[c], plane[c].w.data(), plane[c].w.size(), cudaMemcpyHostToDevice));
+    if (nvfp4) {
+      CK(cudaMalloc(reinterpret_cast<void**>(&s[c]), plane[c].s.size()));
+      CK(cudaMemcpy(s[c], plane[c].s.data(), plane[c].s.size(), cudaMemcpyHostToDevice));
+    }
+  }
+
+  GatherShape shape;
+  shape.total = width;
+  shape.begin[0] = 0;
+  shape.count[0] = gather ? rows : width;
+  shape.begin[1] = gather ? rows : 0;
+  shape.count[1] = gather ? width - rows : width;
+
+  auto enqueue = [&](int form_id, int stream_index) {
+    const int slot = stream_index % p.ring.slots();
+    for (int c = 0; c < 2; ++c) {
+      CK(cudaSetDevice(p.dev[c]));
+      const ProdGemv a{w[c], s[c], p.x[c] + (gather ? 0 : c * cols), p.y[c][stream_index], rows, cols};
+      if (nvfp4) {
+        prod_round<true>(p, c, p.stream[c][stream_index], slot, a, form_id, gather, shape, p.out[c][stream_index]);
+      } else {
+        prod_round<false>(p, c, p.stream[c][stream_index], slot, a, form_id, gather, shape, p.out[c][stream_index]);
+      }
+    }
+  };
+
+  for (int form = 0; form < kProdForms; ++form) {
+    const char* form_name = form == 0 ? "local" : (form == 1 ? "post" : (form == 2 ? "epilogue" : "fused"));
+    char name[96];
+    std::snprintf(name, sizeof name, "prod %s %s w%d %s", dtype, layout, width, form_name);
+    if (!wanted(filter, name)) continue;
+    double gpu = 0.0, host = 0.0;
+    prod_time(p, rounds, 1, &gpu, &host, [&](int idx) { enqueue(form, idx); });
+    Row row{name, form == 0 ? "none" : "launches", gpu, host, prod_diff(p, width, gather, form, ref), false};
+    row.pass = row.max_diff == 0.0;
+    print_row(row);
+  }
+
+  // The same round with three slots on three streams: the decoder would need a stream per independent matmul
+  // group, and this is what that buys.
+  char piped[96];
+  std::snprintf(piped, sizeof piped, "prod %s %s w%d fused D=3", dtype, layout, width);
+  if (wanted(filter, piped)) {
+    double gpu = 0.0, host = 0.0;
+    prod_time(p, rounds, 3, &gpu, &host, [&](int idx) { enqueue(3, idx); });
+    Row row{piped, "launches", gpu, host, prod_diff(p, width, gather, 3, ref), false};
+    row.pass = row.max_diff == 0.0;
+    print_row(row);
+  }
+
+  for (int c = 0; c < 2; ++c) {
+    CK(cudaSetDevice(p.dev[c]));
+    cudaFree(w[c]);
+    if (s[c]) cudaFree(s[c]);
+  }
+}
+
+void run_production(int rounds, const std::string& filter) {
+  Prod p;
+  std::string error;
+  if (!init_prod(p, &error)) {
+    std::printf("production shape: %s\n", error.c_str());
+    release_prod(p);
+    return;
+  }
+  std::printf("\nproduction shape: GEMV 2048 in, fp8 and nvfp4, ring built in model/collective.h; supra 2x RTX "
+              "5070 Ti\n");
+  std::printf("  %-34s %-9s %8s %8s %9s   %-6s %s\n", "row", "sync", "us/round", "host us", "max|diff|", "host",
+              "check");
+  std::fflush(stdout);
+  for (int width : kProdBuckets) {
+    const std::vector<float> ref = whole_reference(width);
+    for (int nvfp4 = 0; nvfp4 < 2; ++nvfp4) {
+      for (int gather = 0; gather < 2; ++gather) {
+        run_prod_combo(p, width, nvfp4 != 0, gather != 0, rounds, ref, filter);
+      }
+    }
+  }
+  release_prod(p);
 }
 
 #if defined(BENCH_EXCHANGE_NCCL)
@@ -619,6 +1078,14 @@ void run_payload(int n, int rounds, const std::string& filter) {
   if (wanted(filter, "v1 today D=4")) print_row(run_today(s, 4, "v1 today D=4"));
   if (wanted(filter, "v2 ")) print_row(run_event_ring(s, 1));
   if (wanted(filter, "v3 ")) print_row(run_flag_ring(s, 1));
+  if (wanted(filter, "v6 ")) {
+    print_row(run_ring(s, 1, false));
+    print_row(run_ring(s, 3, false));
+  }
+  if (wanted(filter, "v7 ")) {
+    print_row(run_ring(s, 1, true));
+    print_row(run_ring(s, 3, true));
+  }
   if (wanted(filter, "v4 ")) print_row(run_zerocopy(s, 1, "v4 zerocopy fused D=1"));
   if (wanted(filter, "v5 ")) print_row(run_zerocopy(s, 3, "v5 zerocopy fused D=3"));
 #if defined(BENCH_EXCHANGE_NCCL)
@@ -664,5 +1131,6 @@ int main(int argc, char** argv) {
     run_payload(8192, rounds, filter);
     run_payload(12288, rounds, filter);
   }
+  run_production(rounds, filter);
   return 0;
 }

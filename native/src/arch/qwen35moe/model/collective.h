@@ -1,20 +1,76 @@
-// The one cross-card operation of a tensor-parallel step: the sum of two partial rows.
+// The cross-card operations of a tensor-parallel step.
 //
 // When every weight tensor is split on its input axis (placement.h, SplitAxis::Input), each span computes a
-// partial sum over its own slice and the two partials must be added. The pair has no P2P link (PCIe 5.0 x8/x8),
-// so a partial crosses as a device-to-host copy into pinned host memory and a host-to-device copy out of it: for
-// one 2048-wide row that is 8 KB out and 8 KB in per card, 32 KB of copies for the whole round.
+// partial sum over its own slice and the two partials must be added. When it is split on its output axis
+// (SplitAxis::Output), each span owns whole output rows and the consumer must assemble the whole vector. The
+// pair has no P2P link (PCIe 5.0 x8/x8), so both cross as host memory: 8 KB out and 8 KB in per card for one
+// 2048-wide row.
 //
 // What decides whether this is fast is not the bytes but the count: a Qwen3.6 layer reduces 3 or 4 matmuls and
-// its MoE block reduces 4 more, so a token is ~290 of these. They have to be graph nodes that overlap the
-// cards' own work, not host-issued copies the host then waits on.
+// its MoE block reduces 4 more, so a token is ~290 of these. They have to be kernel work that overlaps the
+// cards' own, not host-issued copies the host then waits on.
+//
+// ============================================================================================================
+// THE ZERO-COPY RING (ExchangeRing)
+//
+// The four-transfer round below measures 11.3 us at 8 KB on supra, 11.2 of it host time against 4.0 us of
+// actual transfer: the host is in the round. The ring takes it out. Each direction gets one mapped pinned
+// buffer of `slots` blocks. A producer writes its partial into its own block with write-through stores from its
+// own kernel - the matmul epilogue, or the standalone post() launch - and the consumer reads the peer's block
+// straight out of host memory and adds it inline. Ordering is two counters per direction and slot, both in the
+// same mapped memory: the producer waits until TAKEN == POSTED (the previous content of the block has been
+// read) before it stores, and bumps POSTED when its last block is done; the consumer waits until POSTED !=
+// TAKEN, reads, and sets TAKEN = POSTED when its last block is done. No host operation is in a round, no event
+// is recorded, and nothing is baked into a graph, so the same graph may be replayed any number of times: each
+// replay advances the counters.
+//
+// CAPTURE LEGALITY AND ENQUEUE ORDER. Each call enqueues kernels on the stream it is given, on the current
+// device only: no host synchronisation, no blocking copy, no cudaSetDevice, no event operation. One half is
+// therefore capture-legal on its own card:
+//
+//   card 0 stream:  post(0, slot, ...)  ->  sum(0, slot, ...)     (or gather)
+//   card 1 stream:  post(1, slot, ...)  ->  sum(1, slot, ...)
+//
+// The cross-card edge is the flag inside the kernels, not a graph edge, so the two halves need no child-graph
+// splice: one step graph per card is enough, and either may be launched first. Capturing both halves into one
+// graph is still illegal and is not attempted (a capture belongs to one device;
+// lessons_learned/20261125_cross-device-graph-events.md). A kernel that writes the slot itself - the matmul's
+// epilogue - calls exchange_acquire / exchange_publish around its stores instead of using post(), which removes
+// the first launch of a half; the round is then the matmul plus one consumer launch per card.
+//
+// THREAD SHAPE. A block is what pays a round: it does the system fence and, while it waits, polls a flag over
+// PCIe. So the block count is the cost, not the byte count. post / sum / gather / post_sum run one block (a few
+// for a multi-row verify block), and a warp-per-row matmul epilogue that calls the helpers from every block
+// measures two orders of magnitude worse at production width: 1536 blocks of 4-byte stores cost 233 us a round
+// against 5.6 us for the single-launch post_sum on supra. Write the epilogue into device memory and let
+// post_sum move it.
+//
+// SLOT OWNERSHIP. A slot is filled and read in pairs: post(card, slot) then sum(card, slot) (or gather). One
+// slot belongs to one stream per card at a time; N slots let N rounds be in flight on N streams, and a
+// producer's wait makes reuse safe however many rounds pass, because the wait is on the peer's read rather
+// than on the round's position. Every block of a producer or consumer kernel must call its acquire/release pair
+// exactly once (they contain __syncthreads), and a round's n is the producer's and the consumer's.
+#pragma once
+
+#include <cstdint>
+#include <string>
+
+#include <cuda_runtime.h>
+
+namespace ingine::arch::qwen35moe {
+
+// --------------------------------------------------------------------------------------------- staged sum
+
+// The four-transfer round: D2H into pinned host memory, H2D back out, one add kernel per card. Kept because
+// the expert-parallel paths use it and because it is the reference the ring is measured against; the ring is
+// the primitive for the tensor-parallel step.
 //
 // CAPTURE LEGALITY. Each half is capture-legal on its own card: post() enqueues one device-to-host copy and
 // reduce() one host-to-device copy plus one add kernel, all on the stream passed in and all on the current
 // device — no host synchronisation, no blocking copy, no cudaSetDevice, no event operation. Capturing BOTH
 // halves into one graph from one stream is not legal and is not attempted: a capture belongs to one device, and
 // an event pair split across two graph launches does not order them
-// (knowledge/lean-agent-flow/lessons_learned/20251125_cross-device-graph-events.md). A captured token therefore
+// (knowledge/lean-agent-flow/lessons_learned/20261125_cross-device-graph-events.md). A captured token therefore
 // supplies the cross-card edge itself, exactly as the MoE hop does (model/decode_graph.h):
 //
 //   post(card 0)  ->  child graph [ post(card 1); reduce(card 1) ]  ->  reduce(card 0)
@@ -27,15 +83,6 @@
 //
 // One TwoCardSum serves every layer: the pinned slots are sized once, and a collective reuses slot `n % slots` so
 // the peer may still be reading the slot of the round before.
-#pragma once
-
-#include <cstdint>
-#include <string>
-
-#include <cuda_runtime.h>
-
-namespace ingine::arch::qwen35moe {
-
 class TwoCardSum {
  public:
   TwoCardSum() = default;
@@ -84,6 +131,144 @@ class TwoCardSum {
   float* scratch_[2] = {nullptr, nullptr};  // [receiving card]: the peer's partial, taken in
   cudaEvent_t sent_[2][kMaxSlots] = {};     // sender card: its partial is in pinned memory
   cudaEvent_t taken_[2][kMaxSlots] = {};    // receiving card: the sender may reuse its slot
+};
+
+// ---------------------------------------------------------------------------------------- zero-copy ring
+
+// The two counters of one direction and slot, and the two slot views, as a kernel sees them. `own`, `peer`,
+// `posted`, `taken` and the two `peer_*` pointers are device views of mapped host memory and are valid on both
+// cards; `arrived` is device memory on the current card.
+struct ExchangeSlot {
+  float* own = nullptr;                     // this card's block of its direction's ring
+  const float* peer = nullptr;              // the peer's block of its direction's ring
+  volatile unsigned int* posted = nullptr;  // fills published on this card's direction
+  volatile unsigned int* taken = nullptr;   // fills read on this card's direction (written by the peer)
+  volatile unsigned int* peer_posted = nullptr;  // fills published on the peer's direction
+  volatile unsigned int* peer_taken = nullptr;   // fills this card has read of the peer's direction
+  unsigned int* arrived = nullptr;               // per-launch block counter for this slot on this card
+};
+
+#if defined(__CUDACC__)
+
+// Producer, before the first store: wait until the peer has read the slot's previous content. Every block of
+// the producer kernel calls it; it contains a __syncthreads.
+__device__ __forceinline__ void exchange_acquire(const ExchangeSlot& s) {
+  if (threadIdx.x == 0) {
+    const unsigned int have = *s.posted;
+    while (*s.taken != have) __nanosleep(64);
+  }
+  __syncthreads();
+  __threadfence_system();
+}
+
+// Producer, after the block's last store: count the block, and the last one publishes the fill. Every block
+// calls it once, so the published fill means every block's stores are visible in host memory.
+__device__ __forceinline__ void exchange_publish(const ExchangeSlot& s) {
+  __threadfence_system();
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    const unsigned int done = atomicAdd(s.arrived, 1u) + 1u;
+    if (done == gridDim.x) {
+      *s.arrived = 0u;
+      __threadfence_system();
+      *s.posted = *s.posted + 1u;
+    }
+  }
+}
+
+// Consumer, before the first read: wait until a fill is waiting in the peer's slot. At most one is, because the
+// peer's producer does not publish again until this direction's read is counted.
+__device__ __forceinline__ void exchange_wait_peer(const ExchangeSlot& s) {
+  if (threadIdx.x == 0) {
+    const unsigned int have = *s.peer_taken;
+    while (*s.peer_posted == have) __nanosleep(64);
+  }
+  __syncthreads();
+  __threadfence_system();
+}
+
+// Consumer, after the block's last read: the peer may overwrite the slot.
+__device__ __forceinline__ void exchange_release_peer(const ExchangeSlot& s) {
+  __threadfence_system();
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    const unsigned int done = atomicAdd(s.arrived, 1u) + 1u;
+    if (done == gridDim.x) {
+      *s.arrived = 0u;
+      __threadfence_system();
+      *s.peer_taken = *s.peer_posted;
+    }
+  }
+}
+
+// A producer's epilogue store of one value: write-through, so the value is in host memory by the time the
+// thread reaches exchange_publish's fence.
+__device__ __forceinline__ void exchange_store(float* dst, float value) { __stwt(dst, value); }
+
+#endif  // __CUDACC__
+
+// The output-axis layout: card 0 owns output elements [begin[0], begin[0] + count[0]) and card 1 the next
+// range, so a consumer assembles the whole vector instead of summing two partials. `total` is its width.
+struct GatherShape {
+  int total = 0;
+  int begin[2] = {0, 0};
+  int count[2] = {0, 0};
+};
+
+class ExchangeRing {
+ public:
+  ExchangeRing() = default;
+  ~ExchangeRing();
+  ExchangeRing(const ExchangeRing&) = delete;
+  ExchangeRing& operator=(const ExchangeRing&) = delete;
+
+  // `cols` floats per direction per slot (the widest payload one call moves), `slots` blocks per direction.
+  // Allocates one mapped pinned buffer per direction, one mapped flag block shared by both cards, and one
+  // device block counter per card; switches the host thread's device and restores it.
+  bool init(int device0, int device1, int cols, int slots = kDefaultSlots, std::string* error = nullptr);
+  void release();
+  bool ready() const noexcept { return cols_ > 0; }
+  int cols() const noexcept { return cols_; }
+  int slots() const noexcept { return slots_; }
+  int device(int card) const noexcept { return device_[card]; }
+
+  // What a matmul epilogue needs for one slot, or the four helpers above. Never switches the current device.
+  ExchangeSlot view(int card, int slot) const noexcept;
+
+  // Producer: one launch copies `n` floats of this card's partial into its slot and publishes the fill.
+  // Enqueue-only; the current device must be `card`'s, which it checks.
+  cudaError_t post(int card, int slot, const float* partial, int n, cudaStream_t stream);
+
+  // Consumer, in place: wait for the peer's fill, read it out of host memory and add it into `acc`.
+  cudaError_t sum(int card, int slot, float* acc, int n, cudaStream_t stream);
+
+  // Consumer, gather: wait for the peer's fill, write this card's own `count[card]` floats at
+  // `out + begin[card]` and the peer's at `out + begin[peer]`. `own` is this card's device half.
+  cudaError_t gather(int card, int slot, const float* own, const GatherShape& shape, float* out,
+                     cudaStream_t stream);
+
+  // Both halves in one launch: the partial goes into this card's slot, then the same kernel waits for the
+  // peer's fill, reads it out of host memory and adds it into `acc` (`acc` may be `partial`). One launch per
+  // card per round, and the cheapest form when the local result is a device block rather than an epilogue.
+  cudaError_t post_sum(int card, int slot, const float* partial, float* acc, int n, cudaStream_t stream);
+  cudaError_t post_gather(int card, int slot, const float* own, const GatherShape& shape, float* out,
+                          cudaStream_t stream);
+
+  static constexpr int kDefaultSlots = 3;
+
+ private:
+  static constexpr int kMaxSlots = 8;
+
+  cudaError_t check_target(int card, int slot) const;
+
+  int device_[2] = {-1, -1};
+  int cols_ = 0;
+  int slots_ = 0;
+  float* slot_host_[2] = {nullptr, nullptr};  // [direction]: mapped pinned, slots * cols floats
+  float* slot_dev_[2] = {nullptr, nullptr};   // the same addresses as the device sees them
+  unsigned int* flags_host_ = nullptr;  // [direction][slot][posted, taken], mapped pinned
+  unsigned int* flags_dev_ = nullptr;
+  unsigned int* arrived_[2] = {nullptr, nullptr};  // [card]: one block counter per slot, device memory
 };
 
 }  // namespace ingine::arch::qwen35moe
