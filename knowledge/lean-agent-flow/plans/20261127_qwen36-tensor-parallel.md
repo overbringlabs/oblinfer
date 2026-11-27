@@ -128,3 +128,20 @@ If 4–6 µs is reachable: finish tensor parallelism with the output-axis layout
 If it is not: EP stays, and the remaining path is attention on tensor cores, batched prefill, and speculation, which
 lands near 200 at 32k against llama.cpp's 293 — a real gap that no amount of tuning inside EP closes, because EP's
 dense path uses one card's bandwidth where llama.cpp uses both.
+
+## Round state after the ring and the head split (2026-11-27)
+
+Both landed and are committed. What they change in this plan:
+
+- The exchange is no longer the reason tensor parallelism loses: **5.4 µs a round at 8 KB with three slots**
+  (11.7 for the four-transfer form), exact to 0.0, capture-legal per card, and a gather form for the output-axis
+  layout. At the production shape the marginal cost is 2.5 µs at 2048 floats, 7.6 at 12288. The epilogue form is a
+  measured dead end (200–1000 µs), so a matmul writes to device memory and `post_sum` moves it.
+- The attention premise in this document was wrong: the kernel reads q8_0 at **555 GB/s** and bf16 at the 849 rope,
+  so it is compute-bound, not bandwidth-bound, and the 1.75 ms tail was the peer's SplitStates crossing host memory
+  at link speed. Splitting **KV heads** instead of positions removes it and is worth **+7.6% at 258048**
+  (97.38 → 104.69 tok/s) and **+9.5% at 98304**, bit-identical.
+
+So the remaining order is unchanged but the numbers moved: the ring integration into the decoder (three slots on
+three streams — 9.2 µs at today's single-stream shape, which is 1.56 ms a token, still above the 1 ms gate), then the
+output-axis layout, then the accept loop.

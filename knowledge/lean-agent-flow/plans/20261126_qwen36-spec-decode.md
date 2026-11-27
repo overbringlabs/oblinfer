@@ -228,3 +228,36 @@ each KV head's 512 B, so 57 GB/s of a ~900 GB/s ceiling), and block 16 nearly do
 The batched head takes 8 rows from 4.78 to 1.37 ms (−71%). DFlash's own `QkNormRopeRowsArgs` and four row kernels
 collided with `batch/*` symbols in the same namespace and were renamed `dflash_*`; one header still defines that
 struct twice, harmless until a TU includes both.
+
+## The accept loop, specified before it is built (2026-11-27)
+
+Everything below is measured on the current tree unless it says otherwise. This is the last multiplier in the chain
+and it should be a short round once the verify step is cheap, so the shape is written down now.
+
+**What exists.** `step_batch(ids, n, pos, next_tokens)` for n = 1..8, verified against n single steps; captured
+graphs per (n, split bucket) for the single-cache plan; `checkpoint_gdn()` / `restore_gdn()` (62.9 MB recurrent plus
+2.9 MB conv, one D2D copy); `draft_chain()` — one batched head pass per chain, 3 drafts 1.41 ms against 2.66 serial;
+acceptance measured to alpha8, generated-text pooled 0.758 / 0.728 / 0.736 / 0.779 / 0.797 / 0.826 / 0.889 / 0.900.
+
+**The loop.**
+1. Seed: the accepted token from the previous step, `draft_chain()` produces up to k candidates from (token, trunk
+   hidden) at `pos .. pos+k-1`, the hidden fed forward from the drafter's own output as the chain does today.
+2. Verify: one `step_batch` over `[seed, candidates]`, n = k+1, giving the trunk's n token ids and the logits rows.
+3. Accept the longest prefix where the trunk's id equals the candidate; the token after the accepted prefix is the
+   trunk's own next token, always accepted.
+4. Advance `pos` by accepted+1. Rejected positions need no KV rollback (their rows are overwritten by the next
+   step), but the GDN state must be restored: one `restore_gdn()` per rejected token, or one checkpoint before the
+   step and one restore after it, whichever measures cheaper.
+5. Draft count: adaptive. A draft pays while alpha_i > 0.15-0.16 (a draft costs 1.33 ms at 262k against a token at
+   8.4). Code wants k = 7 (E = 5.65 on one prompt), prose saturates near E = 2.0 by k = 3, so the loop should stop
+   drafting when the proposal's margin collapses instead of using a constant.
+
+**What it needs that does not exist yet.**
+- A verify step costing ~1.05-1.15x a token. Today it is 1.68x at n=2 for two reasons, both being worked: the
+  batch path's per-layer hop and the banded state copies. Without that the loop is 1.07x and not worth wiring.
+- The trunk hidden state the drafter needs: `step_batch` keeps only the block's final residual. One capture buffer,
+  written at the last layer, is enough for MTP. DFlash needs eight layer taps, which is the same buffer eight times.
+- A greedy-only contract first. Sampling on top comes after the ids are proven identical.
+
+**Gate for the round.** End-to-end greedy ids identical to non-speculative decoding over 16 tokens at 1k and 258048,
+then the tok/s table at 1k / 12k / 32k / 258048 against llama.cpp's 292.6 / 293.0 / 172.1.
