@@ -79,3 +79,18 @@ target_include_directories(qwen35moe_mtp PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(qwen35moe_mtp PUBLIC qwen35moe_mtp_kernels qwen35moe_attn qwen35moe_moe
                       ingine_kernels_dense_ops ingine_kernels_quant ingine_core
                       PRIVATE qwen35moe_data CUDA::cudart)
+
+# DFlash block-diffusion drafter (TODO 06): the per-row passes over a 16-position block and the block-mask
+# attention (context rows by window, block rows bidirectionally), standalone like the MTP head's kernels.
+add_library(qwen35moe_dflash_kernels OBJECT kernels/dflash/dflash_attn.cu kernels/dflash/dflash_ops.cu)
+ingine_cuda_target(qwen35moe_dflash_kernels)
+target_include_directories(qwen35moe_dflash_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(qwen35moe_dflash_kernels PRIVATE qwen35moe_data CUDA::cudart)
+
+# Loader, per-layer BF16 K/V caches and the parallel forward of the DFlash drafter: it takes the checkpoint's 69
+# BF16 tensors from a snapshot directory and borrows the trunk's embedding table and lm_head.
+add_library(qwen35moe_dflash OBJECT model/dflash.cu)
+ingine_cuda_target(qwen35moe_dflash)
+target_include_directories(qwen35moe_dflash PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(qwen35moe_dflash PUBLIC qwen35moe_dflash_kernels ingine_kernels_quant ingine_core
+                      PRIVATE qwen35moe_data CUDA::cudart)

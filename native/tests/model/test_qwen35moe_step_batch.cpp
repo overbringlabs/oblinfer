@@ -58,7 +58,7 @@ std::vector<int> prompt_ids(int length) {
 }
 
 // The draft ids of a verify block: fixed, from the same distribution, so the comparison is reproducible.
-std::vector<int> draft_ids() { return {760, 6511, 314, 9338}; }
+std::vector<int> draft_ids() { return {760, 6511, 314, 9338, 369, 11, 264, 3177}; }
 
 double ms_between(cudaEvent_t a, cudaEvent_t b) {
   float ms = 0;

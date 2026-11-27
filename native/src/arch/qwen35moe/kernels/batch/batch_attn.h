@@ -1,19 +1,20 @@
-// Verify-width full attention: n query positions against one KV cache, so the cache is streamed once for
-// the whole block instead of once per position.
+// Verify-width full attention: n query positions against one KV cache, so the cache is streamed once for a
+// pair of queries instead of once per position.
 //
 // The block shape is the shipped decode kernel's (kernels/attn/decode_attn.cu), because that shape is what
-// measured 135 GB/s on this cache layout: eight warps per block, sixteen dims per lane, two position streams
-// per warp, so a warp step advances sixteen positions and every load is a full 16-byte access. The earlier
-// one-warp-per-split version of this file underfilled the card and reached 57 GB/s. What the batch version
-// adds is n accumulator sets in registers: one cache row feeds all n queries, and each lane keeps
-// (m, l, acc[16]) for every position of the block.
+// measured 135 GB/s on this cache layout: eight warps per block, sixteen dims per lane, two streams per warp,
+// so a warp step advances sixteen positions and every load is a full 16-byte access. The earlier one-warp-per-
+// split version of this file underfilled the card and reached 57 GB/s. What the batch version adds is what the
+// two streams carry: at n > 1 they are two *queries* over the same cache row, so the load and the byte decode
+// are issued once and serve two dots and two value updates. Eight-dims-per-lane carried all n queries in one
+// lane instead, which cost n x (8 accumulators + 8 q) registers and still paid the row decode once per query.
 //
-// Split-K is kept: grid (query head, position split), one BatchSplitState per (head, split) holding n online
-// softmax states, and a combine kernel that merges the splits per (head, query).
+// Split-K is kept: grid (head pair, position split, query pair), one BatchSplitState per (head, split) holding
+// n online softmax states, and a combine kernel that merges the splits per (head, query).
 //
 // Causality for a verify block at absolute positions pos0..pos0+n-1: query t attends 0..pos0+t, so the last
-// n-1 cache rows are masked out for the earlier queries. The check is per position and uniform across the
-// half-warp, so it costs a predicate, not a divergence.
+// n-1 cache rows are masked out for the earlier queries. Only those rows need the predicate: the loop over the
+// rows below pos0 carries no position test, and the tail is at most n rows.
 //
 // A cache may be a band of a larger one: `pos_begin` is the global position of the cache's row 0 and
 // `cache_rows` its length (the block-scale array of the block formats starts after that many rows' values).

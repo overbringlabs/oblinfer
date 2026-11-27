@@ -1528,7 +1528,7 @@ void Decoder::batch_body(const int* ids, int n, int pos) {
 bool Decoder::step_batch(const int* ids, int n, int pos, int* next_tokens, std::string* error) {
   try {
     if (!ids || !next_tokens) throw std::runtime_error("step_batch: null argument");
-    if (n < 1 || n > kernels::BATCH_MAX) throw std::runtime_error("step_batch: n must be 1..4");
+    if (n < 1 || n > kernels::BATCH_MAX) throw std::runtime_error("step_batch: n must be 1.." + std::to_string(kernels::BATCH_MAX));
     if (pos < 0 || pos + n > max_pos_) {
       throw std::runtime_error("step_batch: positions " + std::to_string(pos) + ".." + std::to_string(pos + n - 1) +
                                " leave the cache");

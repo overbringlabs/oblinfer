@@ -9,6 +9,9 @@
 // Everything here runs on synthetic bytes at the checkpoint's shapes, so the numerics are checked without a
 // 23 GB load; test_qwen35moe_batch_chain.cpp repeats the MoE check on the real weights. The device runs need
 // sm_120 (the pack builds for sm_120a); the binary skips elsewhere.
+//
+// QWEN35MOE_BATCH_ATTN_BENCH=<rows> replaces the checks with a timing of one card's verify attention over that
+// many cache rows, beside the shipped single-token pass: the shape measurement the verify width is chosen on.
 #include "common/test_util.h"
 
 #include "arch/qwen35moe/kernels/attn/decode_attn.h"
@@ -26,6 +29,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -339,13 +343,16 @@ void test_batch_moe() {
   for (auto& v : host_x) v = float(rng.normal());
   INGINE_TEST_CUDA(cudaMemcpy(dx, host_x.data(), host_x.size() * 4, cudaMemcpyHostToDevice));
 
-  // Three routing patterns: every token picks the same eight experts (maximum sharing), a rotation (sharing
-  // by four), and a rotation whose expert 3 is marked remote, which is how a cross-device expert arrives.
-  const int patterns[3][bk::BATCH_PAIRS] = {
-      {0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7},
-      {0, 1, 2, 3, 4, 5, 6, 7, 1, 2, 3, 4, 5, 6, 7, 0, 2, 3, 4, 5, 6, 7, 0, 1, 3, 4, 5, 6, 7, 0, 1, 2},
-      {0, 1, 2, 3, 4, 5, 6, 7, 1, 2, 3, 4, 5, 6, 7, 0, 2, 3, 4, 5, 6, 7, 0, 1, 3, 4, 5, 6, 7, 0, 1, 2},
-  };
+  // Three routing patterns over BATCH_MAX * MOE_TOP_K pairs: every token picks the same eight experts (maximum
+  // sharing), a rotation of the eight over the whole width (sharing by BATCH_MAX), and the same rotation with
+  // expert 3 marked remote, which is how a cross-device expert arrives. Every expert holds exactly BATCH_MAX
+  // rows at every n, which is the widest plan the buffers carry.
+  int patterns[3][bk::BATCH_PAIRS];
+  for (int i = 0; i < bk::BATCH_PAIRS; ++i) {
+    patterns[0][i] = i % kExperts;
+    patterns[1][i] = (i / kExperts + i % kExperts) % kExperts;
+    patterns[2][i] = patterns[1][i];
+  }
 
   for (int pt = 0; pt < 3; ++pt) {
     const int remote = pt == 2 ? 3 : -1;
@@ -494,6 +501,102 @@ void fill_cache(void* base, bk::KvType type, int max_pos, Rng& rng) {
   INGINE_TEST_CUDA(cudaMemcpy(base, v.data(), v.size(), cudaMemcpyHostToDevice));
   INGINE_TEST_CUDA(cudaMemcpy(static_cast<std::int8_t*>(base) + values, scales.data(), scales.size() * 2,
                               cudaMemcpyHostToDevice));
+}
+
+// QWEN35MOE_BATCH_ATTN_BENCH=<rows> times one card's verify attention over that many cache rows: the shipped
+// single-token pass (decode_attention) beside batch_attention for every verify width, at the split count the
+// decoder uses at the top of a 262144-token cache. This is the shape measurement the verify width is chosen on,
+// so it runs against a cache of the right size instead of a 23 GB model.
+void bench_batch_attn(int depth, int iters) {
+  const int splits = 64;
+  const std::size_t qn = std::size_t(bk::BATCH_MAX) * bk::ATTN_HEADS * bk::ATTN_HEAD_DIM;
+  const std::size_t kn = std::size_t(bk::BATCH_MAX) * bk::ATTN_KV_HEADS * bk::ATTN_HEAD_DIM;
+  const std::size_t cb = bk::kv_cache_bytes(bk::KvType::Q8_0, depth + bk::BATCH_MAX + 1);
+  float *dq = nullptr, *dk = nullptr, *dv = nullptr, *dout = nullptr;
+  void *kc = nullptr, *vc = nullptr;
+  bk::BatchSplitState* partial = nullptr;
+  INGINE_TEST_CUDA(cudaMalloc(&dq, qn * 4));
+  INGINE_TEST_CUDA(cudaMalloc(&dk, kn * 4));
+  INGINE_TEST_CUDA(cudaMalloc(&dv, kn * 4));
+  INGINE_TEST_CUDA(cudaMalloc(&dout, qn * 4));
+  INGINE_TEST_CUDA(cudaMalloc(&kc, cb));
+  INGINE_TEST_CUDA(cudaMalloc(&vc, cb));
+  INGINE_TEST_CUDA(cudaMalloc(&partial, sizeof(bk::BatchSplitState) * bk::ATTN_HEADS * splits));
+  INGINE_TEST_CUDA(cudaMemset(kc, 0, cb));
+  INGINE_TEST_CUDA(cudaMemset(vc, 0, cb));
+  Rng rng(4242);
+  std::vector<float> hq(qn), hk(kn), hv(kn);
+  for (auto& v : hq) v = float(rng.normal());
+  for (auto& v : hk) v = float(rng.normal()) * 0.7f;
+  for (auto& v : hv) v = float(rng.normal()) * 0.7f;
+  INGINE_TEST_CUDA(cudaMemcpy(dq, hq.data(), qn * 4, cudaMemcpyHostToDevice));
+  INGINE_TEST_CUDA(cudaMemcpy(dk, hk.data(), kn * 4, cudaMemcpyHostToDevice));
+  INGINE_TEST_CUDA(cudaMemcpy(dv, hv.data(), kn * 4, cudaMemcpyHostToDevice));
+
+  cudaEvent_t t0, t1;
+  cudaEventCreate(&t0);
+  cudaEventCreate(&t1);
+  auto time_it = [&](const std::function<void()>& body) {
+    body();  // warm
+    cudaDeviceSynchronize();
+    cudaEventRecord(t0);
+    for (int i = 0; i < iters; ++i) body();
+    cudaEventRecord(t1);
+    cudaEventSynchronize(t1);
+    float ms = 0.0f;
+    cudaEventElapsedTime(&ms, t0, t1);
+    return double(ms) / iters;
+  };
+
+  const int pos = depth - 1;
+  double single = 0.0;
+  {
+    bk::DecodeAttnArgs d;
+    d.q = dq;
+    d.k_new = dk;
+    d.v_new = dv;
+    d.k_cache = kc;
+    d.v_cache = vc;
+    d.kv_type_k = bk::KvType::Q8_0;
+    d.kv_type_v = bk::KvType::Q8_0;
+    d.out = dout;
+    d.pos = pos;
+    d.max_pos = depth + bk::BATCH_MAX + 1;
+    d.splits = splits;
+    d.partial = reinterpret_cast<bk::SplitState*>(partial);
+    single = time_it([&] { bk::decode_attention(d, nullptr); });
+  }
+  std::printf("\nattention bench, one card, q8_0 K/V, %d rows, %d splits, %d iterations\n", depth, splits, iters);
+  std::printf("%-3s %-12s %-12s %-10s\n", "n", "batch ms", "per query", "vs 1 token");
+  for (int nn = 1; nn <= bk::BATCH_MAX; ++nn) {
+    bk::BatchAttnArgs a;
+    a.q = dq;
+    a.k_new = dk;
+    a.v_new = dv;
+    a.k_cache = kc;
+    a.v_cache = vc;
+    a.kv_type_k = bk::KvType::Q8_0;
+    a.kv_type_v = bk::KvType::Q8_0;
+    a.out = dout;
+    a.pos0 = depth - nn;
+    a.max_pos = depth + bk::BATCH_MAX + 1;
+    a.partial = partial;
+    a.splits = splits;
+    a.n = nn;
+    const double ms = time_it([&] { bk::batch_attention(a, nullptr); });
+    std::printf("%-3d %-12.4f %-12.4f %-10.2f\n", nn, ms, ms / nn, ms / single);
+    std::fflush(stdout);
+  }
+  std::printf("%-3s %-12.4f\n", "1*", single);
+  cudaEventDestroy(t0);
+  cudaEventDestroy(t1);
+  cudaFree(dq);
+  cudaFree(dk);
+  cudaFree(dv);
+  cudaFree(dout);
+  cudaFree(kc);
+  cudaFree(vc);
+  cudaFree(partial);
 }
 
 void test_batch_attn() {
@@ -784,6 +887,11 @@ void test_batch_gdn() {
 int main() {
   if (!have_sm120()) {
     std::printf("skip: needs sm_120 (the pack builds for sm_120a)\n");
+    return 0;
+  }
+  if (const char* depth = std::getenv("QWEN35MOE_BATCH_ATTN_BENCH")) {
+    const char* it = std::getenv("QWEN35MOE_BATCH_ATTN_ITERS");
+    bench_batch_attn(std::atoi(depth), it ? std::atoi(it) : 5);
     return 0;
   }
   test_gemvs();

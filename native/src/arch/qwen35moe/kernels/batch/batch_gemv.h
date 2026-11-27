@@ -27,8 +27,10 @@
 
 namespace ingine::arch::qwen35moe::kernels {
 
-// Upper bound of the verify width these kernels are instantiated for (1..BATCH_MAX).
-inline constexpr int BATCH_MAX = 4;
+// Upper bound of the verify width these kernels are instantiated for (1..BATCH_MAX). Eight, so a drafter chain
+// of up to eight drafts pays one pass over the weights instead of two: the draft count that pays for itself
+// runs to n = 8 on code (see the acceptance table in the spec-decode plan).
+inline constexpr int BATCH_MAX = 8;
 
 struct Fp8GemvBatchArgs {
   const std::uint8_t* w = nullptr;  // [rows, cols] e4m3

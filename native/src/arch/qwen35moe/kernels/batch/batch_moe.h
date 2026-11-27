@@ -32,7 +32,7 @@
 
 namespace ingine::arch::qwen35moe::kernels {
 
-inline constexpr int BATCH_PAIRS = BATCH_MAX * MOE_TOP_K;  // 32 at BATCH_MAX = 4
+inline constexpr int BATCH_PAIRS = BATCH_MAX * MOE_TOP_K;  // 64 at BATCH_MAX = 8
 
 // Where the dedup put each pair. All arrays are device memory, sized for the worst case.
 struct BatchMoePlan {

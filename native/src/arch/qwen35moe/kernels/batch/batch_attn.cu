@@ -12,22 +12,37 @@ constexpr int kWarps = kDim / 32;    // 8 warps
 constexpr int kGroup = ATTN_HEADS / ATTN_KV_HEADS;
 constexpr int kNewRow = ATTN_KV_HEADS * ATTN_HEAD_DIM;  // one position of k_new / v_new
 
-// Lane mapping: eight consecutive dims per lane, a whole warp per position, eight warps per block. The
-// single-token kernel's shape is sixteen dims and two position streams, which needs 64 registers; at verify
-// width that shape costs 181 registers at n = 4, one block per SM, and the streaming loop loses three quarters
-// of the memory parallelism it needs (measured: a four-query pass over the 258k cache cost 4x a single-query
-// pass). Eight dims halves every per-query register set, which is what keeps two blocks per SM resident, and
-// the cache read is what this kernel is for. Every load is still one aligned 8- (q8_0), 4- (q4_0) or 16-byte
-// (bf16) access per lane.
-constexpr int kLaneDims = 8;
-constexpr int kPosLanes = kDim / kLaneDims;     // 32 lanes per position: a whole warp
-constexpr int kPosPerWarp = 32 / kPosLanes;     // one position stream per warp
-constexpr int kStepPos = kWarps * kPosPerWarp;  // 8 positions per block step
-constexpr int kQ8Words = kLaneDims / 4;         // int32 words of q8 values per lane
-constexpr int kQ4Words = kLaneDims / 8;         // uint32 words of q4 nibbles per lane
-constexpr int kBfWords = kLaneDims / 2;         // uint32 words of bf16 values per lane
+// The lane mapping is the shipped single-token kernel's (kernels/attn/decode_attn.cu): sixteen dims per lane,
+// sixteen lanes per stream, so a warp carries two independent streams and every cache load is a full
+// sixteen-byte access, which is what measured 135 GB/s on this layout.
+//
+// What the two streams carry is what makes a verify block cheap. At n = 1 they are two cache positions. At
+// n > 1 they are two *queries* over the same cache row: both halves read the row at the same address, the
+// coalescer merges the duplicate request, and one load plus one int8 decode then serves two dots and two value
+// updates. That is the whole reason a verify step costs about one cache pass per pair of queries instead of one
+// pass per query, and it is why the queries are carried two at a time rather than all at once: four queries in
+// one lane stream needs four accumulator sets of sixteen registers each (measured: 181 registers, one block per
+// SM, and the pass went to four queries' worth of time), while a pair costs 64 and holds two blocks per SM.
+constexpr int kLaneDims = 16;
+constexpr int kPosLanes = kDim / kLaneDims;  // 16 lanes cover one position or one query
+constexpr int kStreams = 32 / kPosLanes;     // 2 streams per warp
+constexpr int kStepPos = kWarps * kStreams;  // 16 cache rows per block step, two per warp (n = 1)
+constexpr int kQ8Words = kLaneDims / 4;      // int32 words of q8 values per lane
+constexpr int kQ4Words = kLaneDims / 8;      // uint32 words of q4 nibbles per lane
+constexpr int kBfWords = kLaneDims / 2;      // uint32 words of bf16 values per lane
 static_assert(kLaneDims * kPosLanes == kDim, "the lanes of a warp must cover the head exactly");
+static_assert(kStreams == 2 && (kStreams & (kStreams - 1)) == 0, "the score butterfly assumes two streams");
 static_assert(kBfWords <= 8 && kQ8Words <= 8 && kQ4Words <= 8, "the load staging holds the wider bf16 case");
+
+// exp() as one MUFU.EX2 rather than the nine-instruction range reduction of expf, which is what the loop spends
+// its half-rate pipe on: two exponentials per (query, head, row). log2(e) is carried in two terms, as expf's
+// own reduction does, so the exponent keeps fp32 accuracy — the scores stay rsqrt(256) * dot, exactly the
+// reference's, and only the final base change is approximate.
+constexpr double kLog2eD = 1.4426950408889634074;
+constexpr float kLog2e = float(kLog2eD);
+constexpr float kLog2eLo = float(kLog2eD - double(kLog2e));
+
+__device__ __forceinline__ float exp_fast(float x) { return exp2f(fmaf(x, kLog2eLo, x * kLog2e)); }
 
 __device__ __forceinline__ float q8_byte(std::uint32_t w, int shift) { return float(std::int8_t(w >> shift)); }
 __device__ __forceinline__ float q4_nibble(std::uint32_t w, int shift) {
@@ -40,89 +55,210 @@ __device__ __forceinline__ float bf16_hi(std::uint32_t w) {
   return __bfloat162float(__ushort_as_bfloat16(std::uint16_t(w >> 16)));
 }
 
+// Four independent accumulator chains: a single chain of sixteen dependent multiplies serialises the score at
+// one latency per value, and a block runs only two (HPAIR 2) or four (HPAIR 1) warps per scheduler.
 template <int USED>
 __device__ __forceinline__ float dot_q8(const std::uint32_t (&w)[8], const float (&q)[kLaneDims]) {
-  float dot = 0.0f;
+  float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
 #pragma unroll
   for (int u = 0; u < USED; ++u) {
-#pragma unroll
-    for (int b = 0; b < 4; ++b) dot = fmaf(q[u * 4 + b], q8_byte(w[u], 8 * b), dot);
+    d0 = fmaf(q[u * 4 + 0], q8_byte(w[u], 0), d0);
+    d1 = fmaf(q[u * 4 + 1], q8_byte(w[u], 8), d1);
+    d2 = fmaf(q[u * 4 + 2], q8_byte(w[u], 16), d2);
+    d3 = fmaf(q[u * 4 + 3], q8_byte(w[u], 24), d3);
   }
-  return dot;
-}
-template <int USED>
-__device__ __forceinline__ float dot_q4(const std::uint32_t (&w)[8], const float (&q)[kLaneDims]) {
-  float dot = 0.0f;
-#pragma unroll
-  for (int u = 0; u < USED; ++u) {
-#pragma unroll
-    for (int b = 0; b < 8; ++b) dot = fmaf(q[u * 8 + b], q4_nibble(w[u], 4 * b), dot);
-  }
-  return dot;
+  return (d0 + d1) + (d2 + d3);
 }
 template <int USED>
 __device__ __forceinline__ float dot_bf16(const std::uint32_t (&w)[8], const float (&q)[kLaneDims]) {
-  float dot = 0.0f;
+  float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+#pragma unroll
+  for (int u = 0; u < USED; u += 2) {
+    d0 = fmaf(q[u * 2], bf16_lo(w[u]), d0);
+    d1 = fmaf(q[u * 2 + 1], bf16_hi(w[u]), d1);
+    d2 = fmaf(q[u * 2 + 2], bf16_lo(w[u + 1]), d2);
+    d3 = fmaf(q[u * 2 + 3], bf16_hi(w[u + 1]), d3);
+  }
+  return (d0 + d1) + (d2 + d3);
+}
+template <int USED>
+__device__ __forceinline__ float dot_q4(const std::uint32_t (&w)[8], const float (&q)[kLaneDims]) {
+  float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
 #pragma unroll
   for (int u = 0; u < USED; ++u) {
-    dot = fmaf(q[u * 2], bf16_lo(w[u]), dot);
-    dot = fmaf(q[u * 2 + 1], bf16_hi(w[u]), dot);
+#pragma unroll
+    for (int b = 0; b < 8; b += 4) {
+      d0 = fmaf(q[u * 8 + b + 0], q4_nibble(w[u], 4 * (b + 0)), d0);
+      d1 = fmaf(q[u * 8 + b + 1], q4_nibble(w[u], 4 * (b + 1)), d1);
+      d2 = fmaf(q[u * 8 + b + 2], q4_nibble(w[u], 4 * (b + 2)), d2);
+      d3 = fmaf(q[u * 8 + b + 3], q4_nibble(w[u], 4 * (b + 3)), d3);
+    }
   }
-  return dot;
+  return (d0 + d1) + (d2 + d3);
 }
-// acc = acc * corr + p * v, with the cache's block scale folded into p.
-__device__ __forceinline__ void accum_q8(float (&acc)[kLaneDims], const std::uint32_t (&w)[8], float p,
-                                         float corr) {
+// acc = acc * corr + p * v in its two halves, so the rescale and the term the new row adds stay separate
+// multiplies and the row scale of the V side folds into p.
+__device__ __forceinline__ void acc_scale(float (&acc)[kLaneDims], float corr) {
+#pragma unroll
+  for (int j = 0; j < kLaneDims; ++j) acc[j] *= corr;
+}
+__device__ __forceinline__ void acc_add_q8(float (&acc)[kLaneDims], const std::uint32_t (&w)[8], float p) {
 #pragma unroll
   for (int u = 0; u < kQ8Words; ++u) {
 #pragma unroll
     for (int b = 0; b < 4; ++b) {
       const int j = u * 4 + b;
-      acc[j] = fmaf(p, q8_byte(w[u], 8 * b), acc[j] * corr);
+      acc[j] = fmaf(p, q8_byte(w[u], 8 * b), acc[j]);
     }
   }
 }
-__device__ __forceinline__ void accum_q4(float (&acc)[kLaneDims], const std::uint32_t (&w)[8], float p,
-                                         float corr) {
+__device__ __forceinline__ void acc_add_q4(float (&acc)[kLaneDims], const std::uint32_t (&w)[8], float p) {
 #pragma unroll
   for (int u = 0; u < kQ4Words; ++u) {
 #pragma unroll
     for (int b = 0; b < 8; ++b) {
       const int j = u * 8 + b;
-      acc[j] = fmaf(p, q4_nibble(w[u], 4 * b), acc[j] * corr);
+      acc[j] = fmaf(p, q4_nibble(w[u], 4 * b), acc[j]);
     }
   }
 }
-__device__ __forceinline__ void accum_bf16(float (&acc)[kLaneDims], const std::uint32_t (&w)[8], float p,
-                                           float corr) {
+__device__ __forceinline__ void acc_add_bf16(float (&acc)[kLaneDims], const std::uint32_t (&w)[8], float p) {
 #pragma unroll
   for (int u = 0; u < kBfWords; ++u) {
-    acc[u * 2] = fmaf(p, bf16_lo(w[u]), acc[u * 2] * corr);
-    acc[u * 2 + 1] = fmaf(p, bf16_hi(w[u]), acc[u * 2 + 1] * corr);
+    acc[u * 2] = fmaf(p, bf16_lo(w[u]), acc[u * 2]);
+    acc[u * 2 + 1] = fmaf(p, bf16_hi(w[u]), acc[u * 2 + 1]);
+  }
+}
+// Sum inside the sixteen-lane stream. The xor distances never cross the half-warp, so the full mask is the
+// correct mask and needs no convergence bookkeeping.
+//
+// The two widest levels carry their rounding in a second term (Knuth's two-sum, added back once at the end).
+// A q8_0 score is a few hundred fp32 units by then, so the plain butterfly alone rounded ~4e-5 of it — and a
+// peaked softmax turns a score error into a proportional error on a weight, which is what put the verify block
+// at 1.2e-5 against its FP64 oracle at width eight. Compensating the last two levels, where the partials are
+// largest, took that to 4e-6 for 32 extra instructions per row.
+__device__ __forceinline__ float lane_sum16(float v) {
+  v += __shfl_xor_sync(0xffffffffu, v, 8);
+  v += __shfl_xor_sync(0xffffffffu, v, 4);
+  float c = 0.0f;
+#pragma unroll
+  for (int off = 2; off > 0; off >>= 1) {
+    const float o = __shfl_xor_sync(0xffffffffu, v, off);
+    const float s = v + o;
+    const float bp = s - v;
+    c += (v - (s - bp)) + (o - bp);
+    v = s;
+  }
+  return v + c;
+}
+
+// One lane's sixteen dims of one cache row as loaded: its K and V words plus the two block scales. Kept apart
+// from the arithmetic so the step reads its operands from here.
+struct KvStage {
+  std::uint32_t kw[8];
+  std::uint32_t vw[8];
+  float ks = 1.0f;  // bf16 stores no block scale, and the multiplies by it are folded away
+  float vs = 1.0f;
+};
+
+// The lane's sixteen dims of the row at global position `pos`, for every cache format: one aligned sixteen-,
+// eight- or four-byte read per side, the width the q8_0 / q4_0 / bf16 layouts allow for sixteen dims. `band` is
+// the global position of the cache's own row 0, so a banded cache indexes its rows from there.
+template <KvType TK, KvType TV>
+__device__ __forceinline__ void load_kv(const std::uint64_t cache_values, int band, int kh, int d0, int pos,
+                                        const void* k_cache, const void* v_cache, KvStage& s) {
+  const std::size_t at = (std::size_t(pos - band) * ATTN_KV_HEADS + kh) * kDim + d0;
+
+  if constexpr (TK == KvType::Q8_0) {
+    const int4 r = *reinterpret_cast<const int4*>(kv_q8_values(const_cast<void*>(k_cache)) + at);
+    s.kw[0] = unsigned(r.x);
+    s.kw[1] = unsigned(r.y);
+    s.kw[2] = unsigned(r.z);
+    s.kw[3] = unsigned(r.w);
+    s.ks = __half2float(kv_q8_scales(k_cache, cache_values)[at / KV_BLOCK]);
+  } else if constexpr (TK == KvType::Q4_0) {
+    const uint2 r = *reinterpret_cast<const uint2*>(kv_q4_values(k_cache) + at / 2);
+    s.kw[0] = r.x;
+    s.kw[1] = r.y;
+    s.ks = __half2float(kv_q4_scales(k_cache, cache_values)[at / KV_BLOCK]);
+  } else {
+    const uint4* k4 = reinterpret_cast<const uint4*>(static_cast<const __nv_bfloat16*>(k_cache) + at);
+    const uint4 a = k4[0], b = k4[1];
+    s.kw[0] = a.x;
+    s.kw[1] = a.y;
+    s.kw[2] = a.z;
+    s.kw[3] = a.w;
+    s.kw[4] = b.x;
+    s.kw[5] = b.y;
+    s.kw[6] = b.z;
+    s.kw[7] = b.w;
+  }
+  if constexpr (TV == KvType::Q8_0) {
+    const int4 r = *reinterpret_cast<const int4*>(kv_q8_values(const_cast<void*>(v_cache)) + at);
+    s.vw[0] = unsigned(r.x);
+    s.vw[1] = unsigned(r.y);
+    s.vw[2] = unsigned(r.z);
+    s.vw[3] = unsigned(r.w);
+    s.vs = __half2float(kv_q8_scales(v_cache, cache_values)[at / KV_BLOCK]);
+  } else if constexpr (TV == KvType::Q4_0) {
+    const uint2 r = *reinterpret_cast<const uint2*>(kv_q4_values(v_cache) + at / 2);
+    s.vw[0] = r.x;
+    s.vw[1] = r.y;
+    s.vs = __half2float(kv_q4_scales(v_cache, cache_values)[at / KV_BLOCK]);
+  } else {
+    const uint4* v4 = reinterpret_cast<const uint4*>(static_cast<const __nv_bfloat16*>(v_cache) + at);
+    const uint4 a = v4[0], b = v4[1];
+    s.vw[0] = a.x;
+    s.vw[1] = a.y;
+    s.vw[2] = a.z;
+    s.vw[3] = a.w;
+    s.vw[4] = b.x;
+    s.vw[5] = b.y;
+    s.vw[6] = b.z;
+    s.vw[7] = b.w;
   }
 }
 
-// This lane's sixteen dims of the cache row that starts at value index `at`, plus the block scale that covers
-// them: one lane's sixteen dims always sit inside one 32-value block, so a scale is per lane.
-template <KvType TYPE>
-__device__ __forceinline__ void load_row(const void* base, std::size_t at, std::uint64_t values,
-                                         std::uint32_t (&w)[8], float* scale) {
-  if constexpr (TYPE == KvType::Q8_0) {
-    const int2 r = *reinterpret_cast<const int2*>(kv_q8_values(const_cast<void*>(base)) + at);
-    w[0] = unsigned(r.x);
-    w[1] = unsigned(r.y);
-    *scale = __half2float(kv_q8_scales(base, values)[at / KV_BLOCK]);
-  } else if constexpr (TYPE == KvType::Q4_0) {
-    // Eight nibbles are four bytes: two lanes share one 32-value block, as the format expects.
-    w[0] = *reinterpret_cast<const std::uint32_t*>(kv_q4_values(base) + at / 2);
-    *scale = __half2float(kv_q4_scales(base, values)[at / KV_BLOCK]);
-  } else {
-    const uint4 a = *reinterpret_cast<const uint4*>(static_cast<const __nv_bfloat16*>(base) + at);
-    w[0] = a.x;
-    w[1] = a.y;
-    w[2] = a.z;
-    w[3] = a.w;
-    *scale = 1.0f;
+// The running state of the streams a lane serves: one (m, l, acc[16]) per query head of the block.
+template <int PAIR>
+struct StreamState {
+  float q[PAIR][kLaneDims];
+  float acc[PAIR][kLaneDims];
+  float m[PAIR];
+  float l[PAIR];
+};
+
+// One cache row against the state: one dot and one value update per head of the block, from a single decode of
+// the row. `live` is false for a query that may not see this row (the causal tail of a verify block) or for the
+// padding stream of an odd n; an absent row leaves the state exactly as it found it, which is what keeps the
+// block-wide merge uniform.
+template <KvType TK, KvType TV, int PAIR>
+__device__ __forceinline__ void stream_step(const KvStage& in, bool live, float scale, StreamState<PAIR>& st) {
+  float score[PAIR], corr[PAIR], px[PAIR];
+#pragma unroll
+  for (int hh = 0; hh < PAIR; ++hh) {
+    float dot;
+    if constexpr (TK == KvType::Q8_0) dot = dot_q8<kQ8Words>(in.kw, st.q[hh]) * in.ks;
+    else if constexpr (TK == KvType::Q4_0) dot = dot_q4<kQ4Words>(in.kw, st.q[hh]) * in.ks;
+    else dot = dot_bf16<kBfWords>(in.kw, st.q[hh]);
+    score[hh] = lane_sum16(dot) * scale;
+  }
+#pragma unroll
+  for (int hh = 0; hh < PAIR; ++hh) {
+    const float m_new = live ? fmaxf(st.m[hh], score[hh]) : st.m[hh];
+    corr[hh] = live ? exp_fast(st.m[hh] - m_new) : 1.0f;
+    px[hh] = live ? exp_fast(score[hh] - m_new) : 0.0f;
+    st.l[hh] = st.l[hh] * corr[hh] + px[hh];
+    st.m[hh] = m_new;
+  }
+#pragma unroll
+  for (int hh = 0; hh < PAIR; ++hh) acc_scale(st.acc[hh], corr[hh]);
+#pragma unroll
+  for (int hh = 0; hh < PAIR; ++hh) {
+    const float pv = px[hh] * in.vs;
+    if constexpr (TV == KvType::Q8_0) acc_add_q8(st.acc[hh], in.vw, pv);
+    else if constexpr (TV == KvType::Q4_0) acc_add_q4(st.acc[hh], in.vw, pv);
+    else acc_add_bf16(st.acc[hh], in.vw, pv);
   }
 }
 
@@ -174,31 +310,30 @@ __global__ __launch_bounds__(kDim) void batch_kv_store_kernel(const BatchAttnArg
     const std::size_t at = (std::size_t(row) * ATTN_KV_HEADS + h) * kDim + base_d;
     if (lane == 0) const_cast<__half*>(kv_q4_scales(dst, values))[at / KV_BLOCK] = __float2half(d);
     if (packs) {
-      kv_q4_values(dst)[at / 2 + lane] =
-          std::uint8_t(kv_q4_nibble(v0, d) | (kv_q4_nibble(v1, d) << 4));
+      kv_q4_values(dst)[at / 2 + lane] = std::uint8_t(kv_q4_nibble(v0, d) | (kv_q4_nibble(v1, d) << 4));
     }
   }
 }
 
-// One block per (head, split), eight warps, n accumulator sets: the cache row is read once and feeds every
-// query of the block, which is the whole point of the batched path.
-template <int N, KvType KK, KvType KV>
-__global__ __launch_bounds__(kDim) void batch_decode_split_kernel(const BatchAttnArgs args) {
-  const int h_local = blockIdx.x;
-  const int h = args.head_begin + h_local;
-  const int kh = h / kGroup;
+// One block per (head, column) and one per pair of queries: the block's two streams verify two queries over the
+// same rows, and blockIdx.z picks the pair. Each stream walks its own share of the column, so the whole block
+// reads the column once per pair of queries.
+template <KvType TK, KvType TV, int PAIR>
+__global__ __launch_bounds__(kDim, 2) void batch_verify_kernel(const BatchAttnArgs args) {
+  const int h_local = int(blockIdx.x) * PAIR;
+  const int h0 = args.head_begin + h_local;
+  const int kh = h0 / kGroup;  // PAIR divides the group, so every head of the block shares one KV head
   const int split = blockIdx.y;
   const int warp = threadIdx.x >> 5;
   const int lane = threadIdx.x & 31;
-  const int sub = lane / kPosLanes;            // which of the warp's position streams (one, at this width)
-  const int d0 = (lane % kPosLanes) * kLaneDims;  // this lane's dims; the whole warp covers the head
-  const unsigned hmask = 0xffffffffu >> (32 - kPosLanes * kPosPerWarp) << (sub * kPosLanes);
+  const int sub = lane / kPosLanes;             // which of the warp's two streams this lane is on
+  const int d0 = (lane % kPosLanes) * kLaneDims;  // this lane's sixteen dims, the same in both streams
   const std::uint64_t cache_values = std::uint64_t(args.cache_rows) * ATTN_KV_HEADS * kDim;
 
   // The column grid is cut from pos and splits alone, as the single-token kernel cuts it, so the splits a
   // caller asks for mean the same thing here as there. A band runs only the part of its column it holds, and
   // its states merge with the other band's through the combine kernel's log-sum-exp, exactly as two splits do.
-  const int count = args.pos0 + N;  // cache positions 0..pos0+N-1 are in scope
+  const int count = args.pos0 + args.n;  // cache positions 0..pos0+n-1 are in scope
   const int per_split = (count + args.splits - 1) / args.splits;
   const int begin = split * per_split;
   const int end = min(count, begin + per_split);
@@ -206,135 +341,166 @@ __global__ __launch_bounds__(kDim) void batch_decode_split_kernel(const BatchAtt
   const int hi = min(end, args.pos_begin + args.cache_rows);
   const int col_end = args.col_end < 0 ? args.splits : args.col_end;
 
-  BatchSplitState& st = args.partial[std::size_t(h_local) * args.splits + split];
-  const int d = threadIdx.x;
+  // Two queries per block above n = 1, one query over two positions at n = 1 (the decode shape). `t` is the
+  // query this stream verifies; an odd n pads the last pair with a stream that verifies nothing and writes the
+  // empty state the combine skips.
+  const int pair = args.n > 1 ? int(blockIdx.z) * kStreams : 0;
+  const int t = args.n > 1 ? pair + sub : 0;
+  const bool dead = t >= args.n;
+
+  // The states this block writes: one per (head of the block, split), all n queries inside each.
+  BatchSplitState* st[PAIR];
+#pragma unroll
+  for (int hh = 0; hh < PAIR; ++hh) st[hh] = args.partial + std::size_t(h_local + hh) * args.splits + split;
+
   // A block outside this launch's column window, or outside the cache this launch reads, writes the empty
-  // state the combine skips: the other band's launch owns that column.
+  // state the combine skips: the other band's launch owns that column. Only the queries this block owns are
+  // written, and both halves write the same values at n = 1, where they are the two streams of one query.
   if (split < args.col_begin || split >= col_end || begin >= end || lo >= hi) {
-    if (threadIdx.x == 0) {
+    if (!dead) {
+      if (lane % kPosLanes == 0) {
 #pragma unroll
-      for (int t = 0; t < N; ++t) {
-        st.m[t] = -INFINITY;
-        st.l[t] = 0.0f;
+        for (int hh = 0; hh < PAIR; ++hh) {
+          st[hh]->m[t] = -INFINITY;
+          st[hh]->l[t] = 0.0f;
+        }
       }
-    }
 #pragma unroll
-    for (int t = 0; t < N; ++t) st.acc[t * kDim + d] = 0.0f;
+      for (int hh = 0; hh < PAIR; ++hh) st[hh]->acc[t * kDim + threadIdx.x] = 0.0f;
+    }
     return;
   }
 
-  float q_reg[N][kLaneDims];
+  const float scale = rsqrtf(float(kDim));  // the reference's score scale, an exact power of two
+
+  StreamState<PAIR> s;
+  const int tq = dead ? args.n - 1 : t;  // a dead stream reads a live query so no load leaves the block
 #pragma unroll
-  for (int t = 0; t < N; ++t) {
-    const float* qp = args.q + (std::size_t(t) * ATTN_HEADS + h) * kDim + d0;
+  for (int hh = 0; hh < PAIR; ++hh) {
+    const float* qp = args.q + (std::size_t(tq) * ATTN_HEADS + h0 + hh) * kDim + d0;
 #pragma unroll
-    for (int j = 0; j < kLaneDims; ++j) q_reg[t][j] = qp[j];
+    for (int j = 0; j < kLaneDims; ++j) s.q[hh][j] = qp[j];
+    s.m[hh] = -INFINITY;
+    s.l[hh] = 0.0f;
+#pragma unroll
+    for (int j = 0; j < kLaneDims; ++j) s.acc[hh][j] = 0.0f;
   }
 
-  const float scale = rsqrtf(float(kDim));
-  float m[N], l[N], acc[N][kLaneDims];
-#pragma unroll
-  for (int t = 0; t < N; ++t) {
-    m[t] = -INFINITY;
-    l[t] = 0.0f;
-#pragma unroll
-    for (int j = 0; j < kLaneDims; ++j) acc[t][j] = 0.0f;
-  }
-
-  // Two rows per iteration: the loads of the next row issue while the dots of the current one run, which is
-  // what a warp needs when it carries only one position stream. The kernel is latency-bound at verify width,
-  // not instruction-bound, so the duplicated staging is worth its eight registers.
-#pragma unroll 2
-  for (int i0 = lo + warp * kPosPerWarp; i0 < hi; i0 += kStepPos) {
-    const int p = i0 + sub;
-    if (p >= hi) continue;  // tail step: the second stream runs out first
-    const std::size_t row = (std::size_t(p - args.pos_begin) * ATTN_KV_HEADS + kh) * kDim + d0;
-    // Both loads are independent of the score, so they are issued before the reduction.
-    std::uint32_t kw[8], vw[8];
-    float ks = 1.0f, vs = 1.0f;
-    load_row<KK>(args.k_cache, row, cache_values, kw, &ks);
-    load_row<KV>(args.v_cache, row, cache_values, vw, &vs);
-
-#pragma unroll
-    for (int t = 0; t < N; ++t) {
-      if (p > args.pos0 + t) continue;  // causal: a query does not see the later rows of its own block
-      float dot = 0.0f;
-      if constexpr (KK == KvType::Q8_0) dot = dot_q8<kQ8Words>(kw, q_reg[t]) * ks;
-      else if constexpr (KK == KvType::Q4_0) dot = dot_q4<kQ4Words>(kw, q_reg[t]) * ks;
-      else dot = dot_bf16<kBfWords>(kw, q_reg[t]);
-      for (int off = kPosLanes / 2; off > 0; off >>= 1) dot += __shfl_xor_sync(hmask, dot, off);
-      const float score = dot * scale;
-
-      const float m_new = fmaxf(m[t], score);
-      const float corr = expf(m[t] - m_new);
-      const float p_ex = expf(score - m_new);
-      l[t] = l[t] * corr + p_ex;
-      m[t] = m_new;
-      // The block scale of the V side folds into p, which keeps the value update at one multiply per dim.
-      const float pv = p_ex * vs;
-      if constexpr (KV == KvType::Q8_0) accum_q8(acc[t], vw, pv, corr);
-      else if constexpr (KV == KvType::Q4_0) accum_q4(acc[t], vw, pv, corr);
-      else accum_bf16(acc[t], vw, pv, corr);
+  // The rows below the first query's own position are visible to every query of the block, so the steady loop
+  // carries no position test at all; at most n rows at the end of the last column need the causal predicate.
+  // The step index is warp-uniform in both shapes and the stream's row is its own offset from it, so a stream
+  // that runs out of column stays inside the warp: the score butterfly is a full-warp shuffle, and a stream
+  // that left the loop early would hang it.
+  const int rows = hi - lo;
+  const int visible = max(0, min(rows, args.pos0 - lo));
+  KvStage stage;
+  if (args.n > 1) {
+    int i = warp;
+    for (; i < visible; i += kWarps) {
+      load_kv<TK, TV>(cache_values, args.pos_begin, kh, d0, lo + i, args.k_cache, args.v_cache, stage);
+      stream_step<TK, TV, PAIR>(stage, !dead, scale, s);
+    }
+    for (; i < rows; i += kWarps) {
+      const int p = lo + i;
+      load_kv<TK, TV>(cache_values, args.pos_begin, kh, d0, p, args.k_cache, args.v_cache, stage);
+      stream_step<TK, TV, PAIR>(stage, !dead && p <= args.pos0 + t, scale, s);
+    }
+  } else {
+    // Two cache positions per warp, the decode shape: the second stream can run past the column on the last
+    // step, so it reads the last real row and its contribution is selected away.
+    int i = warp * kStreams;
+    for (; i < visible; i += kStepPos) {
+      const int row = i + sub;
+      const bool in = row < rows;
+      load_kv<TK, TV>(cache_values, args.pos_begin, kh, d0, lo + (in ? row : rows - 1), args.k_cache,
+                      args.v_cache, stage);
+      stream_step<TK, TV, PAIR>(stage, in, scale, s);
+    }
+    for (; i < rows; i += kStepPos) {
+      const int row = i + sub;
+      const bool in = row < rows;
+      load_kv<TK, TV>(cache_values, args.pos_begin, kh, d0, lo + (in ? row : rows - 1), args.k_cache,
+                      args.v_cache, stage);
+      stream_step<TK, TV, PAIR>(stage, in && lo + row <= args.pos0, scale, s);
     }
   }
 
-  __shared__ float s_m[kWarps];
-  __shared__ float s_l[kWarps];
-  __shared__ float s_acc[kWarps][kDim];
-  __shared__ float s_max, s_total;
+  __shared__ float s_m[PAIR][kWarps];
+  __shared__ float s_l[PAIR][kWarps];
+  __shared__ float s_max[PAIR], s_total[PAIR];
+  __shared__ float s_acc[PAIR][kWarps][kDim];
 
-  // Merge the warp's two streams through a lane-width shuffle, then the block's eight warps through shared
-  // memory, one query at a time so the stage stays 8 KB. Order and weights are the single-token kernel's.
+  // At n = 1 the two streams are two halves of the same query and merge through a lane-width shuffle, as they
+  // do in the single-token kernel. Above n = 1 they are two queries and each keeps its own state, so the block
+  // merges one stream at a time through the same shared stage.
+  if (args.n == 1) {
+    StreamState<PAIR>& own = s;
 #pragma unroll
-  for (int t = 0; t < N; ++t) {
-    // With one position stream per warp there is nothing to merge across the halves.
-    float m_warp = m[t];
-    float l_warp = l[t];
-    if constexpr (kPosPerWarp > 1) {
-      const float m_p = __shfl_xor_sync(0xffffffffu, m[t], kPosLanes);
-      const float l_p = __shfl_xor_sync(0xffffffffu, l[t], kPosLanes);
-      m_warp = fmaxf(m[t], m_p);
-      const float w_own = m_warp == -INFINITY ? 0.0f : expf(m[t] - m_warp);
-      const float w_partner = m_warp == -INFINITY ? 0.0f : expf(m_p - m_warp);
-      l_warp = l[t] * w_own + l_p * w_partner;
+    for (int hh = 0; hh < PAIR; ++hh) {
+      const float m_p = __shfl_xor_sync(0xffffffffu, own.m[hh], kPosLanes);
+      const float l_p = __shfl_xor_sync(0xffffffffu, own.l[hh], kPosLanes);
+      const float m_warp = fmaxf(own.m[hh], m_p);
+      const float w_own = m_warp == -INFINITY ? 0.0f : exp_fast(own.m[hh] - m_warp);
+      const float w_partner = m_warp == -INFINITY ? 0.0f : exp_fast(m_p - m_warp);
+      own.m[hh] = m_warp;
+      own.l[hh] = own.l[hh] * w_own + l_p * w_partner;
 #pragma unroll
       for (int j = 0; j < kLaneDims; ++j) {
-        acc[t][j] = acc[t][j] * w_own + __shfl_xor_sync(0xffffffffu, acc[t][j], kPosLanes) * w_partner;
+        own.acc[hh][j] = own.acc[hh][j] * w_own +
+                         __shfl_xor_sync(0xffffffffu, own.acc[hh][j], kPosLanes) * w_partner;
       }
     }
-    if (lane == 0) {
-      s_m[warp] = m_warp;
-      s_l[warp] = l_warp;
-    }
-    if (sub == 0) {  // one half-warp writes the merged head: 16 lanes x 16 dims = 256
+  }
+
+  const int rounds = args.n > 1 ? kStreams : 1;
+  for (int rr = 0; rr < rounds; ++rr) {
+    const int tt = args.n > 1 ? pair + rr : 0;
+    const bool writer = args.n > 1 ? (sub == rr) : (sub == 0);
 #pragma unroll
-      for (int j = 0; j < kLaneDims; ++j) s_acc[warp][d0 + j] = acc[t][j];
+    for (int hh = 0; hh < PAIR; ++hh) {
+      if (writer && lane == rr * kPosLanes) {
+        s_m[hh][warp] = s.m[hh];
+        s_l[hh][warp] = s.l[hh];
+      }
+      if (writer) {  // one half-warp writes the merged head: 16 lanes x 16 dims = 256
+#pragma unroll
+        for (int j = 0; j < kLaneDims; ++j) s_acc[hh][warp][d0 + j] = s.acc[hh][j];
+      }
     }
     __syncthreads();
 
     if (threadIdx.x == 0) {
-      float M = -INFINITY;
-      for (int w = 0; w < kWarps; ++w) M = fmaxf(M, s_m[w]);
-      float L = 0.0f;
-      for (int w = 0; w < kWarps; ++w) L += s_l[w] * expf(s_m[w] - M);
-      s_max = M;
-      s_total = L;
+#pragma unroll
+      for (int hh = 0; hh < PAIR; ++hh) {
+        float M = -INFINITY;
+        for (int w = 0; w < kWarps; ++w) M = fmaxf(M, s_m[hh][w]);
+        float L = 0.0f;
+        for (int w = 0; w < kWarps; ++w) L += s_l[hh][w] * exp_fast(s_m[hh][w] - M);
+        s_max[hh] = M;
+        s_total[hh] = L;
+      }
     }
     __syncthreads();
 
-    float total = 0.0f;
-    for (int w = 0; w < kWarps; ++w) total += s_acc[w][d] * expf(s_m[w] - s_max);
-    st.acc[t * kDim + d] = total;
-    if (d == 0) {
-      st.m[t] = s_max;
-      st.l[t] = s_total;
+    if (tt < BATCH_MAX) {
+#pragma unroll
+      for (int hh = 0; hh < PAIR; ++hh) {
+        double total = 0.0;
+        for (int w = 0; w < kWarps; ++w) {
+          total += double(s_acc[hh][w][threadIdx.x]) * double(exp_fast(s_m[hh][w] - s_max[hh]));
+        }
+        st[hh]->acc[tt * kDim + threadIdx.x] = float(total);
+        if (threadIdx.x == 0) {
+          st[hh]->m[tt] = s_max[hh];
+          st[hh]->l[tt] = s_total[hh];
+        }
+      }
     }
-    __syncthreads();  // the stage is reused by the next query
+    __syncthreads();  // the stage is reused by the other query of the pair
   }
 }
 
 // Merge the splits per (head, query): log-sum-exp over the split maxima, then normalise.
-template <int N>
 __global__ __launch_bounds__(kDim) void batch_combine_kernel(const BatchAttnArgs args) {
   const int h_local = blockIdx.x;
   const int h = args.head_begin + h_local;
@@ -351,7 +517,7 @@ __global__ __launch_bounds__(kDim) void batch_combine_kernel(const BatchAttnArgs
     if (m != -INFINITY) {
       for (int s = args.col_begin; s < col_end; ++s) {
         if (base[s].m[t] == -INFINITY) continue;
-        l += base[s].l[t] * expf(base[s].m[t] - m);
+        l += base[s].l[t] * exp_fast(base[s].m[t] - m);
       }
     }
     s_max = m;
@@ -359,19 +525,18 @@ __global__ __launch_bounds__(kDim) void batch_combine_kernel(const BatchAttnArgs
   }
   __syncthreads();
 
-  float acc = 0.0f;
+  double acc = 0.0;
   if (s_max != -INFINITY) {
     for (int s = args.col_begin; s < col_end; ++s) {
       if (base[s].m[t] == -INFINITY) continue;
-      acc += base[s].acc[t * kDim + d] * expf(base[s].m[t] - s_max);
+      acc += double(base[s].acc[t * kDim + d]) * double(exp_fast(base[s].m[t] - s_max));
     }
   }
-  args.out[(std::size_t(t) * ATTN_HEADS + h) * kDim + d] = acc / s_total;
+  args.out[(std::size_t(t) * ATTN_HEADS + h) * kDim + d] = float(acc / double(s_total));
 }
 
 // One band's merge of its own columns, written as a state instead of a normalised output, so the host can join
 // two bands with one more combine over the two states they left per head.
-template <int N>
 __global__ __launch_bounds__(kDim) void batch_band_states_kernel(const BatchAttnArgs args) {
   const int h_local = blockIdx.x;
   const int t = blockIdx.y;
@@ -388,7 +553,7 @@ __global__ __launch_bounds__(kDim) void batch_band_states_kernel(const BatchAttn
     if (m != -INFINITY) {
       for (int s = args.col_begin; s < col_end; ++s) {
         if (base[s].m[t] == -INFINITY) continue;
-        l += base[s].l[t] * expf(base[s].m[t] - m);
+        l += base[s].l[t] * exp_fast(base[s].m[t] - m);
       }
     }
     s_max = m;
@@ -396,14 +561,14 @@ __global__ __launch_bounds__(kDim) void batch_band_states_kernel(const BatchAttn
   }
   __syncthreads();
 
-  float acc = 0.0f;
+  double acc = 0.0;
   if (s_max != -INFINITY) {
     for (int s = args.col_begin; s < col_end; ++s) {
       if (base[s].m[t] == -INFINITY) continue;
-      acc += base[s].acc[t * kDim + d] * expf(base[s].m[t] - s_max);
+      acc += double(base[s].acc[t * kDim + d]) * double(exp_fast(base[s].m[t] - s_max));
     }
   }
-  dst.acc[t * kDim + d] = acc;
+  dst.acc[t * kDim + d] = float(acc);
   if (d == 0) {
     dst.m[t] = s_max;
     dst.l[t] = s_total;
@@ -464,7 +629,7 @@ bool valid_core(const BatchAttnArgs& args) {
   if (args.pos_begin < 0 || args.pos_begin + args.cache_rows > args.max_pos) return false;
   // A query block may sit outside this cache entirely — that is a band whose positions are all above the query,
   // and it contributes the empty state. What it may not do is read or write outside the cache, which the row
-  // clip in the store and split kernels enforces.
+  // clip in the store and verify kernels enforces.
   return args.head_begin >= 0 && args.head_count > 0 && args.head_count <= ATTN_HEADS - args.head_begin;
 }
 
@@ -473,22 +638,19 @@ bool valid(const BatchAttnArgs& args) {
   return valid_core(args) && args.partial != nullptr && args.splits >= 1;
 }
 
-#define INGINE_BATCH_ATT_KV(N, KK)                                                                       \
-  do {                                                                                                   \
-    switch (args.kv_type_v) {                                                                            \
-      case KvType::Bf16: batch_decode_split_kernel<N, KK, KvType::Bf16><<<grid, kDim, 0, stream>>>(args); break; \
-      case KvType::Q8_0: batch_decode_split_kernel<N, KK, KvType::Q8_0><<<grid, kDim, 0, stream>>>(args); break; \
-      default: batch_decode_split_kernel<N, KK, KvType::Q4_0><<<grid, kDim, 0, stream>>>(args); break;      \
-    }                                                                                                    \
-  } while (0)
+// Query heads one block serves: the pair path needs both heads inside one KV group, so the range must start and
+// end on an even boundary. ATTN_HEADS / ATTN_KV_HEADS is 8, so any even pair qualifies.
+int head_pairing(const BatchAttnArgs& args) {
+  return (args.head_begin % 2 == 0 && args.head_count % 2 == 0) ? 2 : 1;
+}
 
-#define INGINE_BATCH_ATT_FIRE(N)                                                                         \
-  do {                                                                                                   \
-    switch (args.kv_type_k) {                                                                            \
-      case KvType::Bf16: INGINE_BATCH_ATT_KV(N, KvType::Bf16); break;                                     \
-      case KvType::Q8_0: INGINE_BATCH_ATT_KV(N, KvType::Q8_0); break;                                     \
-      default: INGINE_BATCH_ATT_KV(N, KvType::Q4_0); break;                                               \
-    }                                                                                                    \
+#define INGINE_BATCH_VERIFY(PAIR, TK, TV) \
+  batch_verify_kernel<TK, TV, PAIR><<<grid, kDim, 0, stream>>>(args)
+
+#define INGINE_BATCH_VERIFY_PAIR(TK, TV)                                     \
+  do {                                                                       \
+    if (pairing == 2) INGINE_BATCH_VERIFY(2, TK, TV);                        \
+    else INGINE_BATCH_VERIFY(1, TK, TV);                                     \
   } while (0)
 
 #define INGINE_BATCH_STORE(TYPE, SIDE)                                                                   \
@@ -500,7 +662,7 @@ bool valid(const BatchAttnArgs& args) {
 
 namespace {
 
-// The store plus the split kernel: what one card does for the columns it owns.
+// The store plus the verify kernel: what one card does for the columns it owns.
 cudaError_t split_and_store(const BatchAttnArgs& args, cudaStream_t stream) {
   switch (args.kv_type_k) {
     case KvType::Bf16: INGINE_BATCH_STORE(KvType::Bf16, 0); break;
@@ -515,12 +677,23 @@ cudaError_t split_and_store(const BatchAttnArgs& args, cudaStream_t stream) {
   cudaError_t err = cudaGetLastError();
   if (err != cudaSuccess) return err;
 
-  const dim3 grid(args.head_count, args.splits);
-  switch (args.n) {
-    case 1: INGINE_BATCH_ATT_FIRE(1); break;
-    case 2: INGINE_BATCH_ATT_FIRE(2); break;
-    case 3: INGINE_BATCH_ATT_FIRE(3); break;
-    default: INGINE_BATCH_ATT_FIRE(4); break;
+  const int pairing = head_pairing(args);
+  const int pairs = args.n > 1 ? (args.n + kStreams - 1) / kStreams : 1;  // query pairs per verify step
+  const dim3 grid(args.head_count / pairing, args.splits, pairs);
+  const KvType tk = args.kv_type_k;
+  const KvType tv = args.kv_type_v;
+  if (tk == KvType::Bf16) {
+    if (tv == KvType::Bf16) INGINE_BATCH_VERIFY_PAIR(KvType::Bf16, KvType::Bf16);
+    else if (tv == KvType::Q8_0) INGINE_BATCH_VERIFY_PAIR(KvType::Bf16, KvType::Q8_0);
+    else INGINE_BATCH_VERIFY_PAIR(KvType::Bf16, KvType::Q4_0);
+  } else if (tk == KvType::Q8_0) {
+    if (tv == KvType::Bf16) INGINE_BATCH_VERIFY_PAIR(KvType::Q8_0, KvType::Bf16);
+    else if (tv == KvType::Q8_0) INGINE_BATCH_VERIFY_PAIR(KvType::Q8_0, KvType::Q8_0);
+    else INGINE_BATCH_VERIFY_PAIR(KvType::Q8_0, KvType::Q4_0);
+  } else {
+    if (tv == KvType::Bf16) INGINE_BATCH_VERIFY_PAIR(KvType::Q4_0, KvType::Bf16);
+    else if (tv == KvType::Q8_0) INGINE_BATCH_VERIFY_PAIR(KvType::Q4_0, KvType::Q8_0);
+    else INGINE_BATCH_VERIFY_PAIR(KvType::Q4_0, KvType::Q4_0);
   }
   return cudaGetLastError();
 }
@@ -537,12 +710,7 @@ cudaError_t batch_attention_combine(const BatchAttnArgs& in, cudaStream_t stream
   const BatchAttnArgs args = normalised(in);
   if (!valid(args)) return cudaErrorInvalidValue;
   const dim3 cgrid(args.head_count, args.n);
-  switch (args.n) {
-    case 1: batch_combine_kernel<1><<<cgrid, kDim, 0, stream>>>(args); break;
-    case 2: batch_combine_kernel<2><<<cgrid, kDim, 0, stream>>>(args); break;
-    case 3: batch_combine_kernel<3><<<cgrid, kDim, 0, stream>>>(args); break;
-    default: batch_combine_kernel<4><<<cgrid, kDim, 0, stream>>>(args); break;
-  }
+  batch_combine_kernel<<<cgrid, kDim, 0, stream>>>(args);
   return cudaGetLastError();
 }
 
@@ -550,12 +718,7 @@ cudaError_t batch_attention_band_states(const BatchAttnArgs& in, cudaStream_t st
   const BatchAttnArgs args = normalised(in);
   if (!valid(args) || !args.band_states) return cudaErrorInvalidValue;
   const dim3 cgrid(args.head_count, args.n);
-  switch (args.n) {
-    case 1: batch_band_states_kernel<1><<<cgrid, kDim, 0, stream>>>(args); break;
-    case 2: batch_band_states_kernel<2><<<cgrid, kDim, 0, stream>>>(args); break;
-    case 3: batch_band_states_kernel<3><<<cgrid, kDim, 0, stream>>>(args); break;
-    default: batch_band_states_kernel<4><<<cgrid, kDim, 0, stream>>>(args); break;
-  }
+  batch_band_states_kernel<<<cgrid, kDim, 0, stream>>>(args);
   return cudaGetLastError();
 }
 

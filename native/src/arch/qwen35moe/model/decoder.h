@@ -46,7 +46,7 @@ class Decoder {
   // ---- verify width: n positions in one pass over the weights (spec-decode K2/K3) ----
   //
   // Runs ids[0..n-1] at positions pos..pos+n-1 and writes the greedy next token of each position, so a
-  // speculative verify costs one pass over the weights instead of n. n is 1..BATCH_MAX (4).
+  // speculative verify costs one pass over the weights instead of n. n is 1..BATCH_MAX (8).
   //
   // n = 1 is the single-token step, which is exact by construction and faster; the batch kernels order their
   // reductions differently (eight contiguous columns per lane instead of stride-32 column pairs), so a batch

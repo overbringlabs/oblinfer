@@ -92,3 +92,13 @@ ingine_add_test(NAME model_qwen35moe_step_batch SOURCES test_qwen35moe_step_batc
                      qwen35moe_placement qwen35moe_names ingine_kernels_gdn ingine_kernels_quant
                      ingine_kernels_dense_ops ingine_core CUDA::cudart
                 GPU MODEL TIMEOUT 3600)
+
+# DFlash block-diffusion drafter: the loader's refusals and its 64-byte sample check on a synthetic checkpoint
+# the test writes itself, the block mask against a written-out 4x10 matrix, and the whole 6-layer forward against
+# an FP64 host reference over four draft calls. With QWEN35MOE_DFLASH_SNAPSHOT (and QWEN35MOE_SNAPSHOT for the
+# borrowed head) the real 0.772 GB checkpoint is loaded, inventory- and sample-checked, forward-compared and
+# timed; it skips cleanly when the directory is absent (needs sm_120 for the synthetic part)
+ingine_add_test(NAME model_qwen35moe_dflash SOURCES test_qwen35moe_dflash.cpp
+                LIBS qwen35moe_dflash qwen35moe_dflash_kernels qwen35moe_batch ingine_kernels_quant
+                     ingine_core CUDA::cudart
+                GPU ORACLE TIMEOUT 3600)
