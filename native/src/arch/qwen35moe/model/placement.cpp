@@ -155,8 +155,13 @@ SpanLayout span_layout(const TensorSplit& split, int span) {
 }
 
 std::optional<PlacementMode> parse_placement_mode(std::string_view text) {
-  if (text.empty() || text == "ep" || text == "expert") return PlacementMode::ExpertParallel;
-  if (text == "tp" || text == "tp-input" || text == "input") return PlacementMode::TensorParallelInput;
+  // Empty means "choose from the topology": tensor parallel, because it is faster at every depth measured on a
+  // matching pair (supra, 2026-11-28: 166.4 / 158.5 / 118.7 tok/s at 1k / 32k / 258048 against ep's 158.5 / 144.7
+  // / 104.4) and the exchange is no longer the cost it was. EP stays reachable with QWEN35MOE_SPLIT_MODE=ep for an
+  // unequal pair, a narrow link (one card behind a PCH at x4), or VRAM too asymmetric to halve every tensor.
+  if (text.empty() || text == "tp" || text == "tp-input" || text == "input")
+    return PlacementMode::TensorParallelInput;
+  if (text == "ep" || text == "expert") return PlacementMode::ExpertParallel;
   if (text == "tp-output" || text == "output") return PlacementMode::TensorParallelOutput;
   return std::nullopt;
 }

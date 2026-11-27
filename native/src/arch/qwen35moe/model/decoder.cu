@@ -216,7 +216,7 @@ Decoder::~Decoder() {
     if (d == 1 || tp_) {
       Acts& a = acts_[d];
       for (float* p : {a.x, a.h, a.h2, a.y, a.qkv, a.qkv2, a.z, a.a, a.b, a.beta, a.g, a.gout, a.q_lin, a.k_lin,
-                       a.v_lin, a.qgate, a.k, a.v, a.attn, a.moe, a.shared, a.sh, a.su}) {
+                       a.v_lin, a.qgate, a.k, a.v, a.attn, a.q_attn, a.gate_attn, a.moe, a.shared, a.sh, a.su}) {
         // Span 0 aliases the single-card members, which the loop below frees; `y` is the small staging block,
         // freed with the buckets.
         if (d == 1 && p && p != tp_stage_[1][kTpSmall]) cudaFree(p);
@@ -231,6 +231,10 @@ Decoder::~Decoder() {
         if (a.router_logits) cudaFree(a.router_logits);
       }
       if (a.scale2) cudaFree(a.scale2);
+    }
+    if (tp_kv_partial_[d]) {
+      cudaFree(tp_kv_partial_[d]);
+      tp_kv_partial_[d] = nullptr;
     }
     for (int b = 0; b < 4; ++b) {
       if (tp_stage_[d][b]) cudaFree(tp_stage_[d][b]);
@@ -538,25 +542,47 @@ bool Decoder::init(const TextArena& arena, int max_pos, std::string* error) {
     // any capacity, which is how the shallow parity and sanitizer runs exercise the banded path.
     kv_band_min_pos_ = 98304;
     if (const char* m = std::getenv("QWEN35MOE_KV_BAND_MIN_POS")) kv_band_min_pos_ = std::atoi(m);
-    // Under tp the step's activations are replicated but the cache is not: one copy lives on card 0, so a band
-    // split would have to reach the peer's cache every layer. The cache stays whole on card 0.
+    // Under tp the step's activations are replicated but the cache does not have to stay on one card. This model
+    // has HEADS query heads over KV_HEADS KV heads, and ATTN_HEADS / ATTN_KV_HEADS = 8 of them group onto each,
+    // so card d can own KV head d, the eight query heads that read it, and the whole position range. The
+    // projections already allow it: q/k/v are input-axis planes whose one round leaves every card with the whole
+    // row, and o_proj is an input-axis plane over the 4096-wide mixer output, so span d reads exactly the 2048
+    // columns of one KV head's heads — the half that card also computes. Attention then runs on both cards,
+    // unbanded over its own cache, and no gather is needed anywhere: the mixer's 4096-float broadcast goes away
+    // rather than moving.
     if (tp_ && kv_bands_on_) {
-      std::fprintf(stderr, "[qwen35moe] KV bands idle: a tensor-parallel step keeps the cache on card 0\n");
-      std::fflush(stderr);
-      kv_bands_on_ = false;
+      const std::string o_proj = layer_name(FULL_ATTENTION_INTERVAL - 1, "self_attn.o_proj.weight");
+      const int per_card = HEADS / 2;  // 8 of 16 query heads, the group one KV head serves
+      bool fits = !tp_output_ && KV_HEADS == 2 && HEADS == 2 * per_card;
+      for (int d = 0; fits && d < 2; ++d) {
+        const SpanLayout own = span_layout(plane(o_proj, d)->split, d);
+        fits = own.axis == SplitAxis::Input && own.total == std::uint64_t(Q_DIM) &&
+               own.begin == std::uint64_t(d) * std::uint64_t(per_card) * HEAD_DIM &&
+               own.count == std::uint64_t(per_card) * HEAD_DIM;
+      }
+      tp_head_split_ = fits;
+      if (!fits) {
+        std::fprintf(stderr,
+                     "[qwen35moe] KV bands idle: a tensor-parallel step keeps the cache on card 0 (o_proj's "
+                     "plane is not one KV head's query heads, or the layout is output-axis)\n");
+        std::fflush(stderr);
+        kv_bands_on_ = false;
+      }
     }
-    const bool engage = kv_bands_on_ && max_pos >= kv_band_min_pos_;
+    const bool engage = kv_bands_on_ && (tp_head_split_ || max_pos >= kv_band_min_pos_);
     if (kv_bands_on_ && !engage) {
       std::fprintf(stderr, "[qwen35moe] QWEN35MOE_KV_BANDS=1 idle: capacity %d below the %d break-even\n", max_pos,
                    kv_band_min_pos_);
       std::fflush(stderr);
     }
     // One plan per full-attention layer. The decision is all-or-nothing: a mix of two-band and one-band
-    // layers would leave the plain path pointing at a band 0 that does not cover the capacity.
+    // layers would leave the plain path pointing at a band 0 that does not cover the capacity. Under tp the
+    // plan is forced to the KV-head split, which is what each card's own heads and own o_proj plane can read
+    // without a staging round.
     auto plan_all = [&](bool split, std::string* why) -> bool {
       for (int i = 0; i < NUM_FULL_LAYERS; ++i) {
         if (!kv_bands_init(&kv_bands_[i], max_pos, dev0_, split ? dev1_ : dev0_, kv_type_k_, kv_type_v_, why,
-                           kv_band_ratio_))
+                           kv_band_ratio_, 0, tp_head_split_ ? 1 : -1))
           return false;
         if (split && kv_bands_[i].count != 2) {
           *why = "layer " + std::to_string(i) + " collapsed to one band";
@@ -582,7 +608,9 @@ bool Decoder::init(const TextArena& arena, int max_pos, std::string* error) {
         if (error) *error = band_error;
         return false;
       }
+      // One collapsed cache: the mixer falls back to card 0 with the whole cache, as does o_proj's staging.
       kv_bands_on_ = false;
+      tp_head_split_ = false;
     }
     // Flash-decoding scratch: one SplitState per (query head, position split).
     kv_partial_ = static_cast<kernels::SplitState*>(
@@ -731,13 +759,24 @@ bool Decoder::init(const TextArena& arena, int max_pos, std::string* error) {
       if (const char* probe = std::getenv("QWEN35MOE_TP_COLLTEST")) {
         tp_collective_probe(std::max(1, std::atoi(probe)));
       }
+      // The head plan's flash columns, one block per card: each card's mixer writes only its own query heads
+      // and the combine reads them head-relative, so a per-card buffer serves both cards' launches.
+      if (tp_head_split_) {
+        for (int d = 0; d < 2; ++d) {
+          check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "tp mixer scratch");
+          tp_kv_partial_[d] = static_cast<kernels::SplitState*>(
+              alloc(std::size_t(HEADS) * kernels::kMaxSplits * sizeof(kernels::SplitState)));
+        }
+        check(cudaSetDevice(dev0_), "tp mixer scratch device");
+      }
     }
 
     // The peer staging for a banded cache, last: kv_band_exchange_init leaves the host card current, and the
-    // allocations above must stay on device 1.
+    // allocations above must stay on device 1. The tensor-parallel head plan runs each band on its own card
+    // with its own query heads, so it needs no staging and allocates none.
     if (kv_bands_on_) {
       std::string exchange_error;
-      if (!kv_band_exchange_init(&kv_exchange_, dev0_, dev1_, &exchange_error)) {
+      if (!tp_head_split_ && !kv_band_exchange_init(&kv_exchange_, dev0_, dev1_, &exchange_error)) {
         if (error) *error = "kv_band_exchange_init: " + exchange_error;
         return false;
       }
@@ -2544,7 +2583,7 @@ bool Decoder::step(int token, int pos, int* next_token, std::string* error) {
 //
 // The block widths, by the number of floats one round moves. Every group fills its block exactly:
 //   2048   linear `out_proj`; full-attention `o_proj`
-//   4096   full-attention mixer broadcast; MoE `down` + shared `down`
+//   4096   full-attention mixer broadcast (only without the KV-head cache plan); MoE `down` + shared `down`
 //   9216   full-attention `q`/`k`/`v`; MoE routed `gate`+`up` + shared `gate`+`up`
 //   12288  linear `in_proj_qkv` + `in_proj_z`
 
@@ -2573,6 +2612,8 @@ void Decoder::alloc_span_acts(int d) {
     a.k = k_;
     a.v = v_;
     a.attn = attn_;
+    a.q_attn = q_attn_;
+    a.gate_attn = gate_attn_;
     a.moe = moe_out_;
     a.shared = shared_out_;
     a.sh = shared_h_;
@@ -2603,6 +2644,8 @@ void Decoder::alloc_span_acts(int d) {
     a.k = static_cast<float*>(alloc(KV_DIM * 4));
     a.v = static_cast<float*>(alloc(KV_DIM * 4));
     a.attn = static_cast<float*>(alloc(Q_DIM * 4));
+    a.q_attn = static_cast<float*>(alloc(Q_DIM * 4));
+    a.gate_attn = static_cast<float*>(alloc(Q_DIM * 4));
     a.moe = static_cast<float*>(alloc(h4));
     a.shared = static_cast<float*>(alloc(h4));
     a.sh = static_cast<float*>(alloc(MOE_INTER * 4));
@@ -3045,56 +3088,125 @@ void Decoder::tp_full_layer(int l, int pos) {
     }
   }
 
-  // The mixer itself runs once, on card 0, with the cache: the activations are replicated but the KV cache is
-  // not, and a second copy of it would double the cache read at every depth.
-  check(cudaSetDevice(dev0_), "set device 0");
-  const float* qgate = tp_stage_[0][kTpAttention];
-  const float* k_new = tp_stage_[0][kTpAttention] + Q_PROJ_ROWS;
-  const float* v_new = tp_stage_[0][kTpAttention] + Q_PROJ_ROWS + KV_DIM;
-  attn::SplitQGateArgs split;
-  split.qgate = qgate;
-  split.q = q_attn_;
-  split.gate = gate_attn_;
-  split.heads = HEADS;
-  split.head_dim = HEAD_DIM;
-  check(attn::split_q_gate(split, s_), "tp split q gate");
+  // The mixer. With a KV-head cache each card owns one KV head over the whole position range and runs the query
+  // heads that group onto it, so both caches are read at the same time and nothing about the mixer crosses the
+  // link: card d splits its own half of the summed qgate block, norms and rotates it, attends its own cache,
+  // gates its own heads and hands its o_proj plane the half it reads. Without that plan the cache is one block
+  // on card 0 and the mixer output is broadcast to card 1, which is the term the plan exists to remove.
+  if (!tp_head_split_) {
+    check(cudaSetDevice(dev0_), "set device 0");
+    const float* qgate = tp_stage_[0][kTpAttention];
+    const float* k_new = tp_stage_[0][kTpAttention] + Q_PROJ_ROWS;
+    const float* v_new = tp_stage_[0][kTpAttention] + Q_PROJ_ROWS + KV_DIM;
+    attn::SplitQGateArgs split;
+    split.qgate = qgate;
+    split.q = q_attn_;
+    split.gate = gate_attn_;
+    split.heads = HEADS;
+    split.head_dim = HEAD_DIM;
+    check(attn::split_q_gate(split, s_), "tp split q gate");
 
-  attn::NormRopeArgs rope;
-  rope.q = q_attn_;
-  rope.k = const_cast<float*>(k_new);
-  rope.q_weight = t.q_norm[0];
-  rope.k_weight = t.k_norm[0];
-  rope.pos = pos;
-  rope.eps = EPS;
-  at(rope, offsetof(attn::NormRopeArgs, pos), [&] { check(attn::qk_norm_rope(rope, s_), "tp qk norm rope"); });
+    attn::NormRopeArgs rope;
+    rope.q = q_attn_;
+    rope.k = const_cast<float*>(k_new);
+    rope.q_weight = t.q_norm[0];
+    rope.k_weight = t.k_norm[0];
+    rope.pos = pos;
+    rope.eps = EPS;
+    at(rope, offsetof(attn::NormRopeArgs, pos), [&] { check(attn::qk_norm_rope(rope, s_), "tp qk norm rope"); });
 
-  const KvBands& bands = kv_bands_[l / FULL_ATTENTION_INTERVAL];
-  attn::DecodeAttnArgs dec;
-  dec.q = q_attn_;
-  dec.k_new = const_cast<float*>(k_new);
-  dec.v_new = const_cast<float*>(v_new);
-  dec.k_cache = bands.bands[0].k;
-  dec.v_cache = bands.bands[0].v;
-  dec.kv_type_k = kv_type_k_;
-  dec.kv_type_v = kv_type_v_;
-  dec.out = tp_stage_[0][kTpMid];  // the mixer output, gathered to card 1 right after
-  dec.pos = pos;
-  dec.max_pos = max_pos_;
-  dec.partial = kv_partial_;
-  dec.splits = splits_at(pos);
-  if (bands.count == 2) throw std::runtime_error("tp: the cache stays one band on card 0");
-  at(dec, offsetof(attn::DecodeAttnArgs, pos), [&] { check(attn::decode_attention(dec, s_), "tp attention"); });
+    const KvBands& bands = kv_bands_[l / FULL_ATTENTION_INTERVAL];
+    attn::DecodeAttnArgs dec;
+    dec.q = q_attn_;
+    dec.k_new = const_cast<float*>(k_new);
+    dec.v_new = const_cast<float*>(v_new);
+    dec.k_cache = bands.bands[0].k;
+    dec.v_cache = bands.bands[0].v;
+    dec.kv_type_k = kv_type_k_;
+    dec.kv_type_v = kv_type_v_;
+    dec.out = tp_stage_[0][kTpMid];  // the mixer output, gathered to card 1 right after
+    dec.pos = pos;
+    dec.max_pos = max_pos_;
+    dec.partial = kv_partial_;
+    dec.splits = splits_at(pos);
+    if (bands.count == 2) throw std::runtime_error("tp: the cache stays one band on card 0");
+    at(dec, offsetof(attn::DecodeAttnArgs, pos), [&] { check(attn::decode_attention(dec, s_), "tp attention"); });
 
-  attn::OutputGateArgs gate;
-  gate.x = tp_stage_[0][kTpMid];
-  gate.gate = gate_attn_;
-  gate.count = Q_DIM;
-  check(attn::output_gate(gate, s_), "tp output gate");
-  tp_broadcast(kTpMid);
+    attn::OutputGateArgs gate;
+    gate.x = tp_stage_[0][kTpMid];
+    gate.gate = gate_attn_;
+    gate.count = Q_DIM;
+    check(attn::output_gate(gate, s_), "tp output gate");
+    tp_broadcast(kTpMid);
+  } else {
+    const int per_card = HEADS / 2;
+    const int splits = splits_at(pos);
+    const KvBands& bands = kv_bands_[l / FULL_ATTENTION_INTERVAL];
+    if (bands.count != 2 || !bands.by_head) throw std::runtime_error("tp: a KV-head cache plan was expected");
+    for (int d = 0; d < 2; ++d) {
+      Acts& a = acts_[d];
+      const KvBand& band = bands.bands[d];
+      check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "span device");
+      const cudaStream_t st = d == 0 ? s_ : s1_;
+      // Both cards hold the summed qgate/k/v block, so this is two local passes over it, not a transfer. The
+      // query is split for all HEADS because the kernel indexes q by absolute head; only the store, the split
+      // and the combine are cut to this card's heads.
+      float* k_new = tp_stage_[d][kTpAttention] + Q_PROJ_ROWS;
+      float* v_new = k_new + KV_DIM;
+      attn::SplitQGateArgs split;
+      split.qgate = tp_stage_[d][kTpAttention];
+      split.q = a.q_attn;
+      split.gate = a.gate_attn;
+      split.heads = HEADS;
+      split.head_dim = HEAD_DIM;
+      check(attn::split_q_gate(split, st), "tp split q gate");
+
+      attn::NormRopeArgs rope;
+      rope.q = a.q_attn;
+      rope.k = k_new;
+      rope.q_weight = t.q_norm[d];
+      rope.k_weight = t.k_norm[d];
+      rope.pos = pos;
+      rope.eps = EPS;
+      check(attn::qk_norm_rope(rope, st), "tp qk norm rope");
+
+      attn::DecodeAttnArgs dec;
+      dec.q = a.q_attn;
+      dec.k_new = k_new;
+      dec.v_new = v_new;
+      dec.k_cache = band.k;
+      dec.v_cache = band.v;
+      dec.kv_type_k = kv_type_k_;
+      dec.kv_type_v = kv_type_v_;
+      dec.out = a.attn;
+      dec.pos = pos;
+      dec.max_pos = bands.max_pos;
+      dec.pos_begin = band.pos_begin;  // 0: a KV-head band holds every position of its own head
+      dec.pos_end = band.pos_end;
+      dec.kv_heads = 1;
+      dec.kv_head_base = d;
+      dec.head_begin = d * per_card;
+      dec.head_count = per_card;
+      dec.partial = tp_kv_partial_[d];
+      dec.splits = splits;
+      dec.col_begin = 0;  // the whole column grid on this card's cache
+      check(attn::decode_kv_store(dec, st), "tp kv store");
+      check(attn::decode_split(dec, splits, st), "tp attention split");
+      check(attn::decode_combine(dec, st), "tp attention combine");
+
+      attn::OutputGateArgs gate;
+      gate.x = a.attn + std::size_t(d) * per_card * HEAD_DIM;
+      gate.gate = a.gate_attn + std::size_t(d) * per_card * HEAD_DIM;
+      gate.count = per_card * HEAD_DIM;
+      check(attn::output_gate(gate, st), "tp output gate");
+    }
+  }
 
   for (int d = 0; d < 2; ++d) {
     check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "span device");
-    tp_mm(d, t.o_proj, tp_stage_[d][kTpMid], tp_stage_[d][kTpSmall], 0);
+    // The input-axis o_proj plane reads its own half of the mixer output, so a head plan feeds it from the
+    // block its own card just wrote and no staging round is needed.
+    tp_mm(d, t.o_proj, tp_head_split_ ? acts_[d].attn : tp_stage_[d][kTpMid], tp_stage_[d][kTpSmall], 0);
   }
 }
 

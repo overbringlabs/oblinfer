@@ -217,6 +217,8 @@ class Decoder {
     float* k = nullptr;
     float* v = nullptr;
     float* attn = nullptr;
+    float* q_attn = nullptr;    // this span's query heads of the mixer, split out of qgate and rotated
+    float* gate_attn = nullptr;  // the same heads' output gate
     float* moe = nullptr;
     float* shared = nullptr;
     float* sh = nullptr;
@@ -563,6 +565,12 @@ class Decoder {
   // thread's device, which a capture cannot hold (the same reason a two-card band plan stays eager,
   // decode_graph.h).
   bool tp_ = false;
+  // The mixer under tp: card d owns KV head d over the whole position range, the query heads that group onto
+  // it, and its own cache — so attention is local on both cards and the mixer output feeds each span's o_proj
+  // plane directly. Set at init only when the KV plan is a head split and o_proj's plane is exactly one KV
+  // head's query heads; otherwise the cache stays whole on card 0.
+  bool tp_head_split_ = false;
+  kernels::SplitState* tp_kv_partial_[2] = {nullptr, nullptr};  // [span]: the mixer's columns, per card
   // SplitAxis::Output: every round gathers and no matmul sums. Exact but slower than the input-axis layout
   // (supra, 1024 positions: 8.99 against 6.40 ms a token), so it stays a mode and not the default.
   bool tp_output_ = false;
