@@ -67,3 +67,31 @@ Unchanged in total (23.41 GB of weights), but now split per tensor rather than p
 5. Round 3, prefill: ubatch GEMMs, 150 → 3,000+ tok/s.
 
 Keep the expert-parallel path behind `QWEN35MOE_SPLIT_MODE=ep` for A/B; the default becomes `tp`. The scoreboard script (`/home/tisaak/work/cmp.py`) runs both engines at the same depths, so every step is judged against 293 at 32k and 172 at 192k.
+
+## Split mode is a function of topology, not a preference
+
+Neither scheme is the answer in general. The choice is derived at init from what the box actually has, and the
+first implementation must therefore keep both behind a switch and log which it picked and why.
+
+Inputs the policy may use, all available before the first token: per-card DRAM bandwidth (memory clock x bus
+width), per-card VRAM, the PCIe generation and width each card negotiated, whether the two cards share a root
+complex or sit behind a PCH, and the card count.
+
+The crossover, as best we can state it before measuring both on this model:
+
+| condition | mode | why |
+|---|---|---|
+| matching cards, x8 Gen5 or better, model split fits evenly | **TP** | both cards read useful bytes concurrently, and the collectives are 8 KB graph nodes |
+| a card behind a PCH or at x4 | **EP** | the collective count (240-320/token) is what a narrow link punishes; EP pays 40 exchanges instead |
+| VRAM too asymmetric to halve every tensor (one card cannot hold its half) | **EP** | expert granularity is the only placement that fits |
+| three or more cards | **EP**, or TP within a pair and EP across pairs | EP's communication does not grow with card count; TP's does |
+| many sequences batched (serving, not single stream) | **TP** | per-matmul collectives amortise over the batch, per-layer staging does not |
+
+Two boxes in this house exercise different rows: supra is matching cards at x8 Gen5 with symmetric VRAM, so **TP**;
+turbo is two 5060 Ti with one card behind the X570 PCH at x4, where the 240-320 collectives a token are the risk and
+EP may win. That is the second data point, and it is the reason the switch exists rather than a rewrite.
+
+The hybrid case is also open and was ranked highest in the earlier topology work
+(`todo/20261124_split-topology.md`: hybrid 111 / EP 91 / PP 61): TP for the dense, attention and head tensors where
+the activations are small and hot, EP for the routed experts where the join can be hidden behind the next layer's
+dense work. Measure it after both pure modes exist; do not assume it.
