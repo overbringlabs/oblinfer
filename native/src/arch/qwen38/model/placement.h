@@ -3,12 +3,15 @@
 // There is no expert dimension in this model, so the only split that shortens anything is tensor
 // parallel: every matmul weight is shared between the two spans along one named axis, everything
 // else is replicated. The two layouts:
-//   Output axis (outermost stored dim, the rows): each span holds whole disjoint rows. Q/k/v and
-//     the GDN in_proj outputs, gate/up, lm_head, the per-head GDN params and the depthwise conv all
-//     land here; the outputs are disjoint and the consumer uses its slice, no exchange.
+//   Output axis (outermost stored dim, the rows): each span holds whole disjoint rows, the outputs
+//     are disjoint and the consumer uses its slice, no exchange. Only lm_head lands here: each
+//     card argmaxes its own vocab half and the merge is two host floats.
 //   Input axis (innermost stored dim, the reduction): each span holds a slice of every row, its
-//     matmul output is a partial, and the cross-card sum reduces it. o_proj, the GDN out_proj,
-//     down_proj and mtp.fc land here: one exchange per matmul.
+//     matmul output is a partial, and the cross-card sum reduces it. Every projection lands here
+//     — the MoE pack's proven form. The GDN input trio and its per-head params replicate instead:
+//     the in_proj_qkv row layout [all q | all k | all v] cuts whole delta-rule heads unevenly at
+//     the row half, so both cards run the full recurrence over their own copy of the state, and
+//     only out_proj splits.
 // With every split exactly half and everything else replicated, the two spans' byte totals are
 // equal by construction; plan_placement checks it, because a planner that forgets one tensor
 // quietly breaks the property.
@@ -24,8 +27,8 @@
 //
 // The 333-tensor vision tower classifies but is not placed: text runs skip it deliberately.
 // KV cache and GDN recurrent state are runtime allocations, not weight arena; the plan reports the
-// GDN state per span (it is head-split with the model) so the fit check has all three terms.
-// Host-only, no CUDA.
+// GDN state per span (replicated with the recurrence, the head-split copy is half) so the fit check
+// has all three terms. Host-only, no CUDA.
 #pragma once
 
 #include <cstdint>
@@ -74,7 +77,7 @@ struct PlacementPlan {
   std::uint64_t model_bytes_span[2] = {0, 0};
   std::uint64_t skipped_vision = 0;  // tensor count, classified and deliberately unplaced
   std::uint64_t reductions = 0;      // Input-split slots: one cross-card sum per token each
-  std::uint64_t gdn_state_bytes_span[2] = {0, 0};  // runtime, head-split with the model
+  std::uint64_t gdn_state_bytes_span[2] = {0, 0};  // runtime, replicated per span
 };
 
 // Nullopt on a malformed inventory; `error` then names the offending tensor. Checks: every name

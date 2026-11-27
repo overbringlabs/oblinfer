@@ -171,9 +171,10 @@ int main(int argc, char** argv) {
     CHECK(plan->total_bytes_span[0] == plan->total_bytes_span[1]);
     CHECK(plan->model_bytes_span[0] == plan->model_bytes_span[1]);
     CHECK(plan->gdn_state_bytes_span[0] == plan->gdn_state_bytes_span[1]);
-    // One cross-card sum per token: o_proj (16), the GDN out_proj (48), down_proj (64), and the
-    // MTP block's o_proj, down_proj and -- on the native variant only -- fc.
-    CHECK(plan->reductions == 16 + 48 + 64 + (grafted ? 2 : 3));
+    // One cross-card sum per split matmul, the Phase 1 step's shape: the GDN trio (qkv, z, out_proj
+    // = 144), the attention quartet on 16 trunk layers plus the MTP block (68), the MLP triple on 64
+    // layers plus MTP (195), and mtp.fc on the native variant only (+1).
+    CHECK(plan->reductions == (grafted ? 407 : 408));
     // The vision tower is classified and skipped, never placed.
     CHECK(plan->skipped_vision == 2);
     // Per-layer slot counts: a linear layer carries 29 tensors (FP8 GDN projections) or 32
@@ -222,7 +223,7 @@ int main(int argc, char** argv) {
     for (const qwen::TensorSize& ts : *native) whole += ts.bytes;
     const double gb = whole / 1073741824.0;
     CHECK(gb > 18.5 && gb < 21.0);
-    std::printf("qwen38 placement: %7.3f GB whole, %7.3f GB per span, 131 reductions\n", gb,
+    std::printf("qwen38 placement: %7.3f GB whole, %7.3f GB per span, 408 reductions\n", gb,
                 whole / 2 / 1073741824.0);
     const auto grafted = qwen::derived_tensor_sizes(names(true, true), &error);
     CHECK(grafted.has_value());

@@ -116,6 +116,6 @@ ingine_add_test(NAME model_qwen38_names SOURCES test_qwen38_names.cpp LIBS qwen3
 # The qwen38 placement planner: the tensor-parallel two-span arena from the derived (and, with a
 # names file argument, the real) inventory sizes. The spans' byte totals must be equal, the split
 # must cover every tensor, the 333-tensor vision tower is skipped, and the per-token reduction
-# (cross-card sum) slots -- 131 native, 130 grafted -- are counted for the Phase 3 exchange
+# (cross-card sum) slots -- 408 native, 407 grafted -- are counted for the Phase 3 exchange
 # budget. Host only: no GPU, no model files.
 ingine_add_test(NAME model_qwen38_placement SOURCES test_qwen38_placement.cpp LIBS qwen38_placement qwen38_names TIMEOUT 120)

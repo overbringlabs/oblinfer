@@ -48,28 +48,28 @@ std::optional<std::vector<std::uint64_t>> base_shape(const TensorName& n) {
   }
 }
 
-// The matmul's split: the reduction-axis projections (o_proj, the GDN out_proj, down_proj, mtp.fc)
-// hold a slice of every row and reduce their partial with the peer; the row-producing projections
-// and the per-head params hold disjoint whole rows; norms, embeddings and the MTP glue replicate.
+// The matmul's split, in the MoE pack's proven tensor-parallel form: every projection keeps full
+// rows and half the columns on each span, computes its partial against the replicated residual,
+// and one exchange round sums the pair. The GDN input projections and their per-head params
+// replicate because the in_proj_qkv row layout [all q | all k | all v] cuts whole delta-rule heads
+// unevenly at the row half (value head h needs key head h/3), so both cards hold the qkv/z block
+// and run the full recurrence over their own copy of the state; a head-aligned plane is a Phase 3
+// choice, priced by the reduction count. lm_head keeps its vocab rows split: whole rows are
+// contiguous, and each card argmaxes its own half, so the merge is two host floats and no round.
 SplitAxis axis_of(const TensorName& n) {
   switch (n.projection) {
-    case Projection::OProj:
-    case Projection::OutProj:
-    case Projection::DownProj:
-    case Projection::MtpFc:
-      return SplitAxis::Input;
     case Projection::QProj:
     case Projection::KProj:
     case Projection::VProj:
+    case Projection::OProj:
     case Projection::InQkv:
     case Projection::InZ:
-    case Projection::InA:
-    case Projection::InB:
+    case Projection::OutProj:
     case Projection::GateProj:
     case Projection::UpProj:
-    case Projection::Conv1d:
-    case Projection::ALog:
-    case Projection::DtBias:
+    case Projection::DownProj:
+    case Projection::MtpFc:
+      return SplitAxis::Input;
     case Projection::LmHead:
       return SplitAxis::Output;
     default:
@@ -273,11 +273,12 @@ std::optional<PlacementPlan> plan_placement(std::span<const TensorSize> tensors,
 
   plan.total_bytes = total_whole;
   plan.reductions = reduction_count;
-  // GDN recurrent state, head-split with the model: value-head rows of the 128x128 FP32 state plus
-  // the depthwise conv's last CONV_K-1 inputs, per linear layer, per span.
+  // GDN recurrent state, replicated with the recurrence the step runs: every value head's 128x128
+  // FP32 state and the depthwise conv's last CONV_K-1 inputs, per linear layer, on each span. The
+  // head-split copy is half these numbers and waits on a Phase 3 kernel instantiation.
   const std::uint64_t per_layer =
-      (Qwen38Shape::LIN_VALUE_HEADS / 2) * 128 * 128 * 4 +
-      (Qwen38Shape::LIN_CONV_DIM / 2) * (CONV_K - 1) * 4;
+      Qwen38Shape::LIN_VALUE_HEADS * 128 * 128 * 4 +
+      Qwen38Shape::LIN_CONV_DIM * (CONV_K - 1) * 4;
   plan.gdn_state_bytes_span[0] = plan.gdn_state_bytes_span[1] =
       Qwen38Shape::NUM_LINEAR_LAYERS * per_layer;
 
