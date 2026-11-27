@@ -184,3 +184,47 @@ count driven by the drafter's own confidence rather than a constant.
 
 Verified together on a clean build of HEAD plus all three units: eleven gates pass, ids unchanged, step_batch and
 the drafter chain both pass, `258048` at **76.30 / 76.27 / 76.36 tok/s** over three runs, 1k 144.8, 32k 126.1.
+
+## Round two of phase B (2026-11-27): attention pipeline, verify width, DFlash on real weights
+
+**The score path was stall-bound, not issue-bound.** Cutting 18% of the executed instructions moved the decode
+kernel 0.6%; halving the instructions per head moved it 0.1%. What worked was a **four-step staged pipeline** —
+stage four K/V rows, then run them, so the load-to-use wait overlaps arithmetic — plus quad head grouping (one int8
+decode over four query heads, falling back to pairs and singles off a quad boundary, so a quad never straddles two
+KV heads). 710.3 → 505.9 µs per layer at 258048, 0.172 → 0.123 ns/pos-head.
+
+`cvt.rn.f16x2.s8x2` does not exist on sm_120a: ptxas 13.3 rejects it and every packed neighbour (s16x2, s32, u32,
+all the bf16/f32 variants). Pairwise int8 conversion is not available on this target, and with the stall gone the
+conversions are 7 of ~41 executed instructions per position-head, so the int8-query path was not worth its score
+error. `__expf` on the softmax weights was taken: 2^-21 relative against 5.8e-3 of q8_0 quantisation, ids unmoved.
+
+**258048 interleaved A/B: 87.65 → 93.70 tok/s (11.41 → 10.67 ms, +6.9%).** Attention term 4.40 ms, of which
+~1.75 ms is fixed cost outside the kernel (hop, band exchange, store, combine) — it now outweighs everything left
+in the score path.
+
+**Verify width.** Two queries per warp stream over the same cache row, grid (head pair, split, query pair): n=4
+spends two passes, n=8 four. A compensated 16-lane butterfly is mandatory — the plain reduction put n=8 q8_0 at
+1.2e-5 against a 1e-5 bound, so the last two levels carry a second term (13% of the loop) and every q8_0 case is
+now 3e-6..5e-6, better than `decode_attention` at 4e-7. 258048: n=4 35.8 → 26.7 ms per step (2.49× one token),
+n=2 21.2 → 17.6, and n=4..8 run 1.6-1.9× faster than n single steps.
+
+**The gate moves to the hop.** At n=4 the non-attention term is 13.45 ms, 3.1× its n=1 value of 4.38. A flat
+non-attention term plus the current two-pass attention would be 17.7 ms = 1.65×, so the batched hop, the router and
+the expert summation are now the whole gap. Also measured: **n=3 is slower than n=4** (31.2 against 26.7 at depth,
+17.96 against 13.63 at 1k), and a 2-draft chain is exactly n=3, so that anomaly is a 4.4 ms tax on the most likely
+draft width. It reproduces with the committed attention kernel and with bands off, so it is in the non-attention
+batch path.
+
+**DFlash on the real checkpoint** (`942d20fe`, 771,819,680 B, 69 BF16 tensors). Every shape gate and three 64-byte
+samples per tensor agree with the file; footprint 1.9487 GB at 262144; FP64 reference on real bytes agrees to 7.2e-6
+on `h'` and 4.7e-6 on logits with identical tokens. Two blind inferences settled from the weights: the norm
+convention is **plain `x/rms * w`** (all 26 norm tensors are exactly 1.0, where a `(1+w)` checkpoint stores 0.0), and
+there is **no projector** (`fc.weight` is exactly eight taps of 2048, no bias), so the draft token's embedding enters
+as the block's residual stream downstream of `fc`.
+
+Cost on real weights: at 1k a block of 8 is 10.97 ms with the head at 43% (53% at block 16); at 262144 it is 168 ms
+with the one full-attention layer at **89%** — that layer is latency-bound at 450 M key-steps/s (4 query heads share
+each KV head's 512 B, so 57 GB/s of a ~900 GB/s ceiling), and block 16 nearly doubles the rate, which is the proof.
+The batched head takes 8 rows from 4.78 to 1.37 ms (−71%). DFlash's own `QkNormRopeRowsArgs` and four row kernels
+collided with `batch/*` symbols in the same namespace and were renamed `dflash_*`; one header still defines that
+struct twice, harmless until a TU includes both.
