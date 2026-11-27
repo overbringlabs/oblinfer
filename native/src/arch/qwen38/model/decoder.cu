@@ -462,6 +462,33 @@ void Decoder::linear_layer(int l, int pos) {
     std::printf("[step] layer %d gdn body clean\n", l);
     std::fflush(stdout);
   }
+  if (step_trace_ && l == 0 && pos == 0) {
+    float v[6];
+    const Acts& a0 = acts_[0];
+    check(cudaSetDevice(dev0_), "dbg dev");
+    std::vector<float> hv(S::HIDDEN), xv(S::HIDDEN);
+    check(cudaMemcpy(xv.data(), a0.x, S::HIDDEN * 4, cudaMemcpyDeviceToHost), "dbg xfull");
+    check(cudaMemcpy(hv.data(), a0.h, S::HIDDEN * 4, cudaMemcpyDeviceToHost), "dbg hfull");
+    int nx = 0, nh = 0;
+    double ax = 0.0, ah = 0.0;
+    for (int i = 0; i < S::HIDDEN; ++i) {
+      if (!std::isfinite(xv[i])) ++nx; else ax += std::fabs(xv[i]);
+      if (!std::isfinite(hv[i])) ++nh; else ah += std::fabs(hv[i]);
+    }
+    std::printf("[dbg0] x nonfinite %d sumabs %.3f | h nonfinite %d sumabs %.3f\n", nx, ax, nh, ah);
+    std::printf("[dbg0] h: %.5f %.5f | qkvz: ", hv[0], hv[1]);
+    check(cudaMemcpy(v, a0.qkvz, 24, cudaMemcpyDeviceToHost), "dbg qkvz");
+    std::printf("%.5f %.5f | conv: ", v[0], v[1]);
+    check(cudaMemcpy(v, a0.qkv2, 24, cudaMemcpyDeviceToHost), "dbg conv");
+    std::printf("%.5f %.5f | a/b: ", v[0], v[1]);
+    check(cudaMemcpy(v, a0.a, 24, cudaMemcpyDeviceToHost), "dbg abg");
+    std::printf("%.4f %.4f beta %.4f | ", v[0], v[2], v[4]);
+    float al[4], dtb[4];
+    check(cudaMemcpy(al, t.a_log[0], 16, cudaMemcpyDeviceToHost), "dbg alog");
+    check(cudaMemcpy(dtb, t.dt_bias[0], 16, cudaMemcpyDeviceToHost), "dbg dtb");
+    std::printf("A_log %.4g %.4g %.4g %.4g dtb %.4g %.4g\n", al[0], al[1], al[2], al[3], dtb[0], dtb[1]);
+    std::fflush(stdout);
+  }
   mlp(l);
   for (int d = 0; d < 2; ++d) {
     const Acts& a = acts_[d];
@@ -574,10 +601,26 @@ void Decoder::body(int token, int pos) {
     check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "span device");
     check(dense::embedding_row(embed_[d], token, a.x, S::HIDDEN, stream(d)), "embedding");
   }
+  if (step_trace_) {
+    float ev[3];
+    check(cudaSetDevice(dev0_), "dbg dev");
+    check(cudaMemcpy(ev, acts_[0].x, 12, cudaMemcpyDeviceToHost), "dbg embed");
+    std::printf("[dbg] pos %d embed token %d x %.6f %.6f %.6f\n", pos, token, ev[0], ev[1], ev[2]);
+    std::fflush(stdout);
+  }
   for (int l = 0; l < S::LAYERS; ++l) {
     if (step_trace_) std::printf("[step] token pos=%d layer %d %s\n", pos, l, is_full_layer(l) ? "full" : "linear"), std::fflush(stdout);
     if (is_full_layer(l)) full_layer(l, pos);
     else linear_layer(l, pos);
+    if (step_trace_ && (l == 0 || l == 1 || l == 3 || l == 63)) {
+      float xv[3], norm = 0.0f;
+      check(cudaSetDevice(dev0_), "dbg dev");
+      check(cudaMemcpy(xv, acts_[0].x, 12, cudaMemcpyDeviceToHost), "dbg layer x");
+      for (int i = 0; i < 3; ++i) norm += xv[i] * xv[i];
+      std::printf("[dbg] pos %d after layer %d x %.6f %.6f %.6f\n", pos, l, xv[0], xv[1], xv[2]);
+      (void)norm;
+      std::fflush(stdout);
+    }
     if (step_trace_) {  // drain both cards so a faulting kernel is attributed to its layer
       cudaError_t e0, e1;
       cudaSetDevice(dev0_);
@@ -605,6 +648,17 @@ void Decoder::body(int token, int pos) {
     g.cols = head_.cols;
     check(quant::nvfp4_gemv(g, stream(d)), "lm_head half");
     check(dense::argmax(a.logits, head_.rows[d], argmax_dev_[d], argmax_val_dev_[d], stream(d)), "argmax");
+    if (step_trace_ && d == 0) {
+      // Dump the chain: residual x, normed h, first logits — one line per step, for the collapse hunt.
+      float hx[3], hh[3], hl[3];
+      check(cudaSetDevice(dev0_), "dbg dev");
+      check(cudaMemcpy(hx, a.x, 12, cudaMemcpyDeviceToHost), "dbg x");
+      check(cudaMemcpy(hh, a.h, 12, cudaMemcpyDeviceToHost), "dbg h");
+      check(cudaMemcpy(hl, a.logits, 12, cudaMemcpyDeviceToHost), "dbg logits");
+      std::printf("[dbg] pos %d x %.4f %.4f %.4f | h %.4f %.4f %.4f | logits %.4f %.4f %.4f\n", pos,
+                  hx[0], hx[1], hx[2], hh[0], hh[1], hh[2], hl[0], hl[1], hl[2]);
+      std::fflush(stdout);
+    }
     check(cudaMemcpyAsync(argmax_host_ + d, argmax_dev_[d], 4, cudaMemcpyDeviceToHost, stream(d)),
           "argmax idx copy");
     check(cudaMemcpyAsync(argmax_val_host_ + d, argmax_val_dev_[d], 4, cudaMemcpyDeviceToHost, stream(d)),

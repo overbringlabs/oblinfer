@@ -58,7 +58,7 @@ struct TensorSlot {
   TensorName parsed;
   SplitAxis axis = SplitAxis::Replicated;
   std::uint64_t bytes = 0;          // the tensor whole
-  std::uint64_t span_offset[2] = {0, 0};  // where each span's plane starts in the per-span arena
+  std::uint64_t span_offset[2] = {0, 0};  // ABSOLUTE per-span arena offset (the layer base is baked in)
   std::uint64_t bytes_span[2] = {0, 0};
   bool partial = false;             // this span's matmul output is a partial sum: reduce with the peer
 };

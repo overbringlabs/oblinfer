@@ -184,13 +184,7 @@ bool upload_text_model(const std::filesystem::path& snapshot_dir, TextArena* out
   }
   for (const LayerPlan& lp : plan.layers) {
     for (const TensorSlot& slot : lp.slots) {
-      const TensorSlot abs = [slot, &lp]() {
-        TensorSlot s = slot;
-        s.span_offset[0] += lp.arena_offset_span[0];
-        s.span_offset[1] += lp.arena_offset_span[1];
-        return s;
-      }();
-      if (!place_slot(abs)) return false;
+      if (!place_slot(slot)) return false;
     }
   }
 

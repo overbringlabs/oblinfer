@@ -286,9 +286,13 @@ std::optional<PlacementPlan> plan_placement(std::span<const TensorSize> tensors,
     lp.arena_offset_span[1] = plan.total_bytes_span[1];
     plan.total_bytes_span[0] += cursor[0];
     plan.total_bytes_span[1] += cursor[1];
-    for (const TensorSlot& slot : lp.slots) {
-      if (slot.partial) ++reduction_count;
-      total_whole += slot.bytes;
+    // Bake the layer base into every slot: consumers use span_offset as the ABSOLUTE arena offset,
+    // so the uploader and the decoder's table builder cannot disagree about the base.
+    for (TensorSlot& s : lp.slots) {
+      s.span_offset[0] += lp.arena_offset_span[0];
+      s.span_offset[1] += lp.arena_offset_span[1];
+      if (s.partial) ++reduction_count;
+      total_whole += s.bytes;
     }
     plan.layers.push_back(std::move(lp));
   }

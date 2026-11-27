@@ -237,8 +237,8 @@ bool find_plane(const qwen::TextArena& arena, const std::string& name, PlaneView
     for (const auto& s : lp.slots) {
       if (s.source == name) {
         out->slot = &s;
-        out->abs[0] = lp.arena_offset_span[0] + s.span_offset[0];
-        out->abs[1] = lp.arena_offset_span[1] + s.span_offset[1];
+        out->abs[0] = s.span_offset[0];  // absolute: the plan bakes the layer base in
+        out->abs[1] = s.span_offset[1];
         return true;
       }
     }
