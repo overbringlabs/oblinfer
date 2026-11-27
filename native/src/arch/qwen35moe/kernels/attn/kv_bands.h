@@ -137,9 +137,19 @@ void kv_band_exchange_free(KvBandExchange* exch);
 // Streams: band 0 and the merge run on `s0` (the host device's default stream when null), the second band on
 // `s1`, which must belong to that band's device when the plan is not local. Nothing is synchronised, so the
 // caller may pipeline layers, but it must not free or reuse `partial`, the bands or the exchange before s0
-// (and, for the exchange, the next call) completes. The function switches the host thread's current device,
-// so it is not something to capture into a CUDA graph: keep banded decode eager, or splice a child graph per
-// device the way the MoE hop does.
+// (and, for the exchange, the next call) completes.
+//
+// Devices: the function never rebinds the host thread's device to the one it is already on, so a plan whose
+// bands live on the same device issues no cudaSetDevice at all and the launches it makes are capture-legal as
+// they stand. The decoder never builds such a plan — one device collapses to a single band — so in practice a
+// banded step is the two-card case, which does rebind, and a CUDA graph cannot hold that: while the step stream
+// captures, a kernel launched with the other device current is executed at capture time instead of being
+// recorded (measured on supra, CUDA 13.5 — cudaSetDevice itself does not fail). Cross-device launch is not an
+// alternative: a stream belongs to its device, and capturing the second device into the same graph is refused
+// (cudaErrorStreamCaptureWrongThread). The way into a graph for the peer's work is a child graph recorded on
+// that device and spliced as a node, which is what the MoE hop does — but a child graph is frozen once the
+// executable exists and cannot be patched afterwards, and this function's peer launches carry `pos` by value,
+// so a two-card band plan runs eager. See decode_graph.h for the measurements.
 bool decode_attention_bands(const kernels::DecodeAttnArgs& args, const KvBands& bands,
                             kernels::SplitState* partial, int splits, cudaStream_t s0, cudaStream_t s1,
                             std::string* error, KvBandExchange* exch = nullptr);

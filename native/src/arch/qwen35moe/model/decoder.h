@@ -53,9 +53,9 @@ class Decoder {
   // pass at n = 1 could never be bit-identical to it. QWEN35MOE_BATCH_AT_ONE=1 forces the batch path at n = 1
   // for measurement and for the tolerance test.
   //
-  // Not graph-capturable: the hop carries n rows, and the batch path switches devices inside the layer loop.
-  // It needs one KV cache per full-attention layer, so QWEN35MOE_KV_BANDS=0 at capacities where the bands
-  // would split (the plan's K5 owns the two-band staging).
+  // With QWEN35MOE_GRAPH=1 the loop is captured per (n, attention-split bucket) and a replay is one launch: see
+  // prepare_batch_graph. It needs one KV cache per full-attention layer, so a two-card band plan stays eager
+  // (bands_split() says which case a run is in).
   bool step_batch(const int* ids, int n, int pos, int* next_tokens, std::string* error);
   // Logits of position t of the last step_batch (VOCAB values), or null when they were not kept: the block
   // reads back one argmax per position, and the full logits only under QWEN35MOE_BATCH_LOGITS=1.
@@ -103,6 +103,25 @@ class Decoder {
   // the capture stream with the position-bearing launches registered.
   void enqueue_graph(int pos, DecodeGraphCapture* cap);
 
+  // ---- the n-token verify step as one graph ----
+  //
+  // One capture per (n, attention-split bucket) and a replay that patches only the position, the n token ids
+  // and the destination of the output copy. What a capture cannot hold is card 1's half of a *banded* attention
+  // launch: those kernels carry the position by value, and a spliced child graph — the only way to get a second
+  // card's work into the step graph — is frozen once the executable exists (decode_graph.h has the
+  // measurements). bands_split() is exactly the case a capture is not built for.
+  //
+  // Allocates the batch state and captures card 1's half of every MoE layer at width n. Idempotent per width.
+  bool prepare_batch_graph(int n, std::string* error);
+  // The verify step at width n: the embedding rows read out of the staged ids, the layer loop, the head, the
+  // argmax and the copy of its n ints into the decoder's pinned staging, enqueued on the capture stream with
+  // the position-bearing launches and the output copy registered.
+  void enqueue_batch_graph(int n, int pos, DecodeGraphCapture* cap);
+  // True when some full-attention layer's KV plan puts band 1 on the other card.
+  bool bands_split() const;
+  // The device block the verify step's embedding node reads its n token ids from.
+  int* batch_ids_dev() const { return ba_.dev_ids; }
+
  private:
   struct ExpertRow {
     struct Args {
@@ -135,13 +154,19 @@ class Decoder {
   // ---- the batch path's private half: same layers, n rows ----
   void ensure_batch();
   void ensure_gdn_checkpoint();
-  void batch_body(const int* ids, int n, int pos);
+  // `captured` marks the graph form: the id block is already in device memory (a replay stages it) and nothing
+  // in here may read an activation back to the host.
+  void batch_body(const int* ids, int n, int pos, bool captured);
   void batch_linear_layer(int l, int n);
   void batch_full_layer(int l, int pos, int n);
-  void batch_moe(int l, int n);
+  void batch_moe(int l, int n, bool captured);
   // The full-attention layer's attention at verify width, one cache or two.
   void batch_attention_local(int slot, int pos, int n);
   void batch_attention_bands(int slot, int pos, int n);
+  // Card 1's half of MoE layer `l` at width n, captured on its own as a child graph.
+  cudaGraph_t batch_hop_graph(int l, int n) const;
+  // The captured verify step for (n, `pos`'s bucket), building it on first use.
+  DecodeGraph* batch_graph_for(int n, int pos);
 
   // One token's kernels on `s_`: the embedding, the LAYERS layers, the final norm and the lm_head GEMV. The
   // eager path passes the token id as an argument; a capture reads it from token_dev_ so one graph serves every
@@ -151,6 +176,11 @@ class Decoder {
   // Wraps a launch whose by-value argument carries the position: a plain call when not capturing.
   template <typename Args, typename Launch>
   void at(const Args& args, std::size_t pos_offset, Launch&& launch);
+  // The same for a launch that appends several nodes with different argument lists, which the batch attention
+  // does: two store kernels take the struct plus a side, the verify kernel takes the struct alone. `counts` names
+  // each node's argument count, in launch order.
+  template <typename Args, typename Launch>
+  void at_multi(const Args& args, std::size_t pos_offset, const int* counts, int expected, Launch&& launch);
   // Stream-ordered equivalents of the synchronous CUDA calls. A cudaMemset or cudaMemcpy issued during a
   // capture enqueues nothing and reports no error, so the captured path must not use them.
   void clear(void* p, std::size_t bytes);
@@ -370,6 +400,20 @@ class Decoder {
   float* gdn_ckpt_ = nullptr;   // [NUM_LINEAR_LAYERS, heads, key, value] FP32
   float* conv_ckpt_ = nullptr;  // [NUM_LINEAR_LAYERS, CONV_K - 1, LIN_CONV_DIM]
   bool gdn_ckpt_ready_ = false;
+
+  // ---- the verify step's graphs ----
+  //
+  // Card 1's MoE half is position-free, so it is captured once per width and spliced into every bucket of that
+  // width, exactly as the single-token hop is. The step graphs themselves are keyed by (n, split bucket) and
+  // hold the patched nodes: the position-bearing launches, and the output copy whose destination is the
+  // caller's array.
+  std::vector<cudaGraph_t> batch_hop_graphs_;  // [n * LAYERS + l], captured on device 1
+  std::vector<char> batch_hop_done_;           // which widths have their hop graphs
+  std::unordered_map<int, DecodeGraph> batch_graphs_;
+  bool batch_primed_[kernels::BATCH_MAX + 1] = {};  // one eager block per width before its first capture
+  bool batch_graph_off_ = false;      // a refused capture turns the verify path eager for the rest of the run
+  bool batch_graph_reported_ = false;
+  int* argmax_host_ = nullptr;  // pinned [BATCH_MAX]: the output copy's destination while capturing
 };
 
 }  // namespace ingine::arch::qwen35moe

@@ -1,9 +1,15 @@
-// Per-token CUDA graph for the Qwen3.6-35B-A3B decode step.
+// Per-step CUDA graph for the Qwen3.6-35B-A3B decode step.
 //
 // One token is a few hundred small launches across two cards, so at this size the launch cost, not the math,
 // sets the floor. Capturing the step collapses them into one replay. A graph is captured per `splits` bucket:
 // `splits` is the flash-decode width the full-attention layers derive from the position, and inside a bucket
 // every position issues the same kernels with the same grids, so one graph serves the whole range.
+//
+// The n-token verify step (`decode_graph_build_batch`) is the same idea one width up: the layer loop runs once
+// over n rows, so the whole block is one graph per (n, `splits`) pair. Its extra per-replay patch is the id
+// block — the embedding kernel reads `n` ints out of device memory — and the output: the argmax copy is a node
+// of the graph whose host destination is rewritten to the caller's array, so a replay ends with the n greedy
+// ids already in `next_tokens` and needs no host copy at all.
 //
 // Two values change per token and neither may be baked into a node:
 //   - the token id reaches the embedding through a device int the graph reads (embedding_row_dev below), and
@@ -19,6 +25,16 @@
 // knowledge/lean-agent-flow/lessons_learned/20261125_cross-device-graph-events.md; reproduced here on sm_89,
 // CUDA 13.4). The child node's edges are the cross-device ordering, and the same holds for the pinned staging
 // the hop runs through. The events stay in the eager path only.
+//
+// A child graph is frozen once the parent executable has been instantiated: measured on supra (CUDA 13.5,
+// sm_120a), cudaGraphExecKernelNodeSetParams on a node inside a child graph returns cudaErrorInvalidValue, and
+// cudaGraphExecChildGraphNodeSetParams — with a clone that differs only in a parameter — returns
+// cudaErrorGraphExecUpdateFailure (result 7, unsupported function change). Cross-device capture into one graph
+// is refused as well: cudaStreamBeginCaptureToGraph on the second device's stream while the first is capturing
+// returns cudaErrorStreamCaptureWrongThread, and a launch on that stream while the first device captures is
+// not captured at all — it executes once, at capture time. So everything a child graph holds has to be
+// position-free, which the MoE hop is and a banded attention launch is not: the peer's store and split carry
+// the position by value. A two-card band plan therefore stays eager (see kv_bands.h).
 //
 // Capturing on the legacy default stream is not supported, so a capture runs on a named non-blocking stream.
 // Measured on sm_89/CUDA 13.4: a synchronous cudaMemset or cudaMemcpy inside a capture issues no node and
@@ -51,7 +67,19 @@ struct DecodeGraphPosNode {
   cudaGraphNode_t node = nullptr;
   cudaKernelNodeParams params{};  // func, grid and block as captured; kernelParams is left null
   std::vector<char> bytes;        // the captured argument, with the position rewritten in place
+  // Pointers for the arguments after the first: a launch may pass a scalar beside its struct, as the batch store
+  // kernels do with their side. They address the captured node's own copy, which lives as long as the graph, so
+  // the replay rebuilds the list without knowing the scalar's value.
+  std::vector<void*> extra;
   std::size_t offset = 0;         // where the position sits inside bytes
+};
+
+// One captured memcpy node whose host destination is the caller's. The verify step ends with the n greedy ids
+// being copied out, and the caller's array changes per call, so the node's destination pointer is rewritten
+// per replay; its source, pitch and extent are the captured ones.
+struct DecodeGraphCopyNode {
+  cudaGraphNode_t node = nullptr;
+  cudaMemcpy3DParms params{};
 };
 
 // Collects, while a capture is open, what a replay needs to vary. Every method throws std::runtime_error with
@@ -61,9 +89,18 @@ class DecodeGraphCapture {
  public:
   // Call around the launch of a kernel whose by-value argument `args` carries the position at `pos_offset`.
   // begin() notes the node count, end() takes the nodes the launch appended and checks each one against
-  // `args`, so a kernel that dropped out of the capture cannot pass unnoticed.
+  // `args`, so a kernel that dropped out of the capture cannot pass unnoticed. `counts` is the number of
+  // arguments each node the window appends takes, in order, for a launch that passes a scalar beside its
+  // struct; null means one argument per node. The window's node count must match, or the capture did not do
+  // what the caller asked.
   void begin(cudaStream_t stream);
-  void end(cudaStream_t stream, const void* args, std::size_t size, std::size_t pos_offset);
+  void end(cudaStream_t stream, const void* args, std::size_t size, std::size_t pos_offset,
+           const int* counts = nullptr, int expected = 0);
+
+  // Call around the copy that carries the step's output rows to the caller's array. Nothing is patched here;
+  // the node and the params it was recorded with are kept for the per-replay destination rewrite.
+  void copy_begin(cudaStream_t stream);
+  void copy_end(cudaStream_t stream);
 
   // The second device's half of one MoE layer, spliced into the capture in progress. splice() forks it off the
   // current tail; join() makes the node enqueued next depend on it as well, which keeps the device-0 experts
@@ -72,14 +109,18 @@ class DecodeGraphCapture {
   void join(cudaStream_t stream);
 
   std::vector<DecodeGraphPosNode> take_pos_nodes() { return std::move(pos_nodes_); }
+  std::vector<DecodeGraphCopyNode> take_copy_nodes() { return std::move(copy_nodes_); }
   int hops() const { return hops_; }
 
  private:
   std::size_t window_ = 0;
+  std::size_t copy_window_ = 0;
   bool open_ = false;
+  bool copy_open_ = false;
   int hops_ = 0;
   cudaGraphNode_t hop_ = nullptr;
   std::vector<DecodeGraphPosNode> pos_nodes_;
+  std::vector<DecodeGraphCopyNode> copy_nodes_;
 };
 
 // What ended up inside a captured step, for the log line the decoder prints once per bucket.
@@ -92,19 +133,23 @@ struct DecodeGraphStats {
   int pos_nodes = 0;
 };
 
-// One captured decode step: the executable, the two device ints of the step inputs, and the nodes the replay
-// patches.
+// One captured step: the executable, the device ints the step inputs are written to, and the nodes the replay
+// patches. `n` is how many positions one replay advances: 1 for the single-token step, else the verify width.
 struct DecodeGraph {
   cudaGraphExec_t exec = nullptr;
   int splits = 0;
-  std::uint64_t token_dev = 0;  // device int32 the captured embedding node reads
+  int n = 1;
+  std::uint64_t token_dev = 0;  // device int32 the captured embedding node reads (n = 1 only)
   std::uint64_t pos_dev = 0;    // device int32 of the position, written in the same launch as token_dev; no
                                 // captured node reads it, since the pack's kernels take pos by value
+  std::uint64_t ids_dev = 0;    // device int32[n] the verify step's embedding node reads
+  int ids_count = 0;
   cudaStream_t stream = nullptr;
   // cudaGraphExecKernelNodeSetParams names nodes of the graph the executable was instantiated from, so that
   // definition has to outlive every replay.
   cudaGraph_t graph = nullptr;
   std::vector<DecodeGraphPosNode> pos_nodes;
+  std::vector<DecodeGraphCopyNode> copy_nodes;
   DecodeGraphStats stats;
 };
 
@@ -116,6 +161,15 @@ bool decode_graph_build(DecodeGraph* g, Decoder& dec, int splits, std::string* e
 // caller reads the logits back afterwards. Rewriting a live executable is not defined, so the caller must have
 // drained the previous replay on `g->stream` before this call.
 bool decode_graph_run(DecodeGraph* g, int token, int pos, std::string* error);
+
+// Captures one n-token verify step of `dec` at `pos`: the n positions through the trunk, the final norm, the
+// head, the argmax and the copy of its n ints out. Returns false with the reason when the step cannot be
+// captured — a cross-card band plan, a width outside BATCH_MAX, or a node the capture did not produce.
+bool decode_graph_build_batch(DecodeGraph* g, Decoder& dec, int n, int pos, std::string* error);
+
+// Patches `pos`, stages the n token ids into the device block the embedding node reads, points the output copy
+// at `next_tokens` and replays. Enqueue-only; the caller drains `g->stream` before reading `next_tokens`.
+bool decode_graph_run_batch(DecodeGraph* g, const int* ids, int n, int pos, int* next_tokens, std::string* error);
 
 void decode_graph_free(DecodeGraph* g);
 

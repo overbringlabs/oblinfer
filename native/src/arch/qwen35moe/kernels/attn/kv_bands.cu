@@ -252,13 +252,25 @@ bool decode_attention_bands(const DecodeAttnArgs& args, const KvBands& bands, Sp
     int device;
     ~Restore() { cudaSetDevice(device); }
   } restore{prev_device};
+  // A device switch is the one thing a CUDA graph cannot hold: while the step stream captures, a launch made
+  // with another device current is executed once at capture time instead of being captured. So the launch only
+  // ever rebinds when the band is on a different device than the current one, which means a plan whose bands
+  // share a device runs without a single cudaSetDevice and is capturable as it stands. A plan whose bands do not
+  // (the two-card case) still rebinds, and stays eager: see the note on streams below.
+  int bound_device = prev_device;
+  const auto bind = [&](int device) -> bool {
+    if (device == bound_device) return true;
+    if (!ok(cudaSetDevice(device), "decode_attention_bands: set band device", error)) return false;
+    bound_device = device;
+    return true;
+  };
 
   // Card 1 needs the new row (its mirror and its band are stored there) and the query (to score against it).
   // It cannot read card 0's memory, so both cross through pinned host memory, ordered by events.
   const bool peer_store = count == 2 && args.pos >= bands.bands[1].pos_begin;
   const bool peer_work = cols1 > 0 || peer_store;
   if (cross && peer_work) {
-    if (!ok(cudaSetDevice(exch->host_device), "decode_attention_bands: set host", error)) return false;
+    if (!bind(exch->host_device)) return false;
     if (exch->q_pending && !ok(cudaStreamWaitEvent(s0, exch->q_consumed, 0), "wait q consumed", error)) return false;
     if (!ok(cudaMemcpyAsync(pinned_k(*exch), args.k_new, kKvBytes, cudaMemcpyDeviceToHost, s0), "stage k_new",
             error))
@@ -277,7 +289,7 @@ bool decode_attention_bands(const DecodeAttnArgs& args, const KvBands& bands, Sp
   for (int b = 0; b < count; ++b) {
     const KvBand& band = bands.bands[b];
     if (b == 1 && !peer_work) continue;  // nothing to store and nothing to read
-    if (!ok(cudaSetDevice(band.device), "decode_attention_bands: set band device", error)) return false;
+    if (!bind(band.device)) return false;
     const cudaStream_t stream = (b == 0 || !cross) ? s0 : s1;
     DecodeAttnArgs a = args;
     a.k_cache = band.k;
@@ -327,9 +339,7 @@ bool decode_attention_bands(const DecodeAttnArgs& args, const KvBands& bands, Sp
     }
   }
 
-  if (!ok(cudaSetDevice(bands.bands[0].device), "decode_attention_bands: set host for the merge", error)) {
-    return false;
-  }
+  if (!bind(bands.bands[0].device)) return false;
   if (cross && cols1 > 0) {
     if (!ok(cudaStreamWaitEvent(s0, exch->states_ready, 0), "wait states ready", error)) return false;
     const std::size_t width = std::size_t(cols1) * sizeof(SplitState);

@@ -72,12 +72,16 @@ void DecodeGraphCapture::begin(cudaStream_t stream) {
   open_ = true;
 }
 
-void DecodeGraphCapture::end(cudaStream_t stream, const void* args, std::size_t size, std::size_t pos_offset) {
+void DecodeGraphCapture::end(cudaStream_t stream, const void* args, std::size_t size, std::size_t pos_offset,
+                             const int* counts, int expected) {
   if (!open_) throw std::runtime_error("no capture window is open");
   open_ = false;
   std::size_t after = 0;
   cudaGraph_t graph = capturing_graph(stream, &after);
   if (after <= window_) throw std::runtime_error("the position-bearing launch added no node to the capture");
+  if (counts && after - window_ != std::size_t(expected))
+    throw std::runtime_error("the launch added " + std::to_string(after - window_) + " nodes instead of " +
+                             std::to_string(expected));
   std::vector<cudaGraphNode_t> nodes(after);
   check(cudaGraphGetNodes(graph, nodes.data(), &after), "captured nodes");
   // Both argument structs open with a pointer member and carry `pos` as an int inside the recorded size, so
@@ -98,9 +102,9 @@ void DecodeGraphCapture::end(cudaStream_t stream, const void* args, std::size_t 
     std::memcpy(&node_pos, static_cast<const char*>(p.kernelParams[0]) + pos_offset, sizeof(node_pos));
     if (node_key != want_key || node_pos != want_pos)
       throw std::runtime_error("a captured node does not hold the position argument it was recorded with");
-    // The rope and attention launchers pass their args struct as the kernel's only parameter (norm_rope_kernel
-    // in rope_norm.cu; kv_store_*, decode_kernel and decode_split_kernel in decode_attn.cu), so one
-    // kernelParams entry is the whole struct. decode_graph_run rebuilds that entry per replay.
+    // The rope and attention launchers pass their args struct as the kernel's first parameter (norm_rope_kernel
+    // in rope_norm.cu; kv_store_*, decode_kernel and decode_split_kernel in decode_attn.cu; the batch store and
+    // verify kernels), so the struct is one kernelParams entry. decode_graph_run rebuilds that entry per replay.
     DecodeGraphPosNode pn;
     pn.node = nodes[i];
     pn.params = p;
@@ -108,13 +112,40 @@ void DecodeGraphCapture::end(cudaStream_t stream, const void* args, std::size_t 
     pn.params.extra = nullptr;
     pn.bytes.assign(static_cast<const char*>(p.kernelParams[0]),
                     static_cast<const char*>(p.kernelParams[0]) + size);
+    const int count = counts ? counts[i - window_] : 1;
+    for (int k = 1; k < count; ++k) pn.extra.push_back(p.kernelParams[k]);
     pn.offset = pos_offset;
     pos_nodes_.push_back(std::move(pn));
   }
 }
 
-void DecodeGraphCapture::splice(cudaStream_t stream, cudaGraph_t child) {
-  if (!child) throw std::runtime_error("no second-device graph to splice into the step");
+void DecodeGraphCapture::copy_begin(cudaStream_t stream) {
+  if (copy_open_) throw std::runtime_error("a copy window is already open");
+  capturing_graph(stream, &copy_window_);
+  copy_open_ = true;
+}
+
+void DecodeGraphCapture::copy_end(cudaStream_t stream) {
+  if (!copy_open_) throw std::runtime_error("no copy window is open");
+  copy_open_ = false;
+  std::size_t after = 0;
+  cudaGraph_t graph = capturing_graph(stream, &after);
+  if (after <= copy_window_) throw std::runtime_error("the output copy added no node to the capture");
+  std::vector<cudaGraphNode_t> nodes(after);
+  check(cudaGraphGetNodes(graph, nodes.data(), &after), "captured copy nodes");
+  for (std::size_t i = copy_window_; i < after; ++i) {
+    cudaGraphNodeType type = cudaGraphNodeTypeKernel;
+    check(cudaGraphNodeGetType(nodes[i], &type), "captured copy node type");
+    if (type != cudaGraphNodeTypeMemcpy)
+      throw std::runtime_error("the output copy captured a node that is not a memcpy");
+    DecodeGraphCopyNode cn;
+    cn.node = nodes[i];
+    check(cudaGraphMemcpyNodeGetParams(nodes[i], &cn.params), "captured copy params");
+    copy_nodes_.push_back(cn);
+  }
+}
+
+void DecodeGraphCapture::splice(cudaStream_t stream, cudaGraph_t child) {  if (!child) throw std::runtime_error("no second-device graph to splice into the step");
   if (hop_) throw std::runtime_error("a second-device graph is already waiting to be joined");
   cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
   cudaGraph_t graph = nullptr;
@@ -143,10 +174,49 @@ void decode_graph_free(DecodeGraph* g) {
   g->exec = nullptr;
   g->graph = nullptr;
   g->pos_nodes.clear();
+  g->copy_nodes.clear();
   g->stats = {};
   g->splits = 0;
+  g->n = 1;
+  g->ids_dev = 0;
+  g->ids_count = 0;
   g->stream = nullptr;
 }
+
+namespace {
+
+// Instantiates a capture that has just been ended, tallies its nodes, hands the per-replay patch lists to `g`
+// and uploads the executable. Shared by the single-token and the verify step so the two cannot drift.
+void finish_capture(DecodeGraph* g, cudaGraph_t graph, DecodeGraphCapture* cap) {
+  g->graph = graph;
+  check(cudaGraphInstantiate(&g->exec, graph, 0), "instantiate the step graph");
+
+  std::size_t n = 0;
+  check(cudaGraphGetNodes(graph, nullptr, &n), "step graph nodes");
+  g->stats.nodes = int(n);
+  std::vector<cudaGraphNode_t> nodes(n);
+  check(cudaGraphGetNodes(graph, nodes.data(), &n), "step graph node list");
+  for (cudaGraphNode_t node : nodes) {
+    cudaGraphNodeType type = cudaGraphNodeTypeKernel;
+    check(cudaGraphNodeGetType(node, &type), "step graph node type");
+    if (type == cudaGraphNodeTypeKernel) ++g->stats.kernels;
+    else if (type == cudaGraphNodeTypeMemcpy) ++g->stats.copies;
+    else if (type == cudaGraphNodeTypeMemset) ++g->stats.memsets;
+    // A spliced second-device graph lands as a node that executes an embedded graph.
+    else if (type == cudaGraphNodeTypeGraph) ++g->stats.hops;
+  }
+  // The recorder says how many hops it spliced; the graph says how many landed. A difference is dropped work.
+  if (g->stats.hops != cap->hops())
+    throw std::runtime_error("the captured step holds " + std::to_string(g->stats.hops) + " of " +
+                             std::to_string(cap->hops()) + " second-device hops");
+  g->pos_nodes = cap->take_pos_nodes();
+  g->copy_nodes = cap->take_copy_nodes();
+  g->stats.pos_nodes = int(g->pos_nodes.size());
+  if (g->pos_nodes.empty()) throw std::runtime_error("the captured step holds no position-bearing node");
+  check(cudaGraphUpload(g->exec, g->stream), "upload the step graph");
+}
+
+}  // namespace
 
 bool decode_graph_build(DecodeGraph* g, Decoder& dec, int splits, std::string* error) {
   if (!g) return false;
@@ -171,31 +241,7 @@ bool decode_graph_build(DecodeGraph* g, Decoder& dec, int splits, std::string* e
       throw;
     }
     check(cudaStreamEndCapture(g->stream, &graph), "end the step capture");
-    g->graph = graph;
-    check(cudaGraphInstantiate(&g->exec, graph, 0), "instantiate the step graph");
-
-    std::size_t n = 0;
-    check(cudaGraphGetNodes(graph, nullptr, &n), "step graph nodes");
-    g->stats.nodes = int(n);
-    std::vector<cudaGraphNode_t> nodes(n);
-    check(cudaGraphGetNodes(graph, nodes.data(), &n), "step graph node list");
-    for (cudaGraphNode_t node : nodes) {
-      cudaGraphNodeType type = cudaGraphNodeTypeKernel;
-      check(cudaGraphNodeGetType(node, &type), "step graph node type");
-      if (type == cudaGraphNodeTypeKernel) ++g->stats.kernels;
-      else if (type == cudaGraphNodeTypeMemcpy) ++g->stats.copies;
-      else if (type == cudaGraphNodeTypeMemset) ++g->stats.memsets;
-      // A spliced second-device graph lands as a node that executes an embedded graph.
-      else if (type == cudaGraphNodeTypeGraph) ++g->stats.hops;
-    }
-    // The recorder says how many hops it spliced; the graph says how many landed. A difference is dropped work.
-    if (g->stats.hops != cap.hops())
-      throw std::runtime_error("the captured step holds " + std::to_string(g->stats.hops) + " of " +
-                               std::to_string(cap.hops()) + " second-device hops");
-    g->pos_nodes = cap.take_pos_nodes();
-    g->stats.pos_nodes = int(g->pos_nodes.size());
-    if (g->pos_nodes.empty()) throw std::runtime_error("the captured step holds no position-bearing node");
-    check(cudaGraphUpload(g->exec, g->stream), "upload the step graph");
+    finish_capture(g, graph, &cap);
     return true;
   } catch (const std::exception& e) {
     decode_graph_free(g);
@@ -204,23 +250,105 @@ bool decode_graph_build(DecodeGraph* g, Decoder& dec, int splits, std::string* e
   }
 }
 
+namespace {
+
+// Rewrites the position inside every argument the capture registered. Returns false with the reason on the
+// first node that refuses the patch, which is what tells the caller to drop the graph and step eagerly.
+bool patch_positions(DecodeGraph* g, int pos, std::string* error) {
+  for (auto& node : g->pos_nodes) {
+    if (node.offset + sizeof(pos) > node.bytes.size()) {
+      if (error) *error = "the captured argument is shorter than its position field";
+      return false;
+    }
+    std::memcpy(node.bytes.data() + node.offset, &pos, sizeof(pos));
+    // The whole argument list is rebuilt: the struct from our own copy, then the node's own pointers for the
+    // scalars a launch passed beside it.
+    void* kp[4] = {node.bytes.data(), nullptr, nullptr, nullptr};
+    for (std::size_t k = 0; k < node.extra.size() && k + 1 < 4; ++k) kp[k + 1] = node.extra[k];
+    cudaKernelNodeParams p = node.params;
+    p.kernelParams = kp;  // the array only has to outlive this call
+    p.extra = nullptr;
+    const cudaError_t err = cudaGraphExecKernelNodeSetParams(g->exec, node.node, &p);
+    if (err != cudaSuccess) {
+      if (error) *error = std::string("rewrite the captured position: ") + cudaGetErrorString(err);
+      return false;
+    }
+  }
+  return true;
+}
+
+}  // namespace
+
+bool decode_graph_build_batch(DecodeGraph* g, Decoder& dec, int n, int pos, std::string* error) {
+  if (!g) return false;
+  decode_graph_free(g);
+  try {
+    if (n < 1 || n > attn::BATCH_MAX) throw std::runtime_error("verify width outside 1..BATCH_MAX");
+    if (pos < 0 || pos + n > dec.max_pos()) throw std::runtime_error("the verify block leaves the cache");
+    // A band plan that splits the cache across the cards puts the peer's store and split inside the step, and
+    // those carry the position by value; a spliced child graph cannot be patched afterwards (decode_graph.h).
+    if (dec.bands_split())
+      throw std::runtime_error("a two-card band plan runs eager: the peer's band kernels carry the position");
+    if (!dec.prepare_batch_graph(n, error)) return false;
+    if (!dec.prepare_graph(error)) return false;  // the capture stream and the step-input ints
+    g->n = n;
+    g->splits = dec.splits_at(pos + n - 1);
+    g->stream = dec.graph_stream();
+    g->ids_dev = as_handle(dec.batch_ids_dev());
+    g->ids_count = n;
+
+    DecodeGraphCapture cap;
+    check(cudaStreamBeginCapture(g->stream, cudaStreamCaptureModeThreadLocal), "begin the verify capture");
+    cudaGraph_t graph = nullptr;
+    try {
+      dec.enqueue_batch_graph(n, pos, &cap);
+    } catch (...) {
+      if (cudaStreamEndCapture(g->stream, &graph) == cudaSuccess && graph) cudaGraphDestroy(graph);
+      throw;
+    }
+    check(cudaStreamEndCapture(g->stream, &graph), "end the verify capture");
+    finish_capture(g, graph, &cap);
+    if (g->copy_nodes.empty()) throw std::runtime_error("the captured verify step holds no output copy");
+    return true;
+  } catch (const std::exception& e) {
+    decode_graph_free(g);
+    if (error) *error = e.what();
+    return false;
+  }
+}
+
+bool decode_graph_run_batch(DecodeGraph* g, const int* ids, int n, int pos, int* next_tokens, std::string* error) {
+  const auto fail = [&](const std::string& what) {
+    if (error) *error = what;
+    return false;
+  };
+  if (!g || !g->exec) return fail("no captured verify step for this width and bucket");
+  if (!ids || !next_tokens) return fail("the verify step needs ids and an output array");
+  if (n != g->ids_count) return fail("the verify width does not match the captured step");
+  if (!patch_positions(g, pos, error)) return false;
+  // The id block is the one input the graph reads from device memory rather than from a captured argument, so
+  // it is staged on the replay stream instead of patched. n is at most eight ints.
+  const cudaError_t in =
+      cudaMemcpyAsync(as_pointer(g->ids_dev), ids, std::size_t(n) * sizeof(int), cudaMemcpyHostToDevice, g->stream);
+  if (in != cudaSuccess) return fail(std::string("stage the verify ids: ") + cudaGetErrorString(in));
+  for (auto& copy : g->copy_nodes) {
+    cudaMemcpy3DParms p = copy.params;
+    p.dstPtr.ptr = next_tokens;  // source, pitch and extent stay as captured
+    const cudaError_t err = cudaGraphExecMemcpyNodeSetParams(g->exec, copy.node, &p);
+    if (err != cudaSuccess) return fail(std::string("repoint the captured output copy: ") + cudaGetErrorString(err));
+  }
+  const cudaError_t launch = cudaGraphLaunch(g->exec, g->stream);
+  if (launch != cudaSuccess) return fail(std::string("replay the verify graph: ") + cudaGetErrorString(launch));
+  return true;
+}
+
 bool decode_graph_run(DecodeGraph* g, int token, int pos, std::string* error) {
   const auto fail = [&](const std::string& what) {
     if (error) *error = what;
     return false;
   };
   if (!g || !g->exec) return fail("no captured step for this bucket");
-  for (auto& node : g->pos_nodes) {
-    if (node.offset + sizeof(pos) > node.bytes.size())
-      return fail("the captured argument is shorter than its position field");
-    std::memcpy(node.bytes.data() + node.offset, &pos, sizeof(pos));
-    void* kp[1] = {node.bytes.data()};  // the array only has to outlive this call
-    cudaKernelNodeParams p = node.params;
-    p.kernelParams = kp;
-    p.extra = nullptr;
-    const cudaError_t err = cudaGraphExecKernelNodeSetParams(g->exec, node.node, &p);
-    if (err != cudaSuccess) return fail(std::string("rewrite the captured position: ") + cudaGetErrorString(err));
-  }
+  if (!patch_positions(g, pos, error)) return false;
   const cudaError_t in = set_step_inputs(token, pos, static_cast<int*>(as_pointer(g->token_dev)),
                   static_cast<int*>(as_pointer(g->pos_dev)), g->stream);
   if (in != cudaSuccess) return fail(std::string("step inputs: ") + cudaGetErrorString(in));

@@ -13,6 +13,9 @@
 // Env: QWEN35MOE_SNAPSHOT (required), QWEN35MOE_STEP_BATCH_MAXPOS (default 2048),
 //      QWEN35MOE_STEP_BATCH_DEPTHS (default 1024,258048), QWEN35MOE_STEP_BATCH_ITERS (default 8),
 //      QWEN35MOE_STEP_BATCH_SKIP_TIMING=1 to run only the correctness part.
+//      QWEN35MOE_GRAPH=1 runs the same checks with the step and the verify block captured (one launch per
+//      step), which takes a single cache per layer: the band plan is dormant under 98304 positions and
+//      QWEN35MOE_KV_BANDS=0 is needed above it, where the whole cache has to fit on one card.
 #include "common/test_util.h"
 
 #include "arch/qwen35moe/model/decoder.h"
@@ -279,6 +282,44 @@ int main(int argc, char** argv) {
               within ? "PASS" : "FAIL", worst_rel, worst_n);
   ok &= within;
   (void)worst_pos;
+
+  // ---- 2b. the same block one position later ----
+  // With QWEN35MOE_GRAPH=1 the graphs for pos's (n, split bucket) were built by the passes above, and `pos + 1`
+  // falls in the same bucket: this section replays them at a different position, which is the whole point of
+  // patching `pos` instead of re-capturing. Without the graph it is one more agreement check.
+  {
+    std::printf("\n%-3s %-8s %s\n", "n", "ids", "the block one position later");
+    for (int n : {2, 4, 8}) {
+      if (!decoder.restore_gdn(&error)) {
+        std::printf("FAIL restore (n=%d, pos+1): %s\n", n, error.c_str());
+        return 1;
+      }
+      std::vector<int> want(std::size_t(n), -1);
+      for (int t = 0; t < n; ++t) {
+        if (!decoder.step(drafts[std::size_t(t)], pos + 1 + t, &want[std::size_t(t)], &error)) {
+          std::printf("FAIL step (n=%d, pos+1, t=%d): %s\n", n, t, error.c_str());
+          return 1;
+        }
+      }
+      if (!decoder.restore_gdn(&error)) {
+        std::printf("FAIL restore (n=%d, pos+1): %s\n", n, error.c_str());
+        return 1;
+      }
+      std::vector<int> got(std::size_t(n), -1);
+      if (!decoder.step_batch(drafts.data(), n, pos + 1, got.data(), &error)) {
+        std::printf("FAIL step_batch(%d) at pos+1: %s\n", n, error.c_str());
+        return 1;
+      }
+      const bool same = got == want;
+      if (!same) {
+        std::printf("  n=%d:", n);
+        for (int t = 0; t < n; ++t) std::printf(" %d/%d", got[std::size_t(t)], want[std::size_t(t)]);
+        std::printf("\n");
+      }
+      std::printf("%-3d %-8s %s\n", n, same ? "same" : "DIFF", same ? "PASS" : "FAIL");
+      ok &= same;
+    }
+  }
 
   // ---- 3. cost ----
   unsetenv("QWEN35MOE_BATCH_AT_ONE");

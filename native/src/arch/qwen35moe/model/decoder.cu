@@ -494,10 +494,15 @@ bool Decoder::init(const TextArena& arena, int max_pos, std::string* error) {
     }
 
     use_graph_ = std::getenv("QWEN35MOE_GRAPH") && std::string(std::getenv("QWEN35MOE_GRAPH")) == "1";
-    // A banded step switches the current device inside the layer loop, which a capture may not contain, so the
-    // step stays eager while bands are on. The per-device child graphs the MoE hop uses are the way back.
+    // A cross-card band launch switches the host thread's device inside the step, and a launch issued while the
+    // step stream captures and another device is current is executed once at capture time instead of being
+    // captured. The MoE hop reaches the graph as a child graph because it is position-free; the peer band's
+    // store and split are not, and a child graph is frozen once the executable exists (decode_graph.h has the
+    // measurements). So the step and the verify block stay eager while a plan splits.
     if (use_graph_ && kv_bands_on_) {
-      std::fprintf(stderr, "[qwen35moe] QWEN35MOE_GRAPH=1 ignored: banded KV runs eager on two cards\n");
+      std::fprintf(stderr,
+                   "[qwen35moe] QWEN35MOE_GRAPH=1 ignored: a two-card band plan runs eager. QWEN35MOE_KV_BANDS=0 "
+                   "captures a single cache if the capacity fits one card\n");
       std::fflush(stderr);
       use_graph_ = false;
     }
@@ -510,7 +515,7 @@ bool Decoder::init(const TextArena& arena, int max_pos, std::string* error) {
     // Capturing a step cannot coexist with these: SWAP_QG reassigns the query/gate buffers on every call, so a
     // fixed graph would not follow the layer loop, and the dump and debug paths read activations back to the
     // host inside the loop.
-    for (const char* forbid : {"QWEN35MOE_SWAP_QG", "QWEN35MOE_DUMP", "QWEN35MOE_DEBUG"}) {
+    for (const char* forbid : {"QWEN35MOE_SWAP_QG", "QWEN35MOE_DUMP", "QWEN35MOE_DEBUG", "QWEN35MOE_BATCH_DUMP"}) {
       if (use_graph_ && std::getenv(forbid)) {
         std::fprintf(stderr, "[qwen35moe] QWEN35MOE_GRAPH=1 ignored: %s is set\n", forbid);
         std::fflush(stderr);
@@ -644,6 +649,18 @@ void Decoder::at(const Args& args, std::size_t pos_offset, Launch&& launch) {
   cap_->end(s_, &args, sizeof(args), pos_offset);
 }
 
+template <typename Args, typename Launch>
+void Decoder::at_multi(const Args& args, std::size_t pos_offset, const int* counts, int expected,
+                       Launch&& launch) {
+  if (!cap_) {
+    launch();
+    return;
+  }
+  cap_->begin(s_);
+  launch();
+  cap_->end(s_, &args, sizeof(args), pos_offset, counts, expected);
+}
+
 void Decoder::clear(void* p, std::size_t bytes) {
   // cudaMemset enqueues no node inside a capture and reports no error: the work would simply be missing.
   check(cudaMemsetAsync(p, 0, bytes, s_), "clear");
@@ -739,8 +756,10 @@ void Decoder::full_layer(int l, int pos) {
   // One split per 2048 positions keeps the SMs busy; the count is also the graph bucket.
   dec.splits = splits_at(pos);
   if (kv_bands_on_ && bands.count == 2) {
-    // Both cards stream the positions they hold. The call switches the current device, so it stays outside
-    // the graph (see the note on QWEN35MOE_GRAPH in init) and the position needs no node patch.
+    // Both cards stream the positions they hold. A capture cannot hold this launch: it switches the host
+    // thread's device, and the peer's store and split carry the position by value, so the child-graph splice the
+    // MoE hop uses has nothing position-free to take. init() keeps the step eager while a plan splits.
+    if (cap_) throw std::runtime_error("banded attention: a two-card band launch cannot be captured");
     std::string band_error;
     if (!decode_attention_bands(dec, bands, kv_partial_, dec.splits, s_, s1_, &band_error, &kv_exchange_)) {
       throw std::runtime_error("banded attention: " + band_error);
@@ -1201,7 +1220,8 @@ void Decoder::batch_full_layer(int l, int pos, int n) {
   rope.pos0 = pos;
   rope.n = n;
   rope.eps = EPS;
-  check(kernels::qk_norm_rope_rows(rope, s_), "batch qk norm rope");
+  at(rope, offsetof(kernels::QkNormRopeRowsArgs, pos0),
+     [&] { check(kernels::qk_norm_rope_rows(rope, s_), "batch qk norm rope"); });
 
   const KvBands& bands = kv_bands_[slot];
   if (bands.count == 2) {
@@ -1240,13 +1260,18 @@ void Decoder::batch_attention_local(int slot, int pos, int n) {
   dec.partial = ba_.partial;
   dec.splits = splits_at(pos + n - 1);
   dec.n = n;
-  check(kernels::batch_attention(dec, s_), "batch attention");
+  // Two store launches carry the block's side after the struct; the verify launch and the combine carry the
+  // struct alone.
+  static const int kCounts[4] = {2, 2, 1, 1};
+  at_multi(dec, offsetof(kernels::BatchAttnArgs, pos0), kCounts, 4,
+           [&] { check(kernels::batch_attention(dec, s_), "batch attention"); });
 }
 
 void Decoder::batch_attention_bands(int slot, int pos, int n) {
   // Each band runs the flash columns it holds whole, merges them into one state per head, and only the peer's
   // merged states cross the host. That is 66 KB per layer instead of the 1.3 MB the per-column states would
   // cost, and the host card joins the two bands with one more combine over two splits.
+  if (cap_) throw std::runtime_error("batch attention: a two-card band plan cannot be captured");
   const KvBands& bands = kv_bands_[slot];
   const int splits = splits_at(pos + n - 1);
   const int c0 = kv_band_columns(bands, pos + n - 1, splits);
@@ -1372,7 +1397,7 @@ void Decoder::batch_attention_bands(int slot, int pos, int n) {
   }
 }
 
-void Decoder::batch_moe(int l, int n) {
+void Decoder::batch_moe(int l, int n, bool captured) {
   // One routing pass for the block: the logits are the single-token router's, so the ids and weights are too.
   kernels::BatchRouterArgs router;
   router.weight = static_cast<const __nv_bfloat16*>(ptr(layer_name(l, "mlp.gate.weight")));
@@ -1392,36 +1417,40 @@ void Decoder::batch_moe(int l, int n) {
 
   if (hop) {
     // n rows out in one copy per layer: this is what keeps the per-position overhead off the block.
-    if (l >= 2) check(cudaStreamWaitEvent(s_, bev_x_free_[bexch_], 0), "batch x free");
+    if (!captured && l >= 2) check(cudaStreamWaitEvent(s_, bev_x_free_[bexch_], 0), "batch x free");
     check(cudaMemcpyAsync(slot->x, ba_.h2, rows, cudaMemcpyDeviceToHost, s_), "batch x out");
     check(cudaMemcpyAsync(slot->ids, ba_.ids, routing * 4, cudaMemcpyDeviceToHost, s_), "batch ids out");
     check(cudaMemcpyAsync(slot->weights, ba_.weights, routing * 4, cudaMemcpyDeviceToHost, s_),
           "batch weights out");
-    check(cudaEventRecord(bev_x_[bexch_], s_), "batch x ready");
-    check(cudaSetDevice(dev1_), "set device 1");
-    check(cudaStreamWaitEvent(s1_, bev_x_[bexch_], 0), "batch wait x");
-    BatchCard& c1 = batch_[1];
-    check(cudaMemcpyAsync(c1.peer_x, slot->x, rows, cudaMemcpyHostToDevice, s1_), "batch x in");
-    check(cudaMemcpyAsync(c1.peer_ids, slot->ids, routing * 4, cudaMemcpyHostToDevice, s1_), "batch ids in");
-    check(cudaMemcpyAsync(c1.peer_weights, slot->weights, routing * 4, cudaMemcpyHostToDevice, s1_),
-          "batch weights in");
-    kernels::BatchMoeArgs a1;
-    a1.layers = c1.layers + std::size_t(l) * EXPERTS;
-    a1.x = static_cast<const float*>(c1.peer_x);
-    a1.ids = c1.peer_ids;
-    a1.weights = c1.peer_weights;
-    a1.y = static_cast<float*>(c1.peer_y);
-    a1.scratch_gate = c1.gate;
-    a1.scratch_up = c1.up;
-    a1.scratch_down = c1.down;
-    a1.plan = {c1.unique_ids, c1.unique_count, c1.pair_unique, c1.pair_of, c1.rows};
-    a1.n = n;
-    check(kernels::batch_moe_apply(a1, s1_), "batch moe dev1");
-    check(cudaEventRecord(bev_x_free_[bexch_], s1_), "batch x consumed");
-    if (l >= 2) check(cudaStreamWaitEvent(s1_, bev_y_free_[bexch_], 0), "batch y free");
-    check(cudaMemcpyAsync(slot->y, c1.peer_y, rows, cudaMemcpyDeviceToHost, s1_), "batch y back");
-    check(cudaEventRecord(bev_y_[bexch_], s1_), "batch y ready");
-    check(cudaSetDevice(dev0_), "set device 0");
+    if (captured) {
+      cap_->splice(s_, batch_hop_graph(l, n));  // device 1 stays unbound here: the hop is a node, not a launch
+    } else {
+      check(cudaEventRecord(bev_x_[bexch_], s_), "batch x ready");
+      check(cudaSetDevice(dev1_), "set device 1");
+      check(cudaStreamWaitEvent(s1_, bev_x_[bexch_], 0), "batch wait x");
+      BatchCard& c1 = batch_[1];
+      check(cudaMemcpyAsync(c1.peer_x, slot->x, rows, cudaMemcpyHostToDevice, s1_), "batch x in");
+      check(cudaMemcpyAsync(c1.peer_ids, slot->ids, routing * 4, cudaMemcpyHostToDevice, s1_), "batch ids in");
+      check(cudaMemcpyAsync(c1.peer_weights, slot->weights, routing * 4, cudaMemcpyHostToDevice, s1_),
+            "batch weights in");
+      kernels::BatchMoeArgs a1;
+      a1.layers = c1.layers + std::size_t(l) * EXPERTS;
+      a1.x = static_cast<const float*>(c1.peer_x);
+      a1.ids = c1.peer_ids;
+      a1.weights = c1.peer_weights;
+      a1.y = static_cast<float*>(c1.peer_y);
+      a1.scratch_gate = c1.gate;
+      a1.scratch_up = c1.up;
+      a1.scratch_down = c1.down;
+      a1.plan = {c1.unique_ids, c1.unique_count, c1.pair_unique, c1.pair_of, c1.rows};
+      a1.n = n;
+      check(kernels::batch_moe_apply(a1, s1_), "batch moe dev1");
+      check(cudaEventRecord(bev_x_free_[bexch_], s1_), "batch x consumed");
+      if (l >= 2) check(cudaStreamWaitEvent(s1_, bev_y_free_[bexch_], 0), "batch y free");
+      check(cudaMemcpyAsync(slot->y, c1.peer_y, rows, cudaMemcpyDeviceToHost, s1_), "batch y back");
+      check(cudaEventRecord(bev_y_[bexch_], s1_), "batch y ready");
+      check(cudaSetDevice(dev0_), "set device 0");
+    }
   } else {
     clear(ba_.moe, rows);
   }
@@ -1441,10 +1470,16 @@ void Decoder::batch_moe(int l, int n) {
   check(kernels::batch_moe_apply(a0, s_), "batch moe dev0");
 
   if (hop) {
-    check(cudaStreamWaitEvent(s_, bev_y_[bexch_], 0), "batch wait y");
+    // The join leaves the device-0 experts above running beside the hop, as the eager event pair does. What
+    // follows reads the pinned slot either way; only the event bookkeeping is eager-only.
+    if (captured) {
+      cap_->join(s_);
+    } else {
+      check(cudaStreamWaitEvent(s_, bev_y_[bexch_], 0), "batch wait y");
+    }
     check(cudaMemcpyAsync(ba_.y, slot->y, rows, cudaMemcpyHostToDevice, s_), "batch y in");
     check(attn::axpy(ba_.moe, ba_.y, 1.0f, n * HIDDEN, s_), "batch merge expert partials");
-    check(cudaEventRecord(bev_y_free_[bexch_], s_), "batch y consumed");
+    if (!captured) check(cudaEventRecord(bev_y_free_[bexch_], s_), "batch y consumed");
   }
 
   // The shared expert, four launches for the block: gate and up at verify width, the SiLU product, the down
@@ -1468,17 +1503,25 @@ void Decoder::batch_moe(int l, int n) {
         "batch shared gate");
 }
 
-void Decoder::batch_body(const int* ids, int n, int pos) {
+void Decoder::batch_body(const int* ids, int n, int pos, bool captured) {
   const __nv_bfloat16* embed =
       static_cast<const __nv_bfloat16*>(ptr("model.language_model.embed_tokens.weight"));
-  check(cudaMemcpyAsync(ba_.dev_ids, ids, std::size_t(n) * 4, cudaMemcpyHostToDevice, s_), "batch ids in");
+  // A capture cannot carry the ids as a host pointer: the embedding kernel reads them out of ba_.dev_ids, which
+  // a replay stages right before the launch. The eager path stages them here, on the same stream.
+  if (!captured) check(cudaMemcpyAsync(ba_.dev_ids, ids, std::size_t(n) * 4, cudaMemcpyHostToDevice, s_), "batch ids in");
   check(kernels::embedding_rows(embed, ba_.dev_ids, ba_.x, n, HIDDEN, s_), "batch embedding");
+  const bool dump = !captured && std::getenv("QWEN35MOE_BATCH_DUMP");
+  // The same measurement switch the single-token step has: the full-attention layer's mixer output is zeroed
+  // instead of computed, so a run isolates everything but the attention term.
+  const bool skip_attn = std::getenv("QWEN35MOE_SKIP_ATTN") != nullptr;
 
   for (int l = 0; l < LAYERS; ++l) {
     check(kernels::rms_norm_rows(ba_.x, f32(layer_name(l, "input_layernorm.weight"), true), ba_.h, n, HIDDEN, EPS,
                                  s_),
           "batch input norm");
-    if (is_full_layer(l)) {
+    if (is_full_layer(l) && skip_attn) {
+      clear(ba_.y, std::size_t(n) * HIDDEN * 4);
+    } else if (is_full_layer(l)) {
       batch_full_layer(l, pos, n);
     } else {
       batch_linear_layer(l, n);
@@ -1487,10 +1530,10 @@ void Decoder::batch_body(const int* ids, int n, int pos) {
     check(kernels::rms_norm_rows(ba_.x, f32(layer_name(l, "post_attention_layernorm.weight"), true), ba_.h2, n,
                                  HIDDEN, EPS, s_),
           "batch post norm");
-    batch_moe(l, n);
+    batch_moe(l, n, captured);
     check(attn::axpy(ba_.x, ba_.moe, 1.0f, n * HIDDEN, s_), "batch moe residual");
     check(attn::axpy(ba_.x, ba_.shared, 1.0f, n * HIDDEN, s_), "batch shared residual");
-    if (std::getenv("QWEN35MOE_BATCH_DUMP")) {
+    if (dump) {
       // Which stage of which layer first produces a non-finite value, at verify width.
       std::vector<float> out(Q_DIM), mixer(HIDDEN), res(HIDDEN);
       check(cudaMemcpy(out.data(), ba_.attn, Q_DIM * 4, cudaMemcpyDeviceToHost), "batch dump attn");
@@ -1540,11 +1583,23 @@ bool Decoder::step_batch(const int* ids, int n, int pos, int* next_tokens, std::
     }
     ensure_batch();
     last_pos_ = pos + n - 1;
-    s_ = nullptr;
-    cap_ = nullptr;  // the batch path is eager: it switches devices inside the layer loop
-    batch_body(ids, n, pos);
-    check(kernels::argmax_rows(ba_.logits, n, VOCAB, ba_.argmax, s_), "batch argmax");
-    read_back(next_tokens, ba_.argmax, std::size_t(n) * 4);
+    if (DecodeGraph* graph = batch_graph_for(n, pos)) {
+      // One replay: the patch (position, ids, output destination) and the launch. The output copy is a node of
+      // the graph, so the n ids land in `next_tokens` when the stream drains and the host copies nothing.
+      std::string why;
+      s_ = graph->stream;
+      cap_ = nullptr;
+      if (!decode_graph_run_batch(graph, ids, n, pos, next_tokens, &why))
+        throw std::runtime_error("verify step graph replay: " + why);
+      check(cudaStreamSynchronize(graph->stream), "verify step sync");
+    } else {
+      s_ = nullptr;
+      cap_ = nullptr;  // the batch path's eager form switches devices inside the layer loop
+      batch_body(ids, n, pos, false);
+      batch_primed_[n] = true;  // a capture may now assume every module is loaded and every cache warm
+      check(kernels::argmax_rows(ba_.logits, n, VOCAB, ba_.argmax, s_), "batch argmax");
+      read_back(next_tokens, ba_.argmax, std::size_t(n) * 4);
+    }
     if (batch_logits_kept_) {
       read_back(batch_logits_host_.data(), ba_.logits, std::size_t(n) * VOCAB * 4);
       read_back(batch_residual_host_.data(), ba_.x, std::size_t(n) * HIDDEN * 4);
@@ -1646,6 +1701,133 @@ void Decoder::enqueue_graph(int pos, DecodeGraphCapture* cap) {
   }
   s_ = saved_stream;
   cap_ = saved_cap;
+}
+
+bool Decoder::bands_split() const {
+  // One plan per full-attention layer, and the decision at init is all-or-nothing, so the first layer speaks for
+  // every one of them.
+  for (int i = 0; i < NUM_FULL_LAYERS; ++i) {
+    if (kv_bands_[i].count == 2) return true;
+  }
+  return false;
+}
+
+cudaGraph_t Decoder::batch_hop_graph(int l, int n) const {
+  if (l < 0 || l >= LAYERS || n < 1 || n > kernels::BATCH_MAX) return nullptr;
+  const std::size_t index = std::size_t(n) * LAYERS + std::size_t(l);
+  return index < batch_hop_graphs_.size() ? batch_hop_graphs_[index] : nullptr;
+}
+
+bool Decoder::prepare_batch_graph(int n, std::string* error) {
+  try {
+    if (n < 1 || n > kernels::BATCH_MAX)
+      throw std::runtime_error("prepare_batch_graph: width outside 1..BATCH_MAX");
+    ensure_batch();
+    if (!argmax_host_) {
+      check(cudaHostAlloc(reinterpret_cast<void**>(&argmax_host_), std::size_t(kernels::BATCH_MAX) * sizeof(int),
+                          cudaHostAllocDefault),
+            "output staging");
+    }
+    if (dev1_ == dev0_) return true;
+    if (int(batch_hop_done_.size()) != kernels::BATCH_MAX + 1) batch_hop_done_.assign(kernels::BATCH_MAX + 1, 0);
+    if (batch_hop_done_[std::size_t(n)]) return true;
+    batch_hop_graphs_.resize(std::size_t(kernels::BATCH_MAX + 1) * LAYERS, nullptr);
+    // Card 1's half of every MoE layer at this width, captured with device 1 bound outside the capture (a graph
+    // may not switch device inside itself) and with no event in it: the step graph's child node edges are the
+    // hop's fork and join. The hop carries no position, so one graph per layer serves every bucket of the width.
+    check(cudaSetDevice(dev1_), "set device 1");
+    const std::size_t rows = std::size_t(n) * HIDDEN * 4;
+    const std::size_t routing = std::size_t(n) * attn::ROUTER_TOP_K;
+    BatchCard& c1 = batch_[1];
+    for (int l = 0; l < LAYERS; ++l) {
+      BatchExchange* slot = bpinned_ + (l & 1);
+      kernels::BatchMoeArgs a1;
+      a1.layers = c1.layers + std::size_t(l) * EXPERTS;
+      a1.x = static_cast<const float*>(c1.peer_x);
+      a1.ids = c1.peer_ids;
+      a1.weights = c1.peer_weights;
+      a1.y = static_cast<float*>(c1.peer_y);
+      a1.scratch_gate = c1.gate;
+      a1.scratch_up = c1.up;
+      a1.scratch_down = c1.down;
+      a1.plan = {c1.unique_ids, c1.unique_count, c1.pair_unique, c1.pair_of, c1.rows};
+      a1.n = n;
+      check(cudaStreamBeginCapture(s1_, cudaStreamCaptureModeThreadLocal), "begin batch hop capture");
+      cudaGraph_t hop = nullptr;
+      try {
+        check(cudaMemcpyAsync(c1.peer_x, slot->x, rows, cudaMemcpyHostToDevice, s1_), "batch x in");
+        check(cudaMemcpyAsync(c1.peer_ids, slot->ids, routing * 4, cudaMemcpyHostToDevice, s1_), "batch ids in");
+        check(cudaMemcpyAsync(c1.peer_weights, slot->weights, routing * 4, cudaMemcpyHostToDevice, s1_),
+              "batch weights in");
+        check(kernels::batch_moe_apply(a1, s1_), "batch moe dev1 capture");
+        check(cudaMemcpyAsync(slot->y, c1.peer_y, rows, cudaMemcpyDeviceToHost, s1_), "batch y back");
+        check(cudaStreamEndCapture(s1_, &hop), "end batch hop capture");
+      } catch (...) {
+        cudaGraph_t discard = nullptr;
+        if (cudaStreamEndCapture(s1_, &discard) == cudaSuccess && discard) cudaGraphDestroy(discard);
+        throw;
+      }
+      batch_hop_graphs_[std::size_t(n) * LAYERS + std::size_t(l)] = hop;
+    }
+    check(cudaSetDevice(dev0_), "set device 0");
+    batch_hop_done_[std::size_t(n)] = 1;
+    return true;
+  } catch (const std::exception& e) {
+    if (error) *error = e.what();
+    return false;
+  }
+}
+
+void Decoder::enqueue_batch_graph(int n, int pos, DecodeGraphCapture* cap) {
+  const cudaStream_t saved_stream = s_;
+  DecodeGraphCapture* const saved_cap = cap_;
+  s_ = cap0_;
+  cap_ = cap;
+  try {
+    // The ids are irrelevant here: the captured embedding node reads ba_.dev_ids, and capture runs nothing.
+    batch_body(nullptr, n, pos, true);
+    check(kernels::argmax_rows(ba_.logits, n, VOCAB, ba_.argmax, s_), "batch argmax");
+    // The step's output: one copy of n ints, whose host destination the replay points at the caller's array.
+    cap_->copy_begin(s_);
+    copy(argmax_host_, ba_.argmax, std::size_t(n) * sizeof(int), cudaMemcpyDeviceToHost);
+    cap_->copy_end(s_);
+  } catch (...) {
+    s_ = saved_stream;
+    cap_ = saved_cap;
+    throw;
+  }
+  s_ = saved_stream;
+  cap_ = saved_cap;
+}
+
+DecodeGraph* Decoder::batch_graph_for(int n, int pos) {
+  if (!use_graph_ || batch_graph_off_) return nullptr;
+  const int splits = splits_at(pos + n - 1);
+  const int key = n * (kernels::kMaxSplits + 1) + splits;
+  const auto hit = batch_graphs_.find(key);
+  if (hit != batch_graphs_.end()) return &hit->second;
+  if (n < 1 || n > kernels::BATCH_MAX || !batch_primed_[n]) return nullptr;  // one eager block per width first
+  DecodeGraph& graph = batch_graphs_[key];
+  std::string why;
+  if (decode_graph_build_batch(&graph, *this, n, pos, &why)) {
+    std::fprintf(stderr,
+                 "[qwen35moe] captured a %d-token verify step: n=%d splits=%d at pos=%d, %d nodes (%d kernels, "
+                 "%d copies, %d second-device hops), %d position nodes and %d output copies patched per replay\n",
+                 n, n, splits, pos, graph.stats.nodes, graph.stats.kernels, graph.stats.copies, graph.stats.hops,
+                 graph.stats.pos_nodes, int(graph.copy_nodes.size()));
+    std::fflush(stderr);
+    return &graph;
+  }
+  batch_graphs_.erase(key);
+  // A capture that failed once fails on every position of the bucket, so the verify path stays eager for the
+  // rest of the run instead of paying for the attempt per step.
+  batch_graph_off_ = true;
+  if (!batch_graph_reported_) {
+    batch_graph_reported_ = true;
+    std::fprintf(stderr, "[qwen35moe] verify step graph off, stepping eagerly: %s\n", why.c_str());
+    std::fflush(stderr);
+  }
+  return nullptr;
 }
 
 DecodeGraph* Decoder::graph_for(int pos) {
