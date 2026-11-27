@@ -119,3 +119,12 @@ ingine_add_test(NAME model_qwen38_names SOURCES test_qwen38_names.cpp LIBS qwen3
 # (cross-card sum) slots -- 408 native, 407 grafted -- are counted for the Phase 3 exchange
 # budget. Host only: no GPU, no model files.
 ingine_add_test(NAME model_qwen38_placement SOURCES test_qwen38_placement.cpp LIBS qwen38_placement qwen38_names TIMEOUT 120)
+
+# Phase 1 end-to-end on the real checkpoint: the ring's exact sums, the uploaded planes byte-compared
+# against the files, 16 greedy ids from the fixed anchor prompt, and a fresh-decoder rerun. Needs two
+# sm_120 cards and a DaisyRose snapshot (QWEN38_SNAPSHOT or the built-in supra hub path); skips cleanly
+# without either. Runs through /tmp/gpu-run.sh on supra (one 20-GB model per box at a time).
+ingine_add_test(NAME model_qwen38_load SOURCES test_qwen38_load.cpp
+  LIBS qwen38_decoder qwen38_uploader qwen38_collective qwen38_attn qwen38_placement qwen38_names
+       ingine_core ingine_kernels_gdn ingine_kernels_quant ingine_kernels_dense_ops CUDA::cudart
+  GPU MODEL TIMEOUT 3600)

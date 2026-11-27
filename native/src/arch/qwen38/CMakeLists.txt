@@ -28,3 +28,35 @@ target_link_libraries(qwen38_names PRIVATE qwen38_data)
 add_library(qwen38_placement OBJECT model/placement.cpp)
 target_include_directories(qwen38_placement PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(qwen38_placement PRIVATE qwen38_names qwen38_data)
+
+# Zero-copy exchange ring for the tensor-parallel step: the summing round only (every projection is
+# input-split; lm_head halves never cross). CUDA; compiled on every build so it cannot rot.
+add_library(qwen38_collective OBJECT model/collective.cu)
+ingine_cuda_target(qwen38_collective)
+target_include_directories(qwen38_collective PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(qwen38_collective PRIVATE qwen38_data CUDA::cudart)
+
+# Attention kernels: q/k norm + partial rotary, and decode attention with head-range and KV-head-plane
+# support. Copied from the qwen35moe pack's shape (the plan's reuse rule: copy the shape, own it here),
+# with head constants derived from Qwen38Shape so one source serves 27/9/4.
+add_library(qwen38_attn OBJECT kernels/attn/decode_attn.cu kernels/attn/rope_norm.cu)
+ingine_cuda_target(qwen38_attn)
+target_include_directories(qwen38_attn PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(qwen38_attn PRIVATE qwen38_data CUDA::cudart)
+
+# TP-only uploader: real headers to placement to two per-span arenas, with the column-plane gather and
+# the host read of the 0-D scales. Streaming uploads and pinned staging come from ingine_core.
+add_library(qwen38_uploader OBJECT model/uploader.cpp)
+target_include_directories(qwen38_uploader PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(qwen38_uploader PUBLIC ingine_core
+  PRIVATE qwen38_data qwen38_names qwen38_placement CUDA::cudart)
+
+# One-token tensor-parallel decode step: the tables resolve from the plan's slots, the GEMVs and the GDN
+# recurrence come from the shared kernel units, the mixer from this pack's attention copy, and every
+# matmul reduction from the exchange ring above.
+add_library(qwen38_decoder OBJECT model/decoder.cu)
+ingine_cuda_target(qwen38_decoder)
+target_include_directories(qwen38_decoder PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(qwen38_decoder PUBLIC qwen38_uploader qwen38_collective qwen38_attn
+  ingine_kernels_gdn ingine_kernels_quant ingine_kernels_dense_ops
+  PRIVATE qwen38_data CUDA::cudart)

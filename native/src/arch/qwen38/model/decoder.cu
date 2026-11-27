@@ -1,0 +1,567 @@
+#include "arch/qwen38/model/decoder.h"
+
+#include <cuda_runtime.h>
+
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#include "arch/qwen38/kernels/attn/rope_norm.h"
+#include "arch/qwen38/model/model_data.h"
+#include "kernels/dense/dense_ops.h"
+#include "kernels/gdn/conv.h"
+#include "kernels/gdn/gates.h"
+#include "kernels/gdn/gdn.h"
+#include "kernels/quant/gemv.h"
+
+namespace ingine::arch::qwen38 {
+namespace attn = kernels;                     // the pack's attention/rope/elementwise kernels
+namespace gdn = ::ingine::kernels::gdn;       // shared GDN step, conv, gates
+namespace dense = ::ingine::kernels::dense;   // shared bf16 GEMV, RMSNorm, embedding, argmax
+namespace quant = ::ingine::kernels::quant;   // shared FP8 / NVFP4 GEMV
+
+namespace {
+
+using S = Qwen38Shape;
+
+struct StepError : std::runtime_error {
+  explicit StepError(const std::string& what) : std::runtime_error(what) {}
+};
+
+void check(cudaError_t status, const char* what) {
+  if (status != cudaSuccess) throw StepError(std::string(what) + ": " + cudaGetErrorString(status));
+}
+
+const TensorSlot* find_slot(const std::vector<TensorSlot>& slots, Projection p, Artifact a) {
+  for (const TensorSlot& s : slots) {
+    if (s.parsed.projection == p && s.parsed.artifact == a) return &s;
+  }
+  return nullptr;
+}
+
+}  // namespace
+
+Decoder::Decoder() = default;
+
+Decoder::~Decoder() {
+  for (auto& [dev, p] : owned_) {
+    cudaSetDevice(dev);
+    cudaFree(p);
+  }
+  owned_.clear();
+  ring_.release();
+  if (argmax_pinned_ready_) {
+    cudaFreeHost(argmax_host_);
+    cudaFreeHost(argmax_val_host_);
+    argmax_pinned_ready_ = false;
+  }
+  if (s1_ != nullptr) {
+    cudaStreamDestroy(s1_);
+    s1_ = nullptr;
+  }
+}
+
+// ---------------------------------------------------------------------------------------------- tables
+
+// One input-split matmul: the weight plane per span, the block-scale plane when NVFP4, and the
+// per-tensor scalar from the host side of the load. Both scale paths (FP8 weight_scale, NVFP4
+// weight_scale_2) are the scalar names the uploader parked in TextArena::scalars.
+bool Decoder::build_matmul(const std::vector<TensorSlot>& slots, const std::string& base, Projection p,
+                           int rows, int cols, TpMatmul* out, std::string* error) {
+  const TensorSlot* w = find_slot(slots, p, Artifact::Weight);
+  if (!w) {
+    if (error) *error = base + ": weight slot missing from the plan";
+    return false;
+  }
+  if (w->axis != SplitAxis::Input) {
+    if (error) *error = base + ": expected an input-split weight";
+    return false;
+  }
+  out->rows = rows;
+  out->cols = cols;
+  out->span_cols = cols / 2;
+  out->span_begin[0] = 0;
+  out->span_begin[1] = cols / 2;
+  // A matrix weight_scale (not in the host scalar table) marks NVFP4; a 0-D one marks FP8.
+  const TensorSlot* s = find_slot(slots, p, Artifact::WeightScale);
+  const bool matrix_scale = s != nullptr && arena_->scalars.count(s->source) == 0;
+  if (matrix_scale) {
+    for (int d = 0; d < 2; ++d) {
+      out->s[d] = static_cast<const std::uint8_t*>(arena_->spans[d].device) + s->span_offset[d];
+    }
+    const auto it = arena_->scalars.find(base + ".weight_scale_2");
+    if (it == arena_->scalars.end()) {
+      if (error) *error = base + ": NVFP4 weight without weight_scale_2";
+      return false;
+    }
+    out->scale = it->second;
+  } else {
+    const auto it = arena_->scalars.find(base + ".weight_scale");
+    if (it == arena_->scalars.end()) {
+      if (error) *error = base + ": weight without its FP8 scale";
+      return false;
+    }
+    out->scale = it->second;
+  }
+  for (int d = 0; d < 2; ++d) {
+    out->w[d] = static_cast<const std::uint8_t*>(arena_->spans[d].device) + w->span_offset[d];
+  }
+  return true;
+}
+
+// FP32 view of one span's BF16 plane, converted once at init. `plus_one` bakes the HF RMSNorm
+// convention (y = x/rms * (1 + w)) into the weight so the kernel multiplies by the stored value.
+float* Decoder::f32_on(const std::vector<TensorSlot>& slots, const std::string& base, Projection p,
+                       bool plus_one, int span, std::string* error) {
+  const TensorSlot* slot = find_slot(slots, p, Artifact::Weight);
+  if (!slot) {
+    if (error) *error = base + ": plane missing from the plan";
+    return nullptr;
+  }
+  const int dev = arena_->spans[std::size_t(span)].cuda_device;
+  check(cudaSetDevice(dev), "f32 device");
+  const std::size_t count = slot->bytes_span[std::size_t(span)] / 2;
+  std::vector<__nv_bfloat16> staging(count);
+  const void* src = static_cast<const std::byte*>(arena_->spans[std::size_t(span)].device) +
+                    slot->span_offset[std::size_t(span)];
+  check(cudaMemcpy(staging.data(), src, slot->bytes_span[std::size_t(span)], cudaMemcpyDeviceToHost),
+        "bf16 read");
+  std::vector<float> fp32(count);
+  for (std::size_t i = 0; i < count; ++i) {
+    fp32[i] = __bfloat162float(staging[i]) + (plus_one ? 1.0f : 0.0f);
+  }
+  float* device = nullptr;
+  check(cudaMalloc(reinterpret_cast<void**>(&device), count * 4), "f32 alloc");
+  owned_.emplace_back(dev, device);
+  check(cudaMemcpy(device, fp32.data(), count * 4, cudaMemcpyHostToDevice), "f32 write");
+  return device;
+}
+
+bool Decoder::init(const TextArena& arena, int max_pos, std::string* error) {
+  try {
+    arena_ = &arena;
+    max_pos_ = max_pos;
+    dev0_ = arena.spans[0].cuda_device;
+    dev1_ = arena.spans[1].cuda_device;
+    check(cudaSetDevice(dev0_), "set device 0");
+    if (s1_ == nullptr) {
+      check(cudaSetDevice(dev1_), "set device 1");
+      check(cudaStreamCreateWithFlags(&s1_, cudaStreamNonBlocking), "stream 1");
+      check(cudaSetDevice(dev0_), "set device 0");
+    }
+
+    // ------------------------------------------------------------------ model-level tensors
+    const auto& model = arena.plan.model;
+    for (int d = 0; d < 2; ++d) {
+      const TensorSlot* e = find_slot(model, Projection::EmbedTokens, Artifact::Weight);
+      const TensorSlot* f = find_slot(model, Projection::FinalNorm, Artifact::Weight);
+      if (!e || !f) throw StepError("model area: embedding or final norm missing");
+      embed_[d] = static_cast<const __nv_bfloat16*>(arena.spans[d].device) + e->span_offset[d];
+    }
+    final_norm_[0] = f32_on(model, "model.language_model.norm", Projection::FinalNorm, true, 0, error);
+    final_norm_[1] = f32_on(model, "model.language_model.norm", Projection::FinalNorm, true, 1, error);
+    if (!final_norm_[0] || !final_norm_[1]) return false;
+
+    const TensorSlot* hw = find_slot(model, Projection::LmHead, Artifact::Weight);
+    const TensorSlot* hs = find_slot(model, Projection::LmHead, Artifact::WeightScale);
+    if (!hw || !hs || hw->axis != SplitAxis::Output) throw StepError("lm_head: expected row-split planes");
+    head_.cols = S::HIDDEN;
+    head_.rows[0] = int(hw->bytes_span[0] / (std::uint64_t(S::HIDDEN) / 2));
+    head_.rows[1] = int(hw->bytes_span[1] / (std::uint64_t(S::HIDDEN) / 2));
+    for (int d = 0; d < 2; ++d) {
+      head_.w[d] = static_cast<const std::uint8_t*>(arena.spans[d].device) + hw->span_offset[d];
+      head_.s[d] = static_cast<const std::uint8_t*>(arena.spans[d].device) + hs->span_offset[d];
+    }
+    const auto hscale = arena.scalars.find("lm_head.weight_scale_2");
+    if (hscale == arena.scalars.end()) throw StepError("lm_head: no weight_scale_2");
+    head_.scale = hscale->second;
+
+    // ------------------------------------------------------------------ layer tables
+    for (int l = 0; l < S::LAYERS; ++l) {
+      const LayerPlan& lp = arena.plan.layers[std::size_t(l)];
+      if (lp.layer != l) throw StepError("plan: layer order changed");
+      TpLayer& t = layers_[l];
+      const std::string p = "model.language_model.layers." + std::to_string(l) + ".";
+      if (is_full_layer(l)) {
+        if (!build_matmul(lp.slots, p + "self_attn.q_proj", Projection::QProj, Q_PROJ_ROWS, S::HIDDEN,
+                          &t.q_proj, error) ||
+            !build_matmul(lp.slots, p + "self_attn.k_proj", Projection::KProj, S::KV_DIM, S::HIDDEN,
+                          &t.k_proj, error) ||
+            !build_matmul(lp.slots, p + "self_attn.v_proj", Projection::VProj, S::KV_DIM, S::HIDDEN,
+                          &t.v_proj, error) ||
+            !build_matmul(lp.slots, p + "self_attn.o_proj", Projection::OProj, S::HIDDEN, S::Q_DIM,
+                          &t.o_proj, error))
+          return false;
+        t.q_norm[0] = f32_on(lp.slots, p + "self_attn.q_norm", Projection::QNorm, true, 0, error);
+        t.q_norm[1] = f32_on(lp.slots, p + "self_attn.q_norm", Projection::QNorm, true, 1, error);
+        t.k_norm[0] = f32_on(lp.slots, p + "self_attn.k_norm", Projection::KNorm, true, 0, error);
+        t.k_norm[1] = f32_on(lp.slots, p + "self_attn.k_norm", Projection::KNorm, true, 1, error);
+        if (!t.q_norm[0] || !t.q_norm[1] || !t.k_norm[0] || !t.k_norm[1]) return false;
+      } else {
+        if (!build_matmul(lp.slots, p + "linear_attn.in_proj_qkv", Projection::InQkv, S::LIN_CONV_DIM,
+                          S::HIDDEN, &t.in_qkv, error) ||
+            !build_matmul(lp.slots, p + "linear_attn.in_proj_z", Projection::InZ, S::LIN_VALUE_DIM_TOT,
+                          S::HIDDEN, &t.in_z, error) ||
+            !build_matmul(lp.slots, p + "linear_attn.out_proj", Projection::OutProj, S::HIDDEN,
+                          S::LIN_VALUE_DIM_TOT, &t.out_proj, error))
+          return false;
+        for (int d = 0; d < 2; ++d) {
+          const TensorSlot* ia = find_slot(lp.slots, Projection::InA, Artifact::Weight);
+          const TensorSlot* ib = find_slot(lp.slots, Projection::InB, Artifact::Weight);
+          if (!ia || !ib) throw StepError("GDN gates missing at layer " + std::to_string(l));
+          t.in_a[d] = static_cast<const __nv_bfloat16*>(arena.spans[d].device) + ia->span_offset[d];
+          t.in_b[d] = static_cast<const __nv_bfloat16*>(arena.spans[d].device) + ib->span_offset[d];
+        }
+        t.conv_w[0] = f32_on(lp.slots, p + "linear_attn.conv1d", Projection::Conv1d, false, 0, error);
+        t.conv_w[1] = f32_on(lp.slots, p + "linear_attn.conv1d", Projection::Conv1d, false, 1, error);
+        t.dt_bias[0] = f32_on(lp.slots, p + "linear_attn.dt_bias", Projection::DtBias, false, 0, error);
+        t.dt_bias[1] = f32_on(lp.slots, p + "linear_attn.dt_bias", Projection::DtBias, false, 1, error);
+        t.a_log[0] = f32_on(lp.slots, p + "linear_attn.A_log", Projection::ALog, false, 0, error);
+        t.a_log[1] = f32_on(lp.slots, p + "linear_attn.A_log", Projection::ALog, false, 1, error);
+        t.gdn_norm[0] = f32_on(lp.slots, p + "linear_attn.norm", Projection::GdnNorm, false, 0, error);
+        t.gdn_norm[1] = f32_on(lp.slots, p + "linear_attn.norm", Projection::GdnNorm, false, 1, error);
+        if (!t.conv_w[0] || !t.dt_bias[0] || !t.a_log[0] || !t.gdn_norm[0] || !t.conv_w[1]) return false;
+      }
+      if (!build_matmul(lp.slots, p + "mlp.gate_proj", Projection::GateProj, S::INTERMEDIATE, S::HIDDEN,
+                        &t.gate, error) ||
+          !build_matmul(lp.slots, p + "mlp.up_proj", Projection::UpProj, S::INTERMEDIATE, S::HIDDEN,
+                        &t.up, error) ||
+          !build_matmul(lp.slots, p + "mlp.down_proj", Projection::DownProj, S::HIDDEN, S::INTERMEDIATE,
+                        &t.down, error))
+        return false;
+      t.input_norm[0] = f32_on(lp.slots, p + "input_layernorm", Projection::NormIn, true, 0, error);
+      t.input_norm[1] = f32_on(lp.slots, p + "input_layernorm", Projection::NormIn, true, 1, error);
+      t.post_norm[0] = f32_on(lp.slots, p + "post_attention_layernorm", Projection::NormOut, true, 0, error);
+      t.post_norm[1] = f32_on(lp.slots, p + "post_attention_layernorm", Projection::NormOut, true, 1, error);
+      if (!t.input_norm[0] || !t.input_norm[1] || !t.post_norm[0] || !t.post_norm[1]) return false;
+    }
+    // The MTP block (plan layer LAYERS) is placed in the arena and tabled by the Phase 4 module.
+
+    // ------------------------------------------------------------------ activations, state, caches
+    auto alloc = [&](int d, std::size_t bytes) -> void* {
+      check(cudaSetDevice(arena_->spans[std::size_t(d)].cuda_device), "alloc device");
+      void* p = nullptr;
+      check(cudaMalloc(&p, bytes), "activation alloc");
+      owned_.emplace_back(arena_->spans[std::size_t(d)].cuda_device, p);
+      return p;
+    };
+    for (int d = 0; d < 2; ++d) {
+      Acts& a = acts_[d];
+      a.x = static_cast<float*>(alloc(d, std::size_t(S::HIDDEN) * 4));
+      a.h = static_cast<float*>(alloc(d, std::size_t(S::HIDDEN) * 4));
+      a.h2 = static_cast<float*>(alloc(d, std::size_t(S::HIDDEN) * 4));
+      a.y = static_cast<float*>(alloc(d, std::size_t(S::HIDDEN) * 4));
+      a.qkvz = static_cast<float*>(alloc(d, std::size_t(S::LIN_CONV_DIM + S::LIN_VALUE_DIM_TOT) * 4));
+      a.qkv2 = static_cast<float*>(alloc(d, std::size_t(S::LIN_CONV_DIM) * 4));
+      a.a = static_cast<float*>(alloc(d, std::size_t(S::LIN_VALUE_HEADS) * 4));
+      a.b = a.a + S::LIN_VALUE_HEADS;
+      a.beta = a.b + S::LIN_VALUE_HEADS;
+      a.g = a.beta + S::LIN_VALUE_HEADS;
+      a.gout = static_cast<float*>(alloc(d, std::size_t(S::LIN_VALUE_DIM_TOT) * 4));
+      a.qgate = static_cast<float*>(alloc(d, std::size_t(Q_PROJ_ROWS + 2 * S::KV_DIM) * 4));
+      a.q = static_cast<float*>(alloc(d, std::size_t(S::Q_DIM) * 4));
+      a.gate = a.q + S::Q_DIM;
+      a.attn = static_cast<float*>(alloc(d, std::size_t(S::Q_DIM) * 4));
+      a.gateup = static_cast<float*>(alloc(d, std::size_t(2) * S::INTERMEDIATE * 4));
+      a.inter = static_cast<float*>(alloc(d, std::size_t(S::INTERMEDIATE) * 4));
+      a.logits = static_cast<float*>(alloc(d, std::size_t(VOCAB / 2) * 4));
+      const std::size_t gdn_bytes =
+          std::size_t(S::NUM_LINEAR_LAYERS) * S::LIN_VALUE_HEADS * LIN_KEY_DIM * LIN_VALUE_DIM * 4;
+      a.gdn_state = static_cast<float*>(alloc(d, gdn_bytes));
+      check(cudaMemset(a.gdn_state, 0, gdn_bytes), "gdn state clear");
+      const std::size_t conv_bytes =
+          std::size_t(S::NUM_LINEAR_LAYERS) * (CONV_K - 1) * S::LIN_CONV_DIM * 4;
+      a.conv_state = static_cast<float*>(alloc(d, conv_bytes));
+      check(cudaMemset(a.conv_state, 0, conv_bytes), "conv state clear");
+      for (int f = 0; f < S::NUM_FULL_LAYERS; ++f) {
+        const std::size_t kb = attn::kv_cache_bytes(kv_type_k_, max_pos, 2);
+        const std::size_t vb = attn::kv_cache_bytes(kv_type_v_, max_pos, 2);
+        a.kv_k[f] = alloc(d, kb);
+        a.kv_v[f] = alloc(d, vb);
+        check(cudaMemset(a.kv_k[f], 0, kb), "kv k clear");
+        check(cudaMemset(a.kv_v[f], 0, vb), "kv v clear");
+      }
+    }
+
+    std::string ring_error;
+    if (!ring_.init(dev0_, dev1_, 2 * S::INTERMEDIATE, ExchangeRing::kDefaultSlots, &ring_error)) {
+      if (error) *error = ring_error;
+      return false;
+    }
+    check(cudaSetDevice(dev0_), "argmax device");
+    check(cudaMalloc(reinterpret_cast<void**>(&argmax_dev_[0]), 4), "argmax dev 0");
+    check(cudaMalloc(reinterpret_cast<void**>(&argmax_val_dev_[0]), 4), "argmax val 0");
+    owned_.emplace_back(dev0_, argmax_dev_[0]);
+    owned_.emplace_back(dev0_, argmax_val_dev_[0]);
+    check(cudaSetDevice(dev1_), "argmax device 1");
+    check(cudaMalloc(reinterpret_cast<void**>(&argmax_dev_[1]), 4), "argmax dev 1");
+    check(cudaMalloc(reinterpret_cast<void**>(&argmax_val_dev_[1]), 4), "argmax val 1");
+    owned_.emplace_back(dev1_, argmax_dev_[1]);
+    owned_.emplace_back(dev1_, argmax_val_dev_[1]);
+    check(cudaHostAlloc(reinterpret_cast<void**>(&argmax_host_), 2 * 4, cudaHostAllocDefault), "argmax pin");
+    check(cudaHostAlloc(reinterpret_cast<void**>(&argmax_val_host_), 2 * 4, cudaHostAllocDefault),
+          "argmax val pin");
+    argmax_pinned_ready_ = true;
+    check(cudaSetDevice(dev0_), "restore device 0");
+    return true;
+  } catch (const std::exception& e) {
+    if (error) *error = e.what();
+    return false;
+  }
+}
+
+// ------------------------------------------------------------------------------------------------ step
+
+void Decoder::gemv(int d, const TpMatmul& m, const float* x, float* y, int rows) {
+  const cudaStream_t st = stream(d);
+  const float* xs = x + m.span_begin[d];
+  if (m.nvfp4()) {
+    quant::Nvfp4GemvArgs g;
+    g.w = m.w[d];
+    g.scales = m.s[d];
+    g.scale = m.scale;
+    g.x = xs;
+    g.y = y;
+    g.rows = rows;
+    g.cols = m.span_cols;
+    check(quant::nvfp4_gemv(g, st), "nvfp4 gemv");
+    return;
+  }
+  quant::Fp8GemvArgs g;
+  g.w = m.w[d];
+  g.scale = m.scale;
+  g.x = xs;
+  g.y = y;
+  g.rows = rows;
+  g.cols = m.span_cols;
+  check(quant::fp8_gemv(g, st), "fp8 gemv");
+}
+
+// One exchange round on card d's stream: publish the partial, add the peer's into the same block.
+void Decoder::round(int d, float* block, int n) {
+  check(ring_.post_sum(d, 0, block, block, n, stream(d)), "exchange round");
+  ++rounds_;
+}
+
+void Decoder::linear_layer(int l, int pos) {
+  (void)pos;
+  const TpLayer& t = layers_[l];
+  for (int d = 0; d < 2; ++d) {
+    const Acts& a = acts_[d];
+    check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "span device");
+    check(dense::rms_norm(a.x, t.input_norm[d], a.h, S::HIDDEN, EPS, stream(d)), "input norm");
+  }
+  // Group: qkv + z read the same sliced residual; one summed block feeds conv and the gate norm.
+  for (int d = 0; d < 2; ++d) {
+    const Acts& a = acts_[d];
+    check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "span device");
+    gemv(d, t.in_qkv, a.h, a.qkvz, S::LIN_CONV_DIM);
+    gemv(d, t.in_z, a.h, a.qkvz + S::LIN_CONV_DIM, S::LIN_VALUE_DIM_TOT);
+    round(d, a.qkvz, S::LIN_CONV_DIM + S::LIN_VALUE_DIM_TOT);
+  }
+  int lin = 0;
+  for (int i = 0; i < l; ++i) lin += is_full_layer(i) ? 0 : 1;
+  for (int d = 0; d < 2; ++d) {
+    const Acts& a = acts_[d];
+    const cudaStream_t st = stream(d);
+    check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "span device");
+    check(dense::gemv_bf16(t.in_a[d], a.h, a.a, S::LIN_VALUE_HEADS, S::HIDDEN, st), "in_proj_a");
+    check(dense::gemv_bf16(t.in_b[d], a.h, a.b, S::LIN_VALUE_HEADS, S::HIDDEN, st), "in_proj_b");
+
+    gdn::ConvStepArgs conv;
+    conv.x = a.qkvz;
+    conv.weight = t.conv_w[d];
+    conv.history = a.conv_state + std::size_t(lin) * (CONV_K - 1) * S::LIN_CONV_DIM;
+    conv.y = a.qkv2;
+    conv.conv_dim = S::LIN_CONV_DIM;
+    check(gdn::conv_silu_step(conv, st), "conv step");
+
+    gdn::GdnGateArgs gates;
+    gates.a = a.a;
+    gates.b = a.b;
+    gates.dt_bias = t.dt_bias[d];
+    gates.a_log = t.a_log[d];
+    gates.beta = a.beta;
+    gates.g = a.g;
+    gates.heads = S::LIN_VALUE_HEADS;
+    check(gdn::gdn_gates(gates, st), "gdn gates");
+
+    gdn::GdnStepArgs step;
+    step.q = a.qkv2;
+    step.k = a.qkv2 + S::LIN_KEY_DIM_TOT;
+    step.v = a.qkv2 + 2 * S::LIN_KEY_DIM_TOT;
+    step.beta = a.beta;
+    step.g = a.g;
+    step.state = a.gdn_state + std::size_t(lin) * S::LIN_VALUE_HEADS * LIN_KEY_DIM * LIN_VALUE_DIM;
+    step.out = a.gout;
+    step.v_heads = S::LIN_VALUE_HEADS;
+    check(gdn::gdn_recurrent_step(step, st), "gdn step");
+
+    gdn::GatedNormArgs norm;
+    norm.x = a.gout;
+    norm.z = a.qkvz + S::LIN_CONV_DIM;
+    norm.weight = t.gdn_norm[d];
+    norm.v_heads = S::LIN_VALUE_HEADS;
+    norm.v_dim = LIN_VALUE_DIM;
+    norm.eps = EPS;
+    check(gdn::gated_norm(norm, st), "gdn norm");
+
+    gemv(d, t.out_proj, a.gout, a.y, S::HIDDEN);
+    round(d, a.y, S::HIDDEN);
+    check(attn::axpy(a.x, a.y, 1.0f, S::HIDDEN, st), "attention residual");
+    check(dense::rms_norm(a.x, t.post_norm[d], a.h2, S::HIDDEN, EPS, st), "post norm");
+  }
+  mlp(l);
+  for (int d = 0; d < 2; ++d) {
+    const Acts& a = acts_[d];
+    check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "span device");
+    check(attn::axpy(a.x, a.y, 1.0f, S::HIDDEN, stream(d)), "mlp residual");
+  }
+}
+
+void Decoder::full_layer(int l, int pos) {
+  const TpLayer& t = layers_[l];
+  for (int d = 0; d < 2; ++d) {
+    const Acts& a = acts_[d];
+    check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "span device");
+    check(dense::rms_norm(a.x, t.input_norm[d], a.h, S::HIDDEN, EPS, stream(d)), "input norm");
+  }
+  for (int d = 0; d < 2; ++d) {
+    const Acts& a = acts_[d];
+    check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "span device");
+    gemv(d, t.q_proj, a.h, a.qgate, Q_PROJ_ROWS);
+    gemv(d, t.k_proj, a.h, a.qgate + Q_PROJ_ROWS, S::KV_DIM);
+    gemv(d, t.v_proj, a.h, a.qgate + Q_PROJ_ROWS + S::KV_DIM, S::KV_DIM);
+    round(d, a.qgate, Q_PROJ_ROWS + 2 * S::KV_DIM);
+  }
+  const int cache = l / FULL_ATTENTION_INTERVAL;  // this layer's KV plane index (FULL_INDEX table order)
+  for (int d = 0; d < 2; ++d) {
+    Acts& a = acts_[d];
+    const cudaStream_t st = stream(d);
+    check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "span device");
+
+    attn::SplitQGateArgs split;
+    split.qgate = a.qgate;
+    split.q = a.q;
+    split.gate = a.gate;
+    split.heads = S::HEADS;
+    split.head_dim = HEAD_DIM;
+    check(attn::split_q_gate(split, st), "split q/gate");
+
+    attn::NormRopeArgs rope;
+    rope.q = a.q;
+    rope.k = a.qgate + Q_PROJ_ROWS;
+    rope.q_weight = t.q_norm[d];
+    rope.k_weight = t.k_norm[d];
+    rope.pos = pos;
+    rope.eps = EPS;
+    check(attn::qk_norm_rope(rope, st), "qk norm rope");
+
+    attn::DecodeAttnArgs dec;
+    dec.q = a.q;
+    dec.k_new = a.qgate + Q_PROJ_ROWS;
+    dec.v_new = a.qgate + Q_PROJ_ROWS + S::KV_DIM;
+    dec.k_cache = a.kv_k[cache];
+    dec.v_cache = a.kv_v[cache];
+    dec.kv_type_k = kv_type_k_;
+    dec.kv_type_v = kv_type_v_;
+    dec.out = a.attn;
+    dec.pos = pos;
+    dec.max_pos = max_pos_;
+    dec.head_begin = d * (S::HEADS / 2);
+    dec.head_count = S::HEADS / 2;
+    dec.kv_heads = 2;
+    dec.kv_head_base = d * 2;
+    // Phase 1 runs the single-block-per-head pass; the flash splits arrive with the depth measurements.
+    dec.partial = nullptr;
+    dec.splits = 0;
+    check(attn::decode_attention(dec, st), "decode attention");
+
+    attn::OutputGateArgs gate;
+    gate.x = a.attn + std::size_t(d) * (S::HEADS / 2) * HEAD_DIM;
+    gate.gate = a.gate + std::size_t(d) * (S::HEADS / 2) * HEAD_DIM;
+    gate.count = (S::HEADS / 2) * HEAD_DIM;
+    check(attn::output_gate(gate, st), "output gate");
+
+    gemv(d, t.o_proj, a.attn, a.y, S::HIDDEN);
+    round(d, a.y, S::HIDDEN);
+    check(attn::axpy(a.x, a.y, 1.0f, S::HIDDEN, st), "attention residual");
+    check(dense::rms_norm(a.x, t.post_norm[d], a.h2, S::HIDDEN, EPS, st), "post norm");
+  }
+  mlp(l);
+  for (int d = 0; d < 2; ++d) {
+    const Acts& a = acts_[d];
+    check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "span device");
+    check(attn::axpy(a.x, a.y, 1.0f, S::HIDDEN, stream(d)), "mlp residual");
+  }
+}
+
+void Decoder::mlp(int l) {
+  const TpLayer& t = layers_[l];
+  for (int d = 0; d < 2; ++d) {
+    const Acts& a = acts_[d];
+    check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "span device");
+    gemv(d, t.gate, a.h2, a.gateup, S::INTERMEDIATE);
+    gemv(d, t.up, a.h2, a.gateup + S::INTERMEDIATE, S::INTERMEDIATE);
+    round(d, a.gateup, 2 * S::INTERMEDIATE);
+    check(attn::silu_mul(a.inter, a.gateup, a.gateup + S::INTERMEDIATE, S::INTERMEDIATE, stream(d)),
+          "silu mul");
+    gemv(d, t.down, a.inter, a.y, S::HIDDEN);
+    round(d, a.y, S::HIDDEN);
+  }
+}
+
+void Decoder::body(int token, int pos) {
+  for (int d = 0; d < 2; ++d) {
+    const Acts& a = acts_[d];
+    check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "span device");
+    check(dense::embedding_row(embed_[d], token, a.x, S::HIDDEN, stream(d)), "embedding");
+  }
+  for (int l = 0; l < S::LAYERS; ++l) {
+    if (is_full_layer(l)) full_layer(l, pos);
+    else linear_layer(l, pos);
+  }
+  // Final norm on both spans (identical input, identical weight): each card needs its own h for its
+  // vocab half of the head. The head is NVFP4 output-split, so each GEMV reads the full row.
+  for (int d = 0; d < 2; ++d) {
+    const Acts& a = acts_[d];
+    check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "span device");
+    check(dense::rms_norm(a.x, final_norm_[d], a.h, S::HIDDEN, EPS, stream(d)), "final norm");
+    quant::Nvfp4GemvArgs g;
+    g.w = head_.w[d];
+    g.scales = head_.s[d];
+    g.scale = head_.scale;
+    g.x = a.h;
+    g.y = a.logits;
+    g.rows = head_.rows[d];
+    g.cols = head_.cols;
+    check(quant::nvfp4_gemv(g, stream(d)), "lm_head half");
+    check(dense::argmax(a.logits, head_.rows[d], argmax_dev_[d], argmax_val_dev_[d], stream(d)), "argmax");
+    check(cudaMemcpyAsync(argmax_host_ + d, argmax_dev_[d], 4, cudaMemcpyDeviceToHost, stream(d)),
+          "argmax idx copy");
+    check(cudaMemcpyAsync(argmax_val_host_ + d, argmax_val_dev_[d], 4, cudaMemcpyDeviceToHost, stream(d)),
+          "argmax val copy");
+  }
+}
+
+bool Decoder::step(int token, int pos, int* next_token, std::string* error) {
+  try {
+    body(token, pos);
+    check(cudaStreamSynchronize(s0_), "sync card 0");
+    check(cudaSetDevice(dev1_), "sync device");
+    check(cudaStreamSynchronize(s1_), "sync card 1");
+    check(cudaSetDevice(dev0_), "restore device");
+    // Greedy merge of the two vocab halves: each card argmaxed its own range.
+    const int win = argmax_val_host_[1] > argmax_val_host_[0] ? 1 : 0;
+    *next_token = argmax_host_[win] + win * head_.rows[0];
+    return true;
+  } catch (const std::exception& e) {
+    if (error) *error = e.what();
+    return false;
+  }
+}
+
+}  // namespace ingine::arch::qwen38

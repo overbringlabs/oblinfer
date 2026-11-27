@@ -1,0 +1,157 @@
+// One-token tensor-parallel decode step of the dense Qwen3.5/3.8 hybrid: the Phase 1 correctness path.
+//
+// Both spans hold the model area and every layer area (placement.h, uploader.h) and run the same step
+// mirrored on their own stream. Activations are FP32. Every projection keeps full rows and half the
+// columns on each span: the GEMV reads this span's column slice of the replicated activation and writes
+// a partial, and one exchange round sums the pair in place. The GDN runs the full 48-head recurrence on
+// each card's own replicated state (the row-half of in_proj_qkv cannot align delta-rule heads); the
+// mixer is head-split (card d owns KV heads 2d, 2d+1 in its own cache and query heads 12d..12d+11);
+// lm_head keeps the vocab split, each card argmaxes its own half, and the step merges two host floats.
+//
+// This is the eager, unbatched, graph-free path: parity first. Flash attention splits, the verify batch,
+// the MTP drafter and CUDA graphs are the later phases' (plan 20261127_qwen38-27b-handoff.md §7).
+#pragma once
+
+#include <cstdint>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#include <cuda_bf16.h>
+
+#include "arch/qwen38/kernels/attn/decode_attn.h"
+#include "arch/qwen38/model/collective.h"
+#include "arch/qwen38/model/uploader.h"
+
+namespace ingine::arch::qwen38 {
+
+class Decoder {
+ public:
+  Decoder();
+  ~Decoder();
+  Decoder(const Decoder&) = delete;
+  Decoder& operator=(const Decoder&) = delete;
+
+  // Resolves the step tables from the arena's plan, converts the BF16 small tensors to FP32 once, and
+  // allocates activations, the replicated GDN/conv state and the KV caches. `max_pos` bounds the caches;
+  // the KV sides use the same types the serving profile runs (Bf16 for the first parity, Q8_0/Q4_0 after).
+  bool init(const TextArena& arena, int max_pos, std::string* error);
+
+  // Runs one token at `pos` (0-based, strictly increasing) on both spans and writes the greedy next
+  // token. Returns false with `error` set when a launch or a round fails.
+  bool step(int token, int pos, int* next_token, std::string* error);
+
+  // Rounds enqueued by the steps so far (a property of the call sites, reported once per run).
+  int rounds() const { return rounds_; }
+  kernels::KvType kv_type_k() const { return kv_type_k_; }
+  kernels::KvType kv_type_v() const { return kv_type_v_; }
+
+ private:
+  // This span's view of an input-split weight: full rows, half the columns, plus the block-scale plane
+  // for NVFP4 and the per-tensor scalar both cards share.
+  struct TpMatmul {
+    const std::uint8_t* w[2] = {nullptr, nullptr};
+    const std::uint8_t* s[2] = {nullptr, nullptr};  // NVFP4 block scales; null for FP8
+    float scale = 1.0f;
+    int rows = 0;
+    int cols = 0;        // logical input width of the whole tensor
+    int span_cols = 0;   // cols/2
+    int span_begin[2] = {0, 0};  // first logical column this span reads
+    bool nvfp4() const { return s[0] != nullptr; }
+  };
+
+  // The output-split head: full columns, one vocab row range per span.
+  struct HeadMatmul {
+    const std::uint8_t* w[2] = {nullptr, nullptr};
+    const std::uint8_t* s[2] = {nullptr, nullptr};
+    float scale = 1.0f;
+    int rows[2] = {0, 0};  // vocab rows this span computes
+    int cols = 0;
+  };
+
+  struct TpLayer {
+    // GDN layer: in_proj_qkv, in_proj_z, out_proj split; the gate params and conv replicate.
+    TpMatmul in_qkv, in_z, out_proj;
+    const __nv_bfloat16* in_a[2] = {nullptr, nullptr};  // [value heads, HIDDEN]
+    const __nv_bfloat16* in_b[2] = {nullptr, nullptr};
+    const float* conv_w[2] = {nullptr, nullptr};    // [LIN_CONV_DIM, CONV_K]
+    const float* dt_bias[2] = {nullptr, nullptr};   // [value heads]
+    const float* a_log[2] = {nullptr, nullptr};
+    const float* gdn_norm[2] = {nullptr, nullptr};  // [value head_dim]
+    // Full layer: q (query+gate rows), k, v, o_proj.
+    TpMatmul q_proj, k_proj, v_proj, o_proj;
+    const float* q_norm[2] = {nullptr, nullptr};  // [head_dim]
+    const float* k_norm[2] = {nullptr, nullptr};
+    // MLP on every layer.
+    TpMatmul gate, up, down;
+    // Norms on every layer (FP32, plus-one convention already applied).
+    const float* input_norm[2] = {nullptr, nullptr};
+    const float* post_norm[2] = {nullptr, nullptr};
+  };
+
+  // This span's activation block: everything the step touches, laid out once at init.
+  struct Acts {
+    float* x = nullptr;        // [HIDDEN] residual stream
+    float* h = nullptr;        // [HIDDEN] normed mixer input
+    float* h2 = nullptr;       // [HIDDEN] normed MLP input
+    float* y = nullptr;        // [HIDDEN] mixer/out_proj partial target
+    float* qkvz = nullptr;     // [LIN_CONV_DIM + LIN_VALUE_DIM_TOT] the qkv+z round block
+    float* qkv2 = nullptr;     // [LIN_CONV_DIM] conv output
+    float* a = nullptr;        // [LIN_VALUE_HEADS]
+    float* b = nullptr;
+    float* beta = nullptr;
+    float* g = nullptr;
+    float* gout = nullptr;     // [LIN_VALUE_DIM_TOT]
+    float* qgate = nullptr;    // [Q_PROJ_ROWS + 2*KV_DIM] the attention round block
+    float* q = nullptr;        // [Q_DIM]
+    float* gate = nullptr;     // [Q_DIM]
+    float* attn = nullptr;     // [Q_DIM] mixer output, full head rows (this card's range written)
+    float* gateup = nullptr;   // [2 * INTERMEDIATE] the gate+up round block
+    float* inter = nullptr;    // [INTERMEDIATE] silu(gate)*up
+    float* logits = nullptr;   // [VOCAB/2] this span's vocab half
+    float* gdn_state = nullptr;  // [NUM_LINEAR_LAYERS, heads, k_dim, v_dim] replicated
+    float* conv_state = nullptr;  // [NUM_LINEAR_LAYERS, CONV_K-1, LIN_CONV_DIM]
+    void* kv_k[16] = {};       // [full layers] this span's KV-head planes
+    void* kv_v[16] = {};
+  };
+
+  void linear_layer(int l, int pos);
+  void full_layer(int l, int pos);
+  void mlp(int l);
+  void body(int token, int pos);
+  void round(int d, float* block, int n);
+  void gemv(int d, const TpMatmul& m, const float* x, float* y, int rows);
+  bool build_matmul(const std::vector<TensorSlot>& slots, const std::string& base, Projection p, int rows,
+                    int cols, TpMatmul* out, std::string* error);
+  float* f32_on(const std::vector<TensorSlot>& slots, const std::string& base, Projection p, bool plus_one,
+                int span, std::string* error);
+
+  const TextArena* arena_ = nullptr;
+  int max_pos_ = 0;
+  int dev0_ = 0;
+  int dev1_ = 1;
+  cudaStream_t s0_ = nullptr;  // card 0 runs on the legacy default stream; s1_ carries card 1
+  cudaStream_t s1_ = nullptr;
+  cudaStream_t stream(int d) const { return d == 0 ? s0_ : s1_; }
+
+  TpLayer layers_[Qwen38Shape::LAYERS + 1];  // index LAYERS is the MTP block (loaded, not stepped yet)
+  HeadMatmul head_;
+  const __nv_bfloat16* embed_[2] = {nullptr, nullptr};
+  const float* final_norm_[2] = {nullptr, nullptr};
+  Acts acts_[2];
+  ExchangeRing ring_;
+
+  kernels::KvType kv_type_k_ = kernels::KvType::Bf16;
+  kernels::KvType kv_type_v_ = kernels::KvType::Bf16;
+
+  // Init-time conversions (FP32 views of BF16 planes) and their owner device, freed by the destructor.
+  std::vector<std::pair<int, void*>> owned_;
+  int rounds_ = 0;
+  bool argmax_pinned_ready_ = false;
+  int* argmax_dev_[2] = {nullptr, nullptr};     // [1] each span's local argmax index
+  float* argmax_val_dev_[2] = {nullptr, nullptr};
+  int* argmax_host_ = nullptr;                  // pinned [2]
+  float* argmax_val_host_ = nullptr;            // pinned [2]
+};
+
+}  // namespace ingine::arch::qwen38
