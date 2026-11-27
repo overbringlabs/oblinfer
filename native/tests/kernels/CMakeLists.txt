@@ -120,3 +120,6 @@ if(TARGET qwen35moe_collective)
     target_compile_definitions(bench_exchange PRIVATE BENCH_EXCHANGE_NCCL=1)
   endif()
 endif()
+
+# Prefill GEMM bench: shipped decode GEMV vs batched tiled-FFMA and mma-f16 over the same weight bytes (plans/20261125 tail). Run manually on sm_120a.
+ingine_add_test(NAME bench_prefill_gemm SOURCES bench_prefill_gemm.cu LIBS ingine_kernels_quant CUDA::cudart GPU TIMEOUT 900)
