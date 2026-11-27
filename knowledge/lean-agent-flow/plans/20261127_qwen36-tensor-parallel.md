@@ -95,3 +95,36 @@ The hybrid case is also open and was ranked highest in the earlier topology work
 (`todo/20261124_split-topology.md`: hybrid 111 / EP 91 / PP 61): TP for the dense, attention and head tensors where
 the activations are small and hot, EP for the routed experts where the join can be hidden behind the next layer's
 dense work. Measure it after both pure modes exist; do not assume it.
+
+## Verdict on pure tensor parallelism, measured (2026-11-27)
+
+Implemented and correct — ids identical to expert parallelism, sanitizer clean — and **1.19–1.30× slower at every
+depth**, so it never becomes the default:
+
+| depth | EP tok/s | TP tok/s |
+|---|---|---|
+| 4096 | 155.8 | 120.6 |
+| 12288 | 140.3 | 113.5 |
+| 32768 | 133.0 | 108.6 |
+| 258048 | 97.8 | 74.1 |
+
+The decomposition is the useful part. With the 170 collectives switched off, TP runs a token in **4.35 ms** against
+EP's 6.29 (229.7 tok/s): the split weights are worth **−1.94 ms** and the exchange costs **+3.79 ms**. A pinned round
+trip measures 16.24 µs eager and 25.47 µs captured — capture is *worse*, because the child node serialises the four
+transfers where the eager path posts both halves together. Second, independent defect: a half-width row is half a
+warp's outstanding bytes, so split kernels read 285 GB/s per card against EP's 366.
+
+So the exchange is not bandwidth (4.46 MB of partials is 0.2 ms of PCIe) but four transfers, two add kernels and an
+event chain per round. **The architecture question is therefore: can one round cost 4–6 µs instead of 16–25?** A
+round that cheap would put TP at ~5.2 ms against EP's 6.29 (+21%), and with the output-axis layout — full-width
+reads, one concat per matmul instead of a sum — more than that.
+
+Being measured now, in `bench_exchange.cu`: today's four-transfer round; a D2H-only ring with the peer half read
+inline by the consumer kernel; the same with the wait done device-side on a pin flag; a mapped-zero-copy variant;
+and 2–3 ring slots to test whether depth amortises the cost. Gate: the winning variant must pass a max-|diff| check
+against a host reference — speed does not rescue a wrong round.
+
+If 4–6 µs is reachable: finish tensor parallelism with the output-axis layout and cheap rounds, then the accept loop.
+If it is not: EP stays, and the remaining path is attention on tensor cores, batched prefill, and speculation, which
+lands near 200 at 32k against llama.cpp's 293 — a real gap that no amount of tuning inside EP closes, because EP's
+dense path uses one card's bandwidth where llama.cpp uses both.
