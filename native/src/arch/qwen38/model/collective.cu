@@ -232,6 +232,14 @@ cudaError_t ExchangeRing::check_target(int card, int slot) const {
   return cudaSuccess;
 }
 
+void ExchangeRing::flags_snapshot(unsigned int* out) const {
+  if (flags_host_ == nullptr) {
+    std::memset(out, 0, std::size_t(2) * std::size_t(slots_) * 2 * sizeof(unsigned int));
+    return;
+  }
+  std::memcpy(out, flags_host_, std::size_t(2) * std::size_t(slots_) * 2 * sizeof(unsigned int));
+}
+
 cudaError_t ExchangeRing::post_sum(int card, int slot, const float* partial, float* acc, int n,
                                    cudaStream_t stream) {
   if (!partial || !acc) return cudaErrorInvalidValue;

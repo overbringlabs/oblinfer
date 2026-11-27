@@ -3,6 +3,7 @@
 #include <cuda_runtime.h>
 
 #include <cmath>
+#include <cstdlib>
 #include <cstdio>
 #include <cstring>
 #include <stdexcept>
@@ -57,6 +58,10 @@ Decoder::~Decoder() {
     cudaFreeHost(argmax_host_);
     cudaFreeHost(argmax_val_host_);
     argmax_pinned_ready_ = false;
+  }
+  if (s0_ != nullptr) {
+    cudaStreamDestroy(s0_);
+    s0_ = nullptr;
   }
   if (s1_ != nullptr) {
     cudaStreamDestroy(s1_);
@@ -142,11 +147,18 @@ float* Decoder::f32_on(const std::vector<TensorSlot>& slots, const std::string& 
 
 bool Decoder::init(const TextArena& arena, int max_pos, std::string* error) {
   try {
+    step_trace_ = std::getenv("QWEN38_STEP_TRACE") != nullptr;
+    nocoll_ = std::getenv("QWEN38_NOCOLL") != nullptr;
     arena_ = &arena;
     max_pos_ = max_pos;
     dev0_ = arena.spans[0].cuda_device;
     dev1_ = arena.spans[1].cuda_device;
     check(cudaSetDevice(dev0_), "set device 0");
+    if (s0_ == nullptr) {
+      // Card 0 runs on its own non-blocking stream, not the legacy null stream: the null stream's
+      // implicit synchronization is what stalls the first spin round when card 1 publishes later.
+      check(cudaStreamCreateWithFlags(&s0_, cudaStreamNonBlocking), "stream 0");
+    }
     if (s1_ == nullptr) {
       check(cudaSetDevice(dev1_), "set device 1");
       check(cudaStreamCreateWithFlags(&s1_, cudaStreamNonBlocking), "stream 1");
@@ -256,13 +268,14 @@ bool Decoder::init(const TextArena& arena, int max_pos, std::string* error) {
       a.y = static_cast<float*>(alloc(d, std::size_t(S::HIDDEN) * 4));
       a.qkvz = static_cast<float*>(alloc(d, std::size_t(S::LIN_CONV_DIM + S::LIN_VALUE_DIM_TOT) * 4));
       a.qkv2 = static_cast<float*>(alloc(d, std::size_t(S::LIN_CONV_DIM) * 4));
-      a.a = static_cast<float*>(alloc(d, std::size_t(S::LIN_VALUE_HEADS) * 4));
+      // One block of 4 x value-heads: a, b, beta and g are slices of it.
+      a.a = static_cast<float*>(alloc(d, 4 * std::size_t(S::LIN_VALUE_HEADS) * 4));
       a.b = a.a + S::LIN_VALUE_HEADS;
       a.beta = a.b + S::LIN_VALUE_HEADS;
       a.g = a.beta + S::LIN_VALUE_HEADS;
       a.gout = static_cast<float*>(alloc(d, std::size_t(S::LIN_VALUE_DIM_TOT) * 4));
       a.qgate = static_cast<float*>(alloc(d, std::size_t(Q_PROJ_ROWS + 2 * S::KV_DIM) * 4));
-      a.q = static_cast<float*>(alloc(d, std::size_t(S::Q_DIM) * 4));
+      a.q = static_cast<float*>(alloc(d, 2 * std::size_t(S::Q_DIM) * 4));  // q and its gate slice
       a.gate = a.q + S::Q_DIM;
       a.attn = static_cast<float*>(alloc(d, std::size_t(S::Q_DIM) * 4));
       a.gateup = static_cast<float*>(alloc(d, std::size_t(2) * S::INTERMEDIATE * 4));
@@ -342,7 +355,12 @@ void Decoder::gemv(int d, const TpMatmul& m, const float* x, float* y, int rows)
 
 // One exchange round on card d's stream: publish the partial, add the peer's into the same block.
 void Decoder::round(int d, float* block, int n) {
-  check(ring_.post_sum(d, 0, block, block, n, stream(d)), "exchange round");
+  if (nocoll_) return;  // QWEN38_NOCOLL=1: skip the handshake so a kernel fault surfaces on its own
+  // round() is called once per card for each logical round (d=0 then d=1), so both cards of a round
+  // must share a slot: key it on the pair index, not the per-call count.
+  const int slot = (rounds_ / 2) % ring_.slots();
+  check(ring_.post_sum(d, slot, block, block, n, stream(d)), "exchange round");
+  if (step_trace_) std::printf("[round] card %d slot %d n %d\n", d, slot, n), std::fflush(stdout);
   ++rounds_;
 }
 
@@ -362,14 +380,31 @@ void Decoder::linear_layer(int l, int pos) {
     gemv(d, t.in_z, a.h, a.qkvz + S::LIN_CONV_DIM, S::LIN_VALUE_DIM_TOT);
     round(d, a.qkvz, S::LIN_CONV_DIM + S::LIN_VALUE_DIM_TOT);
   }
+  if (step_trace_) {
+    // Report what each stream sync and each round launch actually returned; a silent 0/0 direction
+    // means card 1's round never ran, and the only way that survives a sync is a swallowed error.
+    check(cudaSetDevice(dev0_), "t0");
+    const cudaError_t e0 = cudaStreamSynchronize(s0_);
+    check(cudaSetDevice(dev1_), "t1");
+    const cudaError_t e1 = cudaStreamSynchronize(s1_);
+    unsigned int flags[12];
+    ring_.flags_snapshot(flags);
+    // flags layout: [direction][slot][posted, taken], 3 slots: dir0 slot0 = 0/1, dir1 slot0 = 6/7.
+    std::printf("[step] layer %d qkvz sync e0=%s e1=%s; dir0 p/t %u/%u dir1 p/t %u/%u\n", l,
+                cudaGetErrorString(e0), cudaGetErrorString(e1), flags[0], flags[1], flags[6], flags[7]);
+    std::fflush(stdout);
+    if (e0 != cudaSuccess || e1 != cudaSuccess) throw StepError("qkvz sync error");
+  }
   int lin = 0;
   for (int i = 0; i < l; ++i) lin += is_full_layer(i) ? 0 : 1;
   for (int d = 0; d < 2; ++d) {
     const Acts& a = acts_[d];
     const cudaStream_t st = stream(d);
     check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "span device");
+    if (step_trace_) std::printf("[host] layer %d d %d body start\n", l, d), std::fflush(stdout);
     check(dense::gemv_bf16(t.in_a[d], a.h, a.a, S::LIN_VALUE_HEADS, S::HIDDEN, st), "in_proj_a");
     check(dense::gemv_bf16(t.in_b[d], a.h, a.b, S::LIN_VALUE_HEADS, S::HIDDEN, st), "in_proj_b");
+    if (step_trace_) std::printf("[host] layer %d d %d gates gemv ok\n", l, d), std::fflush(stdout);
 
     gdn::ConvStepArgs conv;
     conv.x = a.qkvz;
@@ -388,6 +423,7 @@ void Decoder::linear_layer(int l, int pos) {
     gates.g = a.g;
     gates.heads = S::LIN_VALUE_HEADS;
     check(gdn::gdn_gates(gates, st), "gdn gates");
+    if (step_trace_) std::printf("[host] layer %d d %d conv+gates ok\n", l, d), std::fflush(stdout);
 
     gdn::GdnStepArgs step;
     step.q = a.qkv2;
@@ -408,11 +444,23 @@ void Decoder::linear_layer(int l, int pos) {
     norm.v_dim = LIN_VALUE_DIM;
     norm.eps = EPS;
     check(gdn::gated_norm(norm, st), "gdn norm");
+    if (step_trace_) std::printf("[host] layer %d d %d gdn step+norm ok\n", l, d), std::fflush(stdout);
 
     gemv(d, t.out_proj, a.gout, a.y, S::HIDDEN);
     round(d, a.y, S::HIDDEN);
+    if (step_trace_) std::printf("[host] layer %d d %d round returned\n", l, d), std::fflush(stdout);
     check(attn::axpy(a.x, a.y, 1.0f, S::HIDDEN, st), "attention residual");
+    if (step_trace_) std::printf("[host] layer %d d %d axpy ok\n", l, d), std::fflush(stdout);
     check(dense::rms_norm(a.x, t.post_norm[d], a.h2, S::HIDDEN, EPS, st), "post norm");
+    if (step_trace_) std::printf("[host] layer %d d %d post norm ok\n", l, d), std::fflush(stdout);
+  }
+  if (step_trace_ && !nocoll_) {
+    check(cudaSetDevice(dev0_), "t0");
+    check(cudaStreamSynchronize(s0_), "gdn trace sync 0");
+    check(cudaSetDevice(dev1_), "t1");
+    check(cudaStreamSynchronize(s1_), "gdn trace sync 1");
+    std::printf("[step] layer %d gdn body clean\n", l);
+    std::fflush(stdout);
   }
   mlp(l);
   for (int d = 0; d < 2; ++d) {
@@ -521,8 +569,19 @@ void Decoder::body(int token, int pos) {
     check(dense::embedding_row(embed_[d], token, a.x, S::HIDDEN, stream(d)), "embedding");
   }
   for (int l = 0; l < S::LAYERS; ++l) {
+    if (step_trace_) std::printf("[step] token pos=%d layer %d %s\n", pos, l, is_full_layer(l) ? "full" : "linear"), std::fflush(stdout);
     if (is_full_layer(l)) full_layer(l, pos);
     else linear_layer(l, pos);
+    if (step_trace_) {  // drain both cards so a faulting kernel is attributed to its layer
+      cudaError_t e0, e1;
+      cudaSetDevice(dev0_);
+      e0 = cudaStreamSynchronize(s0_);
+      cudaSetDevice(dev1_);
+      e1 = cudaStreamSynchronize(s1_);
+      if (e0 != cudaSuccess || e1 != cudaSuccess)
+        throw StepError("layer " + std::to_string(l) + ": " +
+                        cudaGetErrorString(e0 != cudaSuccess ? e0 : e1));
+    }
   }
   // Final norm on both spans (identical input, identical weight): each card needs its own h for its
   // vocab half of the head. The head is NVFP4 output-split, so each GEMV reads the full row.

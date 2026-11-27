@@ -49,6 +49,17 @@ std::optional<std::vector<std::uint64_t>> base_shape(const TensorName& n) {
   }
 }
 
+namespace {
+
+// Plane alignment in the arena. The kernels read float4/uint32 words and the uploader's pitched
+// cudaMemcpy2DAsync requires 16-byte-aligned destinations; the qwen35moe arena aligns to 256 and so
+// does this one. A scalar (0-D) slot stays 4-byte packed: it is never read on device.
+constexpr std::uint64_t kPlaneAlign = 256;
+
+std::uint64_t align_up(std::uint64_t v, std::uint64_t a) { return (v + a - 1) & ~(a - 1); }
+
+}  // namespace
+
 // The matmul's split, in the MoE pack's proven tensor-parallel form: every projection keeps full
 // rows and half the columns on each span, computes its partial against the replicated residual,
 // and one exchange round sums the pair. The GDN input projections and their per-head params
@@ -213,26 +224,30 @@ std::optional<PlacementPlan> plan_placement(std::span<const TensorSize> tensors,
   std::uint64_t reduction_count = 0;
 
   auto place = [&](const Entry& e, TensorSlot& slot, std::uint64_t cursor[2]) {
-    slot.source = e.ts->name;
+    const TensorSize& ts = *e.ts;
+    slot.source = ts.name;
     slot.parsed = *e.parsed;
-    slot.bytes = e.ts->bytes;
+    slot.bytes = ts.bytes;
     // A scale with a stored matrix follows its weight's split; a scalar scale replicates.
-    slot.axis = axis_of(*e.parsed);
-    if (e.parsed->artifact != Artifact::Weight && e.ts->shape.size() < 2) slot.axis = SplitAxis::Replicated;
-    if (slot.axis == SplitAxis::Replicated || e.ts->shape.empty()) {
-      slot.bytes_span[0] = slot.bytes_span[1] = e.ts->bytes;
+    slot.axis = axis_of(slot.parsed);
+    if (slot.parsed.artifact != Artifact::Weight && ts.shape.size() < 2) slot.axis = SplitAxis::Replicated;
+    if (slot.axis == SplitAxis::Replicated || ts.shape.empty()) {
+      slot.bytes_span[0] = slot.bytes_span[1] = ts.bytes;
     } else if (slot.axis == SplitAxis::Output) {
-      if (e.ts->shape.front() % 2 != 0) return false;
-      slot.bytes_span[0] = slot.bytes_span[1] = e.ts->bytes / 2;
+      if (ts.shape.front() % 2 != 0) return false;
+      slot.bytes_span[0] = slot.bytes_span[1] = ts.bytes / 2;
     } else {
-      if (e.ts->shape.back() % 2 != 0) return false;
-      slot.bytes_span[0] = slot.bytes_span[1] = e.ts->bytes / 2;
+      if (ts.shape.back() % 2 != 0) return false;
+      slot.bytes_span[0] = slot.bytes_span[1] = ts.bytes / 2;
     }
-    slot.partial = slot.axis == SplitAxis::Input && e.parsed->artifact == Artifact::Weight;
-    slot.span_offset[0] = cursor[0];
-    slot.span_offset[1] = cursor[1];
-    cursor[0] += slot.bytes_span[0];
-    cursor[1] += slot.bytes_span[1];
+    slot.partial = slot.axis == SplitAxis::Input && slot.parsed.artifact == Artifact::Weight;
+    // Align each plane to kPlaneAlign so a pitched upload or a float4 kernel read never lands on a
+    // drift created by the 4-byte scalar slots before it. The cursor advances by the aligned size, so
+    // both spans stay even and each arena's total is the last plane's aligned end.
+    slot.span_offset[0] = align_up(cursor[0], kPlaneAlign);
+    slot.span_offset[1] = align_up(cursor[1], kPlaneAlign);
+    cursor[0] = slot.span_offset[0] + align_up(slot.bytes_span[0], kPlaneAlign);
+    cursor[1] = slot.span_offset[1] + align_up(slot.bytes_span[1], kPlaneAlign);
     return true;
   };
 
@@ -245,6 +260,11 @@ std::optional<PlacementPlan> plan_placement(std::span<const TensorSize> tensors,
   }
   plan.model_bytes_span[0] = model_cursor[0];
   plan.model_bytes_span[1] = model_cursor[1];
+  // The arena packs the model area first, then every layer area: the span total starts at the model
+  // cursor. (It is not 0 after the model loop: an arena sized to the layer bytes alone would put the
+  // last layers out of bounds, which is exactly what the 256-byte-aligned planes exposed at layer 45.)
+  plan.total_bytes_span[0] = model_cursor[0];
+  plan.total_bytes_span[1] = model_cursor[1];
 
   for (int l = 0; l <= Qwen38Shape::LAYERS; ++l) {
     LayerPlan lp;
@@ -261,8 +281,9 @@ std::optional<PlacementPlan> plan_placement(std::span<const TensorSize> tensors,
     }
     lp.bytes_span[0] = cursor[0];
     lp.bytes_span[1] = cursor[1];
-    lp.arena_offset_span[0] = plan.total_bytes_span[0] + model_cursor[0];
-    lp.arena_offset_span[1] = plan.total_bytes_span[1] + model_cursor[1];
+    // Each layer area packs after everything placed before it (model area seeded into the total).
+    lp.arena_offset_span[0] = plan.total_bytes_span[0];
+    lp.arena_offset_span[1] = plan.total_bytes_span[1];
     plan.total_bytes_span[0] += cursor[0];
     plan.total_bytes_span[1] += cursor[1];
     for (const TensorSlot& slot : lp.slots) {

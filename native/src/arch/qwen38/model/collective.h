@@ -67,6 +67,10 @@ class ExchangeRing {
 
   static constexpr int kDefaultSlots = 3;
 
+  // Host-side read of the flag block for the trace: out gets [direction][slot][posted, taken] for
+  // all slots, 2*slots*2 values. Only valid while init()'d; a debug aid, not a step API.
+  void flags_snapshot(unsigned int* out) const;
+
  private:
   static constexpr int kMaxSlots = 8;
 

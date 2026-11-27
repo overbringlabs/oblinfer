@@ -138,33 +138,117 @@ bool ring_checks() {
   }
   bool ok = true;
   for (int n : {5120, 14336, 16384, 34816}) ok &= ring_case(&ring, n, 7, "ring sum");
+
+  // The decoder's exact shape: rounds of DIFFERENT widths chained on slot 0 on both cards with no
+  // sync between them (qkvz 16384, out 5120, gateup 34816, down 5120, repeated), enqueued ahead and
+  // drained once at the end.
+  {
+    const int widths[] = {16384, 5120, 34816, 5120};
+    constexpr int kSeq = 8;  // two layer groups
+    float* buf[2] = {nullptr, nullptr};
+    cudaStream_t st[2] = {nullptr, nullptr};
+    cudaSetDevice(0);
+    cudaMalloc(reinterpret_cast<void**>(&buf[0]), 34816 * 4);
+    cudaStreamCreateWithFlags(&st[0], cudaStreamNonBlocking);
+    cudaSetDevice(1);
+    cudaMalloc(reinterpret_cast<void**>(&buf[1]), 34816 * 4);
+    cudaStreamCreateWithFlags(&st[1], cudaStreamNonBlocking);
+    for (int round = 0; round < kSeq * 4 && ok; ++round) {
+      const int n = widths[round % 4];
+      for (int c = 0; c < 2; ++c) {
+        cudaSetDevice(c);
+        // 0x3f per byte = the float 0.7475; after a correct round both cards hold the same nonzero
+        // sum bit pattern.
+        cudaMemsetAsync(buf[c], 0x3f, std::size_t(n) * 4, st[c]);
+        ok &= ring.post_sum(c, 0, buf[c], buf[c], n, st[c]) == cudaSuccess;
+      }
+    }
+    for (int c = 0; c < 2; ++c) {
+      cudaSetDevice(c);
+      if (cudaStreamSynchronize(st[c]) != cudaSuccess) {
+        std::printf("FAIL chained rounds: card %d sync error\n", c);
+        ok = false;
+      }
+    }
+    // Verify: buf[c] held memset 0x3f bytes per float byte -> 0x3f3f3f3f ~ 0.747f; after post_sum
+    // it must be exactly 2x that, identically on both cards.
+    if (ok) {
+      std::vector<std::uint32_t> a(16384), b(16384);
+      cudaSetDevice(0);
+      cudaMemcpy(a.data(), buf[0], a.size() * 4, cudaMemcpyDeviceToHost);
+      cudaSetDevice(1);
+      cudaMemcpy(b.data(), buf[1], b.size() * 4, cudaMemcpyDeviceToHost);
+
+      bool same = true;
+      for (std::size_t i = 0; i < a.size() && same; ++i) same = a[i] == b[i] && a[i] != 0;
+      std::printf("%s chained rounds: %d rounds x 4 widths on slot 0, both cards drained together\n",
+                  same ? "PASS" : "FAIL", kSeq * 4);
+
+      ok &= same;
+    }
+    cudaSetDevice(0);
+    cudaFree(buf[0]);
+    cudaStreamDestroy(st[0]);
+    cudaSetDevice(1);
+    cudaFree(buf[1]);
+    cudaStreamDestroy(st[1]);
+    cudaSetDevice(0);
+  }
+
   ring.release();
   return ok;
 }
 
 // ------------------------------------------------------------------ upload and provenance
 
-bool compare_span(const char* tag, const qwen::TextArena& arena, int span, const qwen::TensorSlot& slot,
-                  std::uint64_t src_begin, const std::vector<std::byte>& file, std::uint64_t at,
-                  std::uint64_t bytes) {
+// `bytes` device bytes at absolute offset `dev_at` in span `span`, against file bytes at `file_at`.
+bool compare_span(const char* tag, const qwen::TextArena& arena, int span, std::uint64_t dev_at,
+                  std::uint64_t file_at, const std::vector<std::byte>& file, std::uint64_t bytes) {
   std::vector<std::byte> got((std::size_t(bytes)));
   cudaSetDevice(arena.spans[std::size_t(span)].cuda_device);
-  const void* src = static_cast<const std::byte*>(arena.spans[std::size_t(span)].device) +
-                    slot.span_offset[std::size_t(span)] + at;
+  const void* src = static_cast<const std::byte*>(arena.spans[std::size_t(span)].device) + dev_at;
   if (cudaMemcpy(got.data(), src, std::size_t(bytes), cudaMemcpyDeviceToHost) != cudaSuccess) {
     std::printf("FAIL %s: readback\n", tag);
     return false;
   }
-  const bool same = at + bytes <= slot.bytes_span[std::size_t(span)] &&
-                    src_begin + bytes <= file.size() &&
-                    std::memcmp(got.data(), file.data() + src_begin, std::size_t(bytes)) == 0;
-  std::printf("%s %s: %llu bytes on span %d\n", same ? "PASS" : "FAIL", tag,
-              static_cast<unsigned long long>(bytes), span);
+  const bool same = file_at + bytes <= file.size() &&
+                    std::memcmp(got.data(), file.data() + file_at, std::size_t(bytes)) == 0;
+  std::printf("%s %s: %llu bytes on span %d%s\n", same ? "PASS" : "FAIL", tag,
+              static_cast<unsigned long long>(bytes), span, same ? "" : " MISMATCH");
   return same;
 }
 
+// A device plane resolved to its absolute arena offset (layer slots are relative to their layer area).
+struct PlaneView {
+  const qwen::TensorSlot* slot;
+  std::uint64_t abs[2];
+};
+
+bool find_plane(const qwen::TextArena& arena, const std::string& name, PlaneView* out) {
+  for (const auto& s : arena.plan.model) {
+    if (s.source == name) {
+      out->slot = &s;
+      out->abs[0] = s.span_offset[0];
+      out->abs[1] = s.span_offset[1];
+      return true;
+    }
+  }
+  for (const auto& lp : arena.plan.layers) {
+    for (const auto& s : lp.slots) {
+      if (s.source == name) {
+        out->slot = &s;
+        out->abs[0] = lp.arena_offset_span[0] + s.span_offset[0];
+        out->abs[1] = lp.arena_offset_span[1] + s.span_offset[1];
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 // An input-split weight: span 0 holds the first half of every row, span 1 the second half. The
-// block-scale matrix of the same projection follows the same cut.
+// block-scale matrix of a quantized projection follows the same cut (a 0-D FP8 scale is a host
+// scalar, so it is never passed here).
 bool input_plane_case(const qwen::TextArena& arena, const SafetensorsModel& model,
                       const std::string& name, const char* tag) {
   const SafetensorsRef ref = model.find(name);
@@ -172,24 +256,15 @@ bool input_plane_case(const qwen::TextArena& arena, const SafetensorsModel& mode
   const std::uint64_t rows = std::uint64_t(ref->shape[0]);
   const std::uint64_t row_bytes = ref->bytes / rows;
   const std::uint64_t half = row_bytes / 2;
-  const qwen::TensorSlot* slot = nullptr;
-  for (const auto& lp : arena.plan.layers) {
-    for (const auto& s : lp.slots) {
-      if (s.source == name) {
-        slot = &s;
-        break;
-      }
-    }
-    if (slot) break;
-  }
-  if (!slot) {
-    std::printf("FAIL %s: slot not in the plan\n", tag);
+  PlaneView pv;
+  if (!find_plane(arena, name, &pv) || pv.slot->axis != qwen::SplitAxis::Input) {
+    std::printf("FAIL %s: not an input-split device plane\n", tag);
     return false;
   }
   bool ok = true;
   for (std::uint64_t r : {std::uint64_t(0), rows / 2, rows - 1}) {
-    ok &= compare_span(tag, arena, 0, *slot, r * row_bytes, file, r * half, half);
-    ok &= compare_span(tag, arena, 1, *slot, r * row_bytes + half, file, r * half, half);
+    ok &= compare_span(tag, arena, 0, pv.abs[0] + r * half, r * row_bytes, file, half);
+    ok &= compare_span(tag, arena, 1, pv.abs[1] + r * half, r * row_bytes + half, file, half);
   }
   return ok;
 }
@@ -198,49 +273,38 @@ bool output_plane_case(const qwen::TextArena& arena, const SafetensorsModel& mod
                        const std::string& name, const char* tag) {
   const SafetensorsRef ref = model.find(name);
   const std::vector<std::byte> file = model.read(name);
-  const std::uint64_t rows = std::uint64_t(ref->shape[0]);
-  const std::uint64_t row_bytes = ref->bytes / rows;
-  const qwen::TensorSlot* slot = nullptr;
-  for (const auto& s : arena.plan.model) {
-    if (s.source == name) slot = &s;
-  }
-  if (!slot || slot->axis != qwen::SplitAxis::Output) {
-    std::printf("FAIL %s: expected an output-split model slot\n", tag);
+  PlaneView pv;
+  if (!find_plane(arena, name, &pv) || pv.slot->axis != qwen::SplitAxis::Output) {
+    std::printf("FAIL %s: expected an output-split plane\n", tag);
     return false;
   }
-  // Whole-row ranges: span 0 the first rows, span 1 the rest.
-  std::vector<std::byte> got((std::size_t(slot->bytes_span[0])));
+  // Whole-row ranges: span 0 holds the first rows, span 1 the rest.
+  std::vector<std::byte> got((std::size_t(pv.slot->bytes_span[0])));
   cudaSetDevice(arena.spans[0].cuda_device);
-  if (cudaMemcpy(got.data(),
-                 static_cast<std::byte*>(arena.spans[0].device) + slot->span_offset[0],
-                 got.size(), cudaMemcpyDeviceToHost) != cudaSuccess) {
+  if (cudaMemcpy(got.data(), static_cast<std::byte*>(arena.spans[0].device) + pv.abs[0], got.size(),
+                 cudaMemcpyDeviceToHost) != cudaSuccess) {
     std::printf("FAIL %s: readback span 0\n", tag);
     return false;
   }
   const bool first = got.size() * 2 == ref->bytes && std::memcmp(got.data(), file.data(), got.size()) == 0;
   std::printf("%s %s span 0: first %zu bytes match the file\n", first ? "PASS" : "FAIL", tag, got.size());
-  (void)rows;
-  (void)row_bytes;
   return first;
 }
 
 bool replicated_case(const qwen::TextArena& arena, const SafetensorsModel& model, const std::string& name,
                      std::uint64_t bytes, const char* tag) {
   const std::vector<std::byte> file = model.read(name);
-  const qwen::TensorSlot* slot = nullptr;
-  for (const auto& s : arena.plan.model) {
-    if (s.source == name) slot = &s;
-  }
-  if (!slot || slot->axis != qwen::SplitAxis::Replicated) {
-    std::printf("FAIL %s: expected a replicated model slot\n", tag);
+  PlaneView pv;
+  if (!find_plane(arena, name, &pv) || pv.slot->axis != qwen::SplitAxis::Replicated) {
+    std::printf("FAIL %s: expected a replicated plane\n", tag);
     return false;
   }
   // Row 42 of the table: a replicated plane holds the file at the same offsets.
   std::vector<std::byte> got((std::size_t(bytes)));
   const std::uint64_t at = 42 * bytes;  // bytes is one row
   cudaSetDevice(arena.spans[0].cuda_device);
-  if (at + bytes <= slot->bytes_span[0] && file.size() >= at + bytes &&
-      cudaMemcpy(got.data(), static_cast<std::byte*>(arena.spans[0].device) + slot->span_offset[0] + at,
+  if (at + bytes <= pv.slot->bytes_span[0] && file.size() >= at + bytes &&
+      cudaMemcpy(got.data(), static_cast<std::byte*>(arena.spans[0].device) + pv.abs[0] + at,
                  std::size_t(bytes), cudaMemcpyDeviceToHost) == cudaSuccess) {
     const bool same = std::memcmp(got.data(), file.data() + at, std::size_t(bytes)) == 0;
     std::printf("%s %s: replicated row 42, %llu bytes\n", same ? "PASS" : "FAIL", tag,
@@ -312,8 +376,6 @@ bool upload_checks(const qwen::TextArena& arena, const SafetensorsModel& model, 
 
   ok &= input_plane_case(arena, model, "model.language_model.layers.1.linear_attn.in_proj_qkv.weight",
                          "fp8 in_proj_qkv plane");
-  ok &= input_plane_case(arena, model, "model.language_model.layers.1.linear_attn.in_proj_qkv.weight_scale",
-                         "fp8 in_proj_qkv scale plane");
   ok &= input_plane_case(arena, model, "model.language_model.layers.1.mlp.gate_proj.weight",
                          "nvfp4 gate plane");
   ok &= input_plane_case(arena, model, "model.language_model.layers.1.mlp.gate_proj.weight_scale",
@@ -322,6 +384,7 @@ bool upload_checks(const qwen::TextArena& arena, const SafetensorsModel& model, 
                          "fp8 q_proj plane");
   ok &= output_plane_case(arena, model, "lm_head.weight", "lm_head rows");
   ok &= replicated_case(arena, model, "model.language_model.embed_tokens.weight", 5120 * 2, "embed row");
+  std::fflush(stdout);
   (void)snapshot;
   return ok;
 }
@@ -345,6 +408,7 @@ bool decode_checks(const qwen::TextArena& arena, const char* snapshot) {
     }
     std::printf("INFO decoder init (pass %d): %.1f s\n", pass,
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count());
+    std::fflush(stdout);
     std::vector<int> ids;
     int tok = prompt[0];
     // Teacher forcing over the prompt: step i consumes position i's token; inside the prompt that is
@@ -367,6 +431,7 @@ bool decode_checks(const qwen::TextArena& arena, const char* snapshot) {
       std::printf("INFO greedy ids:");
       for (int id : ids) std::printf(" %d", id);
       std::printf("\nINFO rounds in the first token's path: %d\n", dec.rounds());
+      std::fflush(stdout);
     } else {
       const bool same = ids == first;
       std::printf("%s determinism: second run %s the first\n", same ? "PASS" : "FAIL",
@@ -385,6 +450,12 @@ bool decode_checks(const qwen::TextArena& arena, const char* snapshot) {
 }  // namespace
 
 int main(int argc, char** argv) {
+  // CUDA lazy module loading deadlocks the exchange rounds: a first-ever launch of a kernel's
+  // module runs its loader through the stream's channel, and if that channel's head is a spinning
+  // post_sum round waiting for its peer — which needs this same host thread — nothing progresses.
+  // EAGER moves every module load to context init, before any round exists. Must precede the first
+  // CUDA call in the process; the pack's binaries all set this at main() entry.
+  setenv("CUDA_MODULE_LOADING", "EAGER", 1);
   if (!have_two_cards()) {
     std::printf("skip: needs two sm_120 cards\n");
     return 0;

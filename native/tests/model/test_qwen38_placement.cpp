@@ -223,8 +223,15 @@ int main(int argc, char** argv) {
     for (const qwen::TensorSize& ts : *native) whole += ts.bytes;
     const double gb = whole / 1073741824.0;
     CHECK(gb > 18.5 && gb < 21.0);
-    std::printf("qwen38 placement: %7.3f GB whole, %7.3f GB per span, 408 reductions\n", gb,
-                whole / 2 / 1073741824.0);
+    // The arena's per-span requirement: split halves plus whole replicated planes (the embedding is
+    // the bulk of it), so it exceeds the naive half of the whole.
+    const auto nplan = qwen::plan_placement(
+        std::span<const qwen::TensorSize>(native->data(), native->size()), &error);
+    CHECK(nplan.has_value());
+    CHECK(nplan->total_bytes_span[0] > whole / 2);
+    std::printf("qwen38 placement: %7.3f GB whole, %7.3f GB per span, %llu reductions\n", gb,
+                nplan->total_bytes_span[0] / 1073741824.0,
+                static_cast<unsigned long long>(nplan->reductions));
     const auto grafted = qwen::derived_tensor_sizes(names(true, true), &error);
     CHECK(grafted.has_value());
     std::uint64_t whole_q = 0;

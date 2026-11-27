@@ -144,6 +144,7 @@ bool upload_text_model(const std::filesystem::path& snapshot_dir, TextArena* out
       if (!ensure_gather_buffers()) return false;
     }
     const std::uint64_t per_run = std::max<std::uint64_t>(1, stage_bytes / row_bytes);
+    (void)cudaGetLastError();  // clear any sticky status so the copy reports its own failure
     for (std::uint64_t row = 0; row < rows; row += per_run) {
       const std::uint64_t n = std::min(per_run, rows - row);
       ref.file->read_range(ref->offset + row * row_bytes, n * row_bytes, stage);
@@ -154,7 +155,18 @@ bool upload_text_model(const std::filesystem::path& snapshot_dir, TextArena* out
             static_cast<const std::byte*>(stage) + d * width, std::size_t(row_bytes), std::size_t(width),
             std::size_t(n), cudaMemcpyHostToDevice, streams[d]);
         if (status != cudaSuccess) {
-          return fail(error, "gather copy of " + slot.source + ": " + cudaGetErrorString(status));
+          char detail[512];
+          std::snprintf(detail, sizeof(detail),
+                        "gather copy of %s: %s (dev %d row %llu n %llu row_bytes %llu width %llu "
+                        "src %p dst %p stream %p)",
+                        slot.source.c_str(), cudaGetErrorString(status), d,
+                        static_cast<unsigned long long>(row), static_cast<unsigned long long>(n),
+                        static_cast<unsigned long long>(row_bytes), static_cast<unsigned long long>(width),
+                        static_cast<const void*>(static_cast<const std::byte*>(stage) + d * width),
+                        static_cast<const void*>(static_cast<std::byte*>(base(d)) + slot.span_offset[d] +
+                                                 row * width),
+                        static_cast<const void*>(streams[d]));
+          return fail(error, detail);
         }
       }
       for (int d = 0; d < 2; ++d) {

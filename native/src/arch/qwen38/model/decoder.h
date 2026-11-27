@@ -143,6 +143,8 @@ class Decoder {
 
   kernels::KvType kv_type_k_ = kernels::KvType::Bf16;
   kernels::KvType kv_type_v_ = kernels::KvType::Bf16;
+  bool step_trace_ = false;  // QWEN38_STEP_TRACE=1: per-layer progress and a per-layer drain
+  bool nocoll_ = false;      // QWEN38_NOCOLL=1: rounds become no-ops (wrong math, isolates faults)
 
   // Init-time conversions (FP32 views of BF16 planes) and their owner device, freed by the destructor.
   std::vector<std::pair<int, void*>> owned_;
