@@ -43,8 +43,11 @@ ingine_cuda_target(qwen35moe_uploader)
 target_include_directories(qwen35moe_uploader PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(qwen35moe_uploader PUBLIC ingine_core PRIVATE qwen35moe_data qwen35moe_placement CUDA::cudart)
 
-# The decoder driver: layer dispatch over the verified kernels, KV caches, greedy sampling.
-add_library(qwen35moe_decoder OBJECT model/decoder.cu model/decode_graph.cu)
+# The decoder driver: layer dispatch over the verified kernels, KV caches, greedy sampling. The two-card sum is
+# compiled into this target as well as into qwen35moe_collective: the decoder's consumers list their objects
+# explicitly (OBJECT libraries do not propagate them), and the tensor-parallel step in model/decoder.cu calls
+# it. No binary links both objects, so the double compile costs nothing but build time.
+add_library(qwen35moe_decoder OBJECT model/decoder.cu model/decode_graph.cu model/collective.cu)
 ingine_cuda_target(qwen35moe_decoder)
 target_include_directories(qwen35moe_decoder PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(qwen35moe_decoder PUBLIC qwen35moe_uploader qwen35moe_moe qwen35moe_attn qwen35moe_batch

@@ -10,6 +10,7 @@
 
 #include "arch/qwen35moe/kernels/attn/decode_attn.h"
 #include "arch/qwen35moe/kernels/attn/rope_norm.h"
+#include "arch/qwen35moe/kernels/batch/batch_dequant.cuh"
 #include "arch/qwen35moe/kernels/batch/batch_gdn.h"
 #include "arch/qwen35moe/kernels/moe/moe_apply.h"
 #include "arch/qwen35moe/kernels/moe/router.h"
@@ -50,11 +51,183 @@ const char* kv_name(attn::KvType type) {
 
 }  // namespace
 
+namespace {
+
+namespace bd = ingine::arch::qwen35moe::kernels::batch::detail;
+
+// Device-routed routed-expert passes over a tensor-parallel plane: one span's half of gate/up for the eight
+// selected experts, and its half of the down projection. The arithmetic is kernels/moe/fused_experts.cu's —
+// the same decode, the same in-warp reduction, the same silu-then-multiply — but that kernel's widths
+// (MOE_HIDDEN columns of gate/up, MOE_INTER of down) and its row strides are compile-time constants of the
+// expert-parallel pack. A tp plane holds half of every expert's columns, so the width and the row stride have
+// to come from the span; the element decoders are the shared ones in kernels/batch/batch_dequant.cuh, which
+// that directory keeps for exactly this.
+struct SplitExpertArgs {
+  const std::uint8_t* w_base = nullptr;  // the span's expert block; its scales share the stride
+  std::int64_t stride = 0;
+  std::int64_t gate_w = 0, up_w = 0, down_w = 0;
+  std::int64_t gate_s = 0, up_s = 0, down_s = 0;
+  const float* scale2 = nullptr;   // [EXPERTS][3]: gate, up, down weight_scale_2
+  const float* x = nullptr;        // this span's slice of the MoE input, `cols` wide
+  const int* ids = nullptr;        // [TOP_K], read on the device
+  const float* weights = nullptr;  // [TOP_K], normalised
+  float* gate = nullptr;           // [TOP_K, MOE_INTER] partial, before the reduction
+  float* up = nullptr;             // [TOP_K, MOE_INTER] partial, before the reduction
+  float* h = nullptr;              // [TOP_K, MOE_INTER] the summed silu product: the down pass's input
+  float* down = nullptr;           // [MOE_HIDDEN] partial
+  int cols = 0;                    // this span's logical input columns
+  int h_begin = 0;                 // where this span's intermediate columns start
+};
+
+constexpr int kExpertThreads = 128;
+constexpr int kExpertWarps = kExpertThreads / 32;
+constexpr int kExpertColChunk = 8;                     // columns one lane decodes per step
+constexpr int kExpertWarpCols = kExpertColChunk * 32;  // 256: two lanes share one 16-column scale pair
+constexpr int kGateUpRowsPerWarp = 2;
+constexpr int kGateUpRowsPerBlock = kExpertWarps * kGateUpRowsPerWarp;
+constexpr int kDownRowsPerBlock = kExpertWarps;
+
+__global__ __launch_bounds__(kExpertThreads, 6) void split_gate_up_kernel(SplitExpertArgs a) {
+  INGINE_BATCH_E2M1_TABLE(s_lut, kExpertThreads);
+  (void)lut;
+  const int groups = (MOE_INTER + kGateUpRowsPerBlock - 1) / kGateUpRowsPerBlock;
+  const int k = blockIdx.x / groups;
+  const int row0 = (blockIdx.x % groups) * kGateUpRowsPerBlock;
+  const int eid = a.ids[k];
+  const std::uint8_t* wb = a.w_base + std::int64_t(eid) * a.stride;
+  const std::uint8_t* gw = wb + a.gate_w;
+  const std::uint8_t* uw = wb + a.up_w;
+  const std::uint8_t* gs = wb + a.gate_s;
+  const std::uint8_t* us = wb + a.up_s;
+  const float s2g = a.scale2[eid * 3];
+  const float s2u = a.scale2[eid * 3 + 1];
+
+  const int lane = threadIdx.x & 31;
+  const int rowg = row0 + (threadIdx.x >> 5) * kGateUpRowsPerWarp;
+  float part_g[kGateUpRowsPerWarp], part_u[kGateUpRowsPerWarp];
+#pragma unroll
+  for (int r = 0; r < kGateUpRowsPerWarp; ++r) part_g[r] = part_u[r] = 0.0f;
+
+  for (int base = 0; base < a.cols; base += kExpertWarpCols) {
+    const int c = base + lane * kExpertColChunk;
+    if (c >= a.cols) continue;  // a tail narrower than a lane's chunk: the columns are handled by the lane below it
+    const float2* x = reinterpret_cast<const float2*>(a.x + c);
+#pragma unroll
+    for (int r = 0; r < kGateUpRowsPerWarp; ++r) {
+      const int row = rowg + r;
+      if (row >= MOE_INTER) continue;
+      const std::uint32_t gc =
+          *reinterpret_cast<const std::uint32_t*>(gw + std::int64_t(row) * (a.cols / 2) + c / 2);
+      const std::uint32_t uc =
+          *reinterpret_cast<const std::uint32_t*>(uw + std::int64_t(row) * (a.cols / 2) + c / 2);
+      const float2 gsc = bd::e4m3x2_decode(
+          reinterpret_cast<const std::uint16_t*>(gs + std::int64_t(row) * (a.cols / 16))[c / 32]);
+      const float2 usc = bd::e4m3x2_decode(
+          reinterpret_cast<const std::uint16_t*>(us + std::int64_t(row) * (a.cols / 16))[c / 32]);
+      std::uint32_t gv[4], uv[4];
+      bd::deq4w(gc, lut, gv);
+      bd::deq4w(uc, lut, uv);
+      float pg = 0.0f, pu = 0.0f;
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const float2 gvv = bd::halves(gv[i]);
+        const float2 uvv = bd::halves(uv[i]);
+        pg += gvv.x * x[i].x + gvv.y * x[i].y;
+        pu += uvv.x * x[i].x + uvv.y * x[i].y;
+      }
+      part_g[r] += pg * ((c / 16) & 1 ? gsc.y : gsc.x);
+      part_u[r] += pu * ((c / 16) & 1 ? usc.y : usc.x);
+    }
+  }
+#pragma unroll
+  for (int r = 0; r < kGateUpRowsPerWarp; ++r) {
+    const float ag = bd::warp_sum(part_g[r]) * s2g;
+    const float au = bd::warp_sum(part_u[r]) * s2u;
+    const int row = rowg + r;
+    if (row < MOE_INTER && lane == 0) {
+      a.gate[std::size_t(k) * MOE_INTER + row] = ag;
+      a.up[std::size_t(k) * MOE_INTER + row] = au;
+    }
+  }
+}
+
+// The down projection folds all eight slots into one register total per output row, as the expert-parallel
+// kernel does, so the weighting and the reduction never leave the warp.
+__global__ __launch_bounds__(kExpertThreads) void split_down_kernel(SplitExpertArgs a) {
+  INGINE_BATCH_E2M1_TABLE(s_lut, kExpertThreads);
+  (void)lut;
+  const int row = blockIdx.x * kDownRowsPerBlock + (threadIdx.x >> 5);
+  if (row >= HIDDEN) return;
+  const int lane = threadIdx.x & 31;
+  float total = 0.0f;
+  for (int k = 0; k < TOP_K; ++k) {
+    const int eid = a.ids[k];
+    const std::uint8_t* w = a.w_base + std::int64_t(eid) * a.stride + a.down_w;
+    const std::uint8_t* s = a.w_base + std::int64_t(eid) * a.stride + a.down_s;
+    const float* h = a.h + std::size_t(k) * MOE_INTER + a.h_begin;
+    const float scale = a.scale2[eid * 3 + 2] * a.weights[k];
+    for (int base = 0; base < a.cols; base += kExpertWarpCols) {
+      const int c = base + lane * kExpertColChunk;
+      if (c >= a.cols) continue;
+      const std::uint32_t code =
+          *reinterpret_cast<const std::uint32_t*>(w + std::int64_t(row) * (a.cols / 2) + c / 2);
+      const float2 sc = bd::e4m3x2_decode(
+          reinterpret_cast<const std::uint16_t*>(s + std::int64_t(row) * (a.cols / 16))[c / 32]);
+      std::uint32_t gv[4];
+      bd::deq4w(code, lut, gv);
+      const float2* hp = reinterpret_cast<const float2*>(h + c);
+      float acc = 0.0f;
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const float2 g = bd::halves(gv[i]);
+        acc += g.x * hp[i].x + g.y * hp[i].y;
+      }
+      total += scale * ((c / 16) & 1 ? sc.y : sc.x) * acc;
+    }
+  }
+  total = bd::warp_sum(total);
+  if (lane == 0) a.down[row] = total;
+}
+
+}  // namespace
+
+enum : int { kTpSmall = 0, kTpMid = 1, kTpAttention = 2, kTpLinear = 3 };
+constexpr int kTpWidths[4] = {2048, 4096, 9216, 12288};
+
 Decoder::Decoder() = default;
 
 Decoder::~Decoder() {
   // The step graphs before anything they reference: their child nodes clone the per-layer hop graphs, which go
   // with the rest of device 1 further down.
+  cudaSetDevice(dev0_);
+  // The tensor-parallel buffers: span 1's activations, both spans' staging blocks and per-expert scales.
+  for (int d = 0; d < 2; ++d) {
+    cudaSetDevice(d == 0 ? dev0_ : dev1_);
+    if (d == 1 || tp_) {
+      Acts& a = acts_[d];
+      for (float* p : {a.x, a.h, a.h2, a.y, a.qkv, a.qkv2, a.z, a.a, a.b, a.beta, a.g, a.gout, a.q_lin, a.k_lin,
+                       a.v_lin, a.qgate, a.k, a.v, a.attn, a.moe, a.shared, a.sh, a.su}) {
+        // Span 0 aliases the single-card members, which the loop below frees; `y` is the small staging block,
+        // freed with the buckets.
+        if (d == 1 && p && p != coll_stage_[1][kTpSmall]) cudaFree(p);
+      }
+      if (d == 1) {
+        if (a.gdn_state) cudaFree(a.gdn_state);
+        if (a.conv_state) cudaFree(a.conv_state);
+        if (a.gdn_ckpt) cudaFree(a.gdn_ckpt);
+        if (a.conv_ckpt) cudaFree(a.conv_ckpt);
+        if (a.ids) cudaFree(a.ids);
+        if (a.weights) cudaFree(a.weights);
+        if (a.router_logits) cudaFree(a.router_logits);
+      }
+      if (a.scale2) cudaFree(a.scale2);
+    }
+    for (int b = 0; b < 4; ++b) {
+      if (coll_stage_[d][b]) cudaFree(coll_stage_[d][b]);
+      coll_stage_[d][b] = nullptr;
+    }
+
+  }
   cudaSetDevice(dev0_);
   for (auto& [splits, graph] : graphs_) {
     (void)splits;
@@ -151,11 +324,18 @@ Decoder::~Decoder() {
   if (band1_.states_consumed) cudaEventDestroy(band1_.states_consumed);
   if (band1_.pinned) cudaFreeHost(band1_.pinned);
   if (bpinned_) cudaFreeHost(bpinned_);
+  cudaSetDevice(dev1_ != dev0_ ? dev1_ : dev0_);
+  if (tp_zero_) cudaFree(tp_zero_);
+  tp_zero_ = nullptr;
   cudaSetDevice(dev0_);
   for (auto& [name, buffer] : f32_) {
     (void)name;
-    if (buffer) cudaFree(buffer);
+    if (!buffer) continue;
+    // A per-span FP32 copy lives on the card it was made for.
+    cudaSetDevice(name.ends_with("@1") && dev1_ != dev0_ ? dev1_ : dev0_);
+    cudaFree(buffer);
   }
+  cudaSetDevice(dev0_);
   if (router_logits_) cudaFree(router_logits_);
   if (kv_partial_) cudaFree(kv_partial_);
   if (argmax_dev_) cudaFree(argmax_dev_);
@@ -182,6 +362,19 @@ void* Decoder::ptr(const std::string& name) const {
   return static_cast<std::byte*>(arena_->spans[std::size_t(p.span)].device) + p.offset;
 }
 
+// One span's plane of `name`. Under the expert-parallel layout a tensor lives on one span and the second entry
+// is absent; under the tensor-parallel one every tensor has a plane on both.
+const PlacedTensor* Decoder::plane(const std::string& name, int span) const {
+  const auto it = planes_.find(name);
+  if (it == planes_.end() || !it->second[std::size_t(span)])
+    throw std::runtime_error("tensor not placed on span " + std::to_string(span) + ": " + name);
+  return it->second[std::size_t(span)];
+}
+
+void* Decoder::span_base(int span) const {
+  return arena_->spans[std::size_t(span)].device;
+}
+
 const float* Decoder::f32(const std::string& name, bool plus_one) {
   const std::string key = plus_one ? name + "#1" : name;
   const auto hit = f32_.find(key);
@@ -200,6 +393,29 @@ const float* Decoder::f32(const std::string& name, bool plus_one) {
   return device;
 }
 
+// The same conversion for one span's plane of a replicated tensor: under tp both cards hold their own copy and
+// each needs its own FP32 view on its own device.
+const float* Decoder::f32_on(const std::string& name, bool plus_one, int span) {
+  const std::string key = (plus_one ? name + "#1" : name) + "@" + std::to_string(span);
+  const auto hit = f32_.find(key);
+  if (hit != f32_.end()) return hit->second;
+  const PlacedTensor* p = plane(name, span);
+  const std::size_t count = p->bytes / 2;
+  std::vector<__nv_bfloat16> staging(count);
+  const void* src = static_cast<std::byte*>(span_base(span)) + p->offset;
+  int current = dev0_;
+  check(cudaGetDevice(&current), "f32 current device");
+  check(cudaSetDevice(span == 0 ? dev0_ : dev1_), "f32 device");
+  check(cudaMemcpy(staging.data(), src, p->bytes, cudaMemcpyDeviceToHost), "bf16 read");
+  std::vector<float> fp32(count);
+  for (std::size_t i = 0; i < count; ++i) fp32[i] = __bfloat162float(staging[i]) + (plus_one ? 1.0f : 0.0f);
+  float* device = static_cast<float*>(alloc(count * 4));
+  check(cudaMemcpy(device, fp32.data(), count * 4, cudaMemcpyHostToDevice), "fp32 write");
+  check(cudaSetDevice(current), "f32 restore device");
+  f32_[key] = device;
+  return device;
+}
+
 float Decoder::scalar(const std::string& name, float fallback) const {
   const auto it = scalars_.find(name);
   return it == scalars_.end() ? fallback : it->second;
@@ -212,7 +428,14 @@ bool Decoder::init(const TextArena& arena, int max_pos, std::string* error) {
     dev0_ = arena.spans.empty() ? 0 : arena.spans[0].cuda_device;
     dev1_ = arena.spans.size() > 1 ? arena.spans[1].cuda_device : dev0_;
     check(cudaSetDevice(dev0_), "set device 0");
-    for (const PlacedTensor& p : arena.placed) placed_[p.name] = &p;
+    // One entry per (name, span). The expert-parallel arena has one entry per name; the tensor-parallel one has
+    // a plane on each span, and `placed_` keeps the first so every single-span lookup (scalars, the ep path)
+    // keeps resolving to the tensor's own placement.
+    for (const PlacedTensor& p : arena.placed) {
+      planes_[p.name][std::size_t(p.span)] = &p;
+      if (!placed_.count(p.name)) placed_[p.name] = &p;
+    }
+    tp_ = arena.mode != PlacementMode::ExpertParallel;
 
     // Every 4-byte F32 tensor ending in a scale name is a per-tensor scalar.
     for (const PlacedTensor& p : arena.placed) {
@@ -306,6 +529,13 @@ bool Decoder::init(const TextArena& arena, int max_pos, std::string* error) {
     // any capacity, which is how the shallow parity and sanitizer runs exercise the banded path.
     kv_band_min_pos_ = 98304;
     if (const char* m = std::getenv("QWEN35MOE_KV_BAND_MIN_POS")) kv_band_min_pos_ = std::atoi(m);
+    // Under tp the step's activations are replicated but the cache is not: one copy lives on card 0, so a band
+    // split would have to reach the peer's cache every layer. The cache stays whole on card 0.
+    if (tp_ && kv_bands_on_) {
+      std::fprintf(stderr, "[qwen35moe] KV bands idle: a tensor-parallel step keeps the cache on card 0\n");
+      std::fflush(stderr);
+      kv_bands_on_ = false;
+    }
     const bool engage = kv_bands_on_ && max_pos >= kv_band_min_pos_;
     if (kv_bands_on_ && !engage) {
       std::fprintf(stderr, "[qwen35moe] QWEN35MOE_KV_BANDS=1 idle: capacity %d below the %d break-even\n", max_pos,
@@ -358,20 +588,24 @@ bool Decoder::init(const TextArena& arena, int max_pos, std::string* error) {
     if (dev1_ != dev0_) {
       check(cudaSetDevice(dev1_), "set device 1");
       check(cudaStreamCreateWithFlags(&s1_, cudaStreamNonBlocking), "stream 1");
-      for (int i = 0; i < 2; ++i) {
-        check(cudaEventCreateWithFlags(&ev_x_free_[i], cudaEventDisableTiming), "event x free");
-        check(cudaEventCreateWithFlags(&ev_y_[i], cudaEventDisableTiming), "event y");
+      if (!tp_) {
+        for (int i = 0; i < 2; ++i) {
+          check(cudaEventCreateWithFlags(&ev_x_free_[i], cudaEventDisableTiming), "event x free");
+          check(cudaEventCreateWithFlags(&ev_y_[i], cudaEventDisableTiming), "event y");
+        }
+        peer_x_ = static_cast<float*>(alloc(HIDDEN * 4));
+        peer_h_ = static_cast<float*>(alloc(MOE_INTER * 4));
+        peer_up_ = static_cast<float*>(alloc(MOE_INTER * 4));
+        peer_out_ = static_cast<float*>(alloc(HIDDEN * 4));
       }
-      peer_x_ = static_cast<float*>(alloc(HIDDEN * 4));
-      peer_h_ = static_cast<float*>(alloc(MOE_INTER * 4));
-      peer_up_ = static_cast<float*>(alloc(MOE_INTER * 4));
-      peer_out_ = static_cast<float*>(alloc(HIDDEN * 4));
       check(cudaSetDevice(dev0_), "set device 0");
-      check(cudaHostAlloc(reinterpret_cast<void**>(&pinned_), 2 * sizeof(Exchange), cudaHostAllocDefault),
-            "host alloc");
-      for (int i = 0; i < 2; ++i) {
-        check(cudaEventCreateWithFlags(&ev_x_[i], cudaEventDisableTiming), "event x");
-        check(cudaEventCreateWithFlags(&ev_y_free_[i], cudaEventDisableTiming), "event y free");
+      if (!tp_) {
+        check(cudaHostAlloc(reinterpret_cast<void**>(&pinned_), 2 * sizeof(Exchange), cudaHostAllocDefault),
+              "host alloc");
+        for (int i = 0; i < 2; ++i) {
+          check(cudaEventCreateWithFlags(&ev_x_[i], cudaEventDisableTiming), "event x");
+          check(cudaEventCreateWithFlags(&ev_y_free_[i], cudaEventDisableTiming), "event y free");
+        }
       }
     }
 
@@ -380,27 +614,31 @@ bool Decoder::init(const TextArena& arena, int max_pos, std::string* error) {
     weights_dev_ = static_cast<float*>(alloc(attn::ROUTER_TOP_K * 4));
     argmax_dev_ = static_cast<int*>(alloc(4));
 
-    // Per-expert pointers, one row per expert per layer.
-    experts_.resize(LAYERS);
-    for (int l = 0; l < LAYERS; ++l) {
-      experts_[l].resize(EXPERTS);
-      for (int e = 0; e < EXPERTS; ++e) {
-        const std::string base = layer_name(l, "mlp.experts.") + std::to_string(e) + ".";
-        auto fill = [&](ExpertRow::Args& args, const char* proj) {
-          const std::string name = base + proj + "_proj";
-          args.w = static_cast<const std::uint8_t*>(ptr(name + ".weight"));
-          args.scales = static_cast<const std::uint8_t*>(ptr(name + ".weight_scale"));
-          args.scale = scalar(name + ".weight_scale_2", 1.0f);
-        };
-        fill(experts_[l][e].gate, "gate");
-        fill(experts_[l][e].up, "up");
-        fill(experts_[l][e].down, "down");
-        experts_[l][e].span = placed_.at(base + "gate_proj.weight")->span;
+    // Per-expert pointers, one row per expert per layer. The expert-parallel layout resolves them here; a
+    // tensor-parallel arena holds half of every expert on each span, and build_tp_tables describes that instead.
+    if (!tp_) {
+      experts_.resize(LAYERS);
+      for (int l = 0; l < LAYERS; ++l) {
+        experts_[l].resize(EXPERTS);
+        for (int e = 0; e < EXPERTS; ++e) {
+          const std::string base = layer_name(l, "mlp.experts.") + std::to_string(e) + ".";
+          auto fill = [&](ExpertRow::Args& args, const char* proj) {
+            const std::string name = base + proj + "_proj";
+            args.w = static_cast<const std::uint8_t*>(ptr(name + ".weight"));
+            args.scales = static_cast<const std::uint8_t*>(ptr(name + ".weight_scale"));
+            args.scale = scalar(name + ".weight_scale_2", 1.0f);
+          };
+          fill(experts_[l][e].gate, "gate");
+          fill(experts_[l][e].up, "up");
+          fill(experts_[l][e].down, "down");
+          experts_[l][e].span = placed_.at(base + "gate_proj.weight")->span;
+        }
       }
     }
 
     // Fused MoE tables, one per device: entry [l * EXPERTS + e]. A foreign expert carries stride 0 and the
     // kernel skips it, so both cards run the same router ids and each contributes its own experts.
+    if (!tp_) {
     for (int d = 0; d < 2; ++d) {
       fused_[d].host.assign(std::size_t(LAYERS) * EXPERTS, kernels::FusedExpertLayer{});
       check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "set scratch device");
@@ -463,6 +701,23 @@ bool Decoder::init(const TextArena& arena, int max_pos, std::string* error) {
     peer_ids_ = static_cast<int*>(alloc(attn::ROUTER_TOP_K * 4));
     peer_weights_ = static_cast<float*>(alloc(attn::ROUTER_TOP_K * 4));
     check(cudaSetDevice(dev0_), "set device 0");
+    }
+
+    if (tp_) {
+      for (const char* unsupported : {"QWEN35MOE_SWAP_QG", "QWEN35MOE_FLAT_QG", "QWEN35MOE_DUMP"}) {
+        if (std::getenv(unsupported)) {
+          std::fprintf(stderr, "[qwen35moe] %s ignored: the tensor-parallel path builds its own layer\n",
+                       unsupported);
+          std::fflush(stderr);
+        }
+      }
+      alloc_span_acts(0);
+      alloc_span_acts(1);
+      build_tp_tables();
+      if (const char* probe = std::getenv("QWEN35MOE_TP_COLLTEST")) {
+        tp_collective_probe(std::max(1, std::atoi(probe)));
+      }
+    }
 
     // The peer staging for a banded cache, last: kv_band_exchange_init leaves the host card current, and the
     // allocations above must stay on device 1.
@@ -494,6 +749,14 @@ bool Decoder::init(const TextArena& arena, int max_pos, std::string* error) {
     }
 
     use_graph_ = std::getenv("QWEN35MOE_GRAPH") && std::string(std::getenv("QWEN35MOE_GRAPH")) == "1";
+    // Nothing about the tensor-parallel step can be captured: every stage runs on both cards and each
+    // collective switches the host thread's device inside the step, which a capture executes once at capture
+    // time instead of holding (decode_graph.h, and the same refusal the two-card band plan gets below).
+    if (use_graph_ && tp_) {
+      std::fprintf(stderr, "[qwen35moe] QWEN35MOE_GRAPH=1 ignored: a tensor-parallel step runs eager\n");
+      std::fflush(stderr);
+      use_graph_ = false;
+    }
     // A cross-card band launch switches the host thread's device inside the step, and a launch issued while the
     // step stream captures and another device is current is executed once at capture time instead of being
     // captured. The MoE hop reaches the graph as a child graph because it is position-free; the peer band's
@@ -1041,12 +1304,25 @@ void Decoder::ensure_gdn_checkpoint() {
   const std::size_t conv = std::size_t(NUM_LINEAR_LAYERS) * (CONV_K - 1) * LIN_CONV_DIM * 4;
   gdn_ckpt_ = static_cast<float*>(alloc(state));
   conv_ckpt_ = static_cast<float*>(alloc(conv));
+  if (tp_) {
+    // Each card's recurrence is its own copy of the same state, so the rollback copy has to be per card too.
+    acts_[0].gdn_ckpt = gdn_ckpt_;
+    acts_[0].conv_ckpt = conv_ckpt_;
+    check(cudaSetDevice(dev1_), "checkpoint device 1");
+    acts_[1].gdn_ckpt = static_cast<float*>(alloc(state));
+    acts_[1].conv_ckpt = static_cast<float*>(alloc(conv));
+    check(cudaSetDevice(dev0_), "checkpoint device 0");
+  }
   gdn_ckpt_ready_ = true;
 }
 
 bool Decoder::checkpoint_gdn(std::string* error) {
   try {
     ensure_gdn_checkpoint();
+    if (tp_) {
+      tp_gdn_copies(true);
+      return true;
+    }
     const std::size_t state = std::size_t(NUM_LINEAR_LAYERS) * LIN_VALUE_HEADS * LIN_KEY_DIM * LIN_VALUE_DIM * 4;
     const std::size_t conv = std::size_t(NUM_LINEAR_LAYERS) * (CONV_K - 1) * LIN_CONV_DIM * 4;
     check(cudaMemcpyAsync(gdn_ckpt_, gdn_state_, state, cudaMemcpyDeviceToDevice, nullptr), "checkpoint gdn");
@@ -1062,6 +1338,10 @@ bool Decoder::checkpoint_gdn(std::string* error) {
 bool Decoder::restore_gdn(std::string* error) {
   try {
     if (!gdn_ckpt_ready_) throw std::runtime_error("restore_gdn: no checkpoint was taken");
+    if (tp_) {
+      tp_gdn_copies(false);
+      return true;
+    }
     const std::size_t state = std::size_t(NUM_LINEAR_LAYERS) * LIN_VALUE_HEADS * LIN_KEY_DIM * LIN_VALUE_DIM * 4;
     const std::size_t conv = std::size_t(NUM_LINEAR_LAYERS) * (CONV_K - 1) * LIN_CONV_DIM * 4;
     check(cudaMemcpyAsync(gdn_state_, gdn_ckpt_, state, cudaMemcpyDeviceToDevice, nullptr), "restore gdn");
@@ -1581,6 +1861,19 @@ bool Decoder::step_batch(const int* ids, int n, int pos, int* next_tokens, std::
     if (n == 1 && !std::getenv("QWEN35MOE_BATCH_AT_ONE")) {
       return step(ids[0], pos, next_tokens, error);
     }
+    if (tp_) {
+      // The width-batched kernels are the expert-parallel path's: their expert block is one full-width plane
+      // per expert, and a tp plane holds half of every expert's columns. Until they learn the split the verify
+      // block is n single-token tp steps, which is exact by construction.
+      batch_logits_kept_ = std::getenv("QWEN35MOE_BATCH_LOGITS") != nullptr;
+      if (batch_logits_kept_) {
+        batch_logits_host_.resize(std::size_t(n) * VOCAB);
+        batch_residual_host_.resize(std::size_t(n) * HIDDEN);
+      }
+      last_pos_ = pos + n - 1;
+      tp_step_batch(ids, n, pos, next_tokens);
+      return true;
+    }
     ensure_batch();
     last_pos_ = pos + n - 1;
     if (DecodeGraph* graph = batch_graph_for(n, pos)) {
@@ -1635,6 +1928,7 @@ cudaGraph_t Decoder::hop_graph(int l) const {
 
 bool Decoder::prepare_graph(std::string* error) {
   try {
+    if (tp_) throw std::runtime_error("prepare_graph: a tensor-parallel step runs eager");
     if (cap0_ && token_dev_ && pos_dev_ && (dev1_ == dev0_ || !hop_graphs_.empty())) return true;
     check(cudaSetDevice(dev0_), "set device 0");
     // The legacy default stream cannot be captured, so the step gets a named non-blocking stream of its own.
@@ -1720,6 +2014,7 @@ cudaGraph_t Decoder::batch_hop_graph(int l, int n) const {
 
 bool Decoder::prepare_batch_graph(int n, std::string* error) {
   try {
+    if (tp_) throw std::runtime_error("prepare_batch_graph: a tensor-parallel step runs eager");
     if (n < 1 || n > kernels::BATCH_MAX)
       throw std::runtime_error("prepare_batch_graph: width outside 1..BATCH_MAX");
     ensure_batch();
@@ -2002,6 +2297,10 @@ bool Decoder::step(int token, int pos, int* next_token, std::string* error) {
       s_ = graph->stream;
       cap_ = nullptr;
       if (!decode_graph_run(graph, token, pos, &why)) throw std::runtime_error("step graph replay: " + why);
+    } else if (tp_) {
+      s_ = nullptr;
+      cap_ = nullptr;
+      tp_body(token, pos);
     } else {
       s_ = nullptr;
       cap_ = nullptr;
@@ -2062,6 +2361,821 @@ bool Decoder::step(int token, int pos, int* next_token, std::string* error) {
     if (error) *error = e.what();
     return false;
   }
+}
+
+// ------------------------------------------------------------------------------ tensor-parallel weights
+//
+// QWEN35MOE_SPLIT_MODE=tp gives every weight tensor all of its rows on both spans and half of its columns
+// (placement.h, SplitAxis::Input). A matmul is then a partial over this span's columns, and one collective per
+// group of independent matmuls sums the two partials. The activations are replicated: norms, residuals, the
+// GDN recurrence and the rope/attention runs on card 0 with the cache there, and each stage is enqueued on
+// both cards so the two streams overlap. A group's partials are written straight into the staging block of the
+// collective that reduces them, so a group costs no extra copy.
+//
+// Collective buckets, by the number of floats one reduce moves. Every use fills its bucket exactly, which is
+// what lets a bucket's TwoCardSum be one object for the whole token:
+//   2048   linear `out_proj`; full-attention `o_proj`
+//   4096   full-attention mixer broadcast; MoE `down` + shared `down`
+//   9216   full-attention `q`/`k`/`v`; MoE routed `gate`+`up` + shared `gate`+`up`
+//   12288  linear `in_proj_qkv` + `in_proj_z`
+
+void Decoder::alloc_span_acts(int d) {
+  int current = dev0_;
+  check(cudaGetDevice(&current), "acts device");
+  check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "acts device");
+  Acts& a = acts_[d];
+  if (d == 0) {
+    a.x = x_;
+    a.h = h_;
+    a.h2 = h2_;
+    a.y = y_;
+    a.qkv = qkv_;
+    a.qkv2 = qkv2_;
+    a.z = z_;
+    a.a = a_;
+    a.b = b_;
+    a.beta = beta_;
+    a.g = g_;
+    a.gout = gout_;
+    a.q_lin = q_lin_;
+    a.k_lin = k_lin_;
+    a.v_lin = v_lin_;
+    a.qgate = qgate_;
+    a.k = k_;
+    a.v = v_;
+    a.attn = attn_;
+    a.moe = moe_out_;
+    a.shared = shared_out_;
+    a.sh = shared_h_;
+    a.su = shared_up_;
+    a.gdn_state = gdn_state_;
+    a.conv_state = conv_state_;
+    a.ids = ids_dev_;
+    a.weights = weights_dev_;
+    a.router_logits = router_logits_;
+  } else {
+    const std::size_t h4 = HIDDEN * 4;
+    a.x = static_cast<float*>(alloc(h4));
+    a.h = static_cast<float*>(alloc(h4));
+    a.h2 = static_cast<float*>(alloc(h4));
+    a.y = static_cast<float*>(alloc(h4));
+    a.qkv = static_cast<float*>(alloc(LIN_CONV_DIM * 4));
+    a.qkv2 = static_cast<float*>(alloc(LIN_CONV_DIM * 4));
+    a.z = static_cast<float*>(alloc(LIN_VALUE_DIM_TOT * 4));
+    a.a = static_cast<float*>(alloc(LIN_VALUE_HEADS * 4));
+    a.b = static_cast<float*>(alloc(LIN_VALUE_HEADS * 4));
+    a.beta = static_cast<float*>(alloc(LIN_VALUE_HEADS * 4));
+    a.g = static_cast<float*>(alloc(LIN_VALUE_HEADS * 4));
+    a.gout = static_cast<float*>(alloc(LIN_VALUE_DIM_TOT * 4));
+    a.q_lin = static_cast<float*>(alloc(LIN_KEY_DIM_TOT * 4));
+    a.k_lin = static_cast<float*>(alloc(LIN_KEY_DIM_TOT * 4));
+    a.v_lin = static_cast<float*>(alloc(LIN_VALUE_DIM_TOT * 4));
+    a.qgate = static_cast<float*>(alloc(Q_PROJ_ROWS * 4));
+    a.k = static_cast<float*>(alloc(KV_DIM * 4));
+    a.v = static_cast<float*>(alloc(KV_DIM * 4));
+    a.attn = static_cast<float*>(alloc(Q_DIM * 4));
+    a.moe = static_cast<float*>(alloc(h4));
+    a.shared = static_cast<float*>(alloc(h4));
+    a.sh = static_cast<float*>(alloc(MOE_INTER * 4));
+    a.su = static_cast<float*>(alloc(MOE_INTER * 4));
+    const std::size_t state = std::size_t(NUM_LINEAR_LAYERS) * LIN_VALUE_HEADS * LIN_KEY_DIM * LIN_VALUE_DIM * 4;
+    const std::size_t conv = std::size_t(NUM_LINEAR_LAYERS) * (CONV_K - 1) * LIN_CONV_DIM * 4;
+    a.gdn_state = static_cast<float*>(alloc(state));
+    a.conv_state = static_cast<float*>(alloc(conv));
+    check(cudaMemset(a.gdn_state, 0, state), "state zero");
+    check(cudaMemset(a.conv_state, 0, conv), "conv zero");
+    a.ids = static_cast<int*>(alloc(attn::ROUTER_TOP_K * 4));
+    a.weights = static_cast<float*>(alloc(attn::ROUTER_TOP_K * 4));
+    a.router_logits = static_cast<float*>(alloc(std::size_t(attn::ROUTER_EXPERTS) * 4));
+  }
+  if (tp_) a.scale2 = static_cast<float*>(alloc(std::size_t(LAYERS) * EXPERTS * 3 * 4));
+  check(cudaSetDevice(current), "acts restore device");
+}
+
+Decoder::TpMatmul Decoder::tp_matmul(const std::string& base, int rows, int cols, bool nvfp4) {
+  TpMatmul m;
+  m.rows = rows;
+  m.cols = cols;
+  const PlacedTensor* whole = plane(base + ".weight", 0);
+  if (whole->split.axis == SplitAxis::Output) {
+    throw std::runtime_error("tp: " + base + " is split on its output axis, which needs an all-gather; " +
+                             "TwoCardSum only sums, so the decoder serves the input-axis layout only");
+  }
+  m.split = whole->split.axis == SplitAxis::Input;
+  m.scale = nvfp4 ? scalar(base + ".weight_scale_2", 1.0f) : scalar(base + ".weight_scale", 1.0f);
+  for (int d = 0; d < 2; ++d) {
+    const PlacedTensor* p = plane(base + ".weight", d);
+    m.w[d] = static_cast<const std::uint8_t*>(span_base(d)) + p->offset;
+    if (nvfp4) {
+      m.s[d] = static_cast<const std::uint8_t*>(span_base(d)) + plane(base + ".weight_scale", d)->offset;
+    }
+    const SpanLayout own = span_layout(p->split, d);
+    if (!m.split) {
+      m.span_cols[d] = cols;
+      m.span_begin[d] = 0;
+      continue;
+    }
+    if (own.total == 0 || std::uint64_t(cols) % own.total != 0) {
+      throw std::runtime_error("tp: " + base + " stores " + std::to_string(own.total) + " columns of a " +
+                               std::to_string(cols) + "-wide matmul");
+    }
+    m.span_cols[d] = int(own.count * std::uint64_t(cols) / own.total);
+    m.span_begin[d] = int(own.begin * std::uint64_t(cols) / own.total);
+  }
+  return m;
+}
+
+void Decoder::build_tp_tables() {
+  check(cudaSetDevice(dev0_), "tp tables");
+  for (int l = 0; l < LAYERS; ++l) {
+    TpLayer& t = tp_layers_[l];
+    const std::string p = layer_name(l, "");
+    if (!is_full_layer(l)) {
+      t.in_qkv = tp_matmul(p + "linear_attn.in_proj_qkv", LIN_CONV_DIM, HIDDEN, false);
+      t.in_z = tp_matmul(p + "linear_attn.in_proj_z", LIN_VALUE_DIM_TOT, HIDDEN, false);
+      t.out_proj = tp_matmul(p + "linear_attn.out_proj", HIDDEN, LIN_VALUE_DIM_TOT, false);
+      for (int d = 0; d < 2; ++d) {
+        t.in_a[d] = static_cast<const std::uint8_t*>(span_base(d)) +
+                    plane(p + "linear_attn.in_proj_a.weight", d)->offset;
+        t.in_b[d] = static_cast<const std::uint8_t*>(span_base(d)) +
+                    plane(p + "linear_attn.in_proj_b.weight", d)->offset;
+        t.conv_w[d] = f32_on(p + "linear_attn.conv1d.weight", false, d);
+        t.dt_bias[d] = f32_on(p + "linear_attn.dt_bias", false, d);
+        t.a_log[d] = f32_on(p + "linear_attn.A_log", false, d);
+        t.gdn_norm[d] = f32_on(p + "linear_attn.norm.weight", false, d);
+      }
+    } else {
+      t.q_proj = tp_matmul(p + "self_attn.q_proj", Q_PROJ_ROWS, HIDDEN, false);
+      t.k_proj = tp_matmul(p + "self_attn.k_proj", KV_DIM, HIDDEN, false);
+      t.v_proj = tp_matmul(p + "self_attn.v_proj", KV_DIM, HIDDEN, false);
+      t.o_proj = tp_matmul(p + "self_attn.o_proj", HIDDEN, Q_DIM, false);
+      for (int d = 0; d < 2; ++d) {
+        t.q_norm[d] = f32_on(p + "self_attn.q_norm.weight", true, d);
+        t.k_norm[d] = f32_on(p + "self_attn.k_norm.weight", true, d);
+      }
+    }
+    t.shared_gate = tp_matmul(layer_name(l, "mlp.shared_expert.gate_proj"), SHARED_INTER, HIDDEN, true);
+    t.shared_up = tp_matmul(layer_name(l, "mlp.shared_expert.up_proj"), SHARED_INTER, HIDDEN, true);
+    t.shared_down = tp_matmul(layer_name(l, "mlp.shared_expert.down_proj"), HIDDEN, SHARED_INTER, true);
+    for (int d = 0; d < 2; ++d) {
+      t.input_norm[d] = f32_on(p + "input_layernorm.weight", true, d);
+      t.post_norm[d] = f32_on(p + "post_attention_layernorm.weight", true, d);
+      t.router[d] = static_cast<const std::uint8_t*>(span_base(d)) + plane(layer_name(l, "mlp.gate.weight"), d)->offset;
+      t.shared_gate_w[d] = reinterpret_cast<const __nv_bfloat16*>(
+          static_cast<const std::uint8_t*>(span_base(d)) +
+          plane(layer_name(l, "mlp.shared_expert_gate.weight"), d)->offset);
+    }
+
+    // The routed experts: one stride per expert on each span, so the block base and the per-projection offsets
+    // are all the decoder's expert passes need. Every span holds every expert's plane, so `stride_span` is the
+    // span's per-expert size rather than a subset of the experts.
+    const LayerPlan& lp = arena_->plan.layers[std::size_t(l)];
+    if (!lp.has_experts) throw std::runtime_error("tp: layer " + std::to_string(l) + " has no expert block");
+    for (int d = 0; d < 2; ++d) {
+      TpExpertBlock& b = t.experts[d];
+      b.base = static_cast<const std::uint8_t*>(span_base(d)) + lp.experts.arena_offset_span[d];
+      b.stride = std::int64_t(lp.experts.stride_span[d]);
+      for (const TensorSlot& slot : lp.experts.slots) {
+        const std::int64_t off = std::int64_t(slot.span_offset[d]);
+        const SpanLayout own = span_layout(slot.split, d);
+        const bool gate = slot.projection == Projection::GateProj || slot.projection == Projection::GateUpProj;
+        const bool up = slot.projection == Projection::UpProj;
+        const bool down = slot.projection == Projection::DownProj;
+        if (slot.artifact == Artifact::Weight) {
+          if (gate) b.gate_w = off;
+          if (up) b.up_w = off;
+          if (down) b.down_w = off;
+          if (gate) {
+            // gate/up reduce over HIDDEN, down over MOE_INTER; the plane's range is a fraction of each.
+            b.gate_cols = int(own.count * std::uint64_t(HIDDEN) / own.total);
+            b.gate_begin = int(own.begin * std::uint64_t(HIDDEN) / own.total);
+          }
+          if (down) {
+            b.down_cols = int(own.count * std::uint64_t(MOE_INTER) / own.total);
+            b.down_begin = int(own.begin * std::uint64_t(MOE_INTER) / own.total);
+          }
+          if (!own.split()) {
+            throw std::runtime_error("tp: layer " + std::to_string(l) + " keeps expert " +
+                                     std::to_string(int(slot.projection)) +
+                                     " whole; the expert planes must be input-split");
+          }
+        } else if (slot.artifact == Artifact::WeightScale) {
+          if (gate) b.gate_s = off;
+          if (up) b.up_s = off;
+          if (down) b.down_s = off;
+        }
+      }
+      if (b.gate_cols % kExpertWarpCols != 0 || b.down_cols % kExpertWarpCols != 0) {
+        throw std::runtime_error("tp: layer " + std::to_string(l) + " expert planes are " +
+                                 std::to_string(b.gate_cols) + "/" + std::to_string(b.down_cols) +
+                                 " columns, not a multiple of " + std::to_string(kExpertWarpCols));
+      }
+    }
+  }
+
+  // Per-expert weight_scale_2, once per layer and expert, on both cards: the expert pass resolves the router
+  // ids on the device and needs the matching per-tensor scale there.
+  std::vector<float> scale2(std::size_t(LAYERS) * EXPERTS * 3, 1.0f);
+  for (int l = 0; l < LAYERS; ++l) {
+    for (int e = 0; e < EXPERTS; ++e) {
+      const std::string ebase = layer_name(l, "mlp.experts.") + std::to_string(e) + ".";
+      const std::size_t at = (std::size_t(l) * EXPERTS + std::size_t(e)) * 3;
+      scale2[at] = scalar(ebase + "gate_proj.weight_scale_2", 1.0f);
+      scale2[at + 1] = scalar(ebase + "up_proj.weight_scale_2", 1.0f);
+      scale2[at + 2] = scalar(ebase + "down_proj.weight_scale_2", 1.0f);
+    }
+  }
+  for (int d = 0; d < 2; ++d) {
+    check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "tp scale2 device");
+    check(cudaMemcpy(acts_[d].scale2, scale2.data(), scale2.size() * sizeof(float), cudaMemcpyHostToDevice),
+          "tp scale2");
+  }
+  check(cudaSetDevice(dev0_), "tp tables");
+
+  for (int d = 0; d < 2; ++d) {
+    tp_embed_[d] = reinterpret_cast<const __nv_bfloat16*>(
+        static_cast<const std::uint8_t*>(span_base(d)) +
+        plane("model.language_model.embed_tokens.weight", d)->offset);
+    tp_final_norm_[d] = f32_on("model.language_model.norm.weight", true, d);
+  }
+  // The head is 286 MB per token and is replicated on both spans: one card runs it, so the other's bandwidth
+  // is not spent on a second copy of the same argmax.
+  tp_lm_head_ = tp_matmul("lm_head", VOCAB, HIDDEN, true);
+
+  for (int b = 0; b < 4; ++b) {
+    std::string why;
+    if (!coll_[b].init(dev0_, dev1_, 1, kTpWidths[b], 2, &why)) {
+      throw std::runtime_error("tp collective (" + std::to_string(kTpWidths[b]) + " floats): " + why);
+    }
+    for (int d = 0; d < 2; ++d) {
+      check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "tp staging device");
+      // One extra row at the end of the block holds zeros for the broadcast, so no per-call memset is needed.
+      coll_stage_[d][b] = static_cast<float*>(alloc(std::size_t(kTpWidths[b]) * 4));
+      check(cudaMemset(coll_stage_[d][b], 0, std::size_t(kTpWidths[b]) * 4), "tp staging zero");
+    }
+  }
+  check(cudaSetDevice(dev1_), "tp zero device");
+  tp_zero_ = static_cast<float*>(alloc(std::size_t(kTpWidths[kTpMid]) * 4));
+  check(cudaMemset(tp_zero_, 0, std::size_t(kTpWidths[kTpMid]) * 4), "tp zero");
+  for (int d = 0; d < 2; ++d) {
+    // A mixer's output is its collective block itself, so the residual reads it where the collective left it.
+    acts_[d].y = coll_stage_[d][kTpSmall];
+  }
+  check(cudaSetDevice(dev0_), "tp tables");
+}
+
+void Decoder::tp_sum(int bucket) {
+  // Measurement switch: the arithmetic is wrong without the reduction, so this exists only to price the
+  // collectives themselves in a timing run.
+  if (std::getenv("QWEN35MOE_TP_NOCOLL")) return;
+  TwoCardSum& sum = coll_[bucket];
+  const int slot = coll_slot_[bucket];
+  coll_slot_[bucket] = (slot + 1) % sum.slots();
+  check(cudaSetDevice(dev0_), "collective device 0");
+  check(sum.post_eager(0, slot, coll_stage_[0][bucket], 1, s_), "collective post 0");
+  check(cudaSetDevice(dev1_), "collective device 1");
+  check(sum.post_eager(1, slot, coll_stage_[1][bucket], 1, s1_), "collective post 1");
+  check(cudaSetDevice(dev0_), "collective device 0");
+  check(sum.reduce_eager(0, slot, coll_stage_[0][bucket], 1, s_), "collective reduce 0");
+  check(cudaSetDevice(dev1_), "collective device 1");
+  check(sum.reduce_eager(1, slot, coll_stage_[1][bucket], 1, s1_), "collective reduce 1");
+  check(cudaSetDevice(dev0_), "collective device 0");
+  ++tp_collectives_;
+}
+
+void Decoder::tp_broadcast(int bucket) {
+  if (std::getenv("QWEN35MOE_TP_NOCOLL")) return;
+  TwoCardSum& sum = coll_[bucket];
+  const int slot = coll_slot_[bucket];
+  coll_slot_[bucket] = (slot + 1) % sum.slots();
+  check(cudaSetDevice(dev0_), "broadcast device 0");
+  check(sum.post_eager(0, slot, coll_stage_[0][bucket], 1, s_), "broadcast post 0");
+  check(cudaSetDevice(dev1_), "broadcast device 1");
+  // The receiving span's block must be zero for the sum to leave the sender's row in it: it holds the previous
+  // layer's partials, not a partial of this one.
+  check(cudaMemsetAsync(coll_stage_[1][bucket], 0, std::size_t(kTpWidths[bucket]) * 4, s1_), "broadcast zero");
+  check(sum.post_eager(1, slot, tp_zero_, 1, s1_), "broadcast post 1");
+  check(cudaSetDevice(dev0_), "broadcast device 0");
+  check(sum.reduce_eager(0, slot, coll_stage_[0][bucket], 1, s_), "broadcast reduce 0");
+  check(cudaSetDevice(dev1_), "broadcast device 1");
+  check(sum.reduce_eager(1, slot, coll_stage_[1][bucket], 1, s1_), "broadcast reduce 1");
+  check(cudaSetDevice(dev0_), "broadcast device 0");
+  ++tp_collectives_;
+}
+
+void Decoder::tp_linear_layer(int l, int pos) {
+  (void)pos;
+  const TpLayer& t = tp_layers_[l];
+  // Group A: in_proj_qkv and in_proj_z read the same normed row and are independent, so one collective carries
+  // both partials and the two consumers read them out of the staging block.
+  for (int d = 0; d < 2; ++d) {
+    const Acts& a = acts_[d];
+    check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "span device");
+    const cudaStream_t st = d == 0 ? s_ : s1_;
+    float* stage = coll_stage_[d][kTpLinear];
+    quant::Fp8GemvArgs g;
+    g.w = t.in_qkv.w[d];
+    g.scale = t.in_qkv.scale;
+    g.x = a.h + t.in_qkv.span_begin[d];
+    g.y = stage;
+    g.rows = LIN_CONV_DIM;
+    g.cols = t.in_qkv.span_cols[d];
+    check(quant::fp8_gemv(g, st), "tp in_proj_qkv");
+    g.w = t.in_z.w[d];
+    g.scale = t.in_z.scale;
+    g.x = a.h + t.in_z.span_begin[d];
+    g.y = stage + LIN_CONV_DIM;
+    g.rows = LIN_VALUE_DIM_TOT;
+    g.cols = t.in_z.span_cols[d];
+    check(quant::fp8_gemv(g, st), "tp in_proj_z");
+  }
+  tp_sum(kTpLinear);
+
+  for (int d = 0; d < 2; ++d) {
+    const Acts& a = acts_[d];
+    check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "span device");
+    const cudaStream_t st = d == 0 ? s_ : s1_;
+    const float* qkv = coll_stage_[d][kTpLinear];
+    const float* z = coll_stage_[d][kTpLinear] + LIN_CONV_DIM;
+    check(dense::gemv_bf16(reinterpret_cast<const __nv_bfloat16*>(t.in_a[d]), a.h, a.a, LIN_VALUE_HEADS, HIDDEN, st),
+          "tp in_proj_a");
+    check(dense::gemv_bf16(reinterpret_cast<const __nv_bfloat16*>(t.in_b[d]), a.h, a.b, LIN_VALUE_HEADS, HIDDEN, st),
+          "tp in_proj_b");
+
+    int slot = 0;
+    for (int i = 0; i < l; ++i) slot += is_full_layer(i) ? 0 : 1;
+    float* conv_hist = a.conv_state + std::size_t(slot) * (CONV_K - 1) * LIN_CONV_DIM;
+    gdn::ConvStepArgs conv;
+    conv.x = qkv;
+    conv.weight = t.conv_w[d];
+    conv.history = conv_hist;
+    conv.y = a.qkv2;
+    conv.conv_dim = LIN_CONV_DIM;
+    check(gdn::conv_silu_step(conv, st), "tp conv");
+
+    gdn::GdnGateArgs gates;
+    gates.a = a.a;
+    gates.b = a.b;
+    gates.dt_bias = t.dt_bias[d];
+    gates.a_log = t.a_log[d];
+    gates.beta = a.beta;
+    gates.g = a.g;
+    gates.heads = LIN_VALUE_HEADS;
+    check(gdn::gdn_gates(gates, st), "tp gdn gates");
+
+    const float* q_ptr = a.qkv2;
+    const float* k_ptr = a.qkv2 + LIN_KEY_DIM_TOT;
+    const float* v_ptr = a.qkv2 + 2 * LIN_KEY_DIM_TOT;
+    if (grouped_qkv_) {
+      gdn::GatherQkvArgs g;
+      g.qkv = a.qkv2;
+      g.q = a.q_lin;
+      g.k = a.k_lin;
+      g.v = a.v_lin;
+      g.key_heads = LIN_KEY_HEADS;
+      g.key_dim = LIN_KEY_DIM;
+      g.value_heads = LIN_VALUE_HEADS;
+      g.value_dim = LIN_VALUE_DIM;
+      check(gdn::gather_qkv_grouped(g, st), "tp gather qkv");
+      q_ptr = a.q_lin;
+      k_ptr = a.k_lin;
+      v_ptr = a.v_lin;
+    }
+
+    gdn::GdnStepArgs step;
+    step.q = q_ptr;
+    step.k = k_ptr;
+    step.v = v_ptr;
+    step.beta = a.beta;
+    step.g = a.g;
+    step.state = a.gdn_state + std::size_t(slot) * LIN_VALUE_HEADS * LIN_KEY_DIM * LIN_VALUE_DIM;
+    step.out = a.gout;
+    step.v_heads = LIN_VALUE_HEADS;
+    check(gdn::gdn_recurrent_step(step, st), "tp gdn step");
+
+    gdn::GatedNormArgs norm;
+    norm.x = a.gout;
+    norm.z = z;
+    norm.weight = t.gdn_norm[d];
+    norm.v_heads = LIN_VALUE_HEADS;
+    norm.v_dim = LIN_VALUE_DIM;
+    norm.eps = EPS;
+    check(gdn::gated_norm(norm, st), "tp gdn norm");
+
+    quant::Fp8GemvArgs o;
+    o.w = t.out_proj.w[d];
+    o.scale = t.out_proj.scale;
+    o.x = a.gout + t.out_proj.span_begin[d];
+    o.y = coll_stage_[d][kTpSmall];
+    o.rows = HIDDEN;
+    o.cols = t.out_proj.span_cols[d];
+    check(quant::fp8_gemv(o, st), "tp out_proj");
+  }
+  tp_sum(kTpSmall);
+}
+
+void Decoder::tp_full_layer(int l, int pos) {
+  const TpLayer& t = tp_layers_[l];
+  for (int d = 0; d < 2; ++d) {
+    const Acts& a = acts_[d];
+    check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "span device");
+    const cudaStream_t st = d == 0 ? s_ : s1_;
+    float* stage = coll_stage_[d][kTpAttention];
+    quant::Fp8GemvArgs g;
+    g.w = t.q_proj.w[d];
+    g.scale = t.q_proj.scale;
+    g.x = a.h + t.q_proj.span_begin[d];
+    g.y = stage;
+    g.rows = Q_PROJ_ROWS;
+    g.cols = t.q_proj.span_cols[d];
+    check(quant::fp8_gemv(g, st), "tp q_proj");
+    g.w = t.k_proj.w[d];
+    g.scale = t.k_proj.scale;
+    g.x = a.h + t.k_proj.span_begin[d];
+    g.y = stage + Q_PROJ_ROWS;
+    g.rows = KV_DIM;
+    g.cols = t.k_proj.span_cols[d];
+    check(quant::fp8_gemv(g, st), "tp k_proj");
+    g.w = t.v_proj.w[d];
+    g.scale = t.v_proj.scale;
+    g.x = a.h + t.v_proj.span_begin[d];
+    g.y = stage + Q_PROJ_ROWS + KV_DIM;
+    g.rows = KV_DIM;
+    g.cols = t.v_proj.span_cols[d];
+    check(quant::fp8_gemv(g, st), "tp v_proj");
+  }
+  tp_sum(kTpAttention);
+
+  // The mixer itself runs once, on card 0, with the cache: the activations are replicated but the KV cache is
+  // not, and a second copy of it would double the cache read at every depth.
+  check(cudaSetDevice(dev0_), "set device 0");
+  const float* qgate = coll_stage_[0][kTpAttention];
+  const float* k_new = coll_stage_[0][kTpAttention] + Q_PROJ_ROWS;
+  const float* v_new = coll_stage_[0][kTpAttention] + Q_PROJ_ROWS + KV_DIM;
+  attn::SplitQGateArgs split;
+  split.qgate = qgate;
+  split.q = q_attn_;
+  split.gate = gate_attn_;
+  split.heads = HEADS;
+  split.head_dim = HEAD_DIM;
+  check(attn::split_q_gate(split, s_), "tp split q gate");
+
+  attn::NormRopeArgs rope;
+  rope.q = q_attn_;
+  rope.k = const_cast<float*>(k_new);
+  rope.q_weight = t.q_norm[0];
+  rope.k_weight = t.k_norm[0];
+  rope.pos = pos;
+  rope.eps = EPS;
+  at(rope, offsetof(attn::NormRopeArgs, pos), [&] { check(attn::qk_norm_rope(rope, s_), "tp qk norm rope"); });
+
+  const KvBands& bands = kv_bands_[l / FULL_ATTENTION_INTERVAL];
+  attn::DecodeAttnArgs dec;
+  dec.q = q_attn_;
+  dec.k_new = const_cast<float*>(k_new);
+  dec.v_new = const_cast<float*>(v_new);
+  dec.k_cache = bands.bands[0].k;
+  dec.v_cache = bands.bands[0].v;
+  dec.kv_type_k = kv_type_k_;
+  dec.kv_type_v = kv_type_v_;
+  dec.out = coll_stage_[0][kTpMid];  // the mixer output, broadcast to card 1 right after
+  dec.pos = pos;
+  dec.max_pos = max_pos_;
+  dec.partial = kv_partial_;
+  dec.splits = splits_at(pos);
+  if (bands.count == 2) throw std::runtime_error("tp: the cache stays one band on card 0");
+  at(dec, offsetof(attn::DecodeAttnArgs, pos), [&] { check(attn::decode_attention(dec, s_), "tp attention"); });
+
+  attn::OutputGateArgs gate;
+  gate.x = coll_stage_[0][kTpMid];
+  gate.gate = gate_attn_;
+  gate.count = Q_DIM;
+  check(attn::output_gate(gate, s_), "tp output gate");
+  tp_broadcast(kTpMid);
+
+  for (int d = 0; d < 2; ++d) {
+    const Acts& a = acts_[d];
+    check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "span device");
+    const cudaStream_t st = d == 0 ? s_ : s1_;
+    quant::Fp8GemvArgs o;
+    o.w = t.o_proj.w[d];
+    o.scale = t.o_proj.scale;
+    o.x = coll_stage_[d][kTpMid] + t.o_proj.span_begin[d];
+    o.y = coll_stage_[d][kTpSmall];
+    o.rows = HIDDEN;
+    o.cols = t.o_proj.span_cols[d];
+    check(quant::fp8_gemv(o, st), "tp o_proj");
+  }
+  tp_sum(kTpSmall);
+}
+
+void Decoder::tp_moe(int l) {
+  const TpLayer& t = tp_layers_[l];
+  // Group A (9216 floats at once): the eight routed experts' gate and up partials in the first 8192, the shared
+  // expert's in the last 1024.
+  for (int d = 0; d < 2; ++d) {
+    const Acts& a = acts_[d];
+    check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "span device");
+    const cudaStream_t st = d == 0 ? s_ : s1_;
+    float* stage = coll_stage_[d][kTpAttention];
+    attn::RouterArgs router;
+    router.weight = reinterpret_cast<const __nv_bfloat16*>(t.router[d]);
+    router.x = a.h2;
+    router.ids = a.ids;
+    router.weights = a.weights;
+    router.logits = a.router_logits;
+    check(attn::route(router, st), "tp router");
+
+    const TpExpertBlock& b = t.experts[d];
+    SplitExpertArgs ea;
+    ea.w_base = b.base;
+    ea.stride = b.stride;
+    ea.gate_w = b.gate_w;
+    ea.up_w = b.up_w;
+    ea.down_w = b.down_w;
+    ea.gate_s = b.gate_s;
+    ea.up_s = b.up_s;
+    ea.down_s = b.down_s;
+    ea.scale2 = a.scale2 + std::size_t(l) * EXPERTS * 3;
+    ea.x = a.h2 + b.gate_begin;
+    ea.ids = a.ids;
+    ea.weights = a.weights;
+    ea.gate = stage;
+    ea.up = stage + TOP_K * MOE_INTER;
+    ea.cols = b.gate_cols;
+    const int groups = (MOE_INTER + kGateUpRowsPerBlock - 1) / kGateUpRowsPerBlock;
+    split_gate_up_kernel<<<TOP_K * groups, kExpertThreads, 0, st>>>(ea);
+    check(cudaGetLastError(), "tp expert gate/up");
+
+    quant::Nvfp4GemvArgs sh;
+    sh.w = t.shared_gate.w[d];
+    sh.scales = t.shared_gate.s[d];
+    sh.scale = t.shared_gate.scale;
+    sh.x = a.h2 + t.shared_gate.span_begin[d];
+    sh.y = stage + 2 * TOP_K * MOE_INTER;
+    sh.rows = SHARED_INTER;
+    sh.cols = t.shared_gate.span_cols[d];
+    check(quant::nvfp4_gemv(sh, st), "tp shared gate");
+    sh.w = t.shared_up.w[d];
+    sh.scales = t.shared_up.s[d];
+    sh.scale = t.shared_up.scale;
+    sh.x = a.h2 + t.shared_up.span_begin[d];
+    sh.y = stage + 2 * TOP_K * MOE_INTER + SHARED_INTER;
+    sh.rows = SHARED_INTER;
+    sh.cols = t.shared_up.span_cols[d];
+    check(quant::nvfp4_gemv(sh, st), "tp shared up");
+  }
+  tp_sum(kTpAttention);
+
+  // Group B (4096 floats): the down partials of the routed and the shared expert.
+  for (int d = 0; d < 2; ++d) {
+    const Acts& a = acts_[d];
+    check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "span device");
+    const cudaStream_t st = d == 0 ? s_ : s1_;
+    float* gate = coll_stage_[d][kTpAttention];
+    const float* z = gate + 2 * TOP_K * MOE_INTER;
+    kernels::silu_mul_batch(gate, gate + TOP_K * MOE_INTER, TOP_K * MOE_INTER, st);
+    check(cudaGetLastError(), "tp expert silu");
+    // The shared expert's product stays in the staging block: only its own 512 columns are needed and it is
+    // consumed before the block is refilled.
+    check(kernels::silu_mul_batch(const_cast<float*>(z), z + SHARED_INTER, SHARED_INTER, st),
+          "tp shared silu");
+    const TpExpertBlock& b = t.experts[d];
+    SplitExpertArgs ea;
+    ea.w_base = b.base;
+    ea.stride = b.stride;
+    ea.down_w = b.down_w;
+    ea.down_s = b.down_s;
+    ea.scale2 = a.scale2 + std::size_t(l) * EXPERTS * 3;
+    ea.ids = a.ids;
+    ea.weights = a.weights;
+    ea.h = gate;
+    ea.down = coll_stage_[d][kTpMid];
+    ea.cols = b.down_cols;
+    ea.h_begin = b.down_begin;
+    split_down_kernel<<<HIDDEN / kDownRowsPerBlock, kExpertThreads, 0, st>>>(ea);
+    check(cudaGetLastError(), "tp expert down");
+
+    quant::Nvfp4GemvArgs sd;
+    sd.w = t.shared_down.w[d];
+    sd.scales = t.shared_down.s[d];
+    sd.scale = t.shared_down.scale;
+    sd.x = z + t.shared_down.span_begin[d];
+    sd.y = coll_stage_[d][kTpMid] + HIDDEN;
+    sd.rows = HIDDEN;
+    sd.cols = t.shared_down.span_cols[d];
+    check(quant::nvfp4_gemv(sd, st), "tp shared down");
+  }
+  tp_sum(kTpMid);
+
+  for (int d = 0; d < 2; ++d) {
+    const Acts& a = acts_[d];
+    check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "span device");
+    const cudaStream_t st = d == 0 ? s_ : s1_;
+    check(cudaMemcpyAsync(a.moe, coll_stage_[d][kTpMid], std::size_t(HIDDEN) * 4, cudaMemcpyDeviceToDevice, st),
+          "tp moe out");
+    check(cudaMemcpyAsync(a.shared, coll_stage_[d][kTpMid] + HIDDEN, std::size_t(HIDDEN) * 4,
+                          cudaMemcpyDeviceToDevice, st),
+          "tp shared out");
+    check(attn::scale_sigmoid_dot(a.shared, t.shared_gate_w[d], a.h2, HIDDEN, st), "tp shared gate");
+  }
+}
+
+void Decoder::tp_body(int token, int pos) {
+  const bool dump = std::getenv("QWEN35MOE_TP_DUMP") != nullptr && pos == 0;
+  auto save = [&](const char* path, const float* buffer, int count) {
+    std::vector<float> host;
+    host.resize(std::size_t(count));
+    check(cudaSetDevice(dev0_), "set device 0");
+    check(cudaMemcpy(host.data(), buffer, std::size_t(count) * 4, cudaMemcpyDeviceToHost), "tp dump");
+    if (FILE* f = std::fopen(path, "wb")) {
+      std::fwrite(host.data(), 4, std::size_t(count), f);
+      std::fclose(f);
+    }
+  };
+  for (int d = 0; d < 2; ++d) {
+    check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "span device");
+    check(dense::embedding_row(tp_embed_[d], token, acts_[d].x, HIDDEN, d == 0 ? s_ : s1_), "tp embedding");
+  }
+  if (dump) save("/tmp/qwen_tp_embed.bin", x_, HIDDEN);
+  const bool skip_attn = std::getenv("QWEN35MOE_SKIP_ATTN") != nullptr;
+  const bool skip_moe = std::getenv("QWEN35MOE_SKIP_MOE") != nullptr;
+  for (int l = 0; l < LAYERS; ++l) {
+    const TpLayer& t = tp_layers_[l];
+    for (int d = 0; d < 2; ++d) {
+      const Acts& a = acts_[d];
+      check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "span device");
+      const cudaStream_t st = d == 0 ? s_ : s1_;
+      check(dense::rms_norm(a.x, t.input_norm[d], a.h, HIDDEN, EPS, st), "tp input norm");
+    }
+    if (is_full_layer(l) && skip_attn) {
+      for (int d = 0; d < 2; ++d) {
+        check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "span device");
+        check(cudaMemsetAsync(acts_[d].y, 0, std::size_t(HIDDEN) * 4, d == 0 ? s_ : s1_), "tp skip attn");
+      }
+    } else if (is_full_layer(l)) {
+      tp_full_layer(l, pos);
+    } else {
+      tp_linear_layer(l, pos);
+    }
+    for (int d = 0; d < 2; ++d) {
+      const Acts& a = acts_[d];
+      check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "span device");
+      const cudaStream_t st = d == 0 ? s_ : s1_;
+      check(attn::axpy(a.x, a.y, 1.0f, HIDDEN, st), "tp residual");
+      check(dense::rms_norm(a.x, t.post_norm[d], a.h2, HIDDEN, EPS, st), "tp post norm");
+    }
+    if (!skip_moe) {
+      tp_moe(l);
+    } else {
+      for (int d = 0; d < 2; ++d) {
+        check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "span device");
+        const cudaStream_t st = d == 0 ? s_ : s1_;
+        check(cudaMemsetAsync(acts_[d].moe, 0, std::size_t(HIDDEN) * 4, st), "tp skip moe");
+        check(cudaMemsetAsync(acts_[d].shared, 0, std::size_t(HIDDEN) * 4, st), "tp skip shared");
+      }
+    }
+    for (int d = 0; d < 2; ++d) {
+      const Acts& a = acts_[d];
+      check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "span device");
+      const cudaStream_t st = d == 0 ? s_ : s1_;
+      check(attn::axpy(a.x, a.moe, 1.0f, HIDDEN, st), "tp moe residual");
+      check(attn::axpy(a.x, a.shared, 1.0f, HIDDEN, st), "tp shared residual");
+    }
+    if (dump) {
+      char path[64];
+      std::snprintf(path, sizeof(path), "/tmp/qwen_tp_x_%02d.bin", l);
+      save(path, x_, HIDDEN);
+    }
+  }
+  check(cudaSetDevice(dev0_), "set device 0");
+  check(dense::rms_norm(x_, tp_final_norm_[0], h_, HIDDEN, EPS, s_), "tp final norm");
+  // The head is replicated and 286 MB per token, so one card runs it and the other stays out of its bandwidth.
+  check(kernels::nvfp4_gemv_batch({tp_lm_head_.w[0], tp_lm_head_.s[0], tp_lm_head_.scale, h_, logits_, VOCAB,
+                                   HIDDEN, 1},
+                                  s_),
+        "tp lm_head");
+}
+
+void Decoder::tp_step_batch(const int* ids, int n, int pos, int* next_tokens) {
+  // The width-batched kernels are the expert-parallel path's: their expert block is a full-width plane per
+  // expert, and a tp plane is half a width. Until they learn the split, the verify block is n single-token
+  // steps, which is exact by construction and reported as one pass per position in the log.
+  for (int t = 0; t < n; ++t) {
+    int next = 0;
+    std::string error;
+    if (!step(ids[t], pos + t, &next, &error)) throw std::runtime_error("tp verify step: " + error);
+    next_tokens[t] = next;
+    if (batch_logits_kept_) {
+      std::memcpy(batch_logits_host_.data() + std::size_t(t) * VOCAB, logits_host_.data(),
+                  std::size_t(VOCAB) * sizeof(float));
+      std::vector<float> residual;
+      if (!read_residual(&residual, &error)) throw std::runtime_error("tp verify residual: " + error);
+      std::memcpy(batch_residual_host_.data() + std::size_t(t) * HIDDEN, residual.data(),
+                  std::size_t(HIDDEN) * sizeof(float));
+    }
+  }
+}
+
+void Decoder::tp_gdn_copies(bool save) {
+  const std::size_t state = std::size_t(NUM_LINEAR_LAYERS) * LIN_VALUE_HEADS * LIN_KEY_DIM * LIN_VALUE_DIM * 4;
+  const std::size_t conv = std::size_t(NUM_LINEAR_LAYERS) * (CONV_K - 1) * LIN_CONV_DIM * 4;
+  for (int d = 0; d < 2; ++d) {
+    check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "gdn copy device");
+    const cudaStream_t st = d == 0 ? s_ : s1_;
+    const Acts& a = acts_[d];
+    float* from_state = save ? a.gdn_state : a.gdn_ckpt;
+    float* to_state = save ? a.gdn_ckpt : a.gdn_state;
+    float* from_conv = save ? a.conv_state : a.conv_ckpt;
+    float* to_conv = save ? a.conv_ckpt : a.conv_state;
+    check(cudaMemcpyAsync(to_state, from_state, state, cudaMemcpyDeviceToDevice, st), "gdn copy state");
+    check(cudaMemcpyAsync(to_conv, from_conv, conv, cudaMemcpyDeviceToDevice, st), "gdn copy conv");
+    check(cudaStreamSynchronize(st), "gdn copy sync");
+  }
+  check(cudaSetDevice(dev0_), "gdn copy device");
+}
+
+// QWEN35MOE_TP_COLLTEST=N prices one collective round at the widest bucket (12288 floats) both ways it can be
+// issued: eagerly, as tp_sum does, and as the four calls a captured step would hold — post(0) -> child
+// [post(1); reduce(1)] -> reduce(0). Measurement only; the payloads are scratch.
+void Decoder::tp_collective_probe(int rounds) {
+  const int width = kTpWidths[kTpLinear];
+  TwoCardSum& sum = coll_[kTpLinear];
+  float* first = coll_stage_[0][kTpLinear];
+  float* peer = coll_stage_[1][kTpLinear];
+  // Eager: the same seven calls per card that tp_sum makes.
+  for (int k = 0; k < rounds; ++k) tp_sum(kTpLinear);
+  check(cudaSetDevice(dev0_), "probe device 0");
+  check(cudaStreamSynchronize(s_), "probe eager sync");
+  cudaEvent_t start = nullptr, stop = nullptr;
+  check(cudaEventCreate(&start), "probe event");
+  check(cudaEventCreate(&stop), "probe event");
+  check(cudaEventRecord(start, s_), "probe record");
+  for (int k = 0; k < rounds; ++k) tp_sum(kTpLinear);
+  check(cudaEventRecord(stop, s_), "probe record");
+  check(cudaEventSynchronize(stop), "probe sync");
+  float ms = 0;
+  check(cudaEventElapsedTime(&ms, start, stop), "probe elapsed");
+  std::fprintf(stderr, "[qwen35moe] collective probe: eager %.2f us per %d-float round (%d rounds)\n",
+               double(ms) * 1000.0 / rounds, width, rounds);
+
+  // Captured: one child graph per slot, spliced into a chain on card 0.
+  cudaGraph_t child[2] = {nullptr, nullptr};
+  check(cudaSetDevice(dev1_), "probe device 1");
+  for (int slot = 0; slot < 2; ++slot) {
+    check(cudaStreamBeginCapture(s1_, cudaStreamCaptureModeThreadLocal), "probe begin capture");
+    try {
+      check(sum.post(1, slot, peer, 1, s1_), "probe post 1");
+      check(sum.reduce(1, slot, peer, 1, s1_), "probe reduce 1");
+      check(cudaStreamEndCapture(s1_, &child[slot]), "probe end capture");
+    } catch (...) {
+      cudaGraph_t discard = nullptr;
+      if (cudaStreamEndCapture(s1_, &discard) == cudaSuccess && discard) cudaGraphDestroy(discard);
+      throw;
+    }
+  }
+  check(cudaSetDevice(dev0_), "probe device 0");
+  cudaStream_t probe = nullptr;
+  check(cudaStreamCreateWithFlags(&probe, cudaStreamNonBlocking), "probe stream");
+  cudaGraph_t graph = nullptr;
+  check(cudaStreamBeginCapture(probe, cudaStreamCaptureModeThreadLocal), "probe begin");
+  DecodeGraphCapture cap;
+  try {
+    for (int k = 0; k < rounds; ++k) {
+      const int slot = k & 1;
+      check(sum.post(0, slot, first, 1, probe), "probe post 0");
+      cap.splice(probe, child[slot]);
+      check(sum.reduce(0, slot, first, 1, probe), "probe reduce 0");
+      cap.join(probe);
+    }
+    check(cudaStreamEndCapture(probe, &graph), "probe end");
+  } catch (...) {
+    cudaGraph_t discard = nullptr;
+    if (cudaStreamEndCapture(probe, &discard) == cudaSuccess && discard) cudaGraphDestroy(discard);
+    throw;
+  }
+  cudaGraphExec_t exec = nullptr;
+  check(cudaGraphInstantiate(&exec, graph, 0), "probe instantiate");
+  check(cudaGraphUpload(exec, probe), "probe upload");
+  constexpr int kReplays = 20;
+  check(cudaGraphLaunch(exec, probe), "probe warm launch");
+  check(cudaStreamSynchronize(probe), "probe warm sync");
+  check(cudaEventRecord(start, probe), "probe record");
+  for (int r = 0; r < kReplays; ++r) check(cudaGraphLaunch(exec, probe), "probe launch");
+  check(cudaEventRecord(stop, probe), "probe record");
+  check(cudaEventSynchronize(stop), "probe sync");
+  check(cudaEventElapsedTime(&ms, start, stop), "probe elapsed");
+  std::fprintf(stderr, "[qwen35moe] collective probe: captured %.2f us per %d-float round, %d children in %d "
+                       "nodes (%d rounds x %d replays)\n",
+               double(ms) * 1000.0 / (double(kReplays) * double(rounds)), width, rounds, cap.hops(), rounds,
+               kReplays);
+  std::fflush(stderr);
+  cudaGraphExecDestroy(exec);
+  cudaGraphDestroy(graph);
+  for (int slot = 0; slot < 2; ++slot) cudaGraphDestroy(child[slot]);
+  cudaStreamDestroy(probe);
+  cudaEventDestroy(start);
+  cudaEventDestroy(stop);
 }
 
 }  // namespace ingine::arch::qwen35moe

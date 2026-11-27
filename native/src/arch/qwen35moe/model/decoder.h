@@ -9,6 +9,7 @@
 // MoE driver takes host arrays. The speed pass removes that with a device-side routing loop.
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -25,6 +26,7 @@
 #include "arch/qwen35moe/kernels/batch/batch_moe.h"
 #include "arch/qwen35moe/kernels/moe/fused_experts.h"
 #include "arch/qwen35moe/kernels/moe/router.h"
+#include "arch/qwen35moe/model/collective.h"
 #include "arch/qwen35moe/model/decode_graph.h"
 #include "arch/qwen35moe/model/uploader.h"
 
@@ -138,6 +140,115 @@ class Decoder {
     kernels::FusedExpertLayer* device = nullptr;
   };
 
+  // ------------------------------------------------------------ tensor-parallel weights
+  //
+  // Under `QWEN35MOE_SPLIT_MODE=tp` every weight tensor keeps all of its rows on both spans and half of its
+  // columns (placement.h, SplitAxis::Input): a matmul is y_partial = W[rows, my columns] @ x[my columns], and
+  // the two partials are summed by TwoCardSum. Activations are therefore replicated: norms, residuals and the
+  // GDN recurrence run on both cards, and every split matmul leaves its partial in a contiguous staging block
+  // that one collective reduces in place. `TpMatmul` is that matrix's per-span view, resolved once at init so
+  // the per-token path does no name lookup.
+  struct TpMatmul {
+    const std::uint8_t* w[2] = {nullptr, nullptr};
+    const std::uint8_t* s[2] = {nullptr, nullptr};  // block scales (NVFP4 only)
+    float scale = 1.0f;                             // per-tensor weight scale
+    int rows = 0;                                   // output rows, both spans alike
+    int cols = 0;                                   // input width of the whole tensor
+    int span_cols[2] = {0, 0};                      // this span's logical column range
+    int span_begin[2] = {0, 0};
+    bool split = false;                             // false: replicated, no reduction
+  };
+
+  // One span's view of a MoE layer's routed-expert block. Every expert of the layer sits in the same stride on
+  // that span, so the kernel needs the block base, the stride and the per-projection offsets only.
+  struct TpExpertBlock {
+    const std::uint8_t* base = nullptr;
+    std::int64_t stride = 0;
+    std::int64_t gate_w = 0, up_w = 0, down_w = 0;
+    std::int64_t gate_s = 0, up_s = 0, down_s = 0;
+    int gate_cols = 0, gate_begin = 0;  // this span's logical columns of gate/up, and where they start
+    int down_cols = 0, down_begin = 0;  // the same for down, over the intermediate width
+  };
+
+  struct TpLayer {
+    TpMatmul in_qkv, in_z, out_proj;
+    const std::uint8_t* in_a[2] = {nullptr, nullptr};
+    const std::uint8_t* in_b[2] = {nullptr, nullptr};
+    TpMatmul q_proj, k_proj, v_proj, o_proj;
+    TpMatmul shared_gate, shared_up, shared_down;
+    const std::uint8_t* router[2] = {nullptr, nullptr};
+    const __nv_bfloat16* shared_gate_w[2] = {nullptr, nullptr};
+    TpExpertBlock experts[2];
+    const float* input_norm[2] = {nullptr, nullptr};
+    const float* post_norm[2] = {nullptr, nullptr};
+    const float* conv_w[2] = {nullptr, nullptr};
+    const float* dt_bias[2] = {nullptr, nullptr};
+    const float* a_log[2] = {nullptr, nullptr};
+    const float* gdn_norm[2] = {nullptr, nullptr};
+    const float* q_norm[2] = {nullptr, nullptr};
+    const float* k_norm[2] = {nullptr, nullptr};
+  };
+
+  // A span's activation buffers. Span 0 aliases the single-card members below, so the expert-parallel path and
+  // the tensor-parallel one share the allocation code; span 1 is allocated only under tp.
+  struct Acts {
+    float* x = nullptr;
+    float* h = nullptr;
+    float* h2 = nullptr;
+    float* y = nullptr;
+    float* qkv = nullptr;
+    float* qkv2 = nullptr;
+    float* z = nullptr;
+    float* a = nullptr;
+    float* b = nullptr;
+    float* beta = nullptr;
+    float* g = nullptr;
+    float* gout = nullptr;
+    float* q_lin = nullptr;
+    float* k_lin = nullptr;
+    float* v_lin = nullptr;
+    float* qgate = nullptr;
+    float* k = nullptr;
+    float* v = nullptr;
+    float* attn = nullptr;
+    float* moe = nullptr;
+    float* shared = nullptr;
+    float* sh = nullptr;
+    float* su = nullptr;
+    float* gdn_state = nullptr;
+    float* conv_state = nullptr;
+    float* gdn_ckpt = nullptr;  // this span's rollback copy (tp keeps one per card)
+    float* conv_ckpt = nullptr;
+    int* ids = nullptr;
+    float* weights = nullptr;
+    float* router_logits = nullptr;
+    float* scale2 = nullptr;  // [LAYERS, EXPERTS, 3] per-expert weight_scale_2
+  };
+
+  const PlacedTensor* plane(const std::string& name, int span) const;
+  void* span_base(int span) const;
+  const float* f32_on(const std::string& name, bool plus_one, int span);
+  void build_tp_tables();
+  TpMatmul tp_matmul(const std::string& base, int rows, int cols, bool nvfp4);
+  void alloc_span_acts(int d);
+
+  // One collective over the whole staging block of `bucket`: both spans post their partials and both add the
+  // peer's, so the block holds the sum on each card (collective.h's order: post(0), post(1), reduce(0),
+  // reduce(1), all enqueued before either stream drains).
+  void tp_sum(int bucket);
+  // The same handshake used as a one-way copy: card 0 posts its row, card 1 posts zeros, and both reduces leave
+  // card 0's row on both cards. Used once per full-attention layer to give card 1 the mixer output the split
+  // `o_proj` needs.
+  void tp_broadcast(int bucket);
+  void tp_body(int token, int pos);
+  void tp_linear_layer(int l, int pos);
+  void tp_full_layer(int l, int pos);
+  void tp_moe(int l);
+  void tp_step_batch(const int* ids, int n, int pos, int* next_tokens);
+  // QWEN35MOE_TP_COLLTEST: prices one collective round eager and captured. Measurement only.
+  void tp_collective_probe(int rounds);
+  void tp_gdn_copies(bool save);
+
   void* ptr(const std::string& name) const;
   // FP32 view of a BF16 checkpoint tensor (norms, A_log, dt_bias, conv1d): converted once at first use.
   // `plus_one` applies the Qwen3_5MoeRMSNorm convention y = x/rms * (1 + w); the GDN gated norm uses w.
@@ -199,6 +310,7 @@ class Decoder {
 
   const TextArena* arena_ = nullptr;
   std::unordered_map<std::string, const PlacedTensor*> placed_;
+  std::unordered_map<std::string, std::array<const PlacedTensor*, 2>> planes_;  // [name][span]
   std::unordered_map<std::string, float> scalars_;
   std::vector<std::vector<ExpertRow>> experts_;
   std::unordered_map<std::string, float*> f32_;
@@ -414,6 +526,24 @@ class Decoder {
   bool batch_graph_off_ = false;      // a refused capture turns the verify path eager for the rest of the run
   bool batch_graph_reported_ = false;
   int* argmax_host_ = nullptr;  // pinned [BATCH_MAX]: the output copy's destination while capturing
+
+  // ---- tensor-parallel state ----
+  //
+  // Under tp the step is not captured: every stage runs on both cards and each collective is a four-call
+  // handshake that switches the host thread's device, which a capture cannot hold (the same reason a two-card
+  // band plan stays eager, decode_graph.h). The collectives are sized per width, one instance each, and a
+  // group's partials are written straight into the instance's staging block.
+  bool tp_ = false;
+  TpLayer tp_layers_[LAYERS];
+  Acts acts_[2];                       // [0] aliases the members below, [1] exists only under tp
+  float* coll_stage_[2][4] = {};       // [span][width bucket]: contiguous partials, one collective each
+  int coll_slot_[4] = {0, 0, 0, 0};
+  TwoCardSum coll_[4];                 // indexed by width bucket: 2048, 4096, 9216, 12288
+  const __nv_bfloat16* tp_embed_[2] = {nullptr, nullptr};
+  const float* tp_final_norm_[2] = {nullptr, nullptr};
+  TpMatmul tp_lm_head_;
+  float* tp_zero_ = nullptr;  // [4096] zeros on span 1: the broadcast posts this as the receiver's partial
+  int tp_collectives_ = 0;                  // count of collectives enqueued, reported once
 };
 
 }  // namespace ingine::arch::qwen35moe
