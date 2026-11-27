@@ -428,6 +428,8 @@ bool Decoder::init(const TextArena& arena, int max_pos, std::string* error) {
     dev0_ = arena.spans.empty() ? 0 : arena.spans[0].cuda_device;
     dev1_ = arena.spans.size() > 1 ? arena.spans[1].cuda_device : dev0_;
     check(cudaSetDevice(dev0_), "set device 0");
+    // The split rule counts waves of blocks on card 0's multiprocessors.
+    check(cudaDeviceGetAttribute(&sm_count_, cudaDevAttrMultiProcessorCount, dev0_), "sm count");
     // One entry per (name, span). The expert-parallel arena has one entry per name; the tensor-parallel one has
     // a plane on each span, and `placed_` keeps the first so every single-span lookup (scalars, the ep path)
     // keeps resolving to the tensor's own placement.
@@ -730,22 +732,36 @@ bool Decoder::init(const TextArena& arena, int max_pos, std::string* error) {
       const KvBands& b = kv_bands_[0];
       const int top = splits_at(max_pos - 1);
       const int c1 = kv_band_columns(b, max_pos - 1, top);
-      // Bytes one token reads per position in the cache's own formats (both sides, all full layers).
-      const double per_pos = double(attn::kv_cache_bytes(kv_type_k_, 32) + attn::kv_cache_bytes(kv_type_v_, 32)) /
-                             32.0 * NUM_FULL_LAYERS / 1e6;
-      std::fprintf(stderr,
-                   "[qwen35moe] banded KV on: %d layers, boundary at %d/%d positions (%.4f), mirror %d rows; "
-                   "%.0f MB on card %d plus %.0f MB on card %d; at the top of the cache card 1 runs %d of %d "
-                   "columns and %.0f MB per token, card 0 the rest\n",
-                   NUM_FULL_LAYERS, b.cut, b.max_pos, double(b.cut) / double(b.max_pos), b.overlap,
-                   (kv_band_bytes(b.bands[0].pos_end - b.bands[0].pos_begin, kv_type_k_) +
-                    kv_band_bytes(b.bands[0].pos_end - b.bands[0].pos_begin, kv_type_v_)) * NUM_FULL_LAYERS / 1e6,
-                   b.bands[0].device,
-                   (kv_band_bytes(b.bands[1].pos_end - b.bands[1].pos_begin, kv_type_k_) +
-                    kv_band_bytes(b.bands[1].pos_end - b.bands[1].pos_begin, kv_type_v_)) * NUM_FULL_LAYERS / 1e6,
-                   b.bands[1].device, c1 >= 0 ? top - c1 : 0, top,
-                   double(b.max_pos - b.cut) * per_pos);
-      std::fflush(stderr);
+      if (b.by_head) {
+        std::fprintf(stderr,
+                     "[qwen35moe] banded KV on: %d layers, KV-head split (no position boundary, no mirror): "
+                     "%.0f MB per card, %d heads each, %d columns at the top of the cache\n",
+                     NUM_FULL_LAYERS,
+                     (kv_band_bytes(b.max_pos, kv_type_k_, 1) + kv_band_bytes(b.max_pos, kv_type_v_, 1)) *
+                         NUM_FULL_LAYERS / 1e6,
+                     HEADS / 2, top);
+        std::fflush(stderr);
+      } else {
+        // Bytes one token reads per position in the cache's own formats (both sides, all full layers).
+        const double per_pos =
+            double(attn::kv_cache_bytes(kv_type_k_, 32) + attn::kv_cache_bytes(kv_type_v_, 32)) / 32.0 *
+            NUM_FULL_LAYERS / 1e6;
+        std::fprintf(stderr,
+                     "[qwen35moe] banded KV on: %d layers, boundary at %d/%d positions (%.4f), mirror %d rows; "
+                     "%.0f MB on card %d plus %.0f MB on card %d; at the top of the cache card 1 runs %d of %d "
+                     "columns and %.0f MB per token, card 0 the rest\n",
+                     NUM_FULL_LAYERS, b.cut, b.max_pos, double(b.cut) / double(b.max_pos), b.overlap,
+                     (kv_band_bytes(b.bands[0].pos_end - b.bands[0].pos_begin, kv_type_k_) +
+                      kv_band_bytes(b.bands[0].pos_end - b.bands[0].pos_begin, kv_type_v_)) * NUM_FULL_LAYERS /
+                         1e6,
+                     b.bands[0].device,
+                     (kv_band_bytes(b.bands[1].pos_end - b.bands[1].pos_begin, kv_type_k_) +
+                      kv_band_bytes(b.bands[1].pos_end - b.bands[1].pos_begin, kv_type_v_)) * NUM_FULL_LAYERS /
+                         1e6,
+                     b.bands[1].device, c1 >= 0 ? top - c1 : 0, top,
+                     double(b.max_pos - b.cut) * per_pos);
+        std::fflush(stderr);
+      }
     }
 
     use_graph_ = std::getenv("QWEN35MOE_GRAPH") && std::string(std::getenv("QWEN35MOE_GRAPH")) == "1";
@@ -769,12 +785,22 @@ bool Decoder::init(const TextArena& arena, int max_pos, std::string* error) {
       std::fflush(stderr);
       use_graph_ = false;
     }
-    // Depth-scaled split count: on by default. The fixed rule asked for one split below 2048 positions, which
-    // falls out of the flash path into the old single-pass kernel; measured 68.7 -> 83.6 tok/s at 1k and
-    // 57.3 -> 84.1 at 2k, +3% at 4k, and neutral from 32k up. QWEN35MOE_ATTN_SPLITS_DEPTH=0 restores the fixed
-    // bucket.
-    const char* splits_env = std::getenv("QWEN35MOE_ATTN_SPLITS_DEPTH");
-    attn_splits_depth_ = !splits_env || std::string(splits_env) != "0";
+    // Split count: one wave of blocks per card, see splits_at. QWEN35MOE_ATTN_SPLITS_WAVE=0 restores the old
+    // one-column-per-2048-positions rule (and QWEN35MOE_ATTN_SPLITS_DEPTH=0 is honoured as the same thing), for
+    // an A/B against the rule.
+    const char* wave_env = std::getenv("QWEN35MOE_ATTN_SPLITS_WAVE");
+    const char* depth_env = std::getenv("QWEN35MOE_ATTN_SPLITS_DEPTH");
+    attn_splits_wave_ = (!wave_env || std::string(wave_env) != "0") && (!depth_env || std::string(depth_env) != "0");
+    // QWEN35MOE_ATTN_SPLITS=n pins the column count at every depth, which is how the rule below was measured.
+    if (const char* pin = std::getenv("QWEN35MOE_ATTN_SPLITS")) {
+      attn_splits_pin_ = std::atoi(pin);
+      if (attn_splits_pin_ < 1 || attn_splits_pin_ > kernels::kMaxSplits) {
+        throw std::runtime_error(std::string("QWEN35MOE_ATTN_SPLITS must be 1..") +
+                                 std::to_string(kernels::kMaxSplits) + ", got " + pin);
+      }
+      std::fprintf(stderr, "[qwen35moe] attention splits pinned at %d columns\n", attn_splits_pin_);
+      std::fflush(stderr);
+    }
     // Capturing a step cannot coexist with these: SWAP_QG reassigns the query/gate buffers on every call, so a
     // fixed graph would not follow the layer loop, and the dump and debug paths read activations back to the
     // host inside the loop.
@@ -1255,6 +1281,8 @@ void Decoder::ensure_batch() {
     check(cudaSetDevice(dev0_), "batch band device 0");
     ba_.band_states = static_cast<kernels::BatchSplitState*>(
         alloc(std::size_t(HEADS) * 2 * sizeof(kernels::BatchSplitState)));
+    ba_.head_states = static_cast<kernels::SplitState*>(
+        alloc(std::size_t(HEADS) * kernels::kMaxSplits * sizeof(kernels::SplitState)));
     check(cudaSetDevice(dev1_), "batch band device 1");
     const std::size_t qf = std::size_t(kernels::BATCH_MAX) * HEADS * HEAD_DIM;
     const std::size_t kf = std::size_t(kernels::BATCH_MAX) * KV_HEADS * HEAD_DIM;
@@ -1266,9 +1294,12 @@ void Decoder::ensure_batch() {
         alloc(std::size_t(HEADS) * kernels::kMaxSplits * sizeof(kernels::BatchSplitState)));
     band1_.band_states = static_cast<kernels::BatchSplitState*>(
         alloc(std::size_t(HEADS) * 2 * sizeof(kernels::BatchSplitState)));
+    band1_.head_states = static_cast<kernels::SplitState*>(
+        alloc(std::size_t(HEADS) * kernels::kMaxSplits * sizeof(kernels::SplitState)));
     check(cudaSetDevice(dev0_), "batch band device 0");
-    const std::size_t pinned = (qf + 2 * kf) * 4 +
-                               std::size_t(HEADS) * sizeof(kernels::BatchSplitState);
+    // The KV-head plan hands back the peer's half of `out` (n rows of half the heads) through the pinned tail.
+    const std::size_t pinned = (qf + 2 * kf) * 4 + std::size_t(HEADS) * sizeof(kernels::BatchSplitState) +
+                               std::size_t(kernels::BATCH_MAX) * HEADS * HEAD_DIM * 4 / 2;
     check(cudaHostAlloc(reinterpret_cast<void**>(&band1_.pinned), pinned, cudaHostAllocDefault),
           "batch band host alloc");
     check(cudaEventCreateWithFlags(&band1_.q_ready, cudaEventDisableTiming), "batch band event q");
@@ -1547,6 +1578,103 @@ void Decoder::batch_attention_local(int slot, int pos, int n) {
            [&] { check(kernels::batch_attention(dec, s_), "batch attention"); });
 }
 
+void Decoder::batch_attention_heads(int slot, int pos, int n, int splits) {
+  // Each band owns one KV head over the whole position range, so the query heads split cleanly: card 0 runs
+  // 0..7 against head 0, card 1 runs 8..15 against head 1, and nothing but q, the new rows and card 1's half of
+  // `out` crosses the link. The batch kernels index a cache as [rows, ATTN_KV_HEADS, HEAD_DIM] and so cannot
+  // read a one-head cache, so each card runs the decode path once per query row here: n causal passes with the
+  // same launches the single-token step makes, which costs n cache reads per card instead of one. Teaching
+  // kernels/batch the head stride (two fields and the six index sites, as decode_attn.h got) removes that and
+  // is the next step for this path; it is outside this round's write-set.
+  if (cap_) throw std::runtime_error("batch attention: a head-split band plan cannot be captured");
+  const KvBands& bands = kv_bands_[slot];
+  if (bands.count != 2 || bands.bands[0].device == bands.bands[1].device) {
+    throw std::runtime_error("batch attention: a KV-head plan needs two bands on two devices");
+  }
+  const int half_heads = HEADS / 2;
+  const std::size_t q_row_bytes = std::size_t(HEADS) * HEAD_DIM * 4;
+  const std::size_t kv_row_bytes = std::size_t(KV_HEADS) * HEAD_DIM * 4;
+  const std::size_t half_bytes = std::size_t(half_heads) * HEAD_DIM * 4;
+
+  float* pinned_q = band1_.pinned;
+  float* pinned_k = pinned_q + std::size_t(n) * HEADS * HEAD_DIM;
+  float* pinned_v = pinned_k + std::size_t(n) * KV_HEADS * HEAD_DIM;
+  // Byte offsets: `pinned` is a float pointer but the block is a raw allocation, and the tail after the query
+  // rows and the BatchSplitState slot is where the peer's half of `out` lands.
+  auto* pinned_base = reinterpret_cast<std::uint8_t*>(band1_.pinned);
+  float* pinned_out = reinterpret_cast<float*>(
+      pinned_base + std::size_t(n) * (HEADS + 2 * KV_HEADS) * HEAD_DIM * 4 +
+      std::size_t(HEADS) * sizeof(kernels::BatchSplitState));
+
+  // One row of the block on one card: store the row, attend 0..pos+t, merge the columns into that row of `out`.
+  const auto row = [&](int band, int t, cudaStream_t stream) {
+    const bool peer = band == 1;
+    attn::DecodeAttnArgs a;
+    a.q = (peer ? band1_.q : ba_.q) + std::size_t(t) * HEADS * HEAD_DIM;
+    a.k_new = (peer ? band1_.k : ba_.k) + std::size_t(t) * KV_HEADS * HEAD_DIM;
+    a.v_new = (peer ? band1_.v : ba_.v) + std::size_t(t) * KV_HEADS * HEAD_DIM;
+    a.k_cache = bands.bands[band].k;
+    a.v_cache = bands.bands[band].v;
+    a.kv_type_k = kv_type_k_;
+    a.kv_type_v = kv_type_v_;
+    // The combine writes absolute head offsets, so a row's base is its own slot of the block's output array.
+    a.out = (peer ? band1_.out : ba_.attn) + std::size_t(t) * HEADS * HEAD_DIM;
+    a.pos = pos + t;
+    a.max_pos = max_pos_;
+    a.pos_begin = 0;
+    a.pos_end = max_pos_;
+    a.kv_heads = 1;
+    a.kv_head_base = band;
+    a.head_begin = band * half_heads;
+    a.head_count = half_heads;
+    a.partial = peer ? band1_.head_states : ba_.head_states;
+    a.splits = splits;
+    a.col_begin = 0;
+    check(attn::decode_kv_store(a, stream), "batch head store");
+    check(attn::decode_split(a, splits, stream), "batch head split");
+    check(attn::decode_combine(a, stream), "batch head combine");
+  };
+
+  // Card 1 needs every row's query and new K/V row; it cannot read card 0's memory.
+  if (band1_.q_pending) check(cudaStreamWaitEvent(s_, band1_.q_consumed, 0), "batch head q free");
+  check(cudaMemcpyAsync(pinned_q, ba_.q, std::size_t(n) * q_row_bytes, cudaMemcpyDeviceToHost, s_),
+        "batch head q out");
+  check(cudaMemcpyAsync(pinned_k, ba_.k, std::size_t(n) * kv_row_bytes, cudaMemcpyDeviceToHost, s_),
+        "batch head k out");
+  check(cudaMemcpyAsync(pinned_v, ba_.v, std::size_t(n) * kv_row_bytes, cudaMemcpyDeviceToHost, s_),
+        "batch head v out");
+  check(cudaEventRecord(band1_.q_ready, s_), "batch head q ready");
+  band1_.q_pending = true;
+
+  check(cudaSetDevice(dev1_), "set device 1");
+  check(cudaStreamWaitEvent(s1_, band1_.q_ready, 0), "batch head wait q");
+  if (band1_.states_pending) check(cudaStreamWaitEvent(s1_, band1_.states_consumed, 0), "batch head out free");
+  check(cudaMemcpyAsync(band1_.q, pinned_q, std::size_t(n) * q_row_bytes, cudaMemcpyHostToDevice, s1_),
+        "batch head q in");
+  check(cudaMemcpyAsync(band1_.k, pinned_k, std::size_t(n) * kv_row_bytes, cudaMemcpyHostToDevice, s1_),
+        "batch head k in");
+  check(cudaMemcpyAsync(band1_.v, pinned_v, std::size_t(n) * kv_row_bytes, cudaMemcpyHostToDevice, s1_),
+        "batch head v in");
+  check(cudaEventRecord(band1_.q_consumed, s1_), "batch head q consumed");
+  band1_.q_pending = false;
+  for (int t = 0; t < n; ++t) row(1, t, s1_);
+  // Only the peer's own eight heads come back, one row per query, straight out of its `out`.
+  check(cudaMemcpy2DAsync(pinned_out, half_bytes, band1_.out + std::size_t(half_heads) * HEAD_DIM, q_row_bytes,
+                          half_bytes, std::size_t(n), cudaMemcpyDeviceToHost, s1_),
+        "batch head out back");
+  check(cudaEventRecord(band1_.states_ready, s1_), "batch head out ready");
+  band1_.states_pending = true;
+
+  check(cudaSetDevice(dev0_), "set device 0");
+  for (int t = 0; t < n; ++t) row(0, t, s_);
+  check(cudaStreamWaitEvent(s_, band1_.states_ready, 0), "batch head wait out");
+  check(cudaMemcpy2DAsync(ba_.attn + std::size_t(half_heads) * HEAD_DIM, q_row_bytes, pinned_out, half_bytes,
+                          half_bytes, std::size_t(n), cudaMemcpyHostToDevice, s_),
+        "batch head out in");
+  check(cudaEventRecord(band1_.states_consumed, s_), "batch head out consumed");
+  band1_.states_pending = false;
+}
+
 void Decoder::batch_attention_bands(int slot, int pos, int n) {
   // Each band runs the flash columns it holds whole, merges them into one state per head, and only the peer's
   // merged states cross the host. That is 66 KB per layer instead of the 1.3 MB the per-column states would
@@ -1554,6 +1682,10 @@ void Decoder::batch_attention_bands(int slot, int pos, int n) {
   if (cap_) throw std::runtime_error("batch attention: a two-card band plan cannot be captured");
   const KvBands& bands = kv_bands_[slot];
   const int splits = splits_at(pos + n - 1);
+  if (bands.by_head) {
+    batch_attention_heads(slot, pos, n, splits);
+    return;
+  }
   const int c0 = kv_band_columns(bands, pos + n - 1, splits);
   if (c0 < 0) throw std::runtime_error("batch attention: a flash column straddles the band boundary");
 
@@ -1904,21 +2036,33 @@ bool Decoder::step_batch(const int* ids, int n, int pos, int* next_tokens, std::
   }
 }
 
-int Decoder::splits_at(int pos) const {  // One flash-decode split per kSplitPositions positions, capped: the bucket the graph is keyed by.
-  if (!attn_splits_depth_) return std::max(1, std::min(kernels::kMaxSplits, (pos + kSplitPositions) / kSplitPositions));
-  // Depth-scaled: one column per kSplitPositionsFine positions, so a shallow cache still spreads over waves
-  // of blocks instead of one block per query head. Monotone in pos, and it reaches the cap at
-  // kMaxSplits * kSplitPositionsFine positions, where the fixed rule is still asking for a tenth of that —
-  // so 32k and deeper run the same capped grid and only the shallow buckets change.
-  const int columns = (pos + 1 + kSplitPositionsFine - 1) / kSplitPositionsFine;
+int Decoder::splits_at(int pos) const {  // The column count, and so the graph bucket.
+  if (attn_splits_pin_ > 0) return attn_splits_pin_;
+  if (!attn_splits_wave_) {
+    return std::max(1, std::min(kernels::kMaxSplits, (pos + kSplitPositions) / kSplitPositions));
+  }
+  // One wave of blocks per card. A column costs head_count/4 blocks of the 256-thread shape; a two-card plan
+  // hands each card either half the columns with all sixteen heads (position bands) or every column with eight
+  // (KV-head bands), which is two blocks per column either way, while a single cache runs all sixteen heads
+  // over every column, four blocks per column. So a split plan wants SMs/2 columns and one cache SMs/4.
+  //
+  // Measured on supra (258048, q8_0, KV-head plan, per-layer whole pass): 16 columns 481.2 us, 24 340.7,
+  // 30 293.4, 33 276.3, **35 260.7**, 36 454.2, 40 424.2, 48 354.9, 64 305.5. The boundary is sharp because
+  // 36 columns is 72 blocks, the second wave of a 70-SM card. 32k and 98k pick the same 35 (62.2 and 125.3 us
+  // against 90.1/210.8 at 16 and 74.8/142.3 at 64), and the shallow depths are flat within noise (1k 38.8,
+  // 4k 38.7 at 32, 12k 46.4).
+  (void)pos;
+  const bool split_plan = kv_bands_on_ && kv_bands_[0].count == 2;
+  const int columns = sm_count_ / (split_plan ? 2 : 4);
   return std::max(1, std::min(kernels::kMaxSplits, columns));
 }
 
 int Decoder::capture_pos(int splits) const {
-  // The first position of the bucket. Buckets are [width * (splits - 1), ... ) up to the cap, which absorbs
-  // everything beyond it. Negative when the bucket is out of reach for this context length.
-  const int width = attn_splits_depth_ ? kSplitPositionsFine : kSplitPositions;
-  const int first = (splits - 1) * width;
+  // The wave rule gives one split count for the whole context, so one bucket covers every position and 0 is a
+  // legal build point: the graph's position-bearing nodes are patched on each replay. The fixed rule keeps its
+  // own buckets, [width * (splits - 1), ...) up to the cap.
+  if (attn_splits_wave_) return splits_at(0) == splits ? 0 : -1;
+  const int first = (splits - 1) * kSplitPositions;
   return first < max_pos_ ? first : -1;
 }
 

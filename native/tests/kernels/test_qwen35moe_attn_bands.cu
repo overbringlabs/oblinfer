@@ -626,12 +626,14 @@ bool run_head_case(const char* tag, const Case& c, const std::vector<int>& devs)
     return true;
   }
   kva::KvBands bands{};
-  if (!kva::kv_bands_init(&bands, c.max_pos, dev0, dev1, c.type, c.type, &err, 1.0f, 0, true)) {
+  // -1 is the rule itself: a pair that reads alike is placed by KV head, which is what the decoder now takes on
+  // a matching pair, so these cases cover the default selection and not just the forced flag.
+  if (!kva::kv_bands_init(&bands, c.max_pos, dev0, dev1, c.type, c.type, &err, 1.0f, 0, -1)) {
     std::printf("FAIL %s: %s\n", tag, err.c_str());
     return false;
   }
   if (!bands.by_head || bands.count != 2 || bands.kv_heads != 1) {
-    std::printf("FAIL %s: the plan did not come back as a KV-head split\n", tag);
+    std::printf("FAIL %s: a matching pair did not get the KV-head split\n", tag);
     kva::kv_bands_free(&bands);
     return false;
   }

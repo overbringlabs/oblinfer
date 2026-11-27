@@ -274,6 +274,9 @@ class Decoder {
   // The full-attention layer's attention at verify width, one cache or two.
   void batch_attention_local(int slot, int pos, int n);
   void batch_attention_bands(int slot, int pos, int n);
+  // The KV-head plan's verify attention: each band holds one KV head over the whole position range, and both
+  // run the decode path once per query row.
+  void batch_attention_heads(int slot, int pos, int n, int splits);
   // Card 1's half of MoE layer `l` at width n, captured on its own as a child graph.
   cudaGraph_t batch_hop_graph(int l, int n) const;
   // The captured verify step for (n, `pos`'s bucket), building it on first use.
@@ -302,11 +305,9 @@ class Decoder {
   // primed, or unavailable for this bucket.
   DecodeGraph* graph_for(int pos);
 
-  // One flash-decode split per this many positions; `splits` caps it and decides the graph bucket.
+  // The old fixed rule's column width, one flash-decode split per this many positions; QWEN35MOE_ATTN_SPLITS_WAVE=0
+  // keeps it for an A/B against the wave rule.
   static constexpr int kSplitPositions = 2048;
-  // With QWEN35MOE_ATTN_SPLITS_DEPTH, the column width below the cap: 16 query heads x 16 columns is 256
-  // blocks, four waves of the 5070 Ti's 70 SMs, where the fixed split width leaves a shallow cache on one.
-  static constexpr int kSplitPositionsFine = 128;
 
   const TextArena* arena_ = nullptr;
   std::unordered_map<std::string, const PlacedTensor*> placed_;
@@ -352,7 +353,9 @@ class Decoder {
   bool kv_bands_on_ = false;       // QWEN35MOE_KV_BANDS=1 and a two-card plan that fitted
   int kv_band_min_pos_ = 0;        // capacity below which the plan is not split (measured break-even)
   float kv_band_ratio_ = KV_BAND_RATIO;  // card 0 : card 1 share of the positions
-  bool attn_splits_depth_ = false;       // QWEN35MOE_ATTN_SPLITS_DEPTH=1: depth-scaled column width
+  bool attn_splits_wave_ = true;         // the wave rule; QWEN35MOE_ATTN_SPLITS_WAVE=0 restores the fixed split
+  int attn_splits_pin_ = 0;              // QWEN35MOE_ATTN_SPLITS=n: pin the column count for an A/B sweep
+  int sm_count_ = 1;                     // multiprocessors on card 0, which is what the wave rule counts
   kernels::KvType kv_type_k_ = kernels::KvType::Bf16;  // -ctk
   kernels::KvType kv_type_v_ = kernels::KvType::Bf16;  // -ctv
   kernels::KvType kv_type_k_drafter_ = kernels::KvType::Q4_0;  // -ctkd, for the drafter's own cache
@@ -445,6 +448,8 @@ class Decoder {
     float* logits = nullptr;  // [n, VOCAB]
     kernels::BatchSplitState* partial = nullptr;  // [HEADS, kMaxSplits]
     kernels::BatchSplitState* band_states = nullptr;  // [HEADS, 2]: the two bands' merges of their own columns
+    // The KV-head plan runs the verify block through the decode path, which keeps its splits in SplitStates.
+    kernels::SplitState* head_states = nullptr;  // [HEADS, kMaxSplits]
     float* router_logits = nullptr;               // [n, ROUTER_EXPERTS]
     int* ids = nullptr;        // [n, ROUTER_TOP_K]
     float* weights = nullptr;  // [n, ROUTER_TOP_K]
@@ -487,10 +492,12 @@ class Decoder {
     float* q = nullptr;   // peer-side [n, HEADS, HEAD_DIM]
     float* k = nullptr;   // peer-side [n, KV_HEADS, HEAD_DIM]
     float* v = nullptr;
-    float* out = nullptr;             // peer-side, unused: the combine runs on the host card
+    float* out = nullptr;             // peer-side [n, HEADS, HEAD_DIM]: a KV-head band's own half of the block
     kernels::BatchSplitState* partial = nullptr;       // [HEADS, kMaxSplits]
     kernels::BatchSplitState* band_states = nullptr;   // [HEADS, 2]
-    float* pinned = nullptr;          // host: q, then k, then v, then the peer's HEADS band states
+    kernels::SplitState* head_states = nullptr;        // [HEADS, kMaxSplits], the KV-head plan's splits
+    float* pinned = nullptr;          // host: q, then k, then v, then the peer's HEADS band states or its half
+                                      // of `out`
     cudaEvent_t q_ready = nullptr;      // host card records, peer waits
     cudaEvent_t q_consumed = nullptr;   // peer records, host card waits
     cudaEvent_t states_ready = nullptr; // peer records, host card waits

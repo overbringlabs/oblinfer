@@ -82,22 +82,23 @@ std::size_t kv_band_bytes(int positions, KvType type, int kv_heads) {
 }
 
 bool kv_bands_init(KvBands* bands, int max_pos, int dev0, int dev1, KvType k_type, KvType v_type,
-                   std::string* error, float ratio, int cut, bool by_head) {
+                   std::string* error, float ratio, int cut, int by_head) {
   if (!bands) return fail(error, "kv_bands_init: null bands");
   *bands = KvBands{};
   if (max_pos <= 0) return fail(error, "kv_bands_init: max_pos must be positive");
   bands->max_pos = max_pos;
-  // QWEN35MOE_KV_BAND_HEADS=1 asks for the KV-head split below. It stays opt-in for now: the decoder's batched
-  // (verify) attention runs its own per-band launches over *position* ranges, so the default can only flip once
-  // that path knows about `by_head`. The single-token path needs nothing from the caller.
-  if (!by_head) {
+  // Which split: a pair of cards that read alike goes one KV head each, an unequal pair keeps the position band
+  // that matches its bandwidth ratio. QWEN35MOE_KV_BAND_HEADS=0/1 forces either, and an explicit `cut` below
+  // always means position bands.
+  if (by_head < 0) {
     const char* want = std::getenv("QWEN35MOE_KV_BAND_HEADS");
-    by_head = want != nullptr && std::string(want) != "0";
+    by_head = want != nullptr ? (std::string(want) != "0" ? 1 : 0) : -1;
   }
+  if (by_head < 0) by_head = (ratio > 0.9f && ratio < 1.1f) ? 1 : 0;
   // The KV-head split: one card per KV head, each holding the whole position range. It is the plan for a pair
   // of cards that read alike, because then a position split buys only the second card's bandwidth and charges
   // for it with a SplitState round trip every layer.
-  if (by_head && dev1 != dev0 && cut == 0) {
+  if (by_head > 0 && dev1 != dev0 && cut == 0) {
     if (max_pos < kBlock) return fail(error, "kv_bands_init: head split needs a block of rows");
     auto alloc_head = [&](KvBand& band, int dev) -> bool {
       band.device = dev;

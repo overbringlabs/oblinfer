@@ -91,11 +91,13 @@ std::size_t kv_band_bytes(int positions, kernels::KvType type,
 // [cut - overlap, max_pos), where cut comes from `ratio` unless a non-zero `cut` is passed. The same device
 // twice, or a cut >= max_pos, gives one band covering everything: the plain path. Nothing leaks on failure;
 // both bands end null. The types are per side, like -ctk/-ctv.
-// `by_head` asks for the KV-head split instead of the position split; it needs two different devices and a
-// capacity of at least two KV blocks' worth of rows. A caller that passes an explicit `cut` always gets the
-// position plan, which is what the tests use to cover it without a second card.
+// `by_head` picks the KV-head split: 1 forces it, 0 forbids it, and -1 follows the cards - a pair that reads
+// alike gets one KV head each, because then a position split buys only the second card's bandwidth and charges
+// a column-state round trip for it, while an unequal pair keeps the position band that matches its ratio. It
+// needs two different devices and a capacity of at least one KV block. A caller that passes an explicit `cut`
+// always gets the position plan, which is how the tests cover it without a second card.
 bool kv_bands_init(KvBands* bands, int max_pos, int dev0, int dev1, kernels::KvType k_type, kernels::KvType v_type,
-                   std::string* error, float ratio = KV_BAND_RATIO, int cut = 0, bool by_head = false);
+                   std::string* error, float ratio = KV_BAND_RATIO, int cut = 0, int by_head = -1);
 void kv_bands_free(KvBands* bands);
 
 // The band that stores global position `pos`: band 1 owns [cut - overlap, max_pos), which includes the
