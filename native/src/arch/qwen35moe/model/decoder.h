@@ -274,6 +274,29 @@ class Decoder {
   void tp_collective_probe(int rounds);
   void tp_gdn_copies(bool save);
 
+  // ---- the verify block under tensor parallel: n rows in one pass over each span's plane ----
+  //
+  // The width-batched kernels are the expert-parallel path's; a tp plane holds half of every tensor's input
+  // columns, so the block runs the same layer loop as tp_body over n rows: each projection is one n-row GEMV per
+  // span, its group is summed by one ring round of n rows, and the mixer, the GDN recurrence and the attention
+  // run locally on both cards over the same replicated activations. The routed experts keep the split kernels'
+  // arithmetic, looped over the block's rows so an expert's weight rows are read once for all of them.
+  void ensure_tp_batch();
+  // The output-axis layout keeps its planes whole per span and is not batched: n single-token steps.
+  void tp_batch_serial(const int* ids, int n, int pos, int* next_tokens);
+  void tp_batch_body(const int* ids, int n, int pos, int* next_tokens);
+  void tp_batch_linear_layer(int l, int n);
+  void tp_batch_full_layer(int l, int pos, int n);
+  void tp_batch_moe(int l, int n);
+  // One projection's n-row plane into `y`: rows and columns are the tensor's, `x_stride` is the row length of
+  // the activation (a span reads a column slice of a wider row) and `y_stride` the row length of the output.
+  void tp_batch_gemv(int card, const TpMatmul& m, const float* x, int x_stride, float* y, int y_stride, int n);
+  // One ring round over a span's n-row block: both cards' partials are summed in place, so both end with the
+  // whole group. `floats` is the payload of one round, n rows of the fused group.
+  void tp_batch_round(float* const block[2], int floats);
+  // The same handshake as a one-way copy of card 0's block to card 1 (a whole cache on card 0).
+  void tp_batch_broadcast(float* const block[2], int floats);
+
   void* ptr(const std::string& name) const;
   // FP32 view of a BF16 checkpoint tensor (norms, A_log, dt_bias, conv1d): converted once at first use.
   // `plus_one` applies the Qwen3_5MoeRMSNorm convention y = x/rms * (1 + w); the GDN gated norm uses w.
@@ -585,6 +608,51 @@ class Decoder {
   const float* tp_final_norm_[2] = {nullptr, nullptr};
   TpMatmul tp_lm_head_;
   int tp_collectives_ = 0;             // count of rounds enqueued, reported once
+
+  // ---- the verify block's per-span state ----
+  //
+  // The row-major [n, width] layout of BatchActs, one set per span: under tp every card runs the same layer
+  // loop over its own planes, its own GDN state and its own KV head, and the ring leaves both with the same
+  // activations. Allocated on the first step_batch, so a single-token run never touches it.
+  struct TpBatchActs {
+    float* x = nullptr;
+    float* h = nullptr;
+    float* h2 = nullptr;
+    float* y = nullptr;
+    float* qkv = nullptr;      // [n, LIN_CONV_DIM]
+    float* qkv2 = nullptr;     // [n, LIN_CONV_DIM]
+    float* z = nullptr;        // [n, LIN_VALUE_DIM_TOT]
+    float* a = nullptr;        // [n, LIN_VALUE_HEADS]
+    float* b = nullptr;
+    float* beta = nullptr;
+    float* g = nullptr;
+    float* gout = nullptr;     // [n, LIN_VALUE_DIM_TOT]
+    float* q_lin = nullptr;    // [n, LIN_KEY_DIM_TOT]
+    float* k_lin = nullptr;
+    float* v_lin = nullptr;    // [n, LIN_VALUE_DIM_TOT]
+    float* qgate = nullptr;    // [n, Q_PROJ_ROWS]
+    float* q = nullptr;        // [n, Q_DIM], post q_norm and rotary
+    float* gate = nullptr;     // [n, Q_DIM]
+    float* attn = nullptr;     // [n, Q_DIM]
+    float* k = nullptr;        // [n, KV_DIM]
+    float* v = nullptr;        // [n, KV_DIM]
+    float* moe = nullptr;      // [n, HIDDEN]
+    float* shared = nullptr;   // [n, HIDDEN]
+    int* ids = nullptr;        // [n, ROUTER_TOP_K]
+    float* weights = nullptr;  // [n, ROUTER_TOP_K]
+    float* router_logits = nullptr;  // [n, ROUTER_EXPERTS]
+    kernels::BatchSplitState* partial = nullptr;  // [HEADS, kMaxSplits], this span's KV heads
+    int* dev_ids = nullptr;    // [n], this span's embedding rows
+  };
+  TpBatchActs tb_[2];
+  // The two fused groups' per-row blocks, `BATCH_MAX * width` floats each: [1] is the MoE gate/up block
+  // (routed gate, routed up, shared gate, shared up = 9216 a row) and [0] the down block (routed down then
+  // shared down = 4096 a row).
+  float* tp_bstage_[2][2] = {};
+  float* tp_batch_logits_ = nullptr;  // card 0, [BATCH_MAX, VOCAB]
+  int* tp_batch_argmax_ = nullptr;    // card 0, [BATCH_MAX]
+  bool tp_batch_ready_ = false;
+  bool tp_batch_serial_reported_ = false;
 };
 
 }  // namespace ingine::arch::qwen35moe

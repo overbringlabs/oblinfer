@@ -35,11 +35,15 @@ inline constexpr int BATCH_MAX = 8;
 struct Fp8GemvBatchArgs {
   const std::uint8_t* w = nullptr;  // [rows, cols] e4m3
   float scale = 1.0f;               // per-tensor weight_scale
-  const float* x = nullptr;         // [n, cols]
-  float* y = nullptr;               // [n, rows]
+  const float* x = nullptr;         // [n, cols] at stride `x_stride`
+  float* y = nullptr;               // [n, rows] at stride `y_stride`
   int rows = 0;
   int cols = 0;
   int n = 0;
+  // Row strides in floats; 0 means the natural one (cols for x, rows for y). A tensor-parallel plane reads a
+  // column slice out of a wider row, and a fused group writes its projection into a wider per-row block.
+  int x_stride = 0;
+  int y_stride = 0;
 };
 
 // FP8 e4m3 weights: the GDN and attention projections.
@@ -50,11 +54,13 @@ struct Nvfp4GemvBatchArgs {
   const std::uint8_t* w = nullptr;       // [rows, cols/2] two e2m1 codes per byte, even column low
   const std::uint8_t* scales = nullptr;  // [rows, cols/16] e4m3 block scales
   float scale = 1.0f;                    // per-tensor weight_scale_2
-  const float* x = nullptr;              // [n, cols]
-  float* y = nullptr;                    // [n, rows]
+  const float* x = nullptr;              // [n, cols] at stride `x_stride`
+  float* y = nullptr;                    // [n, rows] at stride `y_stride`
   int rows = 0;
   int cols = 0;
   int n = 0;
+  int x_stride = 0;                      // 0 means cols
+  int y_stride = 0;                      // 0 means rows
 };
 
 // NVFP4 weights: the shared expert and lm_head at verify width.
@@ -63,11 +69,13 @@ void nvfp4_gemv_batch_cpu(const Nvfp4GemvBatchArgs& args);
 
 struct Bf16GemvBatchArgs {
   const __nv_bfloat16* w = nullptr;  // [rows, cols]
-  const float* x = nullptr;          // [n, cols]
-  float* y = nullptr;                // [n, rows]
+  const float* x = nullptr;          // [n, cols] at stride `x_stride`
+  float* y = nullptr;                // [n, rows] at stride `y_stride`
   int rows = 0;
   int cols = 0;
   int n = 0;
+  int x_stride = 0;                  // 0 means cols
+  int y_stride = 0;                  // 0 means rows
 };
 
 // Unquantized bf16 weights: the router (rows = 256) and the small in_proj_a/b.

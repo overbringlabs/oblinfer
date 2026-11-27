@@ -32,6 +32,8 @@ __global__ __launch_bounds__(kThreads) void fp8_gemv_batch_kernel(const Fp8GemvB
   const int lane = threadIdx.x & 31;
   const int c0 = lane * bd::kColsPerLane;
   const int cols = args.cols;
+  const int xs = args.x_stride ? args.x_stride : cols;
+  const int ys = args.y_stride ? args.y_stride : args.rows;
   const std::uint8_t* w[kRowsPerWarp];
 #pragma unroll
   for (int r = 0; r < kRowsPerWarp; ++r) w[r] = args.w + std::size_t(row0 + r) * cols;
@@ -47,7 +49,7 @@ __global__ __launch_bounds__(kThreads) void fp8_gemv_batch_kernel(const Fp8GemvB
     float2 xv[N][kLanePairs];
 #pragma unroll
     for (int t = 0; t < N; ++t) {
-      const float2* xp = reinterpret_cast<const float2*>(args.x + std::size_t(t) * cols + c);
+      const float2* xp = reinterpret_cast<const float2*>(args.x + std::size_t(t) * xs + c);
 #pragma unroll
       for (int p = 0; p < kLanePairs; ++p) xv[t][p] = xp[p];
     }
@@ -78,7 +80,7 @@ __global__ __launch_bounds__(kThreads) void fp8_gemv_batch_kernel(const Fp8GemvB
 #pragma unroll
     for (int t = 0; t < N; ++t) {
       const float total = bd::warp_sum(acc[r][t]);
-      if (lane == 0) args.y[std::size_t(t) * args.rows + row0 + r] = total * args.scale;
+      if (lane == 0) args.y[std::size_t(t) * ys + row0 + r] = total * args.scale;
     }
   }
 }
@@ -90,6 +92,8 @@ __global__ __launch_bounds__(kThreads) void nvfp4_gemv_batch_kernel(const Nvfp4G
   const int lane = threadIdx.x & 31;
   const int c0 = lane * bd::kColsPerLane;
   const int cols = args.cols;
+  const int xs = args.x_stride ? args.x_stride : cols;
+  const int ys = args.y_stride ? args.y_stride : args.rows;
   const std::uint8_t* w[kRowsPerWarp];
   const std::uint8_t* s[kRowsPerWarp];
 #pragma unroll
@@ -109,7 +113,7 @@ __global__ __launch_bounds__(kThreads) void nvfp4_gemv_batch_kernel(const Nvfp4G
     float2 xv[N][kLanePairs];
 #pragma unroll
     for (int t = 0; t < N; ++t) {
-      const float2* xp = reinterpret_cast<const float2*>(args.x + std::size_t(t) * cols + c);
+      const float2* xp = reinterpret_cast<const float2*>(args.x + std::size_t(t) * xs + c);
 #pragma unroll
       for (int p = 0; p < kLanePairs; ++p) xv[t][p] = xp[p];
     }
@@ -145,7 +149,7 @@ __global__ __launch_bounds__(kThreads) void nvfp4_gemv_batch_kernel(const Nvfp4G
 #pragma unroll
     for (int t = 0; t < N; ++t) {
       const float total = bd::warp_sum(acc[r][t]);
-      if (lane == 0) args.y[std::size_t(t) * args.rows + row0 + r] = total * args.scale;
+      if (lane == 0) args.y[std::size_t(t) * ys + row0 + r] = total * args.scale;
     }
   }
 }
@@ -156,6 +160,8 @@ __global__ __launch_bounds__(kThreads) void bf16_gemv_batch_kernel(const Bf16Gem
   const int lane = threadIdx.x & 31;
   const int c0 = lane * bd::kColsPerLane;
   const int cols = args.cols;
+  const int xs = args.x_stride ? args.x_stride : cols;
+  const int ys = args.y_stride ? args.y_stride : args.rows;
   const __nv_bfloat16* w[kRowsPerWarp];
 #pragma unroll
   for (int r = 0; r < kRowsPerWarp; ++r) w[r] = args.w + std::size_t(row0 + r) * cols;
@@ -171,7 +177,7 @@ __global__ __launch_bounds__(kThreads) void bf16_gemv_batch_kernel(const Bf16Gem
     float2 xv[N][kLanePairs];
 #pragma unroll
     for (int t = 0; t < N; ++t) {
-      const float2* xp = reinterpret_cast<const float2*>(args.x + std::size_t(t) * cols + c);
+      const float2* xp = reinterpret_cast<const float2*>(args.x + std::size_t(t) * xs + c);
 #pragma unroll
       for (int p = 0; p < kLanePairs; ++p) xv[t][p] = xp[p];
     }
@@ -204,7 +210,7 @@ __global__ __launch_bounds__(kThreads) void bf16_gemv_batch_kernel(const Bf16Gem
 #pragma unroll
     for (int t = 0; t < N; ++t) {
       const float total = bd::warp_sum(acc[r][t]);
-      if (lane == 0) args.y[std::size_t(t) * args.rows + row0 + r] = total;
+      if (lane == 0) args.y[std::size_t(t) * ys + row0 + r] = total;
     }
   }
 }
@@ -370,20 +376,24 @@ cudaError_t argmax_rows(const float* x, int rows, int width, int* index, cudaStr
 }
 
 void fp8_gemv_batch_cpu(const Fp8GemvBatchArgs& args) {
+  const int xs = args.x_stride ? args.x_stride : args.cols;
+  const int ys = args.y_stride ? args.y_stride : args.rows;
   for (int t = 0; t < args.n; ++t) {
-    const float* x = args.x + std::size_t(t) * args.cols;
+    const float* x = args.x + std::size_t(t) * xs;
     for (int r = 0; r < args.rows; ++r) {
       const std::uint8_t* w = args.w + std::size_t(r) * args.cols;
       double acc = 0.0;
       for (int c = 0; c < args.cols; ++c) acc += double(quant::fp8_e4m3_to_float(w[c])) * double(x[c]);
-      args.y[std::size_t(t) * args.rows + r] = float(acc * double(args.scale));
+      args.y[std::size_t(t) * ys + r] = float(acc * double(args.scale));
     }
   }
 }
 
 void nvfp4_gemv_batch_cpu(const Nvfp4GemvBatchArgs& args) {
+  const int xs = args.x_stride ? args.x_stride : args.cols;
+  const int ys = args.y_stride ? args.y_stride : args.rows;
   for (int t = 0; t < args.n; ++t) {
-    const float* x = args.x + std::size_t(t) * args.cols;
+    const float* x = args.x + std::size_t(t) * xs;
     for (int r = 0; r < args.rows; ++r) {
       const std::uint8_t* w = args.w + std::size_t(r) * (args.cols / 2);
       const std::uint8_t* s = args.scales + std::size_t(r) * (args.cols / 16);
@@ -393,19 +403,21 @@ void nvfp4_gemv_batch_cpu(const Nvfp4GemvBatchArgs& args) {
         const std::uint8_t code = (c % 2) ? std::uint8_t(byte >> 4) : std::uint8_t(byte & 0xF);
         acc += double(quant::e2m1_to_float(code)) * double(quant::fp8_e4m3_to_float(s[c / 16])) * double(x[c]);
       }
-      args.y[std::size_t(t) * args.rows + r] = float(acc * double(args.scale));
+      args.y[std::size_t(t) * ys + r] = float(acc * double(args.scale));
     }
   }
 }
 
 void bf16_gemv_batch_cpu(const Bf16GemvBatchArgs& args) {
+  const int xs = args.x_stride ? args.x_stride : args.cols;
+  const int ys = args.y_stride ? args.y_stride : args.rows;
   for (int t = 0; t < args.n; ++t) {
-    const float* x = args.x + std::size_t(t) * args.cols;
+    const float* x = args.x + std::size_t(t) * xs;
     for (int r = 0; r < args.rows; ++r) {
       const __nv_bfloat16* w = args.w + std::size_t(r) * args.cols;
       double acc = 0.0;
       for (int c = 0; c < args.cols; ++c) acc += double(__bfloat162float(w[c])) * double(x[c]);
-      args.y[std::size_t(t) * args.rows + r] = float(acc);
+      args.y[std::size_t(t) * ys + r] = float(acc);
     }
   }
 }

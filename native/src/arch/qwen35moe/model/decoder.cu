@@ -199,6 +199,194 @@ __global__ __launch_bounds__(kExpertThreads) void split_down_kernel(SplitExpertA
   if (lane == 0) a.down[row] = total;
 }
 
+// ---- the verify block's row passes over a tp plane ----
+//
+// The routed experts' split kernels with the block's rows as an outer loop: one block owns one (slot, row
+// group) and walks the n rows, so an expert's weight rows are read once for every token that selected it and
+// stay in cache between them. The caller gives the row layout: gate/up in a block of `gate_stride` floats a
+// row, the down block in one of `down_stride`.
+struct SplitRowsArgs {
+  const std::uint8_t* w_base = nullptr;
+  std::int64_t stride = 0;
+  std::int64_t gate_w = 0, up_w = 0, down_w = 0;
+  std::int64_t gate_s = 0, up_s = 0, down_s = 0;
+  const float* scale2 = nullptr;   // [EXPERTS][3] of this layer
+  const float* x = nullptr;        // [n][HIDDEN] this span's slice
+  const int* ids = nullptr;        // [n][TOP_K]
+  const float* weights = nullptr;  // [n][TOP_K]
+  float* gate = nullptr;           // [n][TOP_K][row_count] at gate_stride
+  float* h = nullptr;              // the silu product, same layout
+  float* down = nullptr;           // [n][down_count] at down_stride
+  int x_stride = 0;
+  int gate_stride = 0;
+  int down_stride = 0;
+  int h_begin = 0;
+  int cols = 0;
+  int row_begin = 0;
+  int row_count = MOE_INTER;
+  int down_begin = 0;
+  int down_count = HIDDEN;
+  int n = 0;
+};
+
+__global__ __launch_bounds__(kExpertThreads, 6) void split_gate_up_rows_kernel(SplitRowsArgs a) {
+  INGINE_BATCH_E2M1_TABLE(s_lut, kExpertThreads);
+  (void)lut;
+  const int groups = (a.row_count + kGateUpRowsPerBlock - 1) / kGateUpRowsPerBlock;
+  const int k = blockIdx.x / groups;
+  const int row0 = a.row_begin + (blockIdx.x % groups) * kGateUpRowsPerBlock;
+  const int lane = threadIdx.x & 31;
+  const int rowg = row0 + (threadIdx.x >> 5) * kGateUpRowsPerWarp;
+
+  for (int t = 0; t < a.n; ++t) {
+    const int eid = a.ids[std::size_t(t) * TOP_K + k];
+    const std::uint8_t* wb = a.w_base + std::int64_t(eid) * a.stride;
+    const std::uint8_t* gw = wb + a.gate_w;
+    const std::uint8_t* uw = wb + a.up_w;
+    const std::uint8_t* gs = wb + a.gate_s;
+    const std::uint8_t* us = wb + a.up_s;
+    const float s2g = a.scale2[eid * 3];
+    const float s2u = a.scale2[eid * 3 + 1];
+    const float* x = a.x + std::size_t(t) * a.x_stride;
+    float* gate = a.gate + std::size_t(t) * a.gate_stride;
+    float* up = gate + TOP_K * a.row_count;
+
+    float part_g[kGateUpRowsPerWarp], part_u[kGateUpRowsPerWarp];
+#pragma unroll
+    for (int r = 0; r < kGateUpRowsPerWarp; ++r) part_g[r] = part_u[r] = 0.0f;
+
+    for (int base = 0; base < a.cols; base += kExpertWarpCols) {
+      const int c = base + lane * kExpertColChunk;
+      if (c >= a.cols) continue;
+      const float2* xf = reinterpret_cast<const float2*>(x + c);
+#pragma unroll
+      for (int r = 0; r < kGateUpRowsPerWarp; ++r) {
+        const int row = rowg + r;
+        if (row >= a.row_begin + a.row_count) continue;
+        const int lrow = row - a.row_begin;
+        const std::uint32_t gc =
+            *reinterpret_cast<const std::uint32_t*>(gw + std::int64_t(lrow) * (a.cols / 2) + c / 2);
+        const std::uint32_t uc =
+            *reinterpret_cast<const std::uint32_t*>(uw + std::int64_t(lrow) * (a.cols / 2) + c / 2);
+        const float2 gsc = bd::e4m3x2_decode(
+            reinterpret_cast<const std::uint16_t*>(gs + std::int64_t(lrow) * (a.cols / 16))[c / 32]);
+        const float2 usc = bd::e4m3x2_decode(
+            reinterpret_cast<const std::uint16_t*>(us + std::int64_t(lrow) * (a.cols / 16))[c / 32]);
+        std::uint32_t gv[4], uv[4];
+        bd::deq4w(gc, lut, gv);
+        bd::deq4w(uc, lut, uv);
+        float pg = 0.0f, pu = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          const float2 gvv = bd::halves(gv[i]);
+          const float2 uvv = bd::halves(uv[i]);
+          pg += gvv.x * xf[i].x + gvv.y * xf[i].y;
+          pu += uvv.x * xf[i].x + uvv.y * xf[i].y;
+        }
+        part_g[r] += pg * ((c / 16) & 1 ? gsc.y : gsc.x);
+        part_u[r] += pu * ((c / 16) & 1 ? usc.y : usc.x);
+      }
+    }
+#pragma unroll
+    for (int r = 0; r < kGateUpRowsPerWarp; ++r) {
+      const float ag = bd::warp_sum(part_g[r]) * s2g;
+      const float au = bd::warp_sum(part_u[r]) * s2u;
+      const int row = rowg + r;
+      if (row < a.row_begin + a.row_count && lane == 0) {
+        const std::size_t at = std::size_t(k) * std::size_t(a.row_count) + std::size_t(row - a.row_begin);
+        gate[at] = ag;
+        up[at] = au;
+      }
+    }
+  }
+}
+
+__global__ __launch_bounds__(kExpertThreads) void split_down_rows_kernel(SplitRowsArgs a) {
+  INGINE_BATCH_E2M1_TABLE(s_lut, kExpertThreads);
+  (void)lut;
+  const int row = blockIdx.x * kDownRowsPerBlock + (threadIdx.x >> 5);
+  if (row >= a.down_count) return;
+  const int lane = threadIdx.x & 31;
+  for (int t = 0; t < a.n; ++t) {
+    const float* hrow = a.h + std::size_t(t) * a.gate_stride;
+    float total = 0.0f;
+    for (int k = 0; k < TOP_K; ++k) {
+      const int eid = a.ids[std::size_t(t) * TOP_K + k];
+      const std::uint8_t* w = a.w_base + std::int64_t(eid) * a.stride + a.down_w;
+      const std::uint8_t* s = a.w_base + std::int64_t(eid) * a.stride + a.down_s;
+      const float* h = hrow + std::size_t(k) * MOE_INTER + a.h_begin;
+      const float scale = a.scale2[eid * 3 + 2] * a.weights[std::size_t(t) * TOP_K + k];
+      for (int base = 0; base < a.cols; base += kExpertWarpCols) {
+        const int c = base + lane * kExpertColChunk;
+        if (c >= a.cols) continue;
+        const std::uint32_t code =
+            *reinterpret_cast<const std::uint32_t*>(w + std::int64_t(row) * (a.cols / 2) + c / 2);
+        const float2 sc = bd::e4m3x2_decode(
+            reinterpret_cast<const std::uint16_t*>(s + std::int64_t(row) * (a.cols / 16))[c / 32]);
+        std::uint32_t gv[4];
+        bd::deq4w(code, lut, gv);
+        const float2* hp = reinterpret_cast<const float2*>(h + c);
+        float acc = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          const float2 g = bd::halves(gv[i]);
+          acc += g.x * hp[i].x + g.y * hp[i].y;
+        }
+        total += scale * ((c / 16) & 1 ? sc.y : sc.x) * acc;
+      }
+    }
+    total = bd::warp_sum(total);
+    if (lane == 0) a.down[std::size_t(t) * a.down_stride + row] = total;
+  }
+}
+
+__global__ __launch_bounds__(256) void tp_silu_rows_kernel(float* g, const float* u, int width, int stride) {
+  const int t = blockIdx.y;
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= width) return;
+  float* gt = g + std::size_t(t) * stride;
+  const float v = gt[i];
+  gt[i] = (v / (1.0f + __expf(-v))) * (u + std::size_t(t) * stride)[i];
+}
+
+// Sigmoid of the gate over `count` floats of each row, starting at `begin`, in place. The whole-cache mixer is
+// one contiguous range and the head-split one is each card's own heads of a wider row.
+__global__ __launch_bounds__(256) void tp_output_gate_rows_kernel(float* x, const float* gate, int count, int stride,
+                                                                  int begin) {
+  const int t = blockIdx.y;
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= count) return;
+  const std::size_t at = std::size_t(t) * stride + begin + i;
+  x[at] *= 1.0f / (1.0f + __expf(-gate[at]));
+}
+
+// The MoE block's tail: the routed down rows move to `moe`, and the shared expert's down rows are scaled by the
+// sigmoid of its bf16 dot with the normed input, the same reduction kernels/moe/shared_expert.cu runs.
+__global__ __launch_bounds__(256) void tp_moe_finish_rows_kernel(const float* mid, const __nv_bfloat16* gate_w,
+                                                                 const float* x, float* moe, float* shared) {
+  const int t = blockIdx.x;
+  const float* mt = mid + std::size_t(t) * 2 * HIDDEN;
+  float* moe_t = moe + std::size_t(t) * HIDDEN;
+  float* shared_t = shared + std::size_t(t) * HIDDEN;
+  for (int i = threadIdx.x; i < HIDDEN; i += blockDim.x) moe_t[i] = mt[i];
+
+  __shared__ float warp_sums[8];
+  __shared__ float gate;
+  const float* xt = x + std::size_t(t) * HIDDEN;
+  float acc = 0.0f;
+  for (int i = threadIdx.x; i < HIDDEN; i += blockDim.x) acc += __bfloat162float(gate_w[i]) * xt[i];
+  acc = bd::warp_sum(acc);
+  if ((threadIdx.x & 31) == 0) warp_sums[threadIdx.x >> 5] = acc;
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    float total = 0.0f;
+    for (int w = 0; w < 8; ++w) total += warp_sums[w];
+    gate = 1.0f / (1.0f + __expf(-total));
+  }
+  __syncthreads();
+  for (int i = threadIdx.x; i < HIDDEN; i += blockDim.x) shared_t[i] = mt[HIDDEN + i] * gate;
+}
+
 }  // namespace
 
 enum : int { kTpSmall = 0, kTpMid = 1, kTpAttention = 2, kTpLinear = 3 };
@@ -339,6 +527,25 @@ Decoder::~Decoder() {
   if (band1_.pinned) cudaFreeHost(band1_.pinned);
   if (bpinned_) cudaFreeHost(bpinned_);
   cudaSetDevice(dev0_);
+  // The verify block's per-span state, on the card each block was allocated on.
+  if (tp_batch_ready_) {
+    for (int d = 0; d < 2; ++d) {
+      cudaSetDevice(d == 0 ? dev0_ : dev1_);
+      TpBatchActs& t = tb_[d];
+      for (float* p : {t.x, t.h, t.h2, t.y, t.qkv, t.qkv2, t.z, t.a, t.b, t.beta, t.g, t.gout, t.q_lin, t.k_lin,
+                       t.v_lin, t.qgate, t.q, t.gate, t.attn, t.k, t.v, t.moe, t.shared, t.router_logits,
+                       t.weights, tp_bstage_[d][0], tp_bstage_[d][1]}) {
+        if (p) cudaFree(p);
+      }
+      for (int* p : {t.ids, t.dev_ids}) {
+        if (p) cudaFree(p);
+      }
+      if (t.partial) cudaFree(t.partial);
+    }
+    cudaSetDevice(dev0_);
+    if (tp_batch_logits_) cudaFree(tp_batch_logits_);
+    if (tp_batch_argmax_) cudaFree(tp_batch_argmax_);
+  }
   for (auto& [name, buffer] : f32_) {
     (void)name;
     if (!buffer) continue;
@@ -753,7 +960,7 @@ bool Decoder::init(const TextArena& arena, int max_pos, std::string* error) {
       tp_output_ = arena.mode == PlacementMode::TensorParallelOutput;
       tp_nocoll_ = std::getenv("QWEN35MOE_TP_NOCOLL") != nullptr;
       std::fprintf(stderr, "[qwen35moe] tp: %s layout, ring %d floats a round, one stream per card\n",
-                   tp_output_ ? "output-axis" : "input-axis", kTpRingCols);
+                   tp_output_ ? "output-axis" : "input-axis", tp_ring_.cols());
       std::fflush(stderr);
       build_tp_tables();
       if (const char* probe = std::getenv("QWEN35MOE_TP_COLLTEST")) {
@@ -2046,9 +2253,8 @@ bool Decoder::step_batch(const int* ids, int n, int pos, int* next_tokens, std::
       return step(ids[0], pos, next_tokens, error);
     }
     if (tp_) {
-      // The width-batched kernels are the expert-parallel path's: their expert block is one full-width plane
-      // per expert, and a tp plane holds half of every expert's columns. Until they learn the split the verify
-      // block is n single-token tp steps, which is exact by construction.
+      // The block runs the tensor-parallel layer loop over n rows: each projection is one n-row GEMV per span,
+      // and one ring round per fused group leaves both cards the whole group (tp_batch_body).
       batch_logits_kept_ = std::getenv("QWEN35MOE_BATCH_LOGITS") != nullptr;
       if (batch_logits_kept_) {
         batch_logits_host_.resize(std::size_t(n) * VOCAB);
@@ -2586,6 +2792,11 @@ bool Decoder::step(int token, int pos, int* next_token, std::string* error) {
 //   4096   full-attention mixer broadcast (only without the KV-head cache plan); MoE `down` + shared `down`
 //   9216   full-attention `q`/`k`/`v`; MoE routed `gate`+`up` + shared `gate`+`up`
 //   12288  linear `in_proj_qkv` + `in_proj_z`
+//
+// The verify block runs the same groups with n rows in the payload, so a round costs its flag trip plus n times
+// the bytes; the planes are column slices, so every round's width is the same on both cards. Its groups are
+// split one projection at a time (q/k/v and qkv/z separately), which costs a few more flag trips than the
+// single-token packing and keeps every activation buffer contiguous.
 
 void Decoder::alloc_span_acts(int d) {
   int current = dev0_;
@@ -2873,8 +3084,12 @@ void Decoder::build_tp_tables() {
 
 void Decoder::tp_exchange_init() {
   std::string why;
-  if (!tp_ring_.init(dev0_, dev1_, kTpRingCols, 1, &why)) {
-    throw std::runtime_error("tp exchange ring (" + std::to_string(kTpRingCols) + " floats): " + why);
+  // The ring holds one round's widest payload. A token's widest group is 12288 floats (in_proj_qkv + in_proj_z),
+  // and the verify block's is that group over BATCH_MAX rows, so the ring is sized for the block and a
+  // single-token round is a fraction of one slot.
+  if (!tp_ring_.init(dev0_, dev1_, kTpRingCols * kernels::BATCH_MAX, 1, &why)) {
+    throw std::runtime_error("tp exchange ring (" + std::to_string(kTpRingCols * kernels::BATCH_MAX) +
+                             " floats): " + why);
   }
   for (int d = 0; d < 2; ++d) {
     check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "exchange device");
@@ -3418,10 +3633,9 @@ void Decoder::tp_body(int token, int pos) {
   }
 }
 
-void Decoder::tp_step_batch(const int* ids, int n, int pos, int* next_tokens) {
-  // The width-batched kernels are the expert-parallel path's: their expert block is a full-width plane per
-  // expert, and a tp plane is half a width. Until they learn the split, the verify block is n single-token
-  // steps, which is exact by construction and reported as one pass per position in the log.
+void Decoder::tp_batch_serial(const int* ids, int n, int pos, int* next_tokens) {
+  // The output-axis layout keeps whole output rows per span, so a round gathers instead of summing and the
+  // block would need one gather per plane of every row. It stays n single-token steps, exact by construction.
   for (int t = 0; t < n; ++t) {
     int next = 0;
     std::string error;
@@ -3436,6 +3650,549 @@ void Decoder::tp_step_batch(const int* ids, int n, int pos, int* next_tokens) {
                   std::size_t(HIDDEN) * sizeof(float));
     }
   }
+}
+
+void Decoder::ensure_tp_batch() {
+  if (tp_batch_ready_) return;
+  const int n = kernels::BATCH_MAX;
+  for (int d = 0; d < 2; ++d) {
+    check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "tp batch device");
+    TpBatchActs& t = tb_[d];
+    const auto rows = [&](int width) { return static_cast<float*>(alloc(std::size_t(n) * width * 4)); };
+    t.x = rows(HIDDEN);
+    t.h = rows(HIDDEN);
+    t.h2 = rows(HIDDEN);
+    t.y = rows(HIDDEN);
+    t.qkv = rows(LIN_CONV_DIM);
+    t.qkv2 = rows(LIN_CONV_DIM);
+    t.z = rows(LIN_VALUE_DIM_TOT);
+    t.a = rows(LIN_VALUE_HEADS);
+    t.b = rows(LIN_VALUE_HEADS);
+    t.beta = rows(LIN_VALUE_HEADS);
+    t.g = rows(LIN_VALUE_HEADS);
+    t.gout = rows(LIN_VALUE_DIM_TOT);
+    t.q_lin = rows(LIN_KEY_DIM_TOT);
+    t.k_lin = rows(LIN_KEY_DIM_TOT);
+    t.v_lin = rows(LIN_VALUE_DIM_TOT);
+    t.qgate = rows(Q_PROJ_ROWS);
+    t.q = rows(Q_DIM);
+    t.gate = rows(Q_DIM);
+    t.attn = rows(Q_DIM);
+    t.k = rows(KV_DIM);
+    t.v = rows(KV_DIM);
+    t.moe = rows(HIDDEN);
+    t.shared = rows(HIDDEN);
+    t.router_logits = rows(attn::ROUTER_EXPERTS);
+    t.weights = rows(attn::ROUTER_TOP_K);
+    t.ids = static_cast<int*>(alloc(std::size_t(n) * attn::ROUTER_TOP_K * 4));
+    t.dev_ids = static_cast<int*>(alloc(std::size_t(n) * 4));
+    t.partial = static_cast<kernels::BatchSplitState*>(
+        alloc(std::size_t(HEADS) * kernels::kMaxSplits * sizeof(kernels::BatchSplitState)));
+    tp_bstage_[d][0] = rows(2 * HIDDEN);                                  // routed down + shared down
+    tp_bstage_[d][1] = rows(2 * TOP_K * MOE_INTER + 2 * SHARED_INTER);    // gate, up, shared gate, shared up
+  }
+  check(cudaSetDevice(dev0_), "tp batch device");
+  tp_batch_logits_ = static_cast<float*>(alloc(std::size_t(n) * VOCAB * 4));
+  tp_batch_argmax_ = static_cast<int*>(alloc(std::size_t(n) * 4));
+  tp_batch_ready_ = true;
+}
+
+void Decoder::tp_batch_gemv(int card, const TpMatmul& m, const float* x, int x_stride, float* y, int y_stride,
+                            int n) {
+  const cudaStream_t st = card == 0 ? s_ : s1_;
+  if (m.nvfp4()) {
+    kernels::Nvfp4GemvBatchArgs a;
+    a.w = m.w[card];
+    a.scales = m.s[card];
+    a.scale = m.scale;
+    a.x = x + m.span_begin[card];
+    a.y = y;
+    a.rows = m.rows;
+    a.cols = m.span_cols[card];
+    a.n = n;
+    a.x_stride = x_stride;
+    a.y_stride = y_stride;
+    check(kernels::nvfp4_gemv_batch(a, st), "tp batch matmul");
+    return;
+  }
+  kernels::Fp8GemvBatchArgs a;
+  a.w = m.w[card];
+  a.scale = m.scale;
+  a.x = x + m.span_begin[card];
+  a.y = y;
+  a.rows = m.rows;
+  a.cols = m.span_cols[card];
+  a.n = n;
+  a.x_stride = x_stride;
+  a.y_stride = y_stride;
+  check(kernels::fp8_gemv_batch(a, st), "tp batch matmul");
+}
+
+void Decoder::tp_batch_round(float* const block[2], int floats) {
+  if (tp_nocoll_ || floats <= 0) return;
+  if (floats > tp_ring_.cols()) {
+    throw std::runtime_error("tp batch round: " + std::to_string(floats) + " floats over the ring's " +
+                             std::to_string(tp_ring_.cols()));
+  }
+  for (int d = 0; d < 2; ++d) {
+    check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "tp batch round device");
+    check(tp_ring_.post_sum(d, 0, block[d], block[d], floats, d == 0 ? s_ : s1_), "tp batch sum");
+  }
+  check(cudaSetDevice(dev0_), "tp batch round device");
+  ++tp_collectives_;
+}
+
+void Decoder::tp_batch_broadcast(float* const block[2], int floats) {
+  if (tp_nocoll_ || floats <= 0) return;
+  if (floats > tp_ring_.cols()) {
+    throw std::runtime_error("tp batch broadcast: " + std::to_string(floats) + " floats over the ring's " +
+                             std::to_string(tp_ring_.cols()));
+  }
+  GatherShape shape;
+  shape.total = floats;
+  shape.begin[0] = 0;
+  shape.count[0] = floats;
+  shape.begin[1] = 0;
+  shape.count[1] = 0;
+  for (int d = 0; d < 2; ++d) {
+    check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "tp batch broadcast device");
+    check(tp_ring_.post_gather(d, 0, block[d], shape, block[d], d == 0 ? s_ : s1_), "tp batch broadcast");
+  }
+  check(cudaSetDevice(dev0_), "tp batch broadcast device");
+  ++tp_collectives_;
+}
+
+void Decoder::tp_batch_linear_layer(int l, int n) {
+  const TpLayer& t = tp_layers_[l];
+  float* qkv[2] = {tb_[0].qkv, tb_[1].qkv};
+  float* z[2] = {tb_[0].z, tb_[1].z};
+  float* y[2] = {tb_[0].y, tb_[1].y};
+
+  for (int d = 0; d < 2; ++d) {
+    check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "tp batch device");
+    tp_batch_gemv(d, t.in_qkv, tb_[d].h, HIDDEN, tb_[d].qkv, LIN_CONV_DIM, n);
+  }
+  tp_batch_round(qkv, n * LIN_CONV_DIM);
+  for (int d = 0; d < 2; ++d) {
+    check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "tp batch device");
+    tp_batch_gemv(d, t.in_z, tb_[d].h, HIDDEN, tb_[d].z, LIN_VALUE_DIM_TOT, n);
+  }
+  tp_batch_round(z, n * LIN_VALUE_DIM_TOT);
+
+  int slot = 0;
+  for (int i = 0; i < l; ++i) slot += is_full_layer(i) ? 0 : 1;
+  for (int d = 0; d < 2; ++d) {
+    check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "tp batch device");
+    const cudaStream_t st = d == 0 ? s_ : s1_;
+    TpBatchActs& a = tb_[d];
+    kernels::Bf16GemvBatchArgs ga;
+    ga.w = reinterpret_cast<const __nv_bfloat16*>(t.in_a[d]);
+    ga.x = a.h;
+    ga.y = a.a;
+    ga.rows = LIN_VALUE_HEADS;
+    ga.cols = HIDDEN;
+    ga.n = n;
+    ga.x_stride = HIDDEN;
+    ga.y_stride = LIN_VALUE_HEADS;
+    check(kernels::bf16_gemv_batch(ga, st), "tp batch in_proj_a");
+    ga.w = reinterpret_cast<const __nv_bfloat16*>(t.in_b[d]);
+    ga.y = a.b;
+    check(kernels::bf16_gemv_batch(ga, st), "tp batch in_proj_b");
+
+    kernels::ConvStepsArgs conv;
+    conv.x = a.qkv;
+    conv.weight = t.conv_w[d];
+    conv.history = acts_[d].conv_state + std::size_t(slot) * (CONV_K - 1) * LIN_CONV_DIM;
+    conv.y = a.qkv2;
+    conv.conv_dim = LIN_CONV_DIM;
+    conv.n = n;
+    check(kernels::conv_silu_steps(conv, st), "tp batch conv");
+
+    kernels::GdnGatesRowsArgs gates;
+    gates.a = a.a;
+    gates.b = a.b;
+    gates.dt_bias = t.dt_bias[d];
+    gates.a_log = t.a_log[d];
+    gates.beta = a.beta;
+    gates.g = a.g;
+    gates.heads = LIN_VALUE_HEADS;
+    gates.rows = n;
+    check(kernels::gdn_gates_rows(gates, st), "tp batch gdn gates");
+
+    // The recurrence reads q/k/v as contiguous rows, so the block always gathers out of the conv output's
+    // [all q | all k | all v] (or per-key-head) row, which `gather_qkv_rows` also does at n = 1.
+    kernels::GatherQkvRowsArgs gather;
+    gather.qkv = a.qkv2;
+    gather.q = a.q_lin;
+    gather.k = a.k_lin;
+    gather.v = a.v_lin;
+    gather.key_heads = LIN_KEY_HEADS;
+    gather.key_dim = LIN_KEY_DIM;
+    gather.value_heads = LIN_VALUE_HEADS;
+    gather.value_dim = LIN_VALUE_DIM;
+    gather.rows = n;
+    gather.grouped = grouped_qkv_;
+    check(kernels::gather_qkv_rows(gather, st), "tp batch gather qkv");
+
+    kernels::GdnStepsArgs step;
+    step.q = a.q_lin;
+    step.k = a.k_lin;
+    step.v = a.v_lin;
+    step.beta = a.beta;
+    step.g = a.g;
+    step.state = acts_[d].gdn_state + std::size_t(slot) * LIN_VALUE_HEADS * LIN_KEY_DIM * LIN_VALUE_DIM;
+    step.out = a.gout;
+    step.v_heads = LIN_VALUE_HEADS;
+    step.n = n;
+    check(kernels::gdn_recurrent_steps(step, st), "tp batch gdn steps");
+
+    kernels::GatedNormRowsArgs norm;
+    norm.x = a.gout;
+    norm.z = a.z;
+    norm.weight = t.gdn_norm[d];
+    norm.heads = LIN_VALUE_HEADS;
+    norm.v_dim = LIN_VALUE_DIM;
+    norm.rows = n;
+    norm.eps = EPS;
+    check(kernels::gated_norm_rows(norm, st), "tp batch gdn norm");
+  }
+
+  for (int d = 0; d < 2; ++d) {
+    check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "tp batch device");
+    tp_batch_gemv(d, t.out_proj, tb_[d].gout, LIN_VALUE_DIM_TOT, tb_[d].y, HIDDEN, n);
+  }
+  tp_batch_round(y, n * HIDDEN);
+}
+
+void Decoder::tp_batch_full_layer(int l, int pos, int n) {
+  const TpLayer& t = tp_layers_[l];
+  float* qgate[2] = {tb_[0].qgate, tb_[1].qgate};
+  float* knew[2] = {tb_[0].k, tb_[1].k};
+  float* vnew[2] = {tb_[0].v, tb_[1].v};
+  float* y[2] = {tb_[0].y, tb_[1].y};
+  const int splits = splits_at(pos + n - 1);
+  const KvBands& bands = kv_bands_[l / FULL_ATTENTION_INTERVAL];
+
+  for (int d = 0; d < 2; ++d) {
+    check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "tp batch device");
+    tp_batch_gemv(d, t.q_proj, tb_[d].h, HIDDEN, tb_[d].qgate, Q_PROJ_ROWS, n);
+  }
+  tp_batch_round(qgate, n * Q_PROJ_ROWS);
+  for (int d = 0; d < 2; ++d) {
+    check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "tp batch device");
+    tp_batch_gemv(d, t.k_proj, tb_[d].h, HIDDEN, tb_[d].k, KV_DIM, n);
+  }
+  tp_batch_round(knew, n * KV_DIM);
+  for (int d = 0; d < 2; ++d) {
+    check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "tp batch device");
+    tp_batch_gemv(d, t.v_proj, tb_[d].h, HIDDEN, tb_[d].v, KV_DIM, n);
+  }
+  tp_batch_round(vnew, n * KV_DIM);
+
+  // Each card holds the whole summed q/k/v block, so the rope, the mixer and the gate are local passes. The
+  // head plan gives each card its own KV head over its own cache and its own query heads, so nothing crosses;
+  // a whole cache on card 0 runs both KV heads there and the mixer output is copied once.
+  if (tp_head_split_) {
+    const int per_card = HEADS / 2;
+    for (int d = 0; d < 2; ++d) {
+      check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "tp batch mixer");
+      const cudaStream_t st = d == 0 ? s_ : s1_;
+      TpBatchActs& a = tb_[d];
+      const KvBand& band = bands.bands[d];
+      attn::SplitQGateArgs split;
+      split.qgate = a.qgate;
+      split.q = a.q;
+      split.gate = a.gate;
+      split.heads = n * HEADS;
+      split.head_dim = HEAD_DIM;
+      check(attn::split_q_gate(split, st), "tp batch split q gate");
+
+      kernels::QkNormRopeRowsArgs rope;
+      rope.q = a.q;
+      rope.k = a.k;
+      rope.q_weight = t.q_norm[d];
+      rope.k_weight = t.k_norm[d];
+      rope.pos0 = pos;
+      rope.n = n;
+      rope.eps = EPS;
+      check(kernels::qk_norm_rope_rows(rope, st), "tp batch qk norm rope");
+
+      kernels::BatchAttnArgs dec;
+      dec.q = a.q;
+      dec.k_new = a.k;
+      dec.v_new = a.v;
+      dec.k_cache = band.k;
+      dec.v_cache = band.v;
+      dec.kv_type_k = kv_type_k_;
+      dec.kv_type_v = kv_type_v_;
+      dec.out = a.attn;
+      dec.pos0 = pos;
+      dec.max_pos = bands.max_pos;
+      dec.pos_begin = band.pos_begin;
+      dec.cache_rows = band.pos_end - band.pos_begin;
+      dec.kv_heads = 1;
+      dec.kv_head_base = d;
+      dec.head_begin = d * per_card;
+      dec.head_count = per_card;
+      dec.partial = a.partial;
+      dec.splits = splits;
+      dec.n = n;
+      check(kernels::batch_attention_split(dec, st), "tp batch head split");
+      check(kernels::batch_attention_combine(dec, st), "tp batch head combine");
+
+      tp_output_gate_rows_kernel<<<dim3((per_card * HEAD_DIM + 255) / 256, n), 256, 0, st>>>(
+          a.attn, a.gate, per_card * HEAD_DIM, Q_DIM, d * per_card * HEAD_DIM);
+      check(cudaGetLastError(), "tp batch output gate");
+    }
+  } else {
+    check(cudaSetDevice(dev0_), "tp batch mixer");
+    TpBatchActs& a = tb_[0];
+    const KvBand& band = bands.bands[0];
+    attn::SplitQGateArgs split;
+    split.qgate = a.qgate;
+    split.q = a.q;
+    split.gate = a.gate;
+    split.heads = n * HEADS;
+    split.head_dim = HEAD_DIM;
+    check(attn::split_q_gate(split, s_), "tp batch split q gate");
+
+    kernels::QkNormRopeRowsArgs rope;
+    rope.q = a.q;
+    rope.k = a.k;
+    rope.q_weight = t.q_norm[0];
+    rope.k_weight = t.k_norm[0];
+    rope.pos0 = pos;
+    rope.n = n;
+    rope.eps = EPS;
+    check(kernels::qk_norm_rope_rows(rope, s_), "tp batch qk norm rope");
+
+    kernels::BatchAttnArgs dec;
+    dec.q = a.q;
+    dec.k_new = a.k;
+    dec.v_new = a.v;
+    dec.k_cache = band.k;
+    dec.v_cache = band.v;
+    dec.kv_type_k = kv_type_k_;
+    dec.kv_type_v = kv_type_v_;
+    dec.out = a.attn;
+    dec.pos0 = pos;
+    dec.max_pos = bands.max_pos;
+    dec.pos_begin = band.pos_begin;
+    dec.cache_rows = band.pos_end - band.pos_begin;
+    dec.kv_heads = KV_HEADS;
+    dec.kv_head_base = 0;
+    dec.head_begin = 0;
+    dec.head_count = HEADS;
+    dec.partial = a.partial;
+    dec.splits = splits;
+    dec.n = n;
+    check(kernels::batch_attention(dec, s_), "tp batch attention");
+
+    attn::OutputGateArgs gate;
+    gate.x = a.attn;
+    gate.gate = a.gate;
+    gate.count = n * Q_DIM;
+    check(attn::output_gate(gate, s_), "tp batch output gate");
+
+    float* attn[2] = {tb_[0].attn, tb_[1].attn};
+    tp_batch_broadcast(attn, n * Q_DIM);
+  }
+
+  for (int d = 0; d < 2; ++d) {
+    check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "tp batch device");
+    tp_batch_gemv(d, t.o_proj, tb_[d].attn, Q_DIM, tb_[d].y, HIDDEN, n);
+  }
+  tp_batch_round(y, n * HIDDEN);
+}
+
+void Decoder::tp_batch_moe(int l, int n) {
+  const TpLayer& t = tp_layers_[l];
+  constexpr int kStage = 2 * TOP_K * MOE_INTER + 2 * SHARED_INTER;
+  float* stage[2] = {tp_bstage_[0][1], tp_bstage_[1][1]};
+  float* mid[2] = {tp_bstage_[0][0], tp_bstage_[1][0]};
+
+  // Group A: the router over the block, the eight routed experts' gate/up looped over its rows, and the shared
+  // expert's gate/up. One round of n rows sums all four planes.
+  for (int d = 0; d < 2; ++d) {
+    check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "tp batch moe");
+    const cudaStream_t st = d == 0 ? s_ : s1_;
+    TpBatchActs& a = tb_[d];
+    const TpExpertBlock& b = t.experts[d];
+    kernels::BatchRouterArgs router;
+    router.weight = reinterpret_cast<const __nv_bfloat16*>(t.router[d]);
+    router.x = a.h2;
+    router.ids = a.ids;
+    router.weights = a.weights;
+    router.logits = a.router_logits;
+    router.n = n;
+    check(kernels::route_rows(router, st), "tp batch router");
+
+    SplitRowsArgs ea;
+    ea.w_base = b.base;
+    ea.stride = b.stride;
+    ea.gate_w = b.gate_w;
+    ea.up_w = b.up_w;
+    ea.gate_s = b.gate_s;
+    ea.up_s = b.up_s;
+    ea.scale2 = acts_[d].scale2 + std::size_t(l) * EXPERTS * 3;
+    ea.x = a.h2 + b.gate_begin;  // this span's slice of the input columns
+    ea.ids = a.ids;
+    ea.weights = a.weights;
+    ea.gate = stage[d];
+    ea.x_stride = HIDDEN;
+    ea.gate_stride = kStage;
+    ea.cols = b.gate_cols;
+    ea.row_begin = b.row_begin;
+    ea.row_count = b.row_count;
+    ea.n = n;
+    const int groups = (b.row_count + kGateUpRowsPerBlock - 1) / kGateUpRowsPerBlock;
+    split_gate_up_rows_kernel<<<TOP_K * groups, kExpertThreads, 0, st>>>(ea);
+    check(cudaGetLastError(), "tp batch expert gate/up");
+
+    tp_batch_gemv(d, t.shared_gate, a.h2, HIDDEN, stage[d] + 2 * TOP_K * MOE_INTER, kStage, n);
+    tp_batch_gemv(d, t.shared_up, a.h2, HIDDEN, stage[d] + 2 * TOP_K * MOE_INTER + SHARED_INTER, kStage, n);
+  }
+  tp_batch_round(stage, n * kStage);
+
+  // Group B: the SiLU products over the assembled gate/up, the routed experts' down looped over the rows, the
+  // shared expert's down, one round of n rows.
+  for (int d = 0; d < 2; ++d) {
+    check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "tp batch moe");
+    const cudaStream_t st = d == 0 ? s_ : s1_;
+    TpBatchActs& a = tb_[d];
+    const TpExpertBlock& b = t.experts[d];
+    tp_silu_rows_kernel<<<dim3((TOP_K * MOE_INTER + 255) / 256, n), 256, 0, st>>>(
+        stage[d], stage[d] + TOP_K * MOE_INTER, TOP_K * MOE_INTER, kStage);
+    tp_silu_rows_kernel<<<dim3((SHARED_INTER + 255) / 256, n), 256, 0, st>>>(
+        stage[d] + 2 * TOP_K * MOE_INTER, stage[d] + 2 * TOP_K * MOE_INTER + SHARED_INTER, SHARED_INTER, kStage);
+    check(cudaGetLastError(), "tp batch silu");
+
+    SplitRowsArgs da;
+    da.w_base = b.base;
+    da.stride = b.stride;
+    da.down_w = b.down_w;
+    da.down_s = b.down_s;
+    da.scale2 = acts_[d].scale2 + std::size_t(l) * EXPERTS * 3;
+    da.x = a.h2;
+    da.ids = a.ids;
+    da.weights = a.weights;
+    da.h = stage[d];
+    da.gate_stride = kStage;
+    da.h_begin = b.down_h_begin;
+    da.down = mid[d];
+    da.down_stride = 2 * HIDDEN;
+    da.down_begin = b.down_row_begin;
+    da.down_count = b.down_row_count;
+    da.cols = b.down_cols;
+    da.n = n;
+    split_down_rows_kernel<<<b.down_row_count / kDownRowsPerBlock, kExpertThreads, 0, st>>>(da);
+    check(cudaGetLastError(), "tp batch expert down");
+
+    tp_batch_gemv(d, t.shared_down, stage[d] + 2 * TOP_K * MOE_INTER, kStage, mid[d] + HIDDEN, 2 * HIDDEN, n);
+  }
+  tp_batch_round(mid, n * 2 * HIDDEN);
+
+  for (int d = 0; d < 2; ++d) {
+    check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "tp batch moe");
+    tp_moe_finish_rows_kernel<<<n, 256, 0, d == 0 ? s_ : s1_>>>(mid[d], t.shared_gate_w[d], tb_[d].h2,
+                                                                tb_[d].moe, tb_[d].shared);
+    check(cudaGetLastError(), "tp batch moe finish");
+  }
+}
+
+void Decoder::tp_batch_body(const int* ids, int n, int pos, int* next_tokens) {
+  for (int d = 0; d < 2; ++d) {
+    check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "tp batch device");
+    const cudaStream_t st = d == 0 ? s_ : s1_;
+    check(cudaMemcpyAsync(tb_[d].dev_ids, ids, std::size_t(n) * 4, cudaMemcpyHostToDevice, st), "tp batch ids");
+    check(kernels::embedding_rows(tp_embed_[d], tb_[d].dev_ids, tb_[d].x, n, HIDDEN, st), "tp batch embedding");
+  }
+  const bool skip_attn = std::getenv("QWEN35MOE_SKIP_ATTN") != nullptr;
+  const bool skip_moe = std::getenv("QWEN35MOE_SKIP_MOE") != nullptr;
+  const std::size_t rows = std::size_t(n) * HIDDEN * 4;
+
+  for (int l = 0; l < LAYERS; ++l) {
+    const TpLayer& t = tp_layers_[l];
+    for (int d = 0; d < 2; ++d) {
+      check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "tp batch device");
+      check(kernels::rms_norm_rows(tb_[d].x, t.input_norm[d], tb_[d].h, n, HIDDEN, EPS, d == 0 ? s_ : s1_),
+            "tp batch input norm");
+    }
+    if (is_full_layer(l) && skip_attn) {
+      for (int d = 0; d < 2; ++d) {
+        check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "tp batch device");
+        check(cudaMemsetAsync(tb_[d].y, 0, rows, d == 0 ? s_ : s1_), "tp batch skip attn");
+      }
+    } else if (is_full_layer(l)) {
+      tp_batch_full_layer(l, pos, n);
+    } else {
+      tp_batch_linear_layer(l, n);
+    }
+    for (int d = 0; d < 2; ++d) {
+      check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "tp batch device");
+      const cudaStream_t st = d == 0 ? s_ : s1_;
+      check(attn::axpy(tb_[d].x, tb_[d].y, 1.0f, n * HIDDEN, st), "tp batch residual");
+      check(kernels::rms_norm_rows(tb_[d].x, t.post_norm[d], tb_[d].h2, n, HIDDEN, EPS, st),
+            "tp batch post norm");
+    }
+    if (!skip_moe) {
+      tp_batch_moe(l, n);
+    } else {
+      for (int d = 0; d < 2; ++d) {
+        check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "tp batch device");
+        const cudaStream_t st = d == 0 ? s_ : s1_;
+        check(cudaMemsetAsync(tb_[d].moe, 0, rows, st), "tp batch skip moe");
+        check(cudaMemsetAsync(tb_[d].shared, 0, rows, st), "tp batch skip shared");
+      }
+    }
+    for (int d = 0; d < 2; ++d) {
+      check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "tp batch device");
+      const cudaStream_t st = d == 0 ? s_ : s1_;
+      check(attn::axpy(tb_[d].x, tb_[d].moe, 1.0f, n * HIDDEN, st), "tp batch moe residual");
+      check(attn::axpy(tb_[d].x, tb_[d].shared, 1.0f, n * HIDDEN, st), "tp batch shared residual");
+    }
+  }
+
+  check(cudaSetDevice(dev0_), "tp batch device");
+  check(kernels::rms_norm_rows(tb_[0].x, tp_final_norm_[0], tb_[0].h, n, HIDDEN, EPS, s_), "tp batch final norm");
+  // The head is replicated and 286 MB a token, so one card runs the block's n rows and the other stays out of
+  // its bandwidth.
+  kernels::Nvfp4GemvBatchArgs head;
+  head.w = tp_lm_head_.w[0];
+  head.scales = tp_lm_head_.s[0];
+  head.scale = tp_lm_head_.scale;
+  head.x = tb_[0].h;
+  head.y = tp_batch_logits_;
+  head.rows = VOCAB;
+  head.cols = HIDDEN;
+  head.n = n;
+  head.x_stride = HIDDEN;
+  head.y_stride = VOCAB;
+  check(kernels::nvfp4_gemv_batch(head, s_), "tp batch lm_head");
+  check(kernels::argmax_rows(tp_batch_logits_, n, VOCAB, tp_batch_argmax_, s_), "tp batch argmax");
+  read_back(next_tokens, tp_batch_argmax_, std::size_t(n) * 4);
+  if (batch_logits_kept_) {
+    read_back(batch_logits_host_.data(), tp_batch_logits_, std::size_t(n) * VOCAB * 4);
+    read_back(batch_residual_host_.data(), tb_[0].x, std::size_t(n) * HIDDEN * 4);
+  }
+}
+
+void Decoder::tp_step_batch(const int* ids, int n, int pos, int* next_tokens) {
+  if (tp_output_) {
+    if (!tp_batch_serial_reported_) {
+      std::fprintf(stderr, "[qwen35moe] tp verify: the output-axis layout runs n single steps\n");
+      std::fflush(stderr);
+      tp_batch_serial_reported_ = true;
+    }
+    tp_batch_serial(ids, n, pos, next_tokens);
+    return;
+  }
+  // Nothing about this block is captured, so the position and the ids stay ordinary arguments and a width
+  // needs no graph of its own.
+  ensure_tp_batch();
+  s_ = nullptr;
+  cap_ = nullptr;
+  tp_batch_body(ids, n, pos, next_tokens);
 }
 
 void Decoder::tp_gdn_copies(bool save) {
