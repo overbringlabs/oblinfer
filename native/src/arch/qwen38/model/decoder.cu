@@ -549,12 +549,18 @@ void Decoder::full_layer(int l, int pos) {
 
 void Decoder::mlp(int l) {
   const TpLayer& t = layers_[l];
+  // Two groups, one round each: the round slot rotation (and the stream pairing) assumes exactly one
+  // round per d-step, so the summed gate/up block and the down partial must sit in separate loops.
   for (int d = 0; d < 2; ++d) {
     const Acts& a = acts_[d];
     check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "span device");
     gemv(d, t.gate, a.h2, a.gateup, S::INTERMEDIATE);
     gemv(d, t.up, a.h2, a.gateup + S::INTERMEDIATE, S::INTERMEDIATE);
     round(d, a.gateup, 2 * S::INTERMEDIATE);
+  }
+  for (int d = 0; d < 2; ++d) {
+    const Acts& a = acts_[d];
+    check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "span device");
     check(attn::silu_mul(a.inter, a.gateup, a.gateup + S::INTERMEDIATE, S::INTERMEDIATE, stream(d)),
           "silu mul");
     gemv(d, t.down, a.inter, a.y, S::HIDDEN);
