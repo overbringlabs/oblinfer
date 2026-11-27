@@ -113,6 +113,331 @@ const qwen::LayerPlan& layer(const qwen::PlacementPlan& plan, int l) {
   return plan.layers[std::size_t(l)];
 }
 
+// ---------------------------------------------------------------- tensor-parallel fixture and checks
+//
+// The synthetic checkpoint above carries byte counts only, which is all the expert-parallel layout needs. The
+// tensor-parallel rules read the stored shape and the byte count, so this fixture gives the same inventory this
+// pack's real snapshot has (safetensors order, packed NVFP4 weights as one stored byte per two values), scaled
+// down to descriptors only — no bytes are allocated.
+
+void shape_for(const qwen::TensorName& key, std::vector<std::uint64_t>* shape, std::uint64_t* bytes) {
+  using qwen::Artifact;
+  using qwen::Projection;
+  using qwen::Role;
+  auto set = [&](std::uint64_t r, std::uint64_t c, std::uint64_t element) {
+    shape->assign({r, c});
+    *bytes = r * c * element;
+  };
+  if (key.artifact == Artifact::WeightScale2 || key.artifact == Artifact::InputScale ||
+      (key.artifact == Artifact::WeightScale && key.projection != Projection::GateProj &&
+       key.projection != Projection::UpProj && key.projection != Projection::DownProj &&
+       key.projection != Projection::GateUpProj && key.projection != Projection::LmHead)) {
+    shape->clear();  // a per-tensor scale: one F32, a 0-D tensor
+    *bytes = 4;
+    return;
+  }
+  switch (key.projection) {
+    case Projection::GateProj:
+    case Projection::UpProj:
+      if (key.artifact == Artifact::WeightScale) {
+        set(512, 128, 1);
+      } else {
+        set(512, 1024, 1);  // NVFP4: two values per stored byte
+      }
+      return;
+    case Projection::DownProj:
+      if (key.artifact == Artifact::WeightScale) {
+        set(2048, 32, 1);
+      } else if (key.role == Role::Expert) {
+        set(2048, 256, 1);
+      } else {
+        set(2048, 512, 2);  // the MTP shared expert is BF16 in this export
+      }
+      return;
+    case Projection::GateUpProj:
+      set(256 * 1024, 2048, 2);  // MTP packed experts: every expert's gate and up rows in one tensor
+      return;
+    case Projection::InQkv:
+    case Projection::QProj:
+      set(8192, 2048, 1);
+      return;
+    case Projection::InZ:
+      set(4096, 2048, 1);
+      return;
+    case Projection::OutProj:
+    case Projection::OProj:
+      set(2048, 4096, 1);
+      return;
+    case Projection::KProj:
+    case Projection::VProj:
+      set(512, 2048, 1);
+      return;
+    case Projection::Router:
+      set(256, 2048, 2);
+      return;
+    case Projection::SharedGate:
+      set(1, 2048, 2);
+      return;
+    case Projection::InA:
+    case Projection::InB:
+      set(32, 2048, 2);
+      return;
+    case Projection::LmHead:
+      if (key.artifact == Artifact::WeightScale) {
+        set(248320, 128, 1);
+      } else {
+        set(248320, 1024, 1);
+      }
+      return;
+    case Projection::ALog:
+    case Projection::DtBias:
+      *shape = {32};
+      *bytes = 64;
+      return;
+    case Projection::QNorm:
+    case Projection::KNorm:
+      *shape = {256};
+      *bytes = 512;
+      return;
+    case Projection::Conv1d:
+      *shape = {8192, 1, 4};
+      *bytes = 8192 * 4 * 2;
+      return;
+    case Projection::None:
+      break;
+  }
+  if (key.role == Role::Embedding) {
+    set(248320, 2048, 2);
+    return;
+  }
+  if (key.role == Role::Mtp) {
+    set(2048, 4096, 2);  // fc and pre_fc projections
+    return;
+  }
+  // A 1-D norm row (input/post attention, the GDN gated norm, the final norm) is 2048 or 4096 wide.
+  *shape = {2048};
+  *bytes = 4096;
+}
+
+std::vector<qwen::TensorSize> tp_checkpoint() {
+  std::vector<qwen::TensorSize> out = checkpoint(false);
+  for (qwen::TensorSize& tensor : out) {
+    const auto key = qwen::parse_tensor_name(tensor.name);
+    CHECK(key.has_value());
+    // A norm row is 1-D whatever its layer type; the fixture keys it off the name so the projection table below
+    // only has to know the matmuls.
+    if (tensor.name.find("norm") != std::string::npos && tensor.name.find("proj") == std::string::npos) {
+      tensor.shape = {2048};
+      tensor.bytes = 4096;
+      continue;
+    }
+    std::vector<std::uint64_t> shape;
+    std::uint64_t bytes = 0;
+    shape_for(*key, &shape, &bytes);
+    tensor.shape = std::move(shape);
+    tensor.bytes = bytes;
+  }
+  return out;
+}
+
+const qwen::TensorSlot* find(const qwen::PlacementPlan& plan, const std::string& name) {
+  for (const auto& slot : plan.model) {
+    if (slot.source == name) return &slot;
+  }
+  for (const auto& lp : plan.layers) {
+    for (const auto& slot : lp.dense) {
+      if (slot.source == name) return &slot;
+    }
+    for (const auto& slot : lp.experts.slots) {
+      if (slot.source == name) return &slot;
+    }
+  }
+  return nullptr;
+}
+
+// One mode's plan checked against the same three questions: does every matmul tensor split on the promised
+// axis, is the rest whole, and does the arena cover every tensor with nothing unaccounted for.
+int tensor_parallel_case(qwen::PlacementMode mode) {
+  std::vector<qwen::TensorSize> tensors = tp_checkpoint();
+  std::string error;
+  const auto plan = qwen::plan_placement(tensors, &error, mode);
+  if (!plan) std::fprintf(stderr, "tp plan failed: %s\n", error.c_str());
+  CHECK(plan.has_value());
+  CHECK(plan->mode == mode);
+  const bool input = mode == qwen::PlacementMode::TensorParallelInput;
+
+  // Matmul weights: half each way, the span's range recorded, and a partial only on the input axis.
+  const qwen::TensorSlot* qkv = find(*plan, "model.language_model.layers.0.linear_attn.in_proj_qkv.weight");
+  CHECK(qkv != nullptr);
+  CHECK(qkv->split.axis == (input ? qwen::SplitAxis::Input : qwen::SplitAxis::Output));
+  CHECK(qkv->split.partial == input);
+  CHECK(qkv->split.bytes[0] == qkv->split.bytes[1]);
+  CHECK(qkv->split.bytes[0] + qkv->split.bytes[1] == 8192ull * 2048ull);
+  CHECK(qkv->split.begin[0] == 0);
+  if (input) {
+    CHECK(qkv->split.extent == 2048);
+    CHECK(qkv->split.count[0] == 1024 && qkv->split.count[1] == 1024);
+    CHECK(qkv->split.dims[0] == 8192 && qkv->split.dims[1] == 2048);
+  } else {
+    CHECK(qkv->split.extent == 8192);
+    CHECK(qkv->split.count[0] == 4096 && qkv->split.count[1] == 4096);
+  }
+
+  // The two cards' planes are where the plan says, and a consumer reads its range and its reduce off span_layout.
+  qwen::SpanLayout l0 = qwen::span_layout(qkv->split, 0);
+  qwen::SpanLayout l1 = qwen::span_layout(qkv->split, 1);
+  CHECK(l0.split());
+  CHECK(l0.begin == 0 && l1.begin == qkv->split.begin[1]);
+  if (input) {
+    CHECK(l0.rows == 8192 && l0.cols == 1024 && l1.cols == 1024);
+  } else {
+    CHECK(l0.rows == 4096 && l0.cols == 2048);
+  }
+  CHECK(l0.partial == input && l1.partial == input);
+  CHECK(l0.count + l1.count == l0.total);
+
+  // An expert's NVFP4 weight and its block scales follow the same axis, so a kernel's column range lines up with
+  // its scale range: 512 stored weight bytes and 64 stored scale bytes per row are half of 1024 and 128.
+  const qwen::LayerPlan& l0plan = layer(*plan, 0);
+  const qwen::TensorSlot* gate = nullptr;
+  const qwen::TensorSlot* gate_scale = nullptr;
+  for (const auto& slot : l0plan.experts.slots) {
+    if (slot.projection == qwen::Projection::GateProj && slot.artifact == qwen::Artifact::Weight) gate = &slot;
+    if (slot.projection == qwen::Projection::GateProj && slot.artifact == qwen::Artifact::WeightScale) {
+      gate_scale = &slot;
+    }
+  }
+  CHECK(gate != nullptr && gate_scale != nullptr);
+  CHECK(gate->split.axis == (input ? qwen::SplitAxis::Input : qwen::SplitAxis::Output));
+  CHECK(gate_scale->split.axis == gate->split.axis);
+  // The NVFP4 weight stores two values per byte and the block scale one per 16 values, so a span's column range
+  // is eight stored weight columns per stored scale column.
+  if (input) {
+    CHECK(qwen::span_layout(gate->split, 1).cols == qwen::span_layout(gate_scale->split, 1).cols * 8);
+  }
+
+  // Whole on both spans: the router (both cards must pick the same experts), the vocabulary, the norms, the 1-D
+  // GDN parameters, the depthwise conv, and a tensor too small to pay for a collective.
+  for (const char* name : {"model.language_model.layers.0.mlp.gate.weight",
+                           "model.language_model.embed_tokens.weight", "lm_head.weight", "lm_head.weight_scale",
+                           "model.language_model.layers.0.input_layernorm.weight",
+                           "model.language_model.layers.0.linear_attn.conv1d.weight",
+                           "model.language_model.layers.0.linear_attn.in_proj_a.weight",
+                           "model.language_model.layers.0.linear_attn.A_log",
+                           "model.language_model.layers.0.linear_attn.in_proj_qkv.weight_scale"}) {
+    const qwen::TensorSlot* slot = find(*plan, name);
+    CHECK(slot != nullptr);
+    CHECK(slot->split.axis == qwen::SplitAxis::Replicated);
+    CHECK(slot->split.bytes[0] == slot->split.bytes[1]);
+    CHECK(qwen::span_layout(slot->split, 0).rows == qwen::span_layout(slot->split, 1).rows);
+  }
+  // The vocabulary rule is a decision, not an oversight: the head is 248,320 outputs wide, so an input split
+  // would reduce 1 MB per token.
+  CHECK(find(*plan, "lm_head.weight")->split.bytes[0] == 248320ull * 1024ull);
+
+  // No gaps: both arenas rebuilt from the slots alone match the plan's totals exactly. The only slack is the
+  // 256-byte plane alignment, and the rebuild applies it the same way, so these are equalities, not bounds.
+  auto align256 = [](std::uint64_t v) { return (v + 255) / 256 * 256; };
+  for (int d = 0; d < 2; ++d) {
+    std::uint64_t cursor = 0;
+    for (const auto& slot : plan->model) cursor = align256(cursor) + slot.split.bytes[std::size_t(d)];
+    CHECK(cursor == plan->model_bytes_span[d]);
+    for (const auto& lp : plan->layers) {
+      const std::uint64_t area = align256(cursor);
+      cursor = area;
+      for (const auto& slot : lp.dense) cursor = align256(cursor) + slot.split.bytes[std::size_t(d)];
+      CHECK(cursor - area == lp.dense_bytes_span[d]);
+      if (!lp.has_experts) continue;
+      std::uint64_t stride = 0;
+      for (const auto& slot : lp.experts.slots) stride = align256(stride) + slot.split.bytes[std::size_t(d)];
+      CHECK(stride == lp.experts.stride_span[d]);
+      CHECK(lp.experts.bytes_span[d] == stride * std::uint64_t(qwen::EXPERTS) ||
+            lp.experts.bytes_span[d] == stride);
+      cursor = align256(cursor) + lp.experts.bytes_span[d];
+    }
+    CHECK(cursor == plan->total_bytes_span[d]);
+  }
+  const std::uint64_t even = plan->total_bytes_span[0] > plan->total_bytes_span[1]
+                                 ? plan->total_bytes_span[0] - plan->total_bytes_span[1]
+                                 : plan->total_bytes_span[1] - plan->total_bytes_span[0];
+  CHECK(even <= 64ull << 20);  // the two arenas are even by construction
+
+  // Every expert block holds all EXPERTS experts' planes on each span, so a span reads its own bytes for any of
+  // them: one expert's stride on a span is half the whole-tensor stride, plus the plane alignment inside it.
+  const qwen::LayerPlan& with_experts = layer(*plan, 0);
+  const std::uint64_t half_stride = with_experts.experts.stride / 2;
+  CHECK(with_experts.experts.stride_span[0] >= half_stride);
+  CHECK(with_experts.experts.stride_span[0] - half_stride <= with_experts.experts.slots.size() * 256);
+  CHECK(with_experts.experts.stride_span[1] >= half_stride);
+  CHECK(with_experts.experts.bytes_span[0] == with_experts.experts.stride_span[0] * std::uint64_t(qwen::EXPERTS));
+  return 0;
+}
+
+// The rules must come from the inventory, not from this pack's numbers: a checkpoint with other dims plans the
+// same way, and a matmul tensor under the collective's break-even stays whole.
+int other_shapes_case() {
+  std::vector<qwen::TensorSize> tensors = tp_checkpoint();
+  for (qwen::TensorSize& tensor : tensors) {
+    const auto key = qwen::parse_tensor_name(tensor.name);
+    CHECK(key.has_value());
+    if (key->projection == qwen::Projection::InQkv && key->artifact == qwen::Artifact::Weight) {
+      tensor.shape = {6144, 3072};
+      tensor.bytes = 6144ull * 3072ull;
+    }
+    if (key->projection == qwen::Projection::InZ && key->artifact == qwen::Artifact::Weight) {
+      tensor.shape = {3072, 3072};
+      tensor.bytes = 3072ull * 3072ull;
+    }
+    if (key->projection == qwen::Projection::InA && key->artifact == qwen::Artifact::Weight) {
+      tensor.shape = {24, 3072};
+      tensor.bytes = 24ull * 3072ull * 2;
+    }
+    if (key->projection == qwen::Projection::KProj && key->artifact == qwen::Artifact::Weight) {
+      tensor.shape = {384, 3072};
+      tensor.bytes = 384ull * 3072ull;
+    }
+  }
+  std::string error;
+  const auto plan = qwen::plan_placement(tensors, &error, qwen::PlacementMode::TensorParallelInput);
+  CHECK(plan.has_value());
+  const qwen::TensorSlot* qkv = find(*plan, "model.language_model.layers.0.linear_attn.in_proj_qkv.weight");
+  CHECK(qkv->split.axis == qwen::SplitAxis::Input);
+  CHECK(qkv->split.extent == 3072 && qkv->split.count[0] == 1536);
+  CHECK(qkv->split.dims[0] == 6144);
+  // 24 rows of 3072 is 147,456 bytes: under the collective's break-even, so it stays whole even though the shape
+  // would split.
+  const qwen::TensorSlot* in_a = find(*plan, "model.language_model.layers.0.linear_attn.in_proj_a.weight");
+  CHECK(in_a->split.axis == qwen::SplitAxis::Replicated);
+  // A 384-row projection is over the break-even and splits like any other.
+  const qwen::TensorSlot* k = find(*plan, "model.language_model.layers.11.self_attn.k_proj.weight");
+  CHECK(k == nullptr || k->split.axis == qwen::SplitAxis::Input);
+  return 0;
+}
+
+int mode_parse_case() {
+  CHECK(qwen::parse_placement_mode("") == qwen::PlacementMode::ExpertParallel);
+  CHECK(qwen::parse_placement_mode("ep") == qwen::PlacementMode::ExpertParallel);
+  CHECK(qwen::parse_placement_mode("tp") == qwen::PlacementMode::TensorParallelInput);
+  CHECK(qwen::parse_placement_mode("tp-output") == qwen::PlacementMode::TensorParallelOutput);
+  CHECK(!qwen::parse_placement_mode("tensor").has_value());
+  CHECK(!qwen::parse_placement_mode("Ep").has_value());
+  return 0;
+}
+
+int replicated_layout_case() {
+  qwen::TensorSplit split;
+  split.dims[0] = 2048;
+  split.dims[1] = 2048;
+  split.extent = 2048;
+  split.count[0] = split.count[1] = 2048;
+  split.bytes[0] = split.bytes[1] = 2048 * 4;
+  const qwen::SpanLayout layout = qwen::span_layout(split, 1);
+  CHECK(!layout.split());
+  CHECK(layout.rows == 2048 && layout.cols == 2048);
+  CHECK(!layout.partial);
+  return 0;
+}
+
 int nvidia_case() {
   std::vector<qwen::TensorSize> tensors = checkpoint(false);
   std::string error;
@@ -221,6 +546,11 @@ int main() {
   nvidia_case();
   ornith_case();
   error_cases();
+  tensor_parallel_case(qwen::PlacementMode::TensorParallelInput);
+  tensor_parallel_case(qwen::PlacementMode::TensorParallelOutput);
+  other_shapes_case();
+  mode_parse_case();
+  replicated_layout_case();
   std::printf("qwen35moe placement: ok\n");
   return 0;
 }

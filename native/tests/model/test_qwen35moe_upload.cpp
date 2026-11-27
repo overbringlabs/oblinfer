@@ -1,16 +1,22 @@
-// End-to-end load of the real checkpoint through plan_placement: one arena, every text tensor streamed in.
+// End-to-end load of the real checkpoint through plan_placement, and the proofs of the tensor-parallel
+// placement: one arena, every text tensor streamed in; the split matmul equal to the unsplit one on real weights
+// for both layouts; the plan's per-span totals; and the two-card sum on both cards, eager and inside a graph.
 // Runs only when QWEN35MOE_SNAPSHOT points at the snapshot directory (the checkpoint is 23 GB, so it is not
-// part of a default test run). Verifies the uploaded bytes, then byte-compares a dense tensor and one
-// expert's gate weights against the files.
+// part of a default test run). Verifies the uploaded bytes, then byte-compares a dense tensor and one expert's
+// gate weights against the files.
 #include "common/test_util.h"
 
+#include "arch/qwen35moe/model/collective.h"
 #include "arch/qwen35moe/model/placement.h"
 #include "arch/qwen35moe/model/uploader.h"
 #include "core/safetensors.h"
+#include "kernels/quant/gemv.h"
 
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -22,6 +28,7 @@ using namespace ingine;
 using namespace ingine::test;
 
 namespace qwen = ingine::arch::qwen35moe;
+namespace quant = ingine::kernels::quant;
 
 namespace {
 
@@ -31,6 +38,17 @@ bool have_matching_gpu() {
   cudaDeviceProp p{};
   if (cudaGetDeviceProperties(&p, 0) != cudaSuccess) return false;
   return p.major == 12 && p.minor == 0;
+}
+
+bool have_two_cards() {
+  int n = 0;
+  if (cudaGetDeviceCount(&n) != cudaSuccess || n < 2) return false;
+  for (int d = 0; d < 2; ++d) {
+    cudaDeviceProp p{};
+    if (cudaGetDeviceProperties(&p, d) != cudaSuccess) return false;
+    if (p.major != 12 || p.minor != 0) return false;
+  }
+  return true;
 }
 
 const qwen::TensorSlot* find_slot(const qwen::LayerPlan& layer, qwen::Projection projection, qwen::Artifact artifact) {
@@ -103,26 +121,677 @@ bool split_policy_checks() {
   return ok;
 }
 
-}  // namespace
+// ------------------------------------------------------------------ the two-card sum, eager and captured
 
-int main() {
-  if (!split_policy_checks()) return 1;
-
-  const char* snapshot = std::getenv("QWEN35MOE_SNAPSHOT");
-  if (!snapshot) {
-    std::printf("skip: set QWEN35MOE_SNAPSHOT to the snapshot directory\n");
-    return 0;
+// Sums both cards' partials and checks both cards hold the result. `want` is computed in the same order the
+// kernel adds in, so the comparison is exact rather than tolerant.
+bool sum_case(qwen::TwoCardSum* sum, int rows, const char* tag) {
+  const int cols = sum->cols();
+  const std::size_t n = std::size_t(rows) * std::size_t(cols);
+  std::vector<float> a(n), b(n), want(n);
+  for (std::size_t i = 0; i < n; ++i) {
+    a[i] = std::sin(double(i) * 0.011) * 3.0f;
+    b[i] = std::cos(double(i) * 0.007) * 2.0f;
+    want[i] = a[i] + b[i];
   }
-  if (!have_matching_gpu()) {
-    std::printf("skip: needs sm_120\n");
-    return 0;
+  float* pa = nullptr;
+  float* pb = nullptr;
+  cudaStream_t sa = nullptr;
+  cudaStream_t sb = nullptr;
+  bool ok = true;
+  if (cudaSetDevice(0) != cudaSuccess || cudaMalloc(&pa, n * sizeof(float)) != cudaSuccess ||
+      cudaMemcpy(pa, a.data(), n * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess ||
+      cudaStreamCreateWithFlags(&sa, cudaStreamNonBlocking) != cudaSuccess) {
+    std::printf("FAIL %s: card 0 setup\n", tag);
+    return false;
+  }
+  if (cudaSetDevice(1) != cudaSuccess || cudaMalloc(&pb, n * sizeof(float)) != cudaSuccess ||
+      cudaMemcpy(pb, b.data(), n * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess ||
+      cudaStreamCreateWithFlags(&sb, cudaStreamNonBlocking) != cudaSuccess) {
+    std::printf("FAIL %s: card 1 setup\n", tag);
+    return false;
   }
 
+  // Eager: post on both cards, then reduce on both, all four enqueued before either stream is drained.
+  cudaSetDevice(0);
+  ok &= sum->post_eager(0, 0, pa, rows, sa) == cudaSuccess;
+  cudaSetDevice(1);
+  ok &= sum->post_eager(1, 0, pb, rows, sb) == cudaSuccess;
+  cudaSetDevice(0);
+  ok &= sum->reduce_eager(0, 0, pa, rows, sa) == cudaSuccess;
+  cudaSetDevice(1);
+  ok &= sum->reduce_eager(1, 0, pb, rows, sb) == cudaSuccess;
+  for (int d = 0; d < 2; ++d) {
+    cudaSetDevice(d);
+    cudaStreamSynchronize(d == 0 ? sa : sb);
+  }
+  auto read_and_compare = [&](int d, const char* what) {
+    float* ptr = d == 0 ? pa : pb;
+    cudaSetDevice(d);
+    std::vector<float> got(n);
+    if (cudaMemcpy(got.data(), ptr, n * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) return false;
+    float worst = 0.0f;
+    for (std::size_t i = 0; i < n; ++i) worst = std::max(worst, std::fabs(got[i] - want[i]));
+    const bool pass = worst == 0.0f;
+    if (!pass) {
+      std::printf("  %s card %d: got %.6g %.6g want %.6g %.6g\n", what, d, double(got[0]), double(got[1]),
+                  double(want[0]), double(want[1]));
+    }
+    std::printf("%s %s on card %d (%d rows of %d): max |diff| %.3g\n", pass ? "PASS" : "FAIL", what, d, rows,
+                cols, double(worst));
+    return pass;
+  };
+  ok &= read_and_compare(0, "eager sum");
+  ok &= read_and_compare(1, "eager sum");
+
+  // Captured: each card's half in its own stream, the second card's half spliced into the first card's graph as a
+  // child node — the contract collective.h documents. Nothing here synchronises inside the capture.
+  std::vector<float> a2(n), b2(n);
+  for (std::size_t i = 0; i < n; ++i) {
+    a2[i] = std::sin(double(i) * 0.003) * 1.5f;
+    b2[i] = std::cos(double(i) * 0.005) * 2.5f;
+    want[i] = a2[i] + b2[i];
+  }
+  // The stage is written on the streams the graphs run on, so the copy cannot land after the first replay starts
+  // (the legacy stream does not order against a non-blocking one).
+  cudaSetDevice(0);
+  cudaMemcpyAsync(pa, a2.data(), n * sizeof(float), cudaMemcpyHostToDevice, sa);
+  cudaStreamSynchronize(sa);
+  cudaSetDevice(1);
+  cudaMemcpyAsync(pb, b2.data(), n * sizeof(float), cudaMemcpyHostToDevice, sb);
+  cudaStreamSynchronize(sb);
+
+  cudaGraph_t peer_graph = nullptr;
+  cudaSetDevice(1);
+  if (cudaStreamBeginCapture(sb, cudaStreamCaptureModeThreadLocal) != cudaSuccess ||
+      sum->post(1, 1, pb, rows, sb) != cudaSuccess || sum->reduce(1, 1, pb, rows, sb) != cudaSuccess ||
+      cudaStreamEndCapture(sb, &peer_graph) != cudaSuccess) {
+    std::printf("FAIL %s: card 1 capture\n", tag);
+    return false;
+  }
+  cudaGraph_t step_graph = nullptr;
+  cudaSetDevice(0);
+  cudaStreamBeginCapture(sa, cudaStreamCaptureModeThreadLocal);
+  sum->post(0, 1, pa, rows, sa);
+  {
+    cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
+    cudaGraph_t graph = nullptr;
+    const cudaGraphNode_t* deps = nullptr;
+    const cudaGraphEdgeData* edges = nullptr;
+    std::size_t ndeps = 0;
+    cudaStreamGetCaptureInfo(sa, &status, nullptr, &graph, &deps, &edges, &ndeps);
+    cudaGraphNode_t node = nullptr;
+    cudaGraphAddChildGraphNode(&node, graph, deps, ndeps, peer_graph);
+    cudaStreamUpdateCaptureDependencies(sa, &node, nullptr, 1, cudaStreamAddCaptureDependencies);
+  }
+  sum->reduce(0, 1, pa, rows, sa);
+  if (cudaStreamEndCapture(sa, &step_graph) != cudaSuccess) {
+    std::printf("FAIL %s: card 0 capture\n", tag);
+    return false;
+  }
+  cudaGraphExec_t exec = nullptr;
+  cudaGraphInstantiate(&exec, step_graph, 0);
+  for (int replay = 0; replay < 3; ++replay) {
+    // The graph drains before the next launch, so the partials can be reset from the host between replays; a
+    // second replay on the same slots is what proves the staging is reused rather than consumed.
+    cudaSetDevice(0);
+    cudaMemcpyAsync(pa, a2.data(), n * sizeof(float), cudaMemcpyHostToDevice, sa);
+    cudaStreamSynchronize(sa);
+    cudaSetDevice(1);
+    cudaMemcpyAsync(pb, b2.data(), n * sizeof(float), cudaMemcpyHostToDevice, sb);
+    cudaStreamSynchronize(sb);
+    cudaSetDevice(0);
+    cudaGraphLaunch(exec, sa);
+    cudaStreamSynchronize(sa);
+  }
+  cudaStreamSynchronize(sa);
+  ok &= read_and_compare(0, "captured sum");
+  ok &= read_and_compare(1, "captured sum");
+  cudaGraphExecDestroy(exec);
+  cudaGraphDestroy(step_graph);
+  cudaGraphDestroy(peer_graph);
+
+  cudaSetDevice(0);
+  cudaFree(pa);
+  cudaStreamDestroy(sa);
+  cudaSetDevice(1);
+  cudaFree(pb);
+  cudaStreamDestroy(sb);
+  cudaSetDevice(0);
+  return ok;
+}
+
+// The collective on its own: one row (decode) and a verify block, eager and inside a graph, and what a round
+// costs in microseconds at the depth the token path would pay it.
+bool collective_checks() {
+  bool ok = true;
+  constexpr int kCols = 2048;
+  qwen::TwoCardSum sum;
+  std::string error;
+  if (!sum.init(0, 1, 8, kCols, 2, &error)) {
+    std::printf("FAIL collective init: %s\n", error.c_str());
+    return false;
+  }
+  ok &= sum_case(&sum, 1, "collective rows=1");
+  ok &= sum_case(&sum, 4, "collective rows=4");
+
+  // Cost of one round at decode width: the two calls plus the drain, which is what an eager collective costs the
+  // host. Overlapped in a graph it is the copies that remain.
+  constexpr int kRounds = 200;
+  std::vector<float> a(std::size_t(kCols), 1.0f);
+  float* pa = nullptr;
+  float* pb = nullptr;
+  cudaStream_t s0 = nullptr;
+  cudaStream_t s1 = nullptr;
+  cudaSetDevice(0);
+  cudaMalloc(&pa, std::size_t(kCols) * sizeof(float));
+  cudaMemcpy(pa, a.data(), std::size_t(kCols) * sizeof(float), cudaMemcpyHostToDevice);
+  cudaStreamCreateWithFlags(&s0, cudaStreamNonBlocking);
+  cudaSetDevice(1);
+  cudaMalloc(&pb, std::size_t(kCols) * sizeof(float));
+  cudaMemcpy(pb, a.data(), std::size_t(kCols) * sizeof(float), cudaMemcpyHostToDevice);
+  cudaStreamCreateWithFlags(&s1, cudaStreamNonBlocking);
+  const auto started = std::chrono::steady_clock::now();
+  for (int r = 0; r < kRounds; ++r) {
+    cudaSetDevice(0);
+    sum.post_eager(0, r % 2, pa, 1, s0);
+    cudaSetDevice(1);
+    sum.post_eager(1, r % 2, pb, 1, s1);
+    cudaSetDevice(0);
+    sum.reduce_eager(0, r % 2, pa, 1, s0);
+    cudaSetDevice(1);
+    sum.reduce_eager(1, r % 2, pb, 1, s1);
+  }
+  cudaSetDevice(0);
+  cudaStreamSynchronize(s0);
+  cudaSetDevice(1);
+  cudaStreamSynchronize(s1);
+  const double us = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count() * 1e6 / kRounds;
+  std::printf("INFO one eager 2048-float round, both cards and the drain: %.2f us\n", us);
+  cudaSetDevice(0);
+  cudaFree(pa);
+  cudaStreamDestroy(s0);
+  cudaSetDevice(1);
+  cudaFree(pb);
+  cudaStreamDestroy(s1);
+  cudaSetDevice(0);
+  sum.release();
+  if (ok) std::printf("PASS collective: two cards, eager and captured, rows 1 and 4\n");
+  return ok;
+}
+
+// ------------------------------------------------------------------ the split matmul on real weights
+
+// Drains both cards and reports the first CUDA error, so a broken kernel surfaces as itself rather than as the
+// next case's failed allocation.
+bool settle(const char* tag) {
+  cudaError_t worst = cudaSuccess;
+  for (int d = 0; d < 2; ++d) {
+    cudaSetDevice(d);
+    const cudaError_t status = cudaDeviceSynchronize();
+    if (status != cudaSuccess && worst == cudaSuccess) worst = status;
+  }
+  cudaSetDevice(0);
+  if (worst != cudaSuccess) {
+    std::printf("FAIL %s: %s\n", tag, cudaGetErrorString(worst));
+    return false;
+  }
+  return true;
+}
+
+const qwen::PlacedTensor* placed_on(const qwen::TextArena& arena, const std::string& name, int span) {
+  for (const auto& p : arena.placed) {
+    if (p.span == span && p.name == name) return &p;
+  }
+  return nullptr;
+}
+
+void* plane_ptr(const qwen::TextArena& arena, const qwen::PlacedTensor& p) {
+  return static_cast<std::byte*>(arena.spans[std::size_t(p.span)].device) + p.offset;
+}
+
+// The whole tensor on one card, as the reference the split has to match.
+void* whole_on_device(const SafetensorsModel& model, const std::string& name, int device, std::uint64_t* bytes) {
+  const SafetensorsRef ref = model.find(name);
+  if (!ref) return nullptr;
+  const std::vector<std::byte> host = model.read(name);
+  *bytes = host.size();
+  void* dst = nullptr;
+  cudaSetDevice(device);
+  const cudaError_t allocated = cudaMalloc(&dst, host.size());
+  if (allocated != cudaSuccess) {
+    std::printf("FAIL reference upload of %s: cudaMalloc %zu: %s\n", name.c_str(), host.size(),
+                cudaGetErrorString(allocated));
+    return nullptr;
+  }
+  const cudaError_t copied = cudaMemcpy(dst, host.data(), host.size(), cudaMemcpyHostToDevice);
+  if (copied != cudaSuccess) {
+    std::printf("FAIL reference upload of %s: cudaMemcpy: %s\n", name.c_str(), cudaGetErrorString(copied));
+    cudaFree(dst);
+    return nullptr;
+  }
+  return dst;
+}
+
+float tensor_scalar(const SafetensorsModel& model, const std::string& name, float fallback) {
+  const SafetensorsRef ref = model.find(name);
+  if (!ref || ref->bytes != sizeof(float)) return fallback;
+  const std::vector<std::byte> bytes = model.read(name);
+  float value = fallback;
+  std::memcpy(&value, bytes.data(), sizeof(float));
+  return value;
+}
+
+bool compare_rows(const char* tag, const std::vector<float>& ref, int at, const float* device_ptr, int n,
+                  int reference_width) {
+  std::vector<float> got(static_cast<std::size_t>(n), 0.0f);
+  const cudaError_t copied =
+      cudaMemcpy(got.data(), device_ptr, std::size_t(n) * sizeof(float), cudaMemcpyDeviceToHost);
+  if (copied != cudaSuccess) {
+    std::printf("FAIL %s: cudaMemcpy: %s\n", tag, cudaGetErrorString(copied));
+    return false;
+  }
+  float worst = 0.0f, scale = 0.0f;
+  int worst_at = 0;
+  for (int i = 0; i < n; ++i) {
+    const float diff = std::fabs(got[std::size_t(i)] - ref[std::size_t(at) + std::size_t(i)]);
+    if (diff > worst) {
+      worst = diff;
+      worst_at = i;
+    }
+    scale = std::max(scale, std::fabs(ref[std::size_t(at) + std::size_t(i)]));
+  }
+  if (worst > 1e-3f * scale) {
+    std::printf("  %s: worst at index %d: got %.9g want %.9g\n", tag, at + worst_at, double(got[std::size_t(worst_at)]),
+                double(ref[std::size_t(at) + std::size_t(worst_at)]));
+  }
+  // Splitting a row sum in two changes the summation order, so the halves are not bit-identical; a wrong column
+  // range, a missing scale plane or a swapped span is orders of magnitude above this.
+  const float bound = 4e-6f * scale + 1e-7f;
+  const bool pass = worst <= bound;
+  std::printf("%s %s: %d of %d values, max |diff| %.3e (bound %.3e)\n", pass ? "PASS" : "FAIL", tag, n,
+              reference_width, double(worst), double(bound));
+  return pass;
+}
+
+bool nvfp4_host_halves(const SafetensorsModel& model, const std::string& name, int rows, int cols,
+                       const std::vector<float>& x, std::vector<float>* h0, std::vector<float>* h1,
+                       const char* tag);
+
+// One tensor's split matmul against the unsplit one: the reference runs the whole weight on card 0, the split runs
+// each span's plane and then the plan's cross-card rule — the sum for the input axis, the row concatenation for
+// the output axis (a gather of disjoint rows, not a reduction).
+bool split_matmul_case(const qwen::TextArena& arena, const SafetensorsModel& model, const std::string& name,
+                       int rows, int cols, bool nvfp4, qwen::TwoCardSum* sum, const char* tag) {
+  const qwen::PlacedTensor* planes[2] = {placed_on(arena, name, 0), placed_on(arena, name, 1)};
+  if (!planes[0] || !planes[1]) {
+    std::printf("FAIL %s: the plan does not place both planes\n", tag);
+    return false;
+  }
+  const qwen::SpanLayout layout = qwen::span_layout(planes[0]->split, 0);
+  const bool input = layout.axis == qwen::SplitAxis::Input;
+  if (layout.axis == qwen::SplitAxis::Replicated) {
+    std::printf("FAIL %s: expected a split tensor\n", tag);
+    return false;
+  }
+
+  std::vector<float> x(static_cast<std::size_t>(cols), 0.0f);
+  for (int i = 0; i < cols; ++i) x[std::size_t(i)] = std::sin(double(i) * 0.017) * 0.5f;
+
+  // Reference: the whole tensor on card 0.
+  std::uint64_t whole_bytes = 0;
+  void* whole = whole_on_device(model, name, 0, &whole_bytes);
+  void* whole_scales = nullptr;
+  std::uint64_t scale_bytes = 0;
+  (void)whole_bytes;
+  (void)scale_bytes;
+  // The scales are named off the projection, not off its `.weight` tensor.
+  const std::string base = name.substr(0, name.size() - std::strlen(".weight"));
+  float scale = tensor_scalar(model, base + ".weight_scale_2", 1.0f);
+  if (nvfp4) {
+    whole_scales = whole_on_device(model, base + ".weight_scale", 0, &scale_bytes);
+    if (!whole || !whole_scales) {
+      std::printf("FAIL %s: reference upload of %s / %s.weight_scale\n", tag, name.c_str(), base.c_str());
+      return false;
+    }
+  } else {
+    scale = tensor_scalar(model, base + ".weight_scale", 1.0f);
+    if (!whole) {
+      std::printf("FAIL %s: reference upload of %s\n", tag, name.c_str());
+      return false;
+    }
+  }
+  float* x0 = nullptr;
+  float* x1 = nullptr;
+  float* y_ref = nullptr;
+  float* y[2] = {nullptr, nullptr};
+  cudaSetDevice(0);
+  cudaMalloc(&x0, std::size_t(cols) * sizeof(float));
+  cudaMemcpy(x0, x.data(), std::size_t(cols) * sizeof(float), cudaMemcpyHostToDevice);
+  cudaMalloc(&y_ref, std::size_t(rows) * sizeof(float));
+  cudaMalloc(&y[0], std::size_t(rows) * sizeof(float));
+  cudaSetDevice(1);
+  cudaMalloc(&x1, std::size_t(cols) * sizeof(float));
+  cudaMemcpy(x1, x.data(), std::size_t(cols) * sizeof(float), cudaMemcpyHostToDevice);
+  cudaMalloc(&y[1], std::size_t(rows) * sizeof(float));
+
+  cudaSetDevice(0);
+  if (nvfp4) {
+    quant::nvfp4_gemv({static_cast<const std::uint8_t*>(whole), static_cast<const std::uint8_t*>(whole_scales),
+                       scale, x0, y_ref, rows, cols},
+                      nullptr);
+  } else {
+    quant::fp8_gemv({static_cast<const std::uint8_t*>(whole), scale, x0, y_ref, rows, cols}, nullptr);
+  }
+  cudaDeviceSynchronize();
+  if (!settle(tag)) return false;
+  std::vector<float> ref(static_cast<std::size_t>(rows), 0.0f);
+  cudaMemcpy(ref.data(), y_ref, std::size_t(rows) * sizeof(float), cudaMemcpyDeviceToHost);
+
+  bool ok = true;
+  if (input) {
+    // Each span multiplies its own columns of every row with its own slice of x, then the two partials are summed.
+    for (int d = 0; d < 2; ++d) {
+      const qwen::SpanLayout own = qwen::span_layout(planes[d]->split, d);
+      // `begin`/`count` are stored columns; the kernel and x are indexed in logical columns, which is two per
+      // stored byte for an NVFP4 weight.
+      const int plane_cols = int(own.count * std::uint64_t(cols) / planes[d]->split.extent);
+      const std::uint64_t x_begin = own.begin * std::uint64_t(cols) / planes[d]->split.extent;
+      const float* xd = (d == 0 ? x0 : x1) + x_begin;
+      void* w = plane_ptr(arena, *planes[d]);
+      cudaSetDevice(d);
+      if (nvfp4) {
+        const qwen::PlacedTensor* scale_plane = placed_on(arena, base + ".weight_scale", d);
+        if (!scale_plane) {
+          std::printf("FAIL %s: no scale plane on card %d\n", tag, d);
+          return false;
+        }
+        const qwen::SpanLayout scale_layout = qwen::span_layout(scale_plane->split, d);
+        // The two tensors store different numbers of columns (two values per weight byte, one block scale per 16),
+        // so the ranges agree when they cover the same fraction of their own width.
+        const bool same_range = scale_layout.begin * own.total == own.begin * scale_layout.total &&
+                                scale_layout.count * own.total == own.count * scale_layout.total;
+        if (!same_range) {
+          std::printf("FAIL %s: the scale plane covers %.3f of its columns, the weight %.3f, on card %d\n", tag,
+                      double(scale_layout.count) / double(scale_layout.total),
+                      double(own.count) / double(own.total), d);
+          return false;
+        }
+        quant::nvfp4_gemv({static_cast<const std::uint8_t*>(w),
+                           static_cast<const std::uint8_t*>(plane_ptr(arena, *scale_plane)), scale, xd, y[d],
+                           rows, plane_cols},
+                          nullptr);
+
+      } else {
+        quant::fp8_gemv({static_cast<const std::uint8_t*>(w), scale, xd, y[d], rows, plane_cols}, nullptr);
+      }
+
+    }
+    cudaSetDevice(0);
+    ok &= sum->post_eager(0, 0, y[0], 1, nullptr) == cudaSuccess;
+    cudaSetDevice(1);
+    ok &= sum->post_eager(1, 0, y[1], 1, nullptr) == cudaSuccess;
+    cudaSetDevice(0);
+    ok &= sum->reduce_eager(0, 0, y[0], 1, nullptr) == cudaSuccess;
+    cudaSetDevice(1);
+    ok &= sum->reduce_eager(1, 0, y[1], 1, nullptr) == cudaSuccess;
+    if (!settle(tag)) return false;
+    ok &= compare_rows((std::string(tag) + " card 0").c_str(), ref, 0, y[0], rows, rows);
+    ok &= compare_rows((std::string(tag) + " card 1").c_str(), ref, 0, y[1], rows, rows);
+  } else {
+    // Each span owns whole rows: its own columns of x, its own rows of y, and the consumer concatenates them.
+    for (int d = 0; d < 2; ++d) {
+      const qwen::SpanLayout own = qwen::span_layout(planes[d]->split, d);
+      void* w = plane_ptr(arena, *planes[d]);
+      const float* xd = d == 0 ? x0 : x1;
+      cudaSetDevice(d);
+      if (nvfp4) {
+        const qwen::PlacedTensor* scale_plane = placed_on(arena, base + ".weight_scale", d);
+        if (!scale_plane) {
+          std::printf("FAIL %s: no scale plane on card %d\n", tag, d);
+          return false;
+        }
+        quant::nvfp4_gemv({static_cast<const std::uint8_t*>(w),
+                           static_cast<const std::uint8_t*>(plane_ptr(arena, *scale_plane)), scale, xd, y[d],
+                           int(own.count), cols},
+                          nullptr);
+      } else {
+        quant::fp8_gemv({static_cast<const std::uint8_t*>(w), scale, xd, y[d], int(own.count), cols}, nullptr);
+      }
+      if (!settle(tag)) return false;
+      ok &= compare_rows((std::string(tag) + " card " + std::to_string(d)).c_str(), ref, int(own.begin), y[d],
+                         int(own.count), rows);
+    }
+    cudaSetDevice(0);
+  }
+
+  cudaFree(y[0]);
+  cudaFree(y_ref);
+  cudaFree(x0);
+  cudaFree(whole);
+  if (whole_scales) cudaFree(whole_scales);
+  cudaSetDevice(1);
+  cudaFree(y[1]);
+  cudaFree(x1);
+  cudaSetDevice(0);
+  return ok;
+}
+
+// The same split on the host, in double, over the file's bytes: what each span's partial should be, so a device
+// disagreement can be told apart from a column mapping that is wrong in the plan itself.
+bool nvfp4_host_halves(const SafetensorsModel& model, const std::string& name, int rows, int cols,
+                       const std::vector<float>& x, std::vector<float>* h0, std::vector<float>* h1,
+                       const char* tag) {
+  const std::string base = name.substr(0, name.size() - std::strlen(".weight"));
+  const std::vector<std::byte> w = model.read(name);
+  const std::vector<std::byte> s = model.read(base + ".weight_scale");
+  if (std::uint64_t(cols) / 2 % 16 != 0) return true;
+  std::vector<float> whole(static_cast<std::size_t>(rows), 0.0f);
+  quant::Nvfp4GemvArgs args;
+  args.w = reinterpret_cast<const std::uint8_t*>(w.data());
+  args.scales = reinterpret_cast<const std::uint8_t*>(s.data());
+  args.scale = tensor_scalar(model, base + ".weight_scale_2", 1.0f);
+  args.x = x.data();
+  args.rows = rows;
+  args.cols = cols;
+  args.y = whole.data();
+  quant::nvfp4_gemv_cpu(args);
+  const std::size_t row_bytes = w.size() / std::size_t(rows);
+  const std::size_t scale_row = s.size() / std::size_t(rows);
+  h0->assign(static_cast<std::size_t>(rows), 0.0f);
+  h1->assign(static_cast<std::size_t>(rows), 0.0f);
+  std::vector<std::uint8_t> wl(w.size()), sl(s.size());
+  std::vector<float> halves(static_cast<std::size_t>(rows), 0.0f);
+  for (int d = 0; d < 2; ++d) {
+    for (int r = 0; r < rows; ++r) {
+      std::memcpy(wl.data() + std::size_t(r) * row_bytes / 2,
+                  w.data() + std::size_t(r) * row_bytes + std::size_t(d) * row_bytes / 2, row_bytes / 2);
+      std::memcpy(sl.data() + std::size_t(r) * scale_row / 2,
+                  s.data() + std::size_t(r) * scale_row + std::size_t(d) * scale_row / 2, scale_row / 2);
+    }
+    quant::Nvfp4GemvArgs half = args;
+    half.w = wl.data();
+    half.scales = sl.data();
+    half.x = x.data() + std::size_t(d) * std::uint64_t(cols) / 2;
+    half.cols = cols / 2;
+    std::vector<float>& out = d == 0 ? *h0 : *h1;
+    half.y = out.data();
+    quant::nvfp4_gemv_cpu(half);
+    for (int r = 0; r < rows; ++r) halves[std::size_t(r)] += out[std::size_t(r)];
+  }
+  float worst = 0.0f;
+  for (int r = 0; r < rows; ++r) worst = std::max(worst, std::fabs(halves[std::size_t(r)] - whole[std::size_t(r)]));
+  const bool pass = worst <= 1e-4f;
+  std::printf("%s %s: host halves against host whole, max |diff| %.3e\n", pass ? "PASS" : "FAIL", tag,
+              double(worst));
+  return pass;
+}
+
+// The uploader wrote the right bytes on both spans: each plane against the file's own rows and columns.
+bool plane_bytes_case(const qwen::TextArena& arena, const SafetensorsModel& model, const std::string& name,
+                      const char* tag) {
+  const qwen::PlacedTensor* first = placed_on(arena, name, 0);
+  if (!first) {
+    std::printf("FAIL %s: not placed\n", tag);
+    return false;
+  }
+  const SafetensorsRef ref = model.find(name);
+  const std::vector<std::byte> file = model.read(name);
+  const std::uint64_t rows = first->split.dims[0];
+  const std::uint64_t row_bytes = ref->bytes / rows;         // the outermost dimension is the row count
+  const std::uint64_t element = row_bytes / first->split.dims[1];
+  bool ok = true;
+  for (int span = 0; span < 2; ++span) {
+    const qwen::PlacedTensor* p = placed_on(arena, name, span);
+    if (!p) {
+      std::printf("FAIL %s: no plane on span %d\n", tag, span);
+      return false;
+    }
+    const qwen::SpanLayout own = qwen::span_layout(p->split, span);
+    if (p->split.axis == qwen::SplitAxis::Input) {
+      const std::uint64_t width = element * p->split.count[std::size_t(span)];
+      for (std::uint64_t r : {std::uint64_t(0), rows / 2, rows - 1}) {
+        std::vector<std::byte> got(static_cast<std::size_t>(width));
+        void* src = static_cast<std::byte*>(plane_ptr(arena, *p)) + r * width;
+        cudaMemcpy(got.data(), src, std::size_t(width), cudaMemcpyDeviceToHost);
+        const std::byte* want = file.data() + r * row_bytes + element * p->split.begin[std::size_t(span)];
+        const bool same = std::memcmp(got.data(), want, std::size_t(width)) == 0;
+        std::printf("%s %s span %d row %llu: %llu bytes of %llu columns%s\n", same ? "PASS" : "FAIL", tag, span,
+                    static_cast<unsigned long long>(r), static_cast<unsigned long long>(width),
+                    static_cast<unsigned long long>(own.count), same ? "" : " MISMATCH");
+        ok &= same;
+      }
+    } else {
+      std::vector<std::byte> got(static_cast<std::size_t>(p->bytes));
+      cudaMemcpy(got.data(), plane_ptr(arena, *p), std::size_t(p->bytes), cudaMemcpyDeviceToHost);
+      const std::byte* want = p->split.axis == qwen::SplitAxis::Replicated
+                                  ? file.data()
+                                  : file.data() + p->split.begin[std::size_t(span)] * row_bytes;
+      const bool same = got.size() <= file.size() && std::memcmp(got.data(), want, got.size()) == 0;
+      std::printf("%s %s span %d: %llu row bytes\n", same ? "PASS" : "FAIL", tag, span,
+                  static_cast<unsigned long long>(got.size()));
+      ok &= same;
+    }
+  }
+  cudaSetDevice(0);
+  return ok;
+}
+
+// The tensor-parallel load: both modes on the real checkpoint, the per-span totals, the byte provenance, and the
+// split matmul against the unsplit one for a dense FP8 projection and an expert's NVFP4 one.
+bool tensor_parallel_checks(const char* snapshot) {
+  bool ok = true;
+  constexpr std::uint64_t kMib = 1ull << 20;
+  SafetensorsModel model{std::filesystem::path(snapshot)};
+
+  for (const char* mode : {"tp", "tp-output"}) {
+    setenv("QWEN35MOE_SPLIT_MODE", mode, 1);
+    qwen::TextArena arena;
+    std::string error;
+    if (!qwen::upload_text_model(snapshot, true, -1, &arena, &error)) {
+      std::printf("FAIL %s upload: %s\n", mode, error.c_str());
+      unsetenv("QWEN35MOE_SPLIT_MODE");
+      return false;
+    }
+    const bool input_axis = std::string(mode) == "tp";
+    std::printf("INFO %s: %d plane copies, %.2f GB placed, %.1f s; spans %llu + %llu MiB\n", mode, arena.tensors,
+                double(arena.uploaded_bytes) / 1e9, arena.seconds,
+                static_cast<unsigned long long>(arena.spans[0].bytes >> 20),
+                static_cast<unsigned long long>(arena.spans[1].bytes >> 20));
+
+    // Both arenas are the plan's totals, and they are even: the plan splits every shared tensor in two, so the
+    // per-span difference is the 256-byte plane alignment and nothing else.
+    const std::uint64_t s0 = arena.spans[0].bytes;
+    const std::uint64_t s1 = arena.spans[1].bytes;
+    const std::uint64_t delta = s0 > s1 ? s0 - s1 : s1 - s0;
+    const bool sizes = s0 == arena.plan.total_bytes_span[0] && s1 == arena.plan.total_bytes_span[1] &&
+                       delta <= 64 * kMib;
+    std::printf("%s %s spans: %llu and %llu MiB, even within %llu KiB\n", sizes ? "PASS" : "FAIL", mode,
+                static_cast<unsigned long long>(s0 >> 20), static_cast<unsigned long long>(s1 >> 20),
+                static_cast<unsigned long long>(delta >> 10));
+    ok &= sizes;
+
+    // Every byte of the checkpoint is in the arena exactly once per span it appears on: the planes of a split
+    // tensor add up to its file size, and a replicated one adds its whole size to both spans.
+    std::uint64_t expected = 0;
+    for (const qwen::PlacedTensor& p : arena.placed) expected += p.bytes;
+    ok &= arena.uploaded_bytes == expected;
+    std::uint64_t file_total = 0;
+    std::uint64_t replicated = 0;
+    for (const qwen::PlacedTensor& p : arena.placed) {
+      if (p.span != 0) continue;
+      const qwen::PlacedTensor* peer = placed_on(arena, p.name, 1);
+      if (!peer) {
+        std::printf("FAIL %s: %s has no plane on span 1\n", mode, p.name.c_str());
+        ok = false;
+        continue;
+      }
+      file_total += p.bytes + peer->bytes;
+      if (p.split.axis == qwen::SplitAxis::Replicated) replicated += p.bytes;
+    }
+    std::uint64_t text_total = 0;
+    for (const std::string& name : model.names()) {
+      const auto parsed = qwen::parse_tensor_name(name);
+      if (!parsed || parsed->role == qwen::Role::Vision) continue;
+      text_total += model.find(name)->bytes;
+    }
+    // The two planes of a split tensor add up to its file size; a replicated one is counted twice, once per span.
+    const bool accounted = file_total == text_total + replicated;
+    std::printf("%s %s bytes: %llu placed against %llu in the checkpoint (%llu MiB of it on both spans)\n",
+                accounted ? "PASS" : "FAIL", mode, static_cast<unsigned long long>(file_total),
+                static_cast<unsigned long long>(text_total + replicated),
+                static_cast<unsigned long long>(replicated >> 20));
+    ok &= accounted;
+
+    // Byte provenance: a split dense projection's columns, a split expert weight and its block scales.
+    ok &= plane_bytes_case(arena, model, "model.language_model.layers.0.linear_attn.in_proj_qkv.weight",
+                           "dense in_proj_qkv plane");
+    ok &= plane_bytes_case(arena, model,
+                           "model.language_model.layers.0.mlp.experts.5.gate_proj.weight", "expert gate plane");
+    ok &= plane_bytes_case(arena, model,
+                           "model.language_model.layers.0.mlp.experts.5.gate_proj.weight_scale",
+                           "expert gate scale plane");
+    ok &= plane_bytes_case(arena, model, "model.language_model.layers.0.mlp.gate.weight", "router (whole)");
+
+    // A split matmul equals the unsplit one, on the real weights, with the plan's cross-card rule applied.
+    qwen::TwoCardSum sum;
+    if (!sum.init(0, 1, 1, 8192, 1, &error)) {
+      std::printf("FAIL %s collective init: %s\n", mode, error.c_str());
+      ok = false;
+    } else {
+      ok &= split_matmul_case(arena, model, "model.language_model.layers.0.linear_attn.in_proj_qkv.weight", 8192,
+                              2048, false, &sum, input_axis ? "in_proj_qkv input-split" : "in_proj_qkv output-split");
+      sum.release();
+      ok &= sum.init(0, 1, 1, 512, 1, &error);
+      ok &= split_matmul_case(arena, model, "model.language_model.layers.0.mlp.experts.5.gate_proj.weight", 512,
+                              2048, true, &sum,
+                              input_axis ? "expert gate input-split" : "expert gate output-split");
+      if (input_axis) {
+        // The plan's column mapping against the file's own bytes, in double: a wrong split of a packed NVFP4
+        // weight or of its block scales would disagree here regardless of what the kernel does.
+        std::vector<float> probe(2048);
+        for (int i = 0; i < 2048; ++i) probe[std::size_t(i)] = std::sin(double(i) * 0.017) * 0.5f;
+        std::vector<float> h0, h1;
+        ok &= nvfp4_host_halves(model, "model.language_model.layers.0.mlp.experts.5.gate_proj.weight", 512, 2048,
+                                probe, &h0, &h1, "expert gate host split");
+      }
+
+      sum.release();
+    }
+    qwen::free_text_arena(&arena);
+  }
+  unsetenv("QWEN35MOE_SPLIT_MODE");
+  return ok;
+}
+
+// ------------------------------------------------------------------ the expert-parallel load (the default)
+
+bool expert_parallel_checks(const char* snapshot) {
   qwen::TextArena arena;
   std::string error;
   if (!qwen::upload_text_model(snapshot, true, -1, &arena, &error)) {
     std::printf("FAIL upload: %s\n", error.c_str());
-    return 1;
+    return false;
   }
   std::printf("loaded %llu bytes in %.2f s (%d tensors)\n", static_cast<unsigned long long>(arena.uploaded_bytes),
               arena.seconds, arena.tensors);
@@ -142,6 +811,7 @@ int main() {
   std::printf("%s uploaded bytes: got %llu want %llu\n", bytes_ok ? "PASS" : "FAIL",
               static_cast<unsigned long long>(arena.uploaded_bytes), static_cast<unsigned long long>(expected));
   ok &= bytes_ok;
+  ok &= arena.mode == qwen::PlacementMode::ExpertParallel;
 
   std::printf("split: %d experts on span 0, %d on span 1 (bandwidth split %d, fit range %d..%d, %s); spans:",
               arena.experts_on_first, qwen::EXPERTS - arena.experts_on_first, arena.split_policy.ideal,
@@ -156,7 +826,7 @@ int main() {
   const auto* dense = find_slot(arena.plan.layers[0], qwen::Projection::InQkv, qwen::Artifact::Weight);
   if (!dense) {
     std::printf("FAIL: layer 0 has no in_proj_qkv weight\n");
-    return 1;
+    return false;
   }
   auto place = [&](const std::string& name) -> const qwen::PlacedTensor* {
     for (const auto& p : arena.placed) {
@@ -167,7 +837,7 @@ int main() {
   const qwen::PlacedTensor* dp = place(dense->source);
   if (!dp) {
     std::printf("FAIL: dense tensor not placed\n");
-    return 1;
+    return false;
   }
   void* dense_ptr = static_cast<std::byte*>(arena.spans[std::size_t(dp->span)].device) + dp->offset;
   ok &= compare_prefix("dense in_proj_qkv weight", dense_ptr, dp->bytes, model.read(dense->source));
@@ -180,7 +850,7 @@ int main() {
   }
   if (!gate) {
     std::printf("FAIL: layer 0 has no expert gate weight\n");
-    return 1;
+    return false;
   }
   for (int expert : {0, arena.experts_on_first, qwen::EXPERTS - 1}) {
     if (expert < 0 || expert >= qwen::EXPERTS) continue;
@@ -197,6 +867,33 @@ int main() {
   }
 
   qwen::free_text_arena(&arena);
+  return ok;
+}
+
+}  // namespace
+
+int main() {
+  if (!split_policy_checks()) return 1;
+
+  const char* snapshot = std::getenv("QWEN35MOE_SNAPSHOT");
+  if (!snapshot) {
+    std::printf("skip: set QWEN35MOE_SNAPSHOT to the snapshot directory\n");
+    return 0;
+  }
+  if (!have_matching_gpu()) {
+    std::printf("skip: needs sm_120\n");
+    return 0;
+  }
+
+  bool ok = true;
+  if (!have_two_cards()) {
+    std::printf("skip: the tensor-parallel checks need two cards\n");
+  } else {
+    ok &= collective_checks();
+    ok &= tensor_parallel_checks(snapshot);
+  }
+  ok &= expert_parallel_checks(snapshot);
+
   if (ok) std::printf("ALL PASS\n");
   return ok ? 0 : 1;
 }

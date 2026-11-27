@@ -3,7 +3,9 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <vector>
@@ -57,6 +59,205 @@ constexpr std::uint64_t kKvBytesOnFirst = static_cast<std::uint64_t>(
 // two transfers per clock. Zero when the driver reports neither, which sends the split back to free memory.
 }  // namespace
 
+// ------------------------------------------------------------------------ tensor-parallel placement
+
+namespace {
+
+// One run of a column gather: the file read, the two cards' pitched copies and the sync that frees the staging
+// stay under this size, so a tensor is a handful of runs.
+constexpr std::uint64_t kGatherStageBytes = 8ull << 20;
+
+// The stored tensor's row geometry for the axis its split refers to: `rows` rows of `row_bytes` in the file and
+// `element_bytes` per stored element. Derived from the shape and the byte count, so a dtype never has to be
+// named and the NVFP4 weights (one stored byte per two values) come out right.
+struct PlaneShape {
+  std::uint64_t rows = 0;
+  std::uint64_t row_bytes = 0;
+  std::uint64_t element_bytes = 0;
+};
+
+bool plane_shape(const SafetensorsRef& ref, const TensorSplit& split, PlaneShape* out) {
+  const std::vector<std::int64_t>& shape = ref->shape;
+  if (shape.empty() || split.extent == 0) return false;
+  std::uint64_t numel = 1;
+  for (const std::int64_t d : shape) numel *= std::uint64_t(d);
+  if (numel == 0 || ref->bytes % numel != 0 || numel % split.extent != 0) return false;
+  out->element_bytes = ref->bytes / numel;
+  out->rows = numel / split.extent;
+  out->row_bytes = out->element_bytes * split.extent;
+  return out->element_bytes > 0 && out->rows > 0 && out->row_bytes > 0;
+}
+
+}  // namespace
+
+// Both spans hold the model area, every layer's dense area and every layer's expert block; each slot is sized by
+// its own split, so the two arenas come out even by construction and the plan's per-span totals are exact.
+//
+// A plane of whole rows (a replicated tensor, or an output split whose rows are a prefix or suffix) is one
+// contiguous file range and goes through the streaming uploader with every other. A column plane is a strided
+// slice of every row, so its source rows are staged through pinned memory once and each span takes its own
+// columns with one pitched copy per run.
+static bool upload_tensor_parallel(const SafetensorsModel& model, const PlacementPlan& plan, bool include_mtp,
+                                   TextArena* out, std::string* error) {
+  auto fail = [&](const std::string& what) {
+    if (error) *error = what;
+    return false;
+  };
+  const auto started = std::chrono::steady_clock::now();
+
+  TextArena arena;
+  arena.plan = plan;
+  arena.mode = plan.mode;
+  for (int d = 0; d < 2; ++d) {
+    DeviceSpan span;
+    span.cuda_device = d;
+    span.bytes = std::max<std::uint64_t>(plan.total_bytes_span[std::size_t(d)], 1);
+    if (cudaSetDevice(d) != cudaSuccess) return fail("cudaSetDevice failed");
+    if (cudaMalloc(&span.device, span.bytes) != cudaSuccess) {
+      return fail("cudaMalloc of " + std::to_string(span.bytes >> 20) + " MiB on device " + std::to_string(d) +
+                  " failed");
+    }
+    arena.spans.push_back(span);
+  }
+
+  std::vector<UploadRequest> requests[2];
+  cudaStream_t streams[2] = {nullptr, nullptr};
+  void* stage = nullptr;
+  std::uint64_t stage_bytes = 0;
+  std::uint64_t placed_bytes = 0;
+  std::uint64_t read_bytes = 0;
+  int tensors = 0;
+
+  auto base = [&](int d) { return static_cast<std::byte*>(arena.spans[std::size_t(d)].device); };
+
+  auto place = [&](const TensorSlot& slot, const std::string& source, const std::uint64_t dst[2]) -> bool {
+    const SafetensorsRef ref = model.find(source);
+    if (!ref) return fail("missing tensor: " + source);
+    const TensorSplit& split = slot.split;
+    for (int d = 0; d < 2; ++d) {
+      arena.placed.push_back({source, d, dst[d], split.bytes[std::size_t(d)], split});
+      placed_bytes += split.bytes[std::size_t(d)];
+    }
+    ++tensors;
+    if (split.axis != SplitAxis::Input) {
+      for (int d = 0; d < 2; ++d) {
+        const std::uint64_t offset =
+            split.axis == SplitAxis::Replicated ? 0 : ref->bytes * split.begin[std::size_t(d)] / split.extent;
+        requests[d].push_back({ref.file, ref->offset + offset, split.bytes[std::size_t(d)], base(d) + dst[d]});
+      }
+      return true;
+    }
+    PlaneShape shape;
+    if (!plane_shape(ref, split, &shape)) return fail("cannot split " + source + " on its input axis");
+    // Each span's plane row is its own stored column range; the halves are equal today, the sizes are not assumed.
+    const std::uint64_t width[2] = {shape.element_bytes * split.count[0],
+                                    shape.element_bytes * split.count[1]};
+    if (stage == nullptr || stage_bytes < std::max(kGatherStageBytes, shape.row_bytes)) {
+      if (stage != nullptr) cudaFreeHost(stage);
+      stage_bytes = std::max(kGatherStageBytes, shape.row_bytes);
+      if (cudaHostAlloc(&stage, std::size_t(stage_bytes), cudaHostAllocDefault) != cudaSuccess) {
+        stage = nullptr;
+        return fail("pinned gather staging of " + std::to_string(stage_bytes >> 20) + " MiB failed");
+      }
+      if (streams[0] == nullptr) {
+        for (int d = 0; d < 2; ++d) {
+          if (cudaSetDevice(d) != cudaSuccess) return fail("cudaSetDevice failed");
+          if (cudaStreamCreateWithFlags(&streams[d], cudaStreamNonBlocking) != cudaSuccess) {
+            return fail("gather stream creation failed");
+          }
+        }
+      }
+    }
+    const std::uint64_t per_run = std::max<std::uint64_t>(1, stage_bytes / shape.row_bytes);
+    for (std::uint64_t row = 0; row < shape.rows; row += per_run) {
+      const std::uint64_t n = std::min(per_run, shape.rows - row);
+      ref.file->read_range(ref->offset + row * shape.row_bytes, n * shape.row_bytes, stage);
+      for (int d = 0; d < 2; ++d) {
+        if (cudaSetDevice(d) != cudaSuccess) return fail("cudaSetDevice failed");
+        // Each span takes its own columns out of the staged row: span 1's plane starts at the column span 0 stops.
+        const std::uint64_t first = shape.element_bytes * split.begin[std::size_t(d)];
+        const cudaError_t status =
+            cudaMemcpy2DAsync(base(d) + dst[d] + row * width[d], std::size_t(width[d]),
+                              static_cast<const std::byte*>(stage) + first, std::size_t(shape.row_bytes),
+                              std::size_t(width[d]), std::size_t(n), cudaMemcpyHostToDevice, streams[d]);
+        if (status != cudaSuccess) return fail("gather copy of " + source + ": " + cudaGetErrorString(status));
+      }
+      for (int d = 0; d < 2; ++d) {
+        if (cudaSetDevice(d) != cudaSuccess) return fail("cudaSetDevice failed");
+        if (cudaStreamSynchronize(streams[d]) != cudaSuccess) return fail("gather sync failed");
+      }
+      read_bytes += n * shape.row_bytes;
+    }
+    return true;
+  };
+
+  for (const TensorSlot& slot : plan.model) {
+    const std::uint64_t dst[2] = {slot.span_offset[0], slot.span_offset[1]};
+    if (!place(slot, slot.source, dst)) return false;
+  }
+  for (const LayerPlan& lp : plan.layers) {
+    if (lp.layer == LAYERS && !include_mtp) continue;
+    for (const TensorSlot& slot : lp.dense) {
+      const std::uint64_t dst[2] = {lp.dense_arena_offset_span[0] + slot.span_offset[0],
+                                    lp.dense_arena_offset_span[1] + slot.span_offset[1]};
+      if (!place(slot, slot.source, dst)) return false;
+    }
+    if (!lp.has_experts) continue;
+    if (packed_block(lp.experts)) {
+      for (const TensorSlot& slot : lp.experts.slots) {
+        const std::uint64_t dst[2] = {lp.experts.arena_offset_span[0] + slot.span_offset[0],
+                                      lp.experts.arena_offset_span[1] + slot.span_offset[1]};
+        if (!place(slot, slot.source, dst)) return false;
+      }
+      continue;
+    }
+    for (const TensorSlot& slot : lp.experts.slots) {
+      for (int e = 0; e < EXPERTS; ++e) {
+        const std::uint64_t row = std::uint64_t(e);
+        const std::uint64_t dst[2] = {
+            lp.experts.arena_offset_span[0] + row * lp.experts.stride_span[0] + slot.span_offset[0],
+            lp.experts.arena_offset_span[1] + row * lp.experts.stride_span[1] + slot.span_offset[1]};
+        if (!place(slot, with_expert(slot.source, e), dst)) return false;
+      }
+    }
+  }
+
+  for (int d = 0; d < 2; ++d) {
+    if (requests[d].empty()) continue;
+    if (cudaSetDevice(d) != cudaSuccess) return fail("cudaSetDevice failed");
+    DeviceUploader uploader({}, d);
+    uploader.upload(requests[d], nullptr);
+  }
+  if (streams[0] != nullptr) {
+    for (int d = 0; d < 2; ++d) {
+      cudaSetDevice(d);
+      cudaStreamDestroy(streams[d]);
+    }
+  }
+  if (stage != nullptr) cudaFreeHost(stage);
+  cudaSetDevice(arena.spans[0].cuda_device);
+
+  arena.tensors = tensors;
+  arena.uploaded_bytes = placed_bytes;
+  arena.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+  std::fprintf(stderr,
+               "[qwen35moe] tensor-parallel placement (%s): %llu + %llu MiB of weights on the two cards, %d "
+               "planes (%.2f GB), %.2f GB read, %.1f s\n",
+               plan.mode == PlacementMode::TensorParallelOutput ? "output axis" : "input axis",
+               static_cast<unsigned long long>(arena.spans[0].bytes >> 20),
+               static_cast<unsigned long long>(arena.spans[1].bytes >> 20), tensors,
+               double(placed_bytes) / 1e9, double(read_bytes) / 1e9, arena.seconds);
+  // TODO(tp, plan step 3): the decoder must learn this layout before `tp` can serve. decoder.cu resolves a name
+  // to one span and reads every matmul whole, so it needs (a) span_layout() per (name, span) from the arena's
+  // `placed` table, (b) each input-split matmul launched over its own columns with the partials reduced by
+  // TwoCardSum on both cards, (c) the router and the vocabulary tensors whole on both spans, which this plan
+  // already leaves them, and (d) one collective per matmul call site (~290 per token). Until that lands,
+  // QWEN35MOE_SPLIT_MODE defaults to `ep`.
+  std::fflush(stderr);
+  *out = std::move(arena);
+  return true;
+}
+
 std::uint64_t device_bandwidth(int cuda_device) {
   int clock_khz = 0, bus_bits = 0;
   if (cudaDeviceGetAttribute(&clock_khz, cudaDevAttrMemoryClockRate, cuda_device) != cudaSuccess) return 0;
@@ -91,13 +292,28 @@ bool upload_text_model(const std::filesystem::path& snapshot_dir, bool include_m
   for (const std::string& name : model->names()) {
     SafetensorsRef ref = model->find(name);
     if (!ref) continue;
-    sizes.push_back({name, ref->bytes});
+    TensorSize size{name, ref->bytes, {}};
+    size.shape.reserve(ref->shape.size());
+    for (const std::int64_t d : ref->shape) size.shape.push_back(std::uint64_t(d));
+    sizes.push_back(std::move(size));
+  }
+
+  // QWEN35MOE_SPLIT_MODE picks the layout: `ep` (the default, and the only one the decoder can step), `tp` for
+  // every matmul split on its input axis, `tp-output` for the output axis.
+  PlacementMode mode = PlacementMode::ExpertParallel;
+  if (const char* text = std::getenv("QWEN35MOE_SPLIT_MODE")) {
+    const std::optional<PlacementMode> parsed = parse_placement_mode(text);
+    if (!parsed) return fail("QWEN35MOE_SPLIT_MODE: expected ep, tp or tp-output, got " + std::string(text));
+    mode = *parsed;
   }
 
   std::string plan_error;
-  const auto planned = plan_placement(sizes, &plan_error);
+  const auto planned = plan_placement(sizes, &plan_error, mode);
   if (!planned) return fail("placement: " + plan_error);
   const PlacementPlan& plan = *planned;
+  if (mode != PlacementMode::ExpertParallel) {
+    return upload_tensor_parallel(*model, plan, include_mtp, out, error);
+  }
 
   // Model area size: the planner lays the model slots out from 0, so the area ends at the last slot's end.
   std::uint64_t model_bytes = 0;
@@ -190,6 +406,7 @@ bool upload_text_model(const std::filesystem::path& snapshot_dir, bool include_m
 
   TextArena arena;
   arena.plan = plan;
+  arena.mode = plan.mode;
   arena.experts_on_first = split;
   arena.split_policy = decision;
   arena.split_policy.experts_on_first = split;

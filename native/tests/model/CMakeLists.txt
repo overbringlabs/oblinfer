@@ -42,10 +42,13 @@ if(TARGET ingine_serve AND TARGET ingine_kernels_vision)
                   LABELS vision GPU MODEL TIMEOUT 900)
 endif()
 
-# End-to-end load of the real 23 GB checkpoint through the placement plan; skipped unless QWEN35MOE_SNAPSHOT is set
+# End-to-end load of the real 23 GB checkpoint through the placement plan; skipped unless QWEN35MOE_SNAPSHOT is set.
+# Also the tensor-parallel proofs: both split layouts on the real weights, the split matmul against the unsplit
+# one, and the two-card sum eager and inside a graph.
 ingine_add_test(NAME model_qwen35moe_upload SOURCES test_qwen35moe_upload.cpp
-                LIBS qwen35moe_uploader qwen35moe_placement qwen35moe_names ingine_core CUDA::cudart
-                TIMEOUT 900)
+                LIBS qwen35moe_uploader qwen35moe_placement qwen35moe_names qwen35moe_collective
+                     ingine_kernels_quant ingine_core CUDA::cudart
+                TIMEOUT 1800)
 
 # One-token decoder smoke test on the real checkpoint (needs QWEN35MOE_SNAPSHOT)
 # OBJECT libraries do not propagate their objects, so every one the decoder calls is listed here.

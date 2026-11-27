@@ -94,3 +94,11 @@ ingine_cuda_target(qwen35moe_dflash)
 target_include_directories(qwen35moe_dflash PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(qwen35moe_dflash PUBLIC qwen35moe_dflash_kernels ingine_kernels_quant ingine_core
                       PRIVATE qwen35moe_data CUDA::cudart)
+
+# The tensor-parallel collective: the two-card sum of a partial row block, all of it enqueue-only so it can sit
+# inside a captured step (model/collective.h states the capture contract). Depends on nothing but cudart, so the
+# placement and upload tests can link it on their own.
+add_library(qwen35moe_collective OBJECT model/collective.cu)
+ingine_cuda_target(qwen35moe_collective)
+target_include_directories(qwen35moe_collective PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(qwen35moe_collective PRIVATE qwen35moe_data CUDA::cudart)

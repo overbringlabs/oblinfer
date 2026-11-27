@@ -33,15 +33,136 @@ using SlotKey = std::pair<Projection, Artifact>;
 struct ExpertTemplate {
   // One entry per (projection, artifact) with the byte size taken from its first occurrence.
   std::map<SlotKey, std::pair<std::string, std::uint64_t>> slots;
+  std::map<SlotKey, TensorSplit> splits;         // every expert of a key has the same shape, so one split serves
   std::set<SlotKey> all_keys;          // keys every expert must carry
   std::set<std::pair<int, SlotKey>> seen_pairs;  // (expert, key) to catch duplicates
   bool packed = false;                 // GateUpProj/DownProj dialect: one tensor covers every expert
   bool active = false;
 };
 
+// ------------------------------------------------------------------- per-tensor split (tensor parallel)
+
+// A tensor is worth splitting when the half a span stops holding pays for the collective that reduces its
+// output: one collective costs about the 5 us a card needs for 4 MB of read at its ceiling, so half of this is
+// the floor. Below it the tensor stays whole on both spans (the GDN `in_proj_a`/`b` rows, the conv).
+constexpr std::uint64_t kMinSplitBytes = 512ull << 10;
+// An input split makes a span reduce a partial as wide as the matmul's output. Above this width the reduce is
+// wider than any activation the pack produces, so the tensor is not input split.
+constexpr std::uint64_t kMaxReduceFloats = std::uint64_t(HIDDEN) * 4;
+// A plane starts on a 16-float boundary so a kernel's 16-byte loads stay aligned; the expert-parallel layout
+// keeps its pack-by-size placement because its weights are read one row at a time.
+constexpr std::uint64_t kPlaneAlign = 256;
+
+std::uint64_t align_up(std::uint64_t value, std::uint64_t unit) { return (value + unit - 1) / unit * unit; }
+
+// The layout of a tensor no span shares, with the shape and the bytes carried through for the consumer.
+TensorSplit whole_tensor(const TensorSize& tensor) {
+  TensorSplit split;
+  for (std::size_t i = 0; i < 3 && i < tensor.shape.size(); ++i) split.dims[i] = tensor.shape[i];
+  split.extent = split.dims[0];
+  split.count[0] = split.count[1] = split.extent;
+  split.bytes[0] = split.bytes[1] = tensor.bytes;
+  return split;
+}
+
+// The split of one tensor, from its typed key, its stored shape and its byte count alone — no tensor name is
+// consulted, so a checkpoint with other dimensions plans the same way. In order:
+//   - fewer than two dimensions: nothing to share along a matmul axis (a norm row, a per-tensor scale, the
+//     depthwise conv) -> whole;
+//   - the router -> whole: both spans must pick the same experts, and they do that from the same logits;
+//   - the embedding table and the head -> whole: one table row and one argmax are single-value dependencies
+//     per token, so a split buys a cross-card merge per token (a row broadcast, an argmax merge) that costs
+//     more than the ~1.2 GB of duplication it saves, and no primitive here does either. Vocab splitting them
+//     is a follow-up that brings its own primitive;
+//   - an odd extent or an odd byte count -> whole: the halves would not be whole elements or rows;
+//   - under kMinSplitBytes -> whole: the half does not pay for the collective;
+//   - an input split whose reduce would exceed kMaxReduceFloats -> whole, unless the tensor is a routed expert
+//     (its per-invocation output is one expert's rows, at most MOE_INTER wide).
+TensorSplit plan_tensor_split(const TensorSize& tensor, const TensorName& parsed, PlacementMode mode) {
+  TensorSplit split = whole_tensor(tensor);
+  if (tensor.shape.size() < 2 || tensor.shape.size() > 3) return split;
+  if (parsed.role == Role::Norm || parsed.role == Role::GdnParam || parsed.role == Role::Router ||
+      parsed.role == Role::Embedding || parsed.role == Role::Head) {
+    return split;
+  }
+  // A rank-3 tensor is a stack over experts, so its outermost dimension is not a matmul axis; the pack's only
+  // other rank-3 tensor is the depthwise conv, which has no axis to share.
+  if (tensor.shape.size() == 3 && parsed.role != Role::Expert) return split;
+  const bool input = mode != PlacementMode::TensorParallelOutput;
+  const std::size_t axis_dim = input ? tensor.shape.size() - 1 : 0;
+  const std::uint64_t extent = tensor.shape[axis_dim];
+  if (extent < 2 || extent % 2 != 0 || tensor.bytes % 2 != 0) return split;
+  if (tensor.bytes < kMinSplitBytes) return split;
+  if (input && parsed.role != Role::Expert && tensor.shape[0] > kMaxReduceFloats) return split;
+
+  split.axis = input ? SplitAxis::Input : SplitAxis::Output;
+  split.extent = extent;
+  split.begin[0] = 0;
+  split.count[0] = extent / 2;
+  split.begin[1] = split.count[0];
+  split.count[1] = extent - split.count[0];
+  split.bytes[0] = tensor.bytes / 2;
+  split.bytes[1] = tensor.bytes - split.bytes[0];
+  split.partial = input;
+  return split;
+}
+
+// A scale follows the matmul it scales: same axis, same halves, whether or not its own byte count clears the
+// break-even. A kernel reads a column range of the weight and the matching range of its block scales, so the two
+// must be cut the same way. A 0-D per-tensor scale (the FP8 `weight_scale`, `weight_scale_2`, `input_scale`) has
+// no axis and stays whole on both spans, which is what its one value means.
+TensorSplit plan_artifact_split(const TensorSize& tensor, const TensorName& parsed, const TensorSplit* weight,
+                                PlacementMode mode) {
+  if (weight == nullptr) return plan_tensor_split(tensor, parsed, mode);
+  const TensorSplit& it_value = *weight;
+  TensorSplit split = whole_tensor(tensor);
+  if (it_value.axis == SplitAxis::Replicated) return split;
+  if (tensor.shape.size() < 2 || tensor.shape.size() > 3) return split;
+  const std::size_t axis_dim = it_value.axis == SplitAxis::Input ? tensor.shape.size() - 1 : 0;
+  const std::uint64_t extent = tensor.shape[axis_dim];
+  if (extent < 2 || extent % 2 != 0 || tensor.bytes % 2 != 0) return split;
+  split.axis = it_value.axis;
+  split.extent = extent;
+  split.count[0] = extent / 2;
+  split.begin[1] = split.count[0];
+  split.count[1] = extent - split.count[0];
+  split.bytes[0] = tensor.bytes / 2;
+  split.bytes[1] = tensor.bytes - split.bytes[0];
+  return split;  // an artifact is a matmul's input, never its output: no reduction of its own
+}
+
 }  // namespace
 
-std::optional<PlacementPlan> plan_placement(std::span<const TensorSize> tensors, std::string* error) {
+SpanLayout span_layout(const TensorSplit& split, int span) {
+  const std::size_t s = span == 0 ? 0 : 1;
+  SpanLayout out;
+  out.axis = split.axis;
+  out.begin = split.begin[s];
+  out.count = split.count[s];
+  out.total = split.extent;
+  out.partial = split.partial;
+  if (split.axis == SplitAxis::Input) {
+    out.rows = split.dims[0];
+    out.cols = split.count[s];
+  } else if (split.axis == SplitAxis::Output) {
+    out.rows = split.count[s];
+    out.cols = split.dims[1];
+  } else {
+    out.rows = split.dims[0];
+    out.cols = split.dims[1];
+  }
+  return out;
+}
+
+std::optional<PlacementMode> parse_placement_mode(std::string_view text) {
+  if (text.empty() || text == "ep" || text == "expert") return PlacementMode::ExpertParallel;
+  if (text == "tp" || text == "tp-input" || text == "input") return PlacementMode::TensorParallelInput;
+  if (text == "tp-output" || text == "output") return PlacementMode::TensorParallelOutput;
+  return std::nullopt;
+}
+
+std::optional<PlacementPlan> plan_placement(std::span<const TensorSize> tensors, std::string* error,
+                                            PlacementMode mode) {
   auto fail = [&](const std::string& what) -> std::optional<PlacementPlan> {
     if (error) *error = what;
     return std::nullopt;
@@ -60,6 +181,19 @@ std::optional<PlacementPlan> plan_placement(std::span<const TensorSize> tensors,
   std::map<int, ExpertTemplate> templates;
   std::uint64_t model_bytes = 0;
 
+  // First pass: the axis every matmul takes, from its weight tensor, so its scales can follow it below. A scale is
+  // grouped with the weight it scales by layer, projection and expert-ness, never by name.
+  using GroupKey = std::tuple<int, int, int>;
+  auto group_key = [](const TensorName& key) {
+    return GroupKey{key.layer, int(key.projection), key.role == Role::Expert ? 1 : 0};
+  };
+  std::map<GroupKey, TensorSplit> weight_split;
+  for (const TensorSize& t : tensors) {
+    const std::optional<TensorName> parsed = parse_tensor_name(t.name);
+    if (!parsed || parsed->role == Role::Vision || parsed->artifact != Artifact::Weight) continue;
+    weight_split[group_key(*parsed)] = plan_tensor_split(t, *parsed, mode);
+  }
+
   for (const TensorSize& t : tensors) {
     if (!seen.insert(t.name).second) return fail("duplicate tensor: " + t.name);
     const std::optional<TensorName> parsed = parse_tensor_name(t.name);
@@ -68,6 +202,11 @@ std::optional<PlacementPlan> plan_placement(std::span<const TensorSize> tensors,
 
     if (parsed->role != Role::Expert) {
       TensorSlot slot{t.name, parsed->projection, parsed->artifact, 0};
+      const auto group = weight_split.find(group_key(*parsed));
+      slot.split = parsed->artifact == Artifact::Weight
+                       ? plan_tensor_split(t, *parsed, mode)
+                       : plan_artifact_split(t, *parsed, group == weight_split.end() ? nullptr : &group->second,
+                                             mode);
       if (parsed->layer < 0) {
         slot.offset = model_bytes;
         model_bytes += t.bytes;
@@ -107,6 +246,12 @@ std::optional<PlacementPlan> plan_placement(std::span<const TensorSize> tensors,
     const auto it = tmpl.slots.find(key);
     if (it == tmpl.slots.end()) {
       tmpl.slots.emplace(key, std::make_pair(t.name, t.bytes));
+      const auto group = weight_split.find(group_key(*parsed));
+      tmpl.splits.emplace(key, parsed->artifact == Artifact::Weight
+                                   ? plan_tensor_split(t, *parsed, mode)
+                                   : plan_artifact_split(t, *parsed,
+                                                         group == weight_split.end() ? nullptr : &group->second,
+                                                         mode));
     } else if (it->second.second != t.bytes) {
       return fail("expert artifact size differs between experts: " + t.name);
     }
@@ -127,7 +272,9 @@ std::optional<PlacementPlan> plan_placement(std::span<const TensorSize> tensors,
     std::uint64_t offset = 0;
     for (const SlotKey& key : keys) {
       const auto& [source, bytes] = tmpl.slots.at(key);
-      lp.experts.slots.push_back(TensorSlot{source, key.first, key.second, offset});
+      TensorSlot slot{source, key.first, key.second, offset};
+      slot.split = tmpl.splits.at(key);
+      lp.experts.slots.push_back(std::move(slot));
       offset += bytes;
     }
     lp.experts.stride = offset;
@@ -168,6 +315,57 @@ std::optional<PlacementPlan> plan_placement(std::span<const TensorSize> tensors,
     }
   }
   plan.total_bytes = cursor;
+
+  // Tensor-parallel arena, in the same order on both spans: the model area, then every layer's dense area and
+  // expert block. Each slot's planes are sized by its own split, so a span's total follows from the inventory.
+  std::uint64_t span_cursor[2] = {0, 0};
+  for (TensorSlot& slot : plan.model) {
+    for (int d = 0; d < 2; ++d) {
+      span_cursor[d] = align_up(span_cursor[d], kPlaneAlign);
+      slot.span_offset[d] = span_cursor[d];
+      span_cursor[d] += slot.split.bytes[std::size_t(d)];
+    }
+  }
+  plan.model_bytes_span[0] = span_cursor[0];
+  plan.model_bytes_span[1] = span_cursor[1];
+  for (LayerPlan& lp : layers) {
+    for (int d = 0; d < 2; ++d) {
+      span_cursor[d] = align_up(span_cursor[d], kPlaneAlign);
+      lp.dense_arena_offset_span[d] = span_cursor[d];
+    }
+    std::uint64_t dense_end[2] = {lp.dense_arena_offset_span[0], lp.dense_arena_offset_span[1]};
+    for (TensorSlot& slot : lp.dense) {
+      for (int d = 0; d < 2; ++d) {
+        dense_end[d] = align_up(dense_end[d], kPlaneAlign);
+        slot.span_offset[d] = dense_end[d] - lp.dense_arena_offset_span[d];
+        dense_end[d] += slot.split.bytes[std::size_t(d)];
+      }
+    }
+    lp.dense_bytes_span[0] = dense_end[0] - lp.dense_arena_offset_span[0];
+    lp.dense_bytes_span[1] = dense_end[1] - lp.dense_arena_offset_span[1];
+    span_cursor[0] = dense_end[0];
+    span_cursor[1] = dense_end[1];
+    if (!lp.has_experts) continue;
+    const bool packed = templates.at(lp.layer).packed;
+    std::uint64_t stride_span[2] = {0, 0};
+    for (TensorSlot& slot : lp.experts.slots) {
+      for (int d = 0; d < 2; ++d) {
+        stride_span[d] = align_up(stride_span[d], kPlaneAlign);
+        slot.span_offset[d] = stride_span[d];
+        stride_span[d] += slot.split.bytes[std::size_t(d)];
+      }
+    }
+    for (int d = 0; d < 2; ++d) {
+      span_cursor[d] = align_up(span_cursor[d], kPlaneAlign);
+      lp.experts.arena_offset_span[d] = span_cursor[d];
+      lp.experts.stride_span[d] = stride_span[d];
+      lp.experts.bytes_span[d] = packed ? stride_span[d] : stride_span[d] * std::uint64_t(EXPERTS);
+      span_cursor[d] += lp.experts.bytes_span[d];
+    }
+  }
+  plan.total_bytes_span[0] = span_cursor[0];
+  plan.total_bytes_span[1] = span_cursor[1];
+  plan.mode = mode;
   plan.layers = std::move(layers);
   return plan;
 }
