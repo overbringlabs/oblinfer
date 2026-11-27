@@ -21,6 +21,15 @@
 // into the merged SplitState row: no staging, no events. When they do not, the peer card cannot read the host
 // card's q, k_new, v_new and cannot write its SplitStates there, so both cross pinned host memory with
 // events, the way the decoder's MoE hop does.
+//
+// A third shape splits the *KV heads* instead of the positions: when the two cards read alike, card 0 keeps
+// KV head 0 for the whole position range and card 1 keeps KV head 1, and each card runs the query heads that
+// group onto its own KV head all the way to `out`. The position grid, the column states and the combine are
+// untouched - each head's columns are computed by the same code in the same order - so the result is still
+// bit-identical to the un-banded launch, but the only things that cross the link are q, the new KV row and
+// 8 KB of output per layer instead of 1.06 MB of SplitStates in each direction. Measured on supra at 258048
+// (two 5070 Ti): the pinned tail is 103 us per layer with position bands and 20 with head bands, against a
+// 242 us split kernel.
 #pragma once
 
 #include <cstddef>
@@ -53,8 +62,13 @@ struct KvBands {
   KvBand bands[2] = {};
   int count = 1;      // 1 when the plan collapses (one device, or a capacity too small to split)
   int max_pos = 0;    // positions the bands cover together
-  int cut = 0;        // band 0 owns and stores positions [0, cut)
+  int cut = 0;        // band 0 owns and stores positions [0, cut); max_pos under a head split
   int overlap = 0;    // rows band 1 mirrors below the cut, so no column straddles cards
+  // True when the bands hold KV heads rather than position ranges: band b owns KV head b over [0, max_pos),
+  // its cache rows carry that one head, and no column state crosses the link.
+  bool by_head = false;
+  // KV heads one cache row of band 0 holds: two of a whole cache, one under either kind of split.
+  int kv_heads = kernels::ATTN_KV_HEADS;
 };
 
 // First band's length in global positions: max_pos * ratio/(1+ratio) rounded up to a multiple of KV_BLOCK,
@@ -70,14 +84,18 @@ int kv_band_overlap(int max_pos, int cut, int split_positions = KV_BAND_SPLIT_PO
 // Bytes of one cache side of `positions` positions, i.e. of one band. A row is ATTN_KV_HEADS *
 // ATTN_HEAD_DIM = 512 values, a whole number of KV_BLOCK blocks, so a band that starts and ends on a row
 // holds a contiguous slice of the un-banded cache in both arrays (values, then scales), in every format.
-std::size_t kv_band_bytes(int positions, kernels::KvType type);
+std::size_t kv_band_bytes(int positions, kernels::KvType type,
+                          int kv_heads = kernels::ATTN_KV_HEADS);
 
 // Allocates the bands on `dev0`/`dev1`. With two different devices band 0 owns [0, cut) and band 1 owns
 // [cut - overlap, max_pos), where cut comes from `ratio` unless a non-zero `cut` is passed. The same device
 // twice, or a cut >= max_pos, gives one band covering everything: the plain path. Nothing leaks on failure;
 // both bands end null. The types are per side, like -ctk/-ctv.
+// `by_head` asks for the KV-head split instead of the position split; it needs two different devices and a
+// capacity of at least two KV blocks' worth of rows. A caller that passes an explicit `cut` always gets the
+// position plan, which is what the tests use to cover it without a second card.
 bool kv_bands_init(KvBands* bands, int max_pos, int dev0, int dev1, kernels::KvType k_type, kernels::KvType v_type,
-                   std::string* error, float ratio = KV_BAND_RATIO, int cut = 0);
+                   std::string* error, float ratio = KV_BAND_RATIO, int cut = 0, bool by_head = false);
 void kv_bands_free(KvBands* bands);
 
 // The band that stores global position `pos`: band 1 owns [cut - overlap, max_pos), which includes the
@@ -108,8 +126,9 @@ struct KvBandExchange {
   float* q = nullptr;     // peer-side [ATTN_HEADS, ATTN_HEAD_DIM]
   float* k_new = nullptr;  // peer-side [ATTN_KV_HEADS, ATTN_HEAD_DIM]
   float* v_new = nullptr;
+  float* out = nullptr;                    // peer-side [ATTN_HEADS, ATTN_HEAD_DIM], a head split's half
   kernels::SplitState* scratch = nullptr;  // peer-side [ATTN_HEADS][kMaxSplits], same layout as `partial`
-  std::uint8_t* pinned = nullptr;          // query staging, then SplitState staging
+  std::uint8_t* pinned = nullptr;          // query staging, then SplitState staging, then the output block
 
   // Recorded on the host device: the query has reached pinned memory / the peer's states have been taken.
   cudaEvent_t q_ready = nullptr;
@@ -127,7 +146,10 @@ bool kv_band_exchange_init(KvBandExchange* exch, int host_device, int peer_devic
 void kv_band_exchange_free(KvBandExchange* exch);
 
 // Store the new row, run the flash split kernel per band over the columns that band holds whole, and merge
-// all `splits` columns into args.out on the first band's device.
+// all `splits` columns into args.out on the first band's device. Under a KV-head plan (`by_head`) every band
+// runs the whole column grid for the query heads that group onto its own KV head instead, merges those columns
+// itself, and only its half of `out` comes back over the link; the head range must then be the whole
+// [0, ATTN_HEADS).
 //
 // `args` supplies q, k_new, v_new, out, pos, max_pos, the cache element types and the head range; its cache
 // pointers, pos_begin/pos_end/partial/col_begin are overridden per band. Band 0 must start at position 0 and

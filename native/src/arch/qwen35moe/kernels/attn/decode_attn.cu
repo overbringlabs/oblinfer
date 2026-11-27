@@ -169,23 +169,24 @@ __device__ __forceinline__ float kv_at(const void* base, KvType type, std::size_
 }
 
 __global__ void kv_store_bf16_kernel(DecodeAttnArgs args) {
-  const int h = blockIdx.x;
+  // The grid is the cache's own KV heads, so a cache holding one of them stores one row.
+  const int h = args.kv_head_base + int(blockIdx.x);
   const int d = threadIdx.x;
   if (h >= ATTN_KV_HEADS || d >= kDim) return;
-  const std::size_t at = (std::size_t(args.pos - args.pos_begin) * ATTN_KV_HEADS + h) * kDim + d;
+  const std::size_t at = (std::size_t(args.pos - args.pos_begin) * args.kv_heads + int(blockIdx.x)) * kDim + d;
   static_cast<__nv_bfloat16*>(args.k_cache)[at] = __float2bfloat16(args.k_new[h * kDim + d]);
   static_cast<__nv_bfloat16*>(args.v_cache)[at] = __float2bfloat16(args.v_new[h * kDim + d]);
 }
 
 // q8_0 store: one warp per 32-value block, so the block scale and its 32 values never leave the warp.
 __global__ __launch_bounds__(256) void kv_store_q8_kernel(DecodeAttnArgs args) {
-  const int h = blockIdx.x;
+  const int h = args.kv_head_base + int(blockIdx.x);
   const int warp = threadIdx.x >> 5;
   const int lane = threadIdx.x & 31;
   if (h >= ATTN_KV_HEADS || warp >= kDim / KV_BLOCK) return;
   const int base_d = warp * KV_BLOCK;
   const int src = h * kDim + base_d + lane;
-  const std::size_t at = (std::size_t(args.pos - args.pos_begin) * ATTN_KV_HEADS + h) * kDim + base_d;
+  const std::size_t at = (std::size_t(args.pos - args.pos_begin) * args.kv_heads + int(blockIdx.x)) * kDim + base_d;
 
   float k = args.k_new[src];
   float v = args.v_new[src];
@@ -199,7 +200,7 @@ __global__ __launch_bounds__(256) void kv_store_q8_kernel(DecodeAttnArgs args) {
   const float kd = kmax > 0.0f ? kmax / 127.0f : 1.0f;
   const float vd = vmax > 0.0f ? vmax / 127.0f : 1.0f;
 
-  const std::uint64_t values = std::uint64_t(kv_cache_rows(args)) * ATTN_KV_HEADS * kDim;
+  const std::uint64_t values = kv_cache_values(args);
   const std::size_t block = at / KV_BLOCK;
   if (lane == 0) {
     const_cast<__half*>(kv_q8_scales(args.k_cache, values))[block] = __float2half(kd);
@@ -213,7 +214,7 @@ __global__ __launch_bounds__(256) void kv_store_q8_kernel(DecodeAttnArgs args) {
 // the block's sixteen bytes leave in one coalesced store. The high half-warp contributes 0 to the max, which
 // cannot change a maximum of absolute values.
 __global__ __launch_bounds__(256) void kv_store_q4_kernel(DecodeAttnArgs args) {
-  const int h = blockIdx.x;
+  const int h = args.kv_head_base + int(blockIdx.x);
   const int warp = threadIdx.x >> 5;
   const int lane = threadIdx.x & 31;
   if (h >= ATTN_KV_HEADS || warp >= kDim / KV_BLOCK) return;
@@ -236,8 +237,8 @@ __global__ __launch_bounds__(256) void kv_store_q4_kernel(DecodeAttnArgs args) {
   const float kd = kmax > 0.0f ? kmax / 8.0f : 1.0f;
   const float vd = vmax > 0.0f ? vmax / 8.0f : 1.0f;
 
-  const std::uint64_t values = std::uint64_t(kv_cache_rows(args)) * ATTN_KV_HEADS * kDim;
-  const std::size_t at = (std::size_t(args.pos - args.pos_begin) * ATTN_KV_HEADS + h) * kDim + base_d;
+  const std::uint64_t values = kv_cache_values(args);
+  const std::size_t at = (std::size_t(args.pos - args.pos_begin) * args.kv_heads + int(blockIdx.x)) * kDim + base_d;
   if (lane == 0) {
     const_cast<__half*>(kv_q4_scales(args.k_cache, values))[at / KV_BLOCK] = __float2half(kd);
     const_cast<__half*>(kv_q4_scales(args.v_cache, values))[at / KV_BLOCK] = __float2half(vd);
@@ -251,10 +252,10 @@ __global__ __launch_bounds__(256) void kv_store_q4_kernel(DecodeAttnArgs args) {
 __global__ __launch_bounds__(kDim) void decode_kernel(DecodeAttnArgs args) {
   const int h = args.head_begin + blockIdx.x;  // absolute query head; the grid is the head range
   const int d = threadIdx.x;
-  const int kh = h / kGroup;
+  const int kh = h / kGroup - args.kv_head_base;
   const int warp = threadIdx.x >> 5;
   const int lane = threadIdx.x & 31;
-  const std::uint64_t cache_values = std::uint64_t(kv_cache_rows(args)) * ATTN_KV_HEADS * kDim;
+  const std::uint64_t cache_values = kv_cache_values(args);
 
   __shared__ float scores[ATTN_CHUNK];
   __shared__ float warp_sums[kWarps];
@@ -279,7 +280,7 @@ __global__ __launch_bounds__(kDim) void decode_kernel(DecodeAttnArgs args) {
 
     // One warp per position: score[i] = q . k(base + i).
     for (int i = warp; i < len; i += kWarps) {
-      const std::size_t kbase = (std::size_t(base + i) * ATTN_KV_HEADS + kh) * kDim;
+      const std::size_t kbase = (std::size_t(base + i) * args.kv_heads + kh) * kDim;
       float dot = 0.0f;
 #pragma unroll
       for (int r = 0; r < 8; ++r) dot += q_reg[r] * kv_at(args.k_cache, args.kv_type_k, kbase + lane + r * 32, cache_values);
@@ -323,7 +324,8 @@ __global__ __launch_bounds__(kDim) void decode_kernel(DecodeAttnArgs args) {
     acc *= rescale;
     for (int i = 0; i < len; ++i) {
       const float p = expf(scores[i] - m_new);
-      acc += p * kv_at(args.v_cache, args.kv_type_v, (std::size_t(base + i) * ATTN_KV_HEADS + kh) * kDim + d, cache_values);
+      acc += p * kv_at(args.v_cache, args.kv_type_v,
+                       (std::size_t(base + i) * args.kv_heads + kh) * kDim + d, cache_values);
     }
 
     if (threadIdx.x == 0) {
@@ -341,7 +343,7 @@ __global__ __launch_bounds__(kDim) void decode_kernel(DecodeAttnArgs args) {
 __global__ __launch_bounds__(512) void kv_store_mixed_kernel(DecodeAttnArgs args) {
   const int half = threadIdx.x / 256;
   const int t = threadIdx.x % 256;
-  const int h = blockIdx.x;
+  const int h = args.kv_head_base + int(blockIdx.x);
   const int warp = t >> 5;
   const int lane = t & 31;
   if (h >= ATTN_KV_HEADS) return;
@@ -353,15 +355,15 @@ __global__ __launch_bounds__(512) void kv_store_mixed_kernel(DecodeAttnArgs args
   if (type == KvType::Bf16) {
     const int d = t;
     if (d >= kDim) return;
-    const std::size_t at = (std::size_t(row) * ATTN_KV_HEADS + h) * kDim + d;
+    const std::size_t at = (std::size_t(row) * args.kv_heads + int(blockIdx.x)) * kDim + d;
     static_cast<__nv_bfloat16*>(dst)[at] = __float2bfloat16(src[h * kDim + d]);
     return;
   }
   if (warp >= kDim / KV_BLOCK) return;
   const int base_d = warp * KV_BLOCK;
-  const std::size_t at = (std::size_t(row) * ATTN_KV_HEADS + h) * kDim + base_d;
+  const std::size_t at = (std::size_t(row) * args.kv_heads + int(blockIdx.x)) * kDim + base_d;
   const std::size_t block = at / KV_BLOCK;
-  const std::uint64_t values = std::uint64_t(kv_cache_rows(args)) * ATTN_KV_HEADS * kDim;
+  const std::uint64_t values = kv_cache_values(args);
   if (type == KvType::Q8_0) {
     float v = src[h * kDim + base_d + lane];
     float vmax = fabsf(v);
@@ -434,10 +436,10 @@ struct KvStage {
 // instead, so the staged words stay finite — the value update of that stream multiplies them by a zero weight
 // and zero times an infinity would be a NaN.
 template <KvType TK, KvType TV, bool GUARD>
-__device__ __forceinline__ void load_kv(const std::uint64_t cache_values, int band, int kh, int d0, int p, int end,
-                                        void* k_cache, void* v_cache, KvStage& s) {
+__device__ __forceinline__ void load_kv(const std::uint64_t cache_values, int band, int kh, int kv_heads, int d0,
+                                        int p, int end, void* k_cache, void* v_cache, KvStage& s) {
   const int row = (GUARD && p >= end) ? end - 1 : p;
-  const std::size_t at = (std::size_t(row - band) * ATTN_KV_HEADS + kh) * kDim + d0;
+  const std::size_t at = (std::size_t(row - band) * kv_heads + kh) * kDim + d0;
 
   if constexpr (TK == KvType::Q8_0) {
     const int4 r = *reinterpret_cast<const int4*>(kv_q8_values(k_cache) + at);
@@ -526,10 +528,11 @@ __device__ __forceinline__ void split_step(const KvStage& st_in, int p, int end,
 template <KvType KTYPE_K, KvType KTYPE_V, int HPAIR>
 __global__ __launch_bounds__(kDim) void decode_split_kernel(DecodeAttnArgs args) {
   const int h0 = args.head_begin + int(blockIdx.x) * HPAIR;
-  const int kh = h0 / kGroup;  // HPAIR divides the group, so every head of the block shares one KV head
+  // HPAIR divides the group, so every head of the block shares one KV head; the cache may hold only that one.
+  const int kh = h0 / kGroup - args.kv_head_base;
   const int warp = threadIdx.x >> 5;
   const int lane = threadIdx.x & 31;
-  const std::uint64_t cache_values = std::uint64_t(kv_cache_rows(args)) * ATTN_KV_HEADS * kDim;
+  const std::uint64_t cache_values = kv_cache_values(args);
   const int band = args.pos_begin;  // global position of this cache's row 0
 
   // The column grid is cut from pos and splits alone — ceil((pos + 1) / splits) positions per column — exactly
@@ -585,8 +588,8 @@ __global__ __launch_bounds__(kDim) void decode_split_kernel(DecodeAttnArgs args)
   for (; i0 + kStage * kStepPos <= end; i0 += kStage * kStepPos) {
 #pragma unroll
     for (int s = 0; s < kStage; ++s) {
-      load_kv<KTYPE_K, KTYPE_V, false>(cache_values, band, kh, d0, i0 + s * kStepPos + sub, end, args.k_cache,
-                                       args.v_cache, stages[s]);
+      load_kv<KTYPE_K, KTYPE_V, false>(cache_values, band, kh, args.kv_heads, d0, i0 + s * kStepPos + sub, end,
+                                       args.k_cache, args.v_cache, stages[s]);
     }
 #pragma unroll
     for (int s = 0; s < kStage; ++s) {
@@ -594,13 +597,13 @@ __global__ __launch_bounds__(kDim) void decode_split_kernel(DecodeAttnArgs args)
     }
   }
   for (; i0 + kStepPos <= end; i0 += kStepPos) {
-    load_kv<KTYPE_K, KTYPE_V, false>(cache_values, band, kh, d0, i0 + sub, end, args.k_cache, args.v_cache,
-                                     stages[0]);
+    load_kv<KTYPE_K, KTYPE_V, false>(cache_values, band, kh, args.kv_heads, d0, i0 + sub, end, args.k_cache,
+                                     args.v_cache, stages[0]);
     split_step<KTYPE_K, KTYPE_V, HPAIR, false>(stages[0], i0 + sub, end, st);
   }
   if (i0 < end) {
-    load_kv<KTYPE_K, KTYPE_V, true>(cache_values, band, kh, d0, i0 + sub, end, args.k_cache, args.v_cache,
-                                   stages[0]);
+    load_kv<KTYPE_K, KTYPE_V, true>(cache_values, band, kh, args.kv_heads, d0, i0 + sub, end, args.k_cache,
+                                    args.v_cache, stages[0]);
     split_step<KTYPE_K, KTYPE_V, HPAIR, true>(stages[0], i0 + sub, end, st);
   }
 
@@ -716,13 +719,13 @@ cudaError_t decode_kv_store(const DecodeAttnArgs& args, cudaStream_t stream) {
   // A band that does not hold `pos` has no row to write: the owning band's store covers the new token.
   if (args.pos < args.pos_begin || (args.pos_end >= 0 && args.pos >= args.pos_end)) return cudaSuccess;
   if (args.kv_type_k == KvType::Bf16 && args.kv_type_v == KvType::Bf16) {
-    kv_store_bf16_kernel<<<ATTN_KV_HEADS, kDim, 0, stream>>>(args);
+    kv_store_bf16_kernel<<<args.kv_heads, kDim, 0, stream>>>(args);
   } else if (args.kv_type_k == KvType::Q8_0 && args.kv_type_v == KvType::Q8_0) {
-    kv_store_q8_kernel<<<ATTN_KV_HEADS, 256, 0, stream>>>(args);
+    kv_store_q8_kernel<<<args.kv_heads, 256, 0, stream>>>(args);
   } else if (args.kv_type_k == KvType::Q4_0 && args.kv_type_v == KvType::Q4_0) {
-    kv_store_q4_kernel<<<ATTN_KV_HEADS, 256, 0, stream>>>(args);
+    kv_store_q4_kernel<<<args.kv_heads, 256, 0, stream>>>(args);
   } else {
-    kv_store_mixed_kernel<<<ATTN_KV_HEADS, 2 * 256, 0, stream>>>(args);
+    kv_store_mixed_kernel<<<args.kv_heads, 2 * 256, 0, stream>>>(args);
   }
   return cudaGetLastError();
 }

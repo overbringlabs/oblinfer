@@ -4,6 +4,8 @@
 #include "arch/qwen35moe/kernels/attn/kv_bands.h"
 
 #include <algorithm>
+#include <cstdlib>
+#include <string>
 
 namespace ingine::arch::qwen35moe {
 
@@ -40,15 +42,19 @@ constexpr std::size_t kKvBytes = std::size_t(ATTN_KV_HEADS) * ATTN_HEAD_DIM * si
 constexpr std::size_t kStateBytes = std::size_t(ATTN_HEADS) * kMaxSplits * sizeof(SplitState);
 
 // Pinned staging: the query block and the new KV row (fixed sizes, so nothing is allocated per step), then
-// the SplitState mirror. Every offset is a multiple of 4, which is what float and SplitState need; the value
-// arrays the split kernel reads live in the device allocations, not here.
-constexpr std::size_t kPinnedBytes = kQBytes + 2 * kKvBytes + kStateBytes;
+// the SplitState mirror, then the trailing block a head split hands the peer's half of `out` back through.
+// Every offset is a multiple of 4, which is what float and SplitState need; the value arrays the split kernel
+// reads live in the device allocations, not here.
+constexpr std::size_t kPinnedBytes = kQBytes + 2 * kKvBytes + kStateBytes + kQBytes;
 
 float* pinned_q(const KvBandExchange& e) { return reinterpret_cast<float*>(e.pinned); }
 float* pinned_k(const KvBandExchange& e) { return reinterpret_cast<float*>(e.pinned + kQBytes); }
 float* pinned_v(const KvBandExchange& e) { return reinterpret_cast<float*>(e.pinned + kQBytes + kKvBytes); }
 SplitState* pinned_states(const KvBandExchange& e) {
   return reinterpret_cast<SplitState*>(e.pinned + kQBytes + 2 * kKvBytes);
+}
+float* pinned_out(const KvBandExchange& e) {
+  return reinterpret_cast<float*>(e.pinned + kQBytes + 2 * kKvBytes + kStateBytes);
 }
 
 }  // namespace
@@ -70,17 +76,67 @@ int kv_band_overlap(int max_pos, int cut, int split_positions) {
   return std::min(round_block(std::max(by_cap, by_rule)), cut);
 }
 
-std::size_t kv_band_bytes(int positions, KvType type) {
-  if (positions <= 0) return 0;
-  return std::size_t(kernels::kv_cache_bytes(type, positions));
+std::size_t kv_band_bytes(int positions, KvType type, int kv_heads) {
+  if (positions <= 0 || kv_heads <= 0) return 0;
+  return std::size_t(kernels::kv_cache_bytes(type, positions, kv_heads));
 }
 
 bool kv_bands_init(KvBands* bands, int max_pos, int dev0, int dev1, KvType k_type, KvType v_type,
-                   std::string* error, float ratio, int cut) {
+                   std::string* error, float ratio, int cut, bool by_head) {
   if (!bands) return fail(error, "kv_bands_init: null bands");
   *bands = KvBands{};
   if (max_pos <= 0) return fail(error, "kv_bands_init: max_pos must be positive");
   bands->max_pos = max_pos;
+  // QWEN35MOE_KV_BAND_HEADS=1 asks for the KV-head split below. It stays opt-in for now: the decoder's batched
+  // (verify) attention runs its own per-band launches over *position* ranges, so the default can only flip once
+  // that path knows about `by_head`. The single-token path needs nothing from the caller.
+  if (!by_head) {
+    const char* want = std::getenv("QWEN35MOE_KV_BAND_HEADS");
+    by_head = want != nullptr && std::string(want) != "0";
+  }
+  // The KV-head split: one card per KV head, each holding the whole position range. It is the plan for a pair
+  // of cards that read alike, because then a position split buys only the second card's bandwidth and charges
+  // for it with a SplitState round trip every layer.
+  if (by_head && dev1 != dev0 && cut == 0) {
+    if (max_pos < kBlock) return fail(error, "kv_bands_init: head split needs a block of rows");
+    auto alloc_head = [&](KvBand& band, int dev) -> bool {
+      band.device = dev;
+      band.pos_begin = 0;
+      band.pos_end = max_pos;
+      if (!ok(cudaSetDevice(dev), "kv_bands_init: set device", error)) return false;
+      void* k = nullptr;
+      void* v = nullptr;
+      const std::size_t kbytes = kv_band_bytes(max_pos, k_type, 1);
+      const std::size_t vbytes = kv_band_bytes(max_pos, v_type, 1);
+      if (!ok(cudaMalloc(&k, kbytes), "kv_bands_init: k cache", error)) return false;
+      if (!ok(cudaMalloc(&v, vbytes), "kv_bands_init: v cache", error)) {
+        cudaFree(k);
+        band = KvBand{};
+        return false;
+      }
+      if (!ok(cudaMemset(k, 0, kbytes), "kv_bands_init: zero k", error) ||
+          !ok(cudaMemset(v, 0, vbytes), "kv_bands_init: zero v", error)) {
+        cudaFree(k);
+        cudaFree(v);
+        band = KvBand{};
+        return false;
+      }
+      band.k = k;
+      band.v = v;
+      return true;
+    };
+    if (!alloc_head(bands->bands[0], dev0) || !alloc_head(bands->bands[1], dev1)) {
+      kv_bands_free(bands);
+      return false;
+    }
+    bands->count = 2;
+    bands->by_head = true;
+    bands->kv_heads = 1;
+    bands->cut = max_pos;
+    bands->overlap = 0;
+    cudaSetDevice(dev0);
+    return true;
+  }
   // An explicit cut wins, including on one device: that is how the band arithmetic gets covered without a
   // second card.
   int want = cut > 0 ? std::min(cut, max_pos) : (dev1 == dev0 ? max_pos : kv_band_cut(max_pos, ratio));
@@ -177,6 +233,7 @@ bool kv_band_exchange_init(KvBandExchange* exch, int host_device, int peer_devic
   good = ok(cudaMalloc(reinterpret_cast<void**>(&exch->q), kQBytes), "exchange q", error) && good;
   good = ok(cudaMalloc(reinterpret_cast<void**>(&exch->k_new), kKvBytes), "exchange k_new", error) && good;
   good = ok(cudaMalloc(reinterpret_cast<void**>(&exch->v_new), kKvBytes), "exchange v_new", error) && good;
+  good = ok(cudaMalloc(reinterpret_cast<void**>(&exch->out), kQBytes), "exchange out", error) && good;
   good = ok(cudaMalloc(reinterpret_cast<void**>(&exch->scratch), kStateBytes), "exchange scratch", error) && good;
   good = ok(cudaEventCreateWithFlags(&exch->q_consumed, cudaEventDisableTiming), "event q_consumed", error) && good;
   good = ok(cudaEventCreateWithFlags(&exch->states_ready, cudaEventDisableTiming), "event states_ready", error) &&
@@ -202,6 +259,7 @@ void kv_band_exchange_free(KvBandExchange* exch) {
     if (exch->q) cudaFree(exch->q);
     if (exch->k_new) cudaFree(exch->k_new);
     if (exch->v_new) cudaFree(exch->v_new);
+    if (exch->out) cudaFree(exch->out);
     if (exch->scratch) cudaFree(exch->scratch);
     if (exch->q_consumed) cudaEventDestroy(exch->q_consumed);
     if (exch->states_ready) cudaEventDestroy(exch->states_ready);
@@ -238,6 +296,117 @@ bool decode_attention_bands(const DecodeAttnArgs& args, const KvBands& bands, Sp
     return fail(error, "decode_attention_bands: the exchange does not match the band devices");
   }
   if (cross && !s1) return fail(error, "decode_attention_bands: a two-card plan needs a peer stream");
+
+  // A head split has no column boundary at all: each card runs the whole grid for the KV head it holds, and
+  // merges its own columns into its own half of `out`. Nothing but q, the new row and that half crosses.
+  if (bands.by_head) {
+    if (bands.bands[0].device == bands.bands[1].device) {
+      return fail(error, "decode_attention_bands: a head split needs two devices");
+    }
+    if (args.head_begin != 0 || args.head_count != ATTN_HEADS) {
+      return fail(error, "decode_attention_bands: a head split runs the whole head range");
+    }
+    if (!exch || !s1) return fail(error, "decode_attention_bands: a head split needs an exchange and a peer stream");
+    if (exch->host_device != bands.bands[0].device || exch->peer_device != bands.bands[1].device) {
+      return fail(error, "decode_attention_bands: the exchange does not match the band devices");
+    }
+    constexpr int kPerBand = ATTN_HEADS / 2;
+    int prev_device = 0;
+    if (!ok(cudaGetDevice(&prev_device), "decode_attention_bands: get device", error)) return false;
+    struct Restore {
+      int device;
+      ~Restore() { cudaSetDevice(device); }
+    } restore{prev_device};
+
+    // Card 1 needs the new row (it stores its own KV head) and the query (it scores its own heads).
+    if (!ok(cudaSetDevice(exch->host_device), "head split: set host", error)) return false;
+    if (exch->q_pending && !ok(cudaStreamWaitEvent(s0, exch->q_consumed, 0), "head split: wait q free", error)) {
+      return false;
+    }
+    if (!ok(cudaMemcpyAsync(pinned_k(*exch), args.k_new, kKvBytes, cudaMemcpyDeviceToHost, s0), "head split: k out",
+            error))
+      return false;
+    if (!ok(cudaMemcpyAsync(pinned_v(*exch), args.v_new, kKvBytes, cudaMemcpyDeviceToHost, s0), "head split: v out",
+            error))
+      return false;
+    if (!ok(cudaMemcpyAsync(pinned_q(*exch), args.q, kQBytes, cudaMemcpyDeviceToHost, s0), "head split: q out",
+            error))
+      return false;
+    if (!ok(cudaEventRecord(exch->q_ready, s0), "head split: q ready", error)) return false;
+    exch->q_pending = true;
+
+    DecodeAttnArgs peer = args;
+    peer.k_cache = bands.bands[1].k;
+    peer.v_cache = bands.bands[1].v;
+    peer.max_pos = bands.max_pos;
+    peer.pos_begin = 0;
+    peer.pos_end = bands.max_pos;
+    peer.kv_heads = 1;
+    peer.kv_head_base = 1;
+    peer.head_begin = kPerBand;
+    peer.head_count = ATTN_HEADS - kPerBand;
+    peer.q = exch->q;
+    peer.k_new = exch->k_new;
+    peer.v_new = exch->v_new;
+    peer.out = exch->out;
+    peer.partial = exch->scratch;
+    peer.col_begin = 0;
+    peer.splits = splits;
+
+    if (!ok(cudaSetDevice(bands.bands[1].device), "head split: set peer", error)) return false;
+    if (!ok(cudaStreamWaitEvent(s1, exch->q_ready, 0), "head split: wait q ready", error)) return false;
+    if (exch->states_pending &&
+        !ok(cudaStreamWaitEvent(s1, exch->states_consumed, 0), "head split: wait out consumed", error)) {
+      return false;
+    }
+    if (!ok(cudaMemcpyAsync(exch->k_new, pinned_k(*exch), kKvBytes, cudaMemcpyHostToDevice, s1), "head split: k in",
+            error))
+      return false;
+    if (!ok(cudaMemcpyAsync(exch->v_new, pinned_v(*exch), kKvBytes, cudaMemcpyHostToDevice, s1), "head split: v in",
+            error))
+      return false;
+    if (!ok(cudaMemcpyAsync(exch->q, pinned_q(*exch), kQBytes, cudaMemcpyHostToDevice, s1), "head split: q in",
+            error))
+      return false;
+    if (!ok(cudaEventRecord(exch->q_consumed, s1), "head split: q consumed", error)) return false;
+    exch->q_pending = false;
+    if (!ok(kernels::decode_kv_store(peer, s1), "head split: store", error)) return false;
+    if (!ok(kernels::decode_split(peer, splits, s1), "head split: split", error)) return false;
+    if (!ok(kernels::decode_combine(peer, s1), "head split: combine", error)) return false;
+    const std::size_t half_bytes = std::size_t(ATTN_HEADS - kPerBand) * ATTN_HEAD_DIM * sizeof(float);
+    if (!ok(cudaMemcpyAsync(pinned_out(*exch), exch->out + std::size_t(kPerBand) * ATTN_HEAD_DIM, half_bytes,
+                            cudaMemcpyDeviceToHost, s1),
+            "head split: out back", error))
+      return false;
+    if (!ok(cudaEventRecord(exch->states_ready, s1), "head split: out ready", error)) return false;
+    exch->states_pending = true;
+
+    // The host card's band, over the same columns and the same positions on its own KV head.
+    if (!ok(cudaSetDevice(bands.bands[0].device), "head split: set host", error)) return false;
+    DecodeAttnArgs host = args;
+    host.k_cache = bands.bands[0].k;
+    host.v_cache = bands.bands[0].v;
+    host.max_pos = bands.max_pos;
+    host.pos_begin = 0;
+    host.pos_end = bands.max_pos;
+    host.kv_heads = 1;
+    host.kv_head_base = 0;
+    host.head_begin = 0;
+    host.head_count = kPerBand;
+    host.partial = partial;
+    host.col_begin = 0;
+    host.splits = splits;
+    if (!ok(kernels::decode_kv_store(host, s0), "head split: store host", error)) return false;
+    if (!ok(kernels::decode_split(host, splits, s0), "head split: split host", error)) return false;
+    if (!ok(kernels::decode_combine(host, s0), "head split: combine host", error)) return false;
+    if (!ok(cudaStreamWaitEvent(s0, exch->states_ready, 0), "head split: wait out", error)) return false;
+    if (!ok(cudaMemcpyAsync(args.out + std::size_t(kPerBand) * ATTN_HEAD_DIM, pinned_out(*exch), half_bytes,
+                            cudaMemcpyHostToDevice, s0),
+            "head split: out in", error))
+      return false;
+    if (!ok(cudaEventRecord(exch->states_consumed, s0), "head split: out consumed", error)) return false;
+    return true;
+  }
 
   // Columns [0, c1) end at or before the boundary and run on band 0; columns [c1, splits) start inside band
   // 1's mirror and run there. c1 == splits means the query never crossed the boundary, c1 == 0 that even the

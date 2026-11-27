@@ -45,8 +45,8 @@ inline constexpr int KV_BLOCK = 32;
 // of 16 for every supported context). q4_0's value array is half as long as q8_0's, one byte per two values.
 // The split kernel reads aligned 8- or 16-byte windows per lane, so callers must hand it a 16-byte aligned
 // base for every format; a sub-allocation (a band) has to keep that alignment, which block-aligned rows do.
-inline std::uint64_t kv_cache_bytes(KvType type, int max_pos) {
-  const std::uint64_t values = std::uint64_t(max_pos) * ATTN_KV_HEADS * ATTN_HEAD_DIM;
+inline std::uint64_t kv_cache_bytes(KvType type, int max_pos, int kv_heads = ATTN_KV_HEADS) {
+  const std::uint64_t values = std::uint64_t(max_pos) * std::uint64_t(kv_heads) * ATTN_HEAD_DIM;
   const std::uint64_t scales = (values / KV_BLOCK) * sizeof(__half);
   if (type == KvType::Bf16) return values * 2;
   if (type == KvType::Q4_0) return values / 2 + scales;
@@ -120,6 +120,12 @@ struct DecodeAttnArgs {
   SplitState* partial = nullptr;
   int splits = 0;
   int col_begin = 0;
+  // KV heads per cache row, and the absolute index of the head a cache's row 0 holds. One whole cache carries
+  // both KV heads, which is the default every un-banded caller keeps; a cache that holds a single KV head (one
+  // band of a head split, see kv_bands.h) sets kv_heads = 1 and kv_head_base to the head it owns. The row
+  // layout is then [rows, kv_heads, ATTN_HEAD_DIM], so the same index arithmetic serves both.
+  int kv_heads = ATTN_KV_HEADS;
+  int kv_head_base = 0;
 };
 
 // Rows the cache pointers span: the band width when a band is set, otherwise the whole capacity. The scale
@@ -129,9 +135,14 @@ __host__ __device__ inline int kv_cache_rows(const DecodeAttnArgs& args) {
   return args.pos_end >= 0 ? args.pos_end - args.pos_begin : args.max_pos;
 }
 
+// Values one side of the cache spans, which is where its block scales start.
+__host__ __device__ inline std::uint64_t kv_cache_values(const DecodeAttnArgs& args) {
+  return std::uint64_t(kv_cache_rows(args)) * std::uint64_t(args.kv_heads) * ATTN_HEAD_DIM;
+}
+
 // Stores k_new/v_new at `pos`, then attends over 0..pos for the query heads [head_begin, head_begin +
-// head_count), writing `out` at those absolute head offsets. The store always covers every KV head, so a
-// partial range still leaves the cache consistent. A band window is honoured: the store goes to row
+// head_count), writing `out` at those absolute head offsets. The store covers every KV head the cache holds, so
+// a partial head range still leaves the cache consistent. A band window is honoured: the store goes to row
 // `pos - pos_begin` and is skipped when `pos` falls outside the band. Allocates nothing, synchronises
 // nothing. Returns cudaErrorInvalidValue for a range outside [0, ATTN_HEADS) or an empty range, or for a
 // malformed band, before launching anything.

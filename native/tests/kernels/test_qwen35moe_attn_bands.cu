@@ -19,8 +19,10 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -417,7 +419,7 @@ struct Case {
 };
 
 Case make_case(int max_pos, int pos, int head_begin, int head_count, attn::KvType type, unsigned seed,
-               int splits = 0) {
+               int splits = 0, bool with_ref = true) {
   Case c;
   c.max_pos = max_pos;
   c.pos = pos;
@@ -435,6 +437,7 @@ Case make_case(int max_pos, int pos, int head_begin, int head_count, attn::KvTyp
   c.kc = fill_cache(type, max_pos, rng);
   c.vc = fill_cache(type, max_pos, rng);
 
+  if (!with_ref) return c;
   c.ref.assign(std::size_t(H) * D, kSentinel);
   attn::DecodeAttnArgs o{};
   o.q = c.q.data();
@@ -511,8 +514,23 @@ struct Activations {
   std::vector<float> result() const { return out.download<float>(std::size_t(H) * D); }
 };
 
+std::vector<std::uint8_t> pack_head_band(attn::KvType type, const std::vector<std::uint8_t>& whole, int max_pos,
+                                         int head);
+
 // Cache bytes into a plan's bands, from the case's un-banded whole cache.
 void fill_plan(const Case& c, const kva::KvBands& bands) {
+  if (bands.by_head) {
+    for (int b = 0; b < 2; ++b) {
+      const kva::KvBand& band = bands.bands[b];
+      if (band.device < 0 || !band.k) continue;
+      const std::vector<std::uint8_t> pk = pack_head_band(c.type, c.kc, c.max_pos, b);
+      const std::vector<std::uint8_t> pv = pack_head_band(c.type, c.vc, c.max_pos, b);
+      INGINE_TEST_CUDA(cudaSetDevice(band.device));
+      INGINE_TEST_CUDA(cudaMemcpy(band.k, pk.data(), pk.size(), cudaMemcpyHostToDevice));
+      INGINE_TEST_CUDA(cudaMemcpy(band.v, pv.data(), pv.size(), cudaMemcpyHostToDevice));
+    }
+    return;
+  }
   for (const kva::KvBand& band : bands.bands) {
     if (band.device < 0 || !band.k) continue;
     const std::vector<std::uint8_t> pk = pack_band(c.type, c.kc, c.max_pos, band.pos_begin, band.pos_end);
@@ -521,6 +539,195 @@ void fill_plan(const Case& c, const kva::KvBands& bands) {
     INGINE_TEST_CUDA(cudaMemcpy(band.k, pk.data(), pk.size(), cudaMemcpyHostToDevice));
     INGINE_TEST_CUDA(cudaMemcpy(band.v, pv.data(), pv.size(), cudaMemcpyHostToDevice));
   }
+}
+
+// A band's cache under the KV-head split: rows [0, max_pos) of one KV head, so it is a strided slice of the
+// un-banded cache rather than a contiguous one. Values are position-major and the scales follow the values, as
+// in the whole cache, so the band's own block grid starts at its row 0.
+std::vector<std::uint8_t> pack_head_band(attn::KvType type, const std::vector<std::uint8_t>& whole, int max_pos,
+                                         int head) {
+  const std::size_t values = std::size_t(max_pos) * kValuesPerPos;
+  const std::size_t band_values = std::size_t(max_pos) * D;
+  std::vector<std::uint8_t> out;
+  if (type == attn::KvType::Bf16) {
+    auto* src = reinterpret_cast<const __nv_bfloat16*>(whole.data());
+    out.resize(band_values * 2);
+    auto* dst = reinterpret_cast<__nv_bfloat16*>(out.data());
+    for (int p = 0; p < max_pos; ++p) {
+      for (int d = 0; d < D; ++d) dst[std::size_t(p) * D + d] = src[std::size_t(p) * kValuesPerPos + head * D + d];
+    }
+    return out;
+  }
+  const std::size_t band_bytes = attn::kv_value_bytes(type, band_values);
+  const std::size_t whole_bytes = attn::kv_value_bytes(type, values);
+  const std::size_t band_scales = band_values / attn::KV_BLOCK * sizeof(__half);
+  const std::size_t per_pos_bytes = attn::kv_value_bytes(type, kValuesPerPos);
+  const std::size_t per_head_bytes = attn::kv_value_bytes(type, D);
+  const std::size_t per_pos_scales = kValuesPerPos / attn::KV_BLOCK * sizeof(__half);
+  const std::size_t per_head_scales = D / attn::KV_BLOCK * sizeof(__half);
+  out.resize(band_bytes + band_scales);
+  for (int p = 0; p < max_pos; ++p) {
+    std::memcpy(out.data() + std::size_t(p) * per_head_bytes,
+                whole.data() + std::size_t(p) * per_pos_bytes + std::size_t(head) * per_head_bytes,
+                per_head_bytes);
+    std::memcpy(out.data() + band_bytes + std::size_t(p) * per_head_scales,
+                whole.data() + whole_bytes + std::size_t(p) * per_pos_scales + std::size_t(head) * per_head_scales,
+                per_head_scales);
+  }
+  return out;
+}
+
+// Byte comparison for a one-KV-head cache: the value section is [max_pos, D] and the scales follow it, so the
+// row a byte belongs to is derived from D rather than from a whole cache row. Only the row the store rewrote
+// may sit one LSB off, for the reason band_bytes_match gives.
+bool head_bytes_match(attn::KvType type, const std::vector<std::uint8_t>& got,
+                      const std::vector<std::uint8_t>& want, int max_pos, int written_row) {
+  if (got.size() != want.size()) {
+    std::printf("FAIL head bytes: size %zu vs %zu\n", got.size(), want.size());
+    return false;
+  }
+  const std::size_t band_values = std::size_t(max_pos) * D;
+  const std::size_t value_bytes = type == attn::KvType::Bf16 ? band_values * 2
+                                                             : attn::kv_value_bytes(type, band_values);
+  for (std::size_t i = 0; i < value_bytes; ++i) {
+    const int row = type == attn::KvType::Q4_0 ? int(2 * i / D) : int(i / (type == attn::KvType::Bf16 ? 2 * D : D));
+    if (row == written_row && type != attn::KvType::Bf16) {
+      const int diff = std::abs(int(got[i]) - int(want[i]));
+      if (diff > 1) {
+        std::printf("FAIL head bytes: byte %zu of row %d differs by %d\n", i, row, diff);
+        return false;
+      }
+      continue;
+    }
+    if (got[i] != want[i]) {
+      std::printf("FAIL head bytes: byte %zu of row %d is %02x want %02x\n", i, row, got[i], want[i]);
+      return false;
+    }
+  }
+  for (std::size_t i = value_bytes; i < got.size(); ++i) {
+    if (got[i] != want[i]) {
+      std::printf("FAIL head bytes: scale byte %zu differs\n", i);
+      return false;
+    }
+  }
+  return true;
+}
+
+// One case under the KV-head split: card 0 holds KV head 0 over the whole capacity and card 1 holds head 1, each
+// merging its own columns. The output must be bit-identical to the single-cache run and must match the FP64
+// reference, and each band must hold exactly the reference bytes of the head it owns.
+bool run_head_case(const char* tag, const Case& c, const std::vector<int>& devs) {
+  std::string err;
+  const int splits = c.columns();
+  const int dev0 = devs[0];
+  const int dev1 = devs.size() > 1 ? devs[1] : devs[0];
+  if (devs.size() < 2) {
+    std::printf("skip %s: the head split needs two devices\n", tag);
+    return true;
+  }
+  kva::KvBands bands{};
+  if (!kva::kv_bands_init(&bands, c.max_pos, dev0, dev1, c.type, c.type, &err, 1.0f, 0, true)) {
+    std::printf("FAIL %s: %s\n", tag, err.c_str());
+    return false;
+  }
+  if (!bands.by_head || bands.count != 2 || bands.kv_heads != 1) {
+    std::printf("FAIL %s: the plan did not come back as a KV-head split\n", tag);
+    kva::kv_bands_free(&bands);
+    return false;
+  }
+  for (int b = 0; b < 2; ++b) {
+    const kva::KvBand& band = bands.bands[b];
+    const std::vector<std::uint8_t> pk = pack_head_band(c.type, c.kc, c.max_pos, b);
+    const std::vector<std::uint8_t> pv = pack_head_band(c.type, c.vc, c.max_pos, b);
+    INGINE_TEST_CUDA(cudaSetDevice(band.device));
+    INGINE_TEST_CUDA(cudaMemcpy(band.k, pk.data(), pk.size(), cudaMemcpyHostToDevice));
+    INGINE_TEST_CUDA(cudaMemcpy(band.v, pv.data(), pv.size(), cudaMemcpyHostToDevice));
+  }
+  INGINE_TEST_CUDA(cudaSetDevice(dev0));
+
+  Activations act;
+  act.alloc(c, dev0);
+  cudaStream_t s1 = nullptr;
+  INGINE_TEST_CUDA(cudaSetDevice(dev1));
+  INGINE_TEST_CUDA(cudaStreamCreateWithFlags(&s1, cudaStreamNonBlocking));
+  kva::KvBandExchange exch{};
+  if (!kva::kv_band_exchange_init(&exch, dev0, dev1, &err)) {
+    std::printf("FAIL %s: %s\n", tag, err.c_str());
+    cudaStreamDestroy(s1);
+    kva::kv_bands_free(&bands);
+    return false;
+  }
+  INGINE_TEST_CUDA(cudaSetDevice(dev0));
+
+  // Reference: one un-banded cache of the same bytes on the host card.
+  kva::KvBands whole{};
+  if (!kva::kv_bands_init(&whole, c.max_pos, dev0, dev0, c.type, c.type, &err)) {
+    std::printf("FAIL %s: %s\n", tag, err.c_str());
+    kva::kv_bands_free(&bands);
+    return false;
+  }
+  fill_plan(c, whole);
+  attn::DecodeAttnArgs ref = act.args(c);
+  ref.k_cache = whole.bands[0].k;
+  ref.v_cache = whole.bands[0].v;
+  INGINE_TEST_CUDA(cudaSetDevice(dev0));
+  if (attn::decode_attention(ref, nullptr) != cudaSuccess) {
+    std::printf("FAIL %s: single-cache decode_attention\n", tag);
+    std::exit(1);
+  }
+  INGINE_TEST_CUDA(cudaStreamSynchronize(nullptr));
+  const std::vector<float> single = act.result();
+
+  act.reset(c);
+  const attn::DecodeAttnArgs a = act.args(c);
+  bool ok = true;
+  if (!kva::decode_attention_bands(a, bands, act.partial.get<attn::SplitState>(), splits, nullptr, s1, &err,
+                                 &exch)) {
+    std::printf("FAIL %s: %s\n", tag, err.c_str());
+    ok = false;
+  } else {
+    INGINE_TEST_CUDA(cudaSetDevice(dev0));
+    INGINE_TEST_CUDA(cudaStreamSynchronize(nullptr));
+    INGINE_TEST_CUDA(cudaSetDevice(dev1));
+    INGINE_TEST_CUDA(cudaStreamSynchronize(s1));
+    INGINE_TEST_CUDA(cudaSetDevice(dev0));
+    const std::vector<float> got = act.result();
+    int first_diff = -1;
+    double worst = 0.0;
+    for (std::size_t i = 0; i < got.size(); ++i) {
+      if (std::memcmp(&got[i], &single[i], sizeof(float)) != 0) {
+        if (first_diff < 0) first_diff = int(i);
+        worst = std::max(worst, std::fabs(double(got[i]) - double(single[i])));
+      }
+    }
+    std::printf("%s %s: head-split output is bit-identical to the single-cache run", first_diff < 0 ? "PASS" : "FAIL",
+                tag);
+    if (first_diff >= 0) std::printf(" (first diff at element %d, max delta %.3e)", first_diff, worst);
+    std::printf("\n");
+    ok &= first_diff < 0;
+    ok &= report(tag, compare(got.data(), ref_range(c).data(), std::size_t(c.head_count) * D), 1e-4);
+  }
+
+  // Each band still holds exactly its own KV head's reference bytes at every row the run touched.
+  for (int b = 0; b < 2; ++b) {
+    const kva::KvBand& band = bands.bands[b];
+    const std::vector<std::uint8_t> want = pack_head_band(c.type, c.kc, c.max_pos, b);
+    std::vector<std::uint8_t> got(want.size());
+    INGINE_TEST_CUDA(cudaSetDevice(band.device));
+    INGINE_TEST_CUDA(cudaMemcpy(got.data(), band.k, got.size(), cudaMemcpyDeviceToHost));
+    // The store rewrote row `pos` of this head, with the same rounding the host reference used to write it.
+    const bool same = head_bytes_match(c.type, got, want, c.max_pos, c.pos);
+    std::printf("%s %s: band %d holds KV head %d's bytes\n", same ? "PASS" : "FAIL", tag, b, b);
+    ok &= same;
+  }
+
+  INGINE_TEST_CUDA(cudaSetDevice(dev1));
+  INGINE_TEST_CUDA(cudaStreamDestroy(s1));
+  kva::kv_band_exchange_free(&exch);
+  kva::kv_bands_free(&whole);
+  kva::kv_bands_free(&bands);
+  INGINE_TEST_CUDA(cudaSetDevice(dev0));
+  return ok;
 }
 
 // One banded case, checked against two references: the single-cache device run over the same bytes (must be
@@ -717,9 +924,204 @@ void bandwidth_probe(int depth, const std::vector<int>& devs, attn::KvType type 
   }
 }
 
+// Manual on the target box: one token's banded attention pass at a serving depth, with the two halves of the
+// cost kept apart. The whole call is what a layer pays; the split launches alone are what the cache read
+// costs, so the difference is the pinned staging, the event chain and the combine. `ratio` must be the one the
+// decoder derives from the cards' bandwidths, because it is what places the boundary: 1.0 on a matching pair.
+void bench_banded(int depth, int splits, attn::KvType type, float ratio) {
+  const std::vector<int> devs = sm120_devices();
+  if (devs.size() < 2) {
+    std::printf("[bench] needs two sm_120 devices, found %zu\n", devs.size());
+    return;
+  }
+  const Case c = make_case(depth, depth - 1, 0, H, type, 93, splits, false);
+  const int cuts = c.columns();
+  std::string err;
+  kva::KvBands plan{};
+  if (!kva::kv_bands_init(&plan, depth, devs[0], devs[1], type, type, &err, ratio)) {
+    std::printf("[bench] %s\n", err.c_str());
+    return;
+  }
+  if (plan.count != 2) {
+    std::printf("[bench] the plan collapsed to one band; a depth this small has nothing to split\n");
+    kva::kv_bands_free(&plan);
+    return;
+  }
+  fill_plan(c, plan);
+  Activations act;
+  act.alloc(c, devs[0]);
+  const attn::DecodeAttnArgs a = act.args(c);
+
+  cudaStream_t s1 = nullptr;
+  kva::KvBandExchange exch{};
+  INGINE_TEST_CUDA(cudaSetDevice(devs[1]));
+  INGINE_TEST_CUDA(cudaStreamCreateWithFlags(&s1, cudaStreamNonBlocking));
+  if (!kva::kv_band_exchange_init(&exch, devs[0], devs[1], &err)) {
+    std::printf("[bench] %s\n", err.c_str());
+    cudaStreamDestroy(s1);
+    kva::kv_bands_free(&plan);
+    return;
+  }
+  INGINE_TEST_CUDA(cudaSetDevice(devs[0]));
+
+  // The two bands' split launches on their own, so the cache read can be timed apart from the staging.
+  attn::DecodeAttnArgs b0 = a, b1 = a;
+  int cols0 = 0, cols1 = 0;
+  if (plan.by_head) {
+    cols0 = cols1 = cuts;
+    b0.k_cache = plan.bands[0].k;
+    b0.v_cache = plan.bands[0].v;
+    b0.max_pos = plan.max_pos;
+    b0.pos_begin = 0;
+    b0.pos_end = plan.max_pos;
+    b0.kv_heads = 1;
+    b0.kv_head_base = 0;
+    b0.head_begin = 0;
+    b0.head_count = H / 2;
+    b0.col_begin = 0;
+    b1 = b0;
+    b1.k_cache = plan.bands[1].k;
+    b1.v_cache = plan.bands[1].v;
+    b1.kv_head_base = 1;
+    b1.head_begin = H / 2;
+    b1.head_count = H - H / 2;
+    // Everything the peer reads or writes must live on the peer's card; the values are irrelevant to a timing.
+    b1.q = exch.q;
+    b1.k_new = exch.k_new;
+    b1.v_new = exch.v_new;
+    b1.partial = exch.scratch;
+  } else {
+    const int c1 = kva::kv_band_columns(plan, c.pos, cuts);
+    if (c1 < 0 || c1 == 0) {
+      std::printf("[bench] pos %d leaves no column on card 0\n", c.pos);
+      kva::kv_band_exchange_free(&exch);
+      cudaStreamDestroy(s1);
+      kva::kv_bands_free(&plan);
+      return;
+    }
+    cols0 = c1;
+    cols1 = cuts - c1;
+    b0.k_cache = plan.bands[0].k;
+    b0.v_cache = plan.bands[0].v;
+    b0.max_pos = plan.max_pos;
+    b0.pos_begin = 0;
+    b0.pos_end = plan.cut;
+    b0.col_begin = 0;
+    b1 = b0;
+    b1.k_cache = plan.bands[1].k;
+    b1.v_cache = plan.bands[1].v;
+    b1.pos_begin = plan.bands[1].pos_begin;
+    b1.pos_end = plan.bands[1].pos_end;
+    b1.col_begin = c1;
+    b1.q = exch.q;
+    b1.k_new = exch.k_new;
+    b1.v_new = exch.v_new;
+    b1.partial = exch.scratch;
+  }
+
+  // An event belongs to the device it was created on, so the peer's pair is created there.
+  cudaEvent_t e0, e1, e2, e3;
+  cudaEventCreate(&e0);
+  cudaEventCreate(&e1);
+  INGINE_TEST_CUDA(cudaSetDevice(devs[1]));
+  cudaEventCreate(&e2);
+  cudaEventCreate(&e3);
+  INGINE_TEST_CUDA(cudaSetDevice(devs[0]));
+  constexpr int kIters = 10;
+  for (int i = 0; i < 2; ++i) {
+    INGINE_TEST_CUDA(attn::decode_split(b0, cols0, nullptr));
+    INGINE_TEST_CUDA(cudaSetDevice(devs[1]));
+    INGINE_TEST_CUDA(attn::decode_split(b1, cols1, s1));
+    INGINE_TEST_CUDA(cudaSetDevice(devs[0]));
+  }
+  INGINE_TEST_CUDA(cudaDeviceSynchronize());
+  INGINE_TEST_CUDA(cudaSetDevice(devs[1]));
+  INGINE_TEST_CUDA(cudaDeviceSynchronize());
+  INGINE_TEST_CUDA(cudaSetDevice(devs[0]));
+
+  cudaEventRecord(e0);
+  INGINE_TEST_CUDA(cudaSetDevice(devs[1]));
+  cudaEventRecord(e2, s1);
+  INGINE_TEST_CUDA(cudaSetDevice(devs[0]));
+  for (int i = 0; i < kIters; ++i) {
+    INGINE_TEST_CUDA(attn::decode_split(b0, cols0, nullptr));
+    INGINE_TEST_CUDA(cudaSetDevice(devs[1]));
+    INGINE_TEST_CUDA(attn::decode_split(b1, cols1, s1));
+    INGINE_TEST_CUDA(cudaSetDevice(devs[0]));
+  }
+  cudaEventRecord(e1);
+  INGINE_TEST_CUDA(cudaSetDevice(devs[1]));
+  cudaEventRecord(e3, s1);
+  INGINE_TEST_CUDA(cudaEventSynchronize(e3));
+  INGINE_TEST_CUDA(cudaSetDevice(devs[0]));
+  cudaEventSynchronize(e1);
+  float ms0 = 0.0f, ms1 = 0.0f;
+  cudaEventElapsedTime(&ms0, e0, e1);
+  cudaEventElapsedTime(&ms1, e2, e3);
+
+  // The whole call, pinned staging, event chain and combine included.
+  for (int i = 0; i < 2; ++i) {
+    kva::decode_attention_bands(a, plan, act.partial.get<attn::SplitState>(), cuts, nullptr, s1, &err, &exch);
+  }
+  INGINE_TEST_CUDA(cudaSetDevice(devs[0]));
+  INGINE_TEST_CUDA(cudaDeviceSynchronize());
+  INGINE_TEST_CUDA(cudaSetDevice(devs[1]));
+  INGINE_TEST_CUDA(cudaDeviceSynchronize());
+  INGINE_TEST_CUDA(cudaSetDevice(devs[0]));
+  cudaEventRecord(e0);
+  for (int i = 0; i < kIters; ++i) {
+    kva::decode_attention_bands(a, plan, act.partial.get<attn::SplitState>(), cuts, nullptr, s1, &err, &exch);
+  }
+  cudaEventRecord(e1);
+  INGINE_TEST_CUDA(cudaEventSynchronize(e1));
+  INGINE_TEST_CUDA(cudaSetDevice(devs[1]));
+  INGINE_TEST_CUDA(cudaDeviceSynchronize());
+  INGINE_TEST_CUDA(cudaSetDevice(devs[0]));
+  float ms_wall = 0.0f;
+  cudaEventElapsedTime(&ms_wall, e0, e1);
+
+  // K and V of what each card streams; a whole cache row holds both KV heads, a head band holds one.
+  const int heads0 = plan.by_head ? 1 : attn::ATTN_KV_HEADS;
+  const double bytes0 =
+      2.0 * double(attn::kv_cache_bytes(type, plan.bands[0].pos_end - plan.bands[0].pos_begin, heads0));
+  const double bytes1 =
+      2.0 * double(attn::kv_cache_bytes(type, plan.bands[1].pos_end - plan.bands[1].pos_begin, heads0));
+  const double per_layer = ms_wall / kIters * 1000.0;
+  const double pos = double(depth);
+  const char* label = type == attn::KvType::Q8_0 ? "q8_0" : type == attn::KvType::Q4_0 ? "q4_0" : "bf16";
+  std::printf("[bench] %s depth %d splits %d %s cut %d mirror %d columns card0 %d card1 %d\n", label, depth, cuts,
+              plan.by_head ? "KV-head split" : "position split", plan.cut, plan.overlap, cols0, cols1);
+  std::printf("  whole call %.1f us/layer -> %.3f ns/pos-head\n", per_layer, per_layer * 1000.0 / (pos * H));
+  std::printf("  split alone: card0 %.1f us (%.0f GB/s unique), card1 %.1f us (%.0f GB/s unique), tail %.1f us\n",
+              ms0 / kIters * 1000.0, bytes0 / (ms0 / kIters * 1e-3) / 1e9, ms1 / kIters * 1000.0,
+              bytes1 / (ms1 / kIters * 1e-3) / 1e9, per_layer - std::max(ms0, ms1) / kIters * 1000.0);
+
+  cudaEventDestroy(e0);
+  cudaEventDestroy(e1);
+  cudaEventDestroy(e2);
+  cudaEventDestroy(e3);
+  kva::kv_band_exchange_free(&exch);
+  INGINE_TEST_CUDA(cudaSetDevice(devs[1]));
+  INGINE_TEST_CUDA(cudaStreamDestroy(s1));
+  INGINE_TEST_CUDA(cudaSetDevice(devs[0]));
+  kva::kv_bands_free(&plan);
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+  // `--bench <depth> [splits] [q8_0|q4_0|bf16] [ratio]` times the two-card attention pass instead of the gates.
+  if (argc > 2 && std::string(argv[1]) == "--bench") {
+    const int depth = std::atoi(argv[2]);
+    const int splits = argc > 3 ? std::atoi(argv[3]) : std::min(attn::kMaxSplits,
+                                                               std::max(1, (depth + 2047) / 2048));
+    const attn::KvType type = argc > 4 && std::string(argv[4]) == "bf16"   ? attn::KvType::Bf16
+                              : argc > 4 && std::string(argv[4]) == "q4_0" ? attn::KvType::Q4_0
+                                                                           : attn::KvType::Q8_0;
+    const float ratio = argc > 5 ? float(std::atof(argv[5])) : 1.0f;
+    bench_banded(depth, splits, type, ratio);
+    return 0;
+  }
   bool ok = band_math();
   ok &= column_math();
   ok &= rejects_bad_requests();
@@ -774,6 +1176,15 @@ int main() {
   ok &= run_banded_case("cross q4_0 all columns", make_case(6144, 6000, 0, H, attn::KvType::Q4_0, 57,
                                                             attn::kMaxSplits),
                          pair);
+
+  // The KV-head split: the same column grid, one KV head per card, no column state across the link.
+  ok &= run_head_case("head q8_0 1k", make_case(1024, 1000, 0, H, attn::KvType::Q8_0, 61, 8), pair);
+  ok &= run_head_case("head q8_0 32k", make_case(32768, 32000, 0, H, attn::KvType::Q8_0, 62), pair);
+  ok &= run_head_case("head bf16 32k", make_case(32768, 32000, 0, H, attn::KvType::Bf16, 63), pair);
+  ok &= run_head_case("head q4_0 32k", make_case(32768, 32000, 0, H, attn::KvType::Q4_0, 64), pair);
+  ok &= run_head_case("head q8_0 all columns", make_case(6144, 6000, 0, H, attn::KvType::Q8_0, 65,
+                                                         attn::kMaxSplits),
+                      pair);
 
   bandwidth_probe(32768, pair);
   bandwidth_probe(32768, pair, attn::KvType::Q4_0);
