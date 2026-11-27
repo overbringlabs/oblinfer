@@ -5,10 +5,10 @@ A claim older than ~15 minutes with no matching fresh write is stale — delete 
 This file is a whiteboard, not a ledger.
 
 ```
-## agent: grok-parent   since: 2026-11-26T16:10Z
-writing: knowledge/lean-agent-flow/plans/*.md
-next:    spec-decode K0 (acceptance) and K2 (step_batch) next round; repo clean at afb5476
-released: graphs, bands, depth splits, router/shared-expert, Q4_0, placement, MTP head — all committed
+## agent: tp-ring   since: 2026-11-27T16:41Z
+writing: native/src/arch/qwen35moe/model/decoder.{h,cu}  native/src/arch/qwen35moe/model/collective.{h,cu}
+next:    ExchangeRing in the tp step (post_sum per card), slots/streams, tp-output gather, ep/tp table
+released: (nothing)
 ```
 
 

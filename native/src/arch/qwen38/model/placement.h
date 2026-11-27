@@ -1,0 +1,93 @@
+// Placement of a resolved checkpoint's dense 27B tensors in the two-card tensor-parallel arena.
+//
+// There is no expert dimension in this model, so the only split that shortens anything is tensor
+// parallel: every matmul weight is shared between the two spans along one named axis, everything
+// else is replicated. The two layouts:
+//   Output axis (outermost stored dim, the rows): each span holds whole disjoint rows. Q/k/v and
+//     the GDN in_proj outputs, gate/up, lm_head, the per-head GDN params and the depthwise conv all
+//     land here; the outputs are disjoint and the consumer uses its slice, no exchange.
+//   Input axis (innermost stored dim, the reduction): each span holds a slice of every row, its
+//     matmul output is a partial, and the cross-card sum reduces it. o_proj, the GDN out_proj,
+//     down_proj and mtp.fc land here: one exchange per matmul.
+// With every split exactly half and everything else replicated, the two spans' byte totals are
+// equal by construction; plan_placement checks it, because a planner that forgets one tensor
+// quietly breaks the property.
+//
+// The planner takes the actual byte sizes and stored shapes of the checkpoint's tensors (read from
+// the safetensors headers at load time) and never assumes a scale dtype, the same contract as the
+// MoE pack's planner. Until the checkpoint is on disk, derived_tensor_size produces those sizes
+// from the name, the shape's dimensions and the quantization layout this repository decodes
+// (native/src/kernels/quant/gemv.h): FP8 one byte per value plus one F32 tensor scale; NVFP4 two
+// values per byte plus an e4m3 block scale per 16 plus one F32 tensor scale. Two assumptions are
+// pinned there and re-verified against the headers when they arrive: the row counts of in_proj_a
+// (value heads) and in_proj_b (key heads), and the GDN norm's width (value channels).
+//
+// The 333-tensor vision tower classifies but is not placed: text runs skip it deliberately.
+// KV cache and GDN recurrent state are runtime allocations, not weight arena; the plan reports the
+// GDN state per span (it is head-split with the model) so the fit check has all three terms.
+// Host-only, no CUDA.
+#pragma once
+
+#include <cstdint>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "arch/qwen38/model/model_data.h"
+#include "arch/qwen38/model/tensor_names.h"
+
+namespace ingine::arch::qwen38 {
+
+struct TensorSize {
+  std::string name;
+  std::uint64_t bytes = 0;
+  // Stored shape, outermost first (safetensors order).
+  std::vector<std::uint64_t> shape;
+};
+
+enum class SplitAxis : std::uint8_t { Replicated, Output, Input };
+
+struct TensorSlot {
+  std::string source;
+  TensorName parsed;
+  SplitAxis axis = SplitAxis::Replicated;
+  std::uint64_t bytes = 0;          // the tensor whole
+  std::uint64_t span_offset[2] = {0, 0};  // where each span's plane starts in the per-span arena
+  std::uint64_t bytes_span[2] = {0, 0};
+  bool partial = false;             // this span's matmul output is a partial sum: reduce with the peer
+};
+
+struct LayerPlan {
+  int layer = 0;  // LAYERS is the MTP block
+  std::vector<TensorSlot> slots;
+  std::uint64_t bytes_span[2] = {0, 0};
+  std::uint64_t arena_offset_span[2] = {0, 0};
+};
+
+struct PlacementPlan {
+  std::vector<TensorSlot> model;  // embeddings, head, MTP glue: replicated, on both spans
+  std::vector<LayerPlan> layers;  // LAYERS + the MTP block, in checkpoint order
+  std::uint64_t total_bytes = 0;  // the whole (replicated-count) arena
+  std::uint64_t total_bytes_span[2] = {0, 0};
+  std::uint64_t model_bytes_span[2] = {0, 0};
+  std::uint64_t skipped_vision = 0;  // tensor count, classified and deliberately unplaced
+  std::uint64_t reductions = 0;      // Input-split slots: one cross-card sum per token each
+  std::uint64_t gdn_state_bytes_span[2] = {0, 0};  // runtime, head-split with the model
+};
+
+// Nullopt on a malformed inventory; `error` then names the offending tensor. Checks: every name
+// classifies, no duplicates, every trunk layer present, the MTP block present. The two spans'
+// totals must be equal; a plan that violates it is a defect, not a result.
+std::optional<PlacementPlan> plan_placement(std::span<const TensorSize> tensors, std::string* error);
+
+// The Phase 0 sizes for a whole inventory: shape from the shape's dimensions, bytes from the
+// artifacts the tensors ship (weight_scale_2 marks NVFP4, weight_scale alone FP8) and the stored
+// dtypes above. Vision tensors come out with zero bytes and an empty shape: they are classified
+// and skipped, never placed. Nullopt when a name the classifier rejects or a quantized weight is
+// not rank 2; `error` then names it.
+std::optional<std::vector<TensorSize>> derived_tensor_sizes(std::span<const std::string> names,
+                                                            std::string* error);
+
+}  // namespace ingine::arch::qwen38

@@ -22,3 +22,9 @@ target_link_libraries(qwen38_data_check PRIVATE qwen38_data)
 add_library(qwen38_names OBJECT model/tensor_names.cpp)
 target_include_directories(qwen38_names PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(qwen38_names PRIVATE qwen38_data)
+
+# Placement planner: the tensor-parallel two-span arena from the checkpoint's real sizes, and the
+# Phase 0 deriver of those sizes from the inventory. Host only, like the name classifier.
+add_library(qwen38_placement OBJECT model/placement.cpp)
+target_include_directories(qwen38_placement PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(qwen38_placement PRIVATE qwen38_names qwen38_data)

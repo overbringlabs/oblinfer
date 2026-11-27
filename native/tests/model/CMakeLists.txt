@@ -112,3 +112,10 @@ ingine_add_test(NAME model_qwen35moe_dflash SOURCES test_qwen35moe_dflash.cpp
 # With a names file argument it checks a real export's inventory line by line. Host only: no GPU, no
 # model files.
 ingine_add_test(NAME model_qwen38_names SOURCES test_qwen38_names.cpp LIBS qwen38_names TIMEOUT 120)
+
+# The qwen38 placement planner: the tensor-parallel two-span arena from the derived (and, with a
+# names file argument, the real) inventory sizes. The spans' byte totals must be equal, the split
+# must cover every tensor, the 333-tensor vision tower is skipped, and the per-token reduction
+# (cross-card sum) slots -- 131 native, 130 grafted -- are counted for the Phase 3 exchange
+# budget. Host only: no GPU, no model files.
+ingine_add_test(NAME model_qwen38_placement SOURCES test_qwen38_placement.cpp LIBS qwen38_placement qwen38_names TIMEOUT 120)
