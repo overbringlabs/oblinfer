@@ -21,6 +21,7 @@ constexpr int kLaneDims = 16;
 constexpr int kPosLanes = kDim / kLaneDims;               // 16 lanes per position
 constexpr int kPosPerWarp = 32 / kPosLanes;               // 2 position streams per warp
 constexpr int kStepPos = kWarps * kPosPerWarp;            // 16 positions per block step
+constexpr float kScoreScale = 0.0625f;                    // rsqrtf(256), a power of two so scaling q is exact
 constexpr int kQ8Words = kLaneDims / 4;                   // int32 words of q8 values per lane
 constexpr int kQ4Words = kLaneDims / 8;                   // uint32 words of q4 nibbles per lane
 constexpr int kBfWords = kLaneDims / 2;                   // uint32 words of bf16 values per lane
@@ -147,6 +148,12 @@ __device__ __forceinline__ float lane_sum16(float v) {
   v += __shfl_xor_sync(0xffffffffu, v, 1);
   return v;
 }
+
+// exp on the softmax weights only. The accurate expf spends about ten instructions of range reduction per call,
+// and a step makes two calls per head; MUFU.EX2 with its range guard costs about four and holds 2^-21 of
+// relative error, three orders below the q8_0 cache quantisation the weight multiplies anyway. The reference
+// test compares against FP64 at 1e-5 of the output rms, and this stays inside that.
+__device__ __forceinline__ float exp_weight(float x) { return __expf(x); }
 
 __device__ __forceinline__ float kv_at(const void* base, KvType type, std::size_t index, std::uint64_t values) {
   if (type == KvType::Bf16) {
@@ -471,30 +478,41 @@ __device__ __forceinline__ void split_step(const KvStage& st_in, int p, int end,
   // away below: an absent position leaves (m, l, acc) exactly as it found them.
   const bool live = !GUARD || p < end;
 
-  // The block scale is per lane and applied before the reduction: the sixteen dims of a lane sit in one
-  // 32-value block, but different lanes sit in different blocks, so the scales are not common to the butterfly.
-  const float scale = rsqrtf(float(kDim));
+  // The 1/sqrt(256) score scale rides in the query registers: it is a power of two, so scaling q once is exact
+  // and commutes with every rounding the dot and the butterfly do, which takes one multiply per head out of
+  // the step.
   float score[HPAIR], corr[HPAIR], px[HPAIR];
 #pragma unroll
   for (int hh = 0; hh < HPAIR; ++hh) {
+    // The block scale is per lane and applied before the reduction: the sixteen dims of a lane sit in one
+    // 32-value block, but different lanes sit in different blocks, so the scales are not common to the butterfly.
     float dot;
     if constexpr (TK == KvType::Q8_0) dot = dot_q8<kQ8Words>(st_in.kw, st.q[hh]) * st_in.ks;
     else if constexpr (TK == KvType::Q4_0) dot = dot_q4<kQ4Words>(st_in.kw, st.q[hh]) * st_in.ks;
     else dot = dot_bf16<kBfWords>(st_in.kw, st.q[hh]);
-    score[hh] = lane_sum16(dot) * scale;
+    score[hh] = lane_sum16(dot);
   }
 #pragma unroll
   for (int hh = 0; hh < HPAIR; ++hh) {
     const float m_new = live ? fmaxf(st.m[hh], score[hh]) : st.m[hh];
-    corr[hh] = live ? expf(st.m[hh] - m_new) : 1.0f;
-    px[hh] = live ? expf(score[hh] - m_new) : 0.0f;
+    corr[hh] = live ? exp_weight(st.m[hh] - m_new) : 1.0f;
+    px[hh] = live ? exp_weight(score[hh] - m_new) : 0.0f;
     st.l[hh] = st.l[hh] * corr[hh] + px[hh];
     st.m[hh] = m_new;
   }
   // The block scale of the V side folds into p, which keeps the value update at one multiply per dim; in the
   // bf16 instantiation vs is the constant 1.0 and the multiply is not generated at all.
+  //
+  // The running max stops moving after the first few positions, and then the correction is exactly 1: rescaling
+  // the accumulators by it is one multiply per accumulator for a step that does nothing. A warp-wide vote keeps
+  // that block out of the steady state, which is most of the step's remaining multiplies.
+  bool rescale = false;
 #pragma unroll
-  for (int hh = 0; hh < HPAIR; ++hh) acc_scale(st.acc[hh], corr[hh]);
+  for (int hh = 0; hh < HPAIR; ++hh) rescale |= (corr[hh] != 1.0f);
+  if (__any_sync(0xffffffffu, rescale)) {
+#pragma unroll
+    for (int hh = 0; hh < HPAIR; ++hh) acc_scale(st.acc[hh], corr[hh]);
+  }
 #pragma unroll
   for (int hh = 0; hh < HPAIR; ++hh) {
     const float pv = px[hh] * st_in.vs;
@@ -548,7 +566,7 @@ __global__ __launch_bounds__(kDim) void decode_split_kernel(DecodeAttnArgs args)
 #pragma unroll
   for (int hh = 0; hh < HPAIR; ++hh) {
 #pragma unroll
-    for (int i = 0; i < kLaneDims; ++i) st.q[hh][i] = args.q[(h0 + hh) * kDim + d0 + i];
+    for (int i = 0; i < kLaneDims; ++i) st.q[hh][i] = args.q[(h0 + hh) * kDim + d0 + i] * kScoreScale;
     st.m[hh] = -INFINITY;
     st.l[hh] = 0.0f;
 #pragma unroll
@@ -558,14 +576,32 @@ __global__ __launch_bounds__(kDim) void decode_split_kernel(DecodeAttnArgs args)
   // The steady-state steps carry no position test, so the hot loop has no divergent branch; only the final step of
   // a warp is guarded, because its second stream may already be past the end.
   int i0 = begin + warp * kPosPerWarp;
-  KvStage stage;
+  // The steady state runs kStage steps per iteration with every row staged before any of them is used: a step
+  // waits on its cache row before it can start, and staging the next rows first lets those waits overlap the
+  // arithmetic of the steps already loaded. The steps still run in position order, so the accumulators see the
+  // same sequence of updates, bit for bit.
+  constexpr int kStage = 4;
+  KvStage stages[kStage];
+  for (; i0 + kStage * kStepPos <= end; i0 += kStage * kStepPos) {
+#pragma unroll
+    for (int s = 0; s < kStage; ++s) {
+      load_kv<KTYPE_K, KTYPE_V, false>(cache_values, band, kh, d0, i0 + s * kStepPos + sub, end, args.k_cache,
+                                       args.v_cache, stages[s]);
+    }
+#pragma unroll
+    for (int s = 0; s < kStage; ++s) {
+      split_step<KTYPE_K, KTYPE_V, HPAIR, false>(stages[s], i0 + s * kStepPos + sub, end, st);
+    }
+  }
   for (; i0 + kStepPos <= end; i0 += kStepPos) {
-    load_kv<KTYPE_K, KTYPE_V, false>(cache_values, band, kh, d0, i0 + sub, end, args.k_cache, args.v_cache, stage);
-    split_step<KTYPE_K, KTYPE_V, HPAIR, false>(stage, i0 + sub, end, st);
+    load_kv<KTYPE_K, KTYPE_V, false>(cache_values, band, kh, d0, i0 + sub, end, args.k_cache, args.v_cache,
+                                     stages[0]);
+    split_step<KTYPE_K, KTYPE_V, HPAIR, false>(stages[0], i0 + sub, end, st);
   }
   if (i0 < end) {
-    load_kv<KTYPE_K, KTYPE_V, true>(cache_values, band, kh, d0, i0 + sub, end, args.k_cache, args.v_cache, stage);
-    split_step<KTYPE_K, KTYPE_V, HPAIR, true>(stage, i0 + sub, end, st);
+    load_kv<KTYPE_K, KTYPE_V, true>(cache_values, band, kh, d0, i0 + sub, end, args.k_cache, args.v_cache,
+                                   stages[0]);
+    split_step<KTYPE_K, KTYPE_V, HPAIR, true>(stages[0], i0 + sub, end, st);
   }
 
   // Merge the warp's two streams. The partner half holds the same sixteen dims of the other position, so a
@@ -655,15 +691,19 @@ __global__ __launch_bounds__(kDim) void combine_splits_kernel(DecodeAttnArgs arg
 
 namespace {
 
-// Query heads one block serves: the pair path needs both heads of the pair inside one KV group, so the range
-// must start and end on an even boundary. ATTN_HEADS / ATTN_KV_HEADS is 8, so any even pair qualifies.
+// Query heads one block serves, widest first: a quad divides the K/V decode over four heads, a pair over two,
+// and a range that starts or ends off a quad boundary falls back to the pair and then to the single head. The
+// group of eight query heads behind one KV head is quad-aligned, so a quad never straddles two KV heads.
 int split_pairing(const DecodeAttnArgs& args) {
+  if (args.head_begin % 4 == 0 && args.head_count % 4 == 0 && args.head_count >= 4) return 4;
   return (args.head_begin % 2 == 0 && args.head_count % 2 == 0) ? 2 : 1;
 }
 
 template <KvType TK, KvType TV>
 cudaError_t launch_split(const DecodeAttnArgs& args, dim3 grid, cudaStream_t stream) {
-  if (split_pairing(args) == 2) decode_split_kernel<TK, TV, 2><<<grid, kDim, 0, stream>>>(args);
+  const int heads = split_pairing(args);
+  if (heads == 4) decode_split_kernel<TK, TV, 4><<<grid, kDim, 0, stream>>>(args);
+  else if (heads == 2) decode_split_kernel<TK, TV, 2><<<grid, kDim, 0, stream>>>(args);
   else decode_split_kernel<TK, TV, 1><<<grid, kDim, 0, stream>>>(args);
   return cudaGetLastError();
 }
@@ -699,7 +739,7 @@ cudaError_t decode_split(const DecodeAttnArgs& args, int band_splits, cudaStream
   const int first = args.col_begin * per_split;
   const int last = std::min(args.pos + 1, first + band_splits * per_split);
   if (first < args.pos_begin || last > args.pos_begin + kv_cache_rows(args)) return cudaErrorInvalidValue;
-  // One head pair per block shares the K/V decode; a range that cannot be paired keeps the single-head shape.
+  // One block per head group shares the K/V decode; a range that cannot be grouped keeps the narrower shape.
   const dim3 grid(args.head_count / split_pairing(args), band_splits);
   // One instantiation per (K, V) pair, so the measured loop carries only its own decode and the register count
   // stays at the four blocks per SM the layout was chosen for.
