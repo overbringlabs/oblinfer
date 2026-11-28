@@ -9,6 +9,12 @@
 // experts, ~16 rows per expert — the shape an mmid-style kernel sees). Weights are synthetic; the shapes and
 // byte counts are real. One card at a time. BENCH_M / BENCH_REPS / BENCH_SHAPE / BENCH_DEVICE narrow it down.
 //
+// The second half of the file measures the committed module (kernels/prefill) on the same bytes: the dense
+// 64-row x 64-token tile in its fp32-FFMA and mma-f16 forms and the grouped expert path over a chunk's
+// compaction, each at M = 8/64/128/512 with the DRAM floor of the bytes it reads beside it. BENCH_PROD picks a
+// shape (in_proj_qkv / o_proj / router / lm_head / moe); BENCH_FP4_PROBE adds the native block-scaled FP4 mma
+// reachability probe and its opcode rate.
+//
 //     /tmp/gpu-run.sh ./bench_prefill_gemm
 #include <algorithm>
 #include <cmath>
@@ -23,9 +29,15 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include "arch/qwen35moe/kernels/batch/batch_moe.h"
+#include "arch/qwen35moe/kernels/prefill/prefill_gemm.h"
+#include "arch/qwen35moe/kernels/prefill/prefill_moe.h"
+#include "kernels/dense/dense_ops.h"
 #include "kernels/quant/gemv.h"
 
 namespace quant = ingine::kernels::quant;
+namespace dense = ingine::kernels::dense;
+namespace pk = ingine::arch::qwen35moe::kernels;
 
 namespace {
 
@@ -575,6 +587,356 @@ void run_shape(const Shape& sh, int m_chunk, int reps) {
   free_bufs(b);
 }
 
+
+// ---- production kernels: the shipped module (kernels/prefill) at M = 8 .. 512 ---------------------------------
+//
+// The table above measures first-pass kernels on the same bytes; the tables below measure the committed
+// module: the dense 64-row x 64-token tile in its fp32-FFMA and mma-f16 forms, and the grouped expert path over
+// a chunk's compaction. Read floor = the DRAM time of the weight bytes one pass has to touch, from the same
+// read-only kernel.
+
+void fill_weight_bytes(pk::PrefillWeight type, std::uint8_t* host, std::size_t bytes) {
+  for (std::size_t i = 0; i < bytes; ++i) host[i] = std::uint8_t((i * 1103515245u + 12345u) >> 13);
+  if (type == pk::PrefillWeight::Fp8) {
+    for (std::size_t i = 0; i < bytes; ++i) host[i] = std::uint8_t(0x30 + (host[i] & 0x0F));
+  } else if (type == pk::PrefillWeight::Nvfp4) {
+    for (std::size_t i = 0; i < bytes; ++i) host[i] = std::uint8_t(host[i] & 0x77);
+  } else {
+    // bf16 magnitudes 1.0 .. 1.75
+    auto* h = reinterpret_cast<__nv_bfloat16*>(host);
+    for (std::size_t i = 0; i < bytes / 2; ++i) h[i] = __float2bfloat16(1.0f + 0.25f * float(i & 3));
+  }
+}
+
+void fill_scale_bytes(std::uint8_t* host, std::size_t bytes) {
+  for (std::size_t i = 0; i < bytes; ++i) host[i] = std::uint8_t(0x38 + (i & 3));  // 1.00-1.375
+}
+
+void fill_x(float* host, std::size_t count) {
+  for (std::size_t i = 0; i < count; ++i) host[i] = float(((i * 2654435761u) >> 24) % 253) / 126.f - 1.f;
+}
+
+const char* type_name(pk::PrefillWeight t) {
+  return t == pk::PrefillWeight::Fp8 ? "FP8 " : (t == pk::PrefillWeight::Nvfp4 ? "FP4 " : "BF16");
+}
+
+// BENCH_SANITIZE=1 runs one launch of every production kernel at M = 64 and M = 512 and nothing else, so
+// `compute-sanitizer --tool memcheck` covers the real shapes in seconds.
+bool g_sanitize = false;
+
+void prod_dense(const char* name, pk::PrefillWeight type, int n, int k, int reps) {
+  const int kM = pk::PREFILL_MAX_M;
+  const std::size_t rowb = type == pk::PrefillWeight::Fp8 ? std::size_t(k)
+                           : type == pk::PrefillWeight::Nvfp4 ? std::size_t(k / 2)
+                                                              : std::size_t(2 * k);
+  const std::size_t wbytes = std::size_t(n) * rowb;
+  const std::size_t sbytes = type == pk::PrefillWeight::Nvfp4 ? std::size_t(n) * (k / 16) : 0;
+  std::uint8_t* w = nullptr;
+  std::uint8_t* s = nullptr;
+  float *x = nullptr, *y = nullptr, *ref = nullptr;
+  CHECK(cudaMalloc(&w, wbytes + 256));
+  if (sbytes) CHECK(cudaMalloc(&s, sbytes + 256));
+  CHECK(cudaMalloc(&x, std::size_t(kM) * k * 4));
+  CHECK(cudaMalloc(&y, std::size_t(kM) * n * 4));
+  CHECK(cudaMalloc(&ref, std::size_t(8) * n * 4));
+  {
+    std::vector<std::uint8_t> h(wbytes);
+    fill_weight_bytes(type, h.data(), wbytes);
+    CHECK(cudaMemcpy(w, h.data(), wbytes, cudaMemcpyHostToDevice));
+  }
+  if (sbytes) {
+    std::vector<std::uint8_t> h(sbytes);
+    fill_scale_bytes(h.data(), sbytes);
+    CHECK(cudaMemcpy(s, h.data(), sbytes, cudaMemcpyHostToDevice));
+  }
+  {
+    std::vector<float> h(std::size_t(kM) * k);
+    fill_x(h.data(), h.size());
+    CHECK(cudaMemcpy(x, h.data(), h.size() * 4, cudaMemcpyHostToDevice));
+  }
+
+  float* sink = nullptr;
+  CHECK(cudaMalloc(&sink, 4));
+  const double ms_d = time_ms([&] { read_only<<<2048, kThreads>>>(reinterpret_cast<const uint4*>(w), wbytes / 16, sink); }, reps);
+  const double gbs_d = double(wbytes + sbytes) / (ms_d / 1e3) / 1e9;
+  CHECK(cudaFree(sink));
+
+  auto gemv_rows = [&](int m, float* out) {
+    for (int t = 0; t < m; ++t) {
+      if (type == pk::PrefillWeight::Fp8) {
+        const quant::Fp8GemvArgs a{w, 1.0f, x + std::size_t(t) * k, out + std::size_t(t) * n, n, k};
+        CHECK(quant::fp8_gemv(a, 0));
+      } else if (type == pk::PrefillWeight::Nvfp4) {
+        const quant::Nvfp4GemvArgs a{w, s, 1.0f, x + std::size_t(t) * k, out + std::size_t(t) * n, n, k};
+        CHECK(quant::nvfp4_gemv(a, 0));
+      } else {
+        CHECK(dense::gemv_bf16(reinterpret_cast<const __nv_bfloat16*>(w), x + std::size_t(t) * k,
+                               out + std::size_t(t) * n, n, k, nullptr));
+      }
+    }
+  };
+
+  std::printf("\nprod dense  %s %s [%d, %d]  weights %.1f MB  read floor %.3f ms (%.0f GB/s)\n", name,
+              type_name(type), n, k, wbytes / 1e6, ms_d, gbs_d);
+  std::printf("     M |  gemv/tok ms |  ffma ms   tok/s  TFLOP/s   GB/s  flr |   mma ms   tok/s  TFLOP/s  flr\n");
+  for (int m : {8, 64, 128, 512}) {
+    if (g_sanitize && m != 64 && m != 512) continue;
+    pk::PrefillGemmArgs a;
+    a.w = w;
+    a.scales = s;
+    a.scale = 1.0f;
+    a.x = x;
+    a.y = y;
+    a.rows = n;
+    a.cols = k;
+    a.m = m;
+    a.type = type;
+    const double flops = 2.0 * double(m) * n * k;
+    if (g_sanitize) {
+      a.mode = pk::PrefillGemm::Ffma;
+      CHECK(pk::prefill_gemm(a, 0));
+      a.mode = pk::PrefillGemm::MmaF16;
+      CHECK(pk::prefill_gemm(a, 0));
+      CHECK(cudaDeviceSynchronize());
+      std::printf("%6d | launched ffma and mma over [%d, %d]\n", m, n, k);
+      continue;
+    }
+    const double ms_g = time_ms([&] { gemv_rows(m, y); }, reps);
+    a.mode = pk::PrefillGemm::Ffma;
+    const double ms_f = time_ms([&] { CHECK(pk::prefill_gemm(a, 0)); }, reps);
+    a.mode = pk::PrefillGemm::MmaF16;
+    const double ms_m = time_ms([&] { CHECK(pk::prefill_gemm(a, 0)); }, reps);
+    // The reference pass is still resident: compare one tile's worth of rows for exactness.
+    const int cmp_m = m < 8 ? m : 8;
+    gemv_rows(cmp_m, ref);
+    a.m = cmp_m;
+    a.mode = pk::PrefillGemm::Ffma;
+    CHECK(cudaMemset(y, 0, std::size_t(cmp_m) * n * 4));
+    CHECK(pk::prefill_gemm(a, 0));
+    CHECK(cudaDeviceSynchronize());
+    const double db = rel_diff(y, ref, std::size_t(cmp_m) * n);
+    CHECK(cudaMemset(y, 0, std::size_t(cmp_m) * n * 4));
+    a.mode = pk::PrefillGemm::MmaF16;
+    CHECK(pk::prefill_gemm(a, 0));
+    CHECK(cudaDeviceSynchronize());
+    const double dm = rel_diff(y, ref, std::size_t(cmp_m) * n);
+    std::printf("%6d | %11.3f | %8.3f %7.0f %6.1f %6.0f %4.0f%% | %7.3f %7.0f %6.1f %3.0f%%   (chk M=%d: %.1e %.1e)\n",
+                m, ms_g / m, ms_f, m / (ms_f / 1e3), flops / (ms_f / 1e3) / 1e12,
+                (wbytes + sbytes) / (ms_f / 1e3) / 1e9, 100.0 * ms_d / ms_f, ms_m, m / (ms_m / 1e3),
+                flops / (ms_m / 1e3) / 1e12, 100.0 * ms_d / ms_m, cmp_m, db, dm);
+  }
+  CHECK(cudaFree(w));
+  if (s) CHECK(cudaFree(s));
+  CHECK(cudaFree(x));
+  CHECK(cudaFree(y));
+  CHECK(cudaFree(ref));
+}
+
+// The routed block of one layer, exactly the checkpoint's shape: gate [512,2048] + up [512,2048] + down
+// [2048,512] per expert, 256 experts, NVFP4, 1.77 MB of weights per expert.
+void prod_moe(int reps) {
+  constexpr int kE = 256, kInter = 512, kHidden = 2048;
+  constexpr std::int64_t kGateW = 0, kUpW = std::int64_t(kInter) * kHidden / 2,
+                          kDownW = kUpW + std::int64_t(kInter) * kHidden / 2;
+  constexpr std::int64_t kRowW = kDownW + std::int64_t(kHidden) * kInter / 2;
+  constexpr std::int64_t kGateS = 0, kUpS = std::int64_t(kInter) * kHidden / 16,
+                          kDownS = kUpS + std::int64_t(kInter) * kHidden / 16;
+  constexpr std::int64_t kRowS = kDownS + std::int64_t(kHidden) * kInter / 16;
+  const int kM = pk::PREFILL_MAX_M;
+  const int kPairs = kM * 8;
+
+  std::uint8_t* w = nullptr;
+  std::uint8_t* s = nullptr;
+  float *x = nullptr, *y = nullptr, *sg = nullptr, *su = nullptr, *sd = nullptr;
+  int *ids = nullptr, *ids_host = nullptr;
+  float* wts = nullptr;
+  pk::BatchExpertBlock* table = nullptr;
+  void* plan_mem = nullptr;
+  CHECK(cudaMalloc(&w, std::size_t(kE) * kRowW));
+  CHECK(cudaMalloc(&s, std::size_t(kE) * kRowS));
+  CHECK(cudaMalloc(&x, std::size_t(kM) * kHidden * 4));
+  CHECK(cudaMalloc(&y, std::size_t(kM) * kHidden * 4));
+  CHECK(cudaMalloc(&sg, std::size_t(kPairs) * kInter * 4));
+  CHECK(cudaMalloc(&su, std::size_t(kPairs) * kInter * 4));
+  CHECK(cudaMalloc(&sd, std::size_t(kPairs) * kHidden * 4));
+  CHECK(cudaMalloc(reinterpret_cast<void**>(&ids), std::size_t(kPairs) * 4));
+  CHECK(cudaMalloc(reinterpret_cast<void**>(&wts), std::size_t(kPairs) * 4));
+  CHECK(cudaMallocHost(reinterpret_cast<void**>(&ids_host), std::size_t(kPairs) * 4));
+  CHECK(cudaMalloc(reinterpret_cast<void**>(&table), std::size_t(kE) * sizeof(pk::BatchExpertBlock)));
+  CHECK(cudaMalloc(&plan_mem, pk::prefill_moe_plan_bytes()));
+  {
+    std::vector<std::uint8_t> hw(std::size_t(kE) * kRowW);
+    fill_weight_bytes(pk::PrefillWeight::Nvfp4, hw.data(), hw.size());
+    CHECK(cudaMemcpy(w, hw.data(), hw.size(), cudaMemcpyHostToDevice));
+    std::vector<std::uint8_t> hs(std::size_t(kE) * kRowS);
+    fill_scale_bytes(hs.data(), hs.size());
+    CHECK(cudaMemcpy(s, hs.data(), hs.size(), cudaMemcpyHostToDevice));
+    std::vector<float> hx(std::size_t(kM) * kHidden);
+    fill_x(hx.data(), hx.size());
+    CHECK(cudaMemcpy(x, hx.data(), hx.size() * 4, cudaMemcpyHostToDevice));
+    std::vector<pk::BatchExpertBlock> t(kE);
+    for (int e = 0; e < kE; ++e) {
+      pk::BatchExpertBlock& b = t[std::size_t(e)];
+      b.w_base = w;
+      b.s_base = s;
+      b.stride_bytes = kRowW;
+      b.scale_stride_bytes = kRowS;
+      b.gate_w = kGateW;
+      b.up_w = kUpW;
+      b.down_w = kDownW;
+      b.gate_s = kGateS;
+      b.up_s = kUpS;
+      b.down_s = kDownS;
+      b.gate_scale2 = b.up_scale2 = b.down_scale2 = 1.0f;
+    }
+    CHECK(cudaMemcpy(table, t.data(), t.size() * sizeof(pk::BatchExpertBlock), cudaMemcpyHostToDevice));
+    for (int p = 0; p < kPairs; ++p) ids_host[p] = p % kE;
+    std::vector<float> hwt(std::size_t(kPairs), 1.0f / 8.0f);
+    CHECK(cudaMemcpy(ids, ids_host, std::size_t(kPairs) * 4, cudaMemcpyHostToDevice));
+    CHECK(cudaMemcpy(wts, hwt.data(), std::size_t(kPairs) * 4, cudaMemcpyHostToDevice));
+  }
+  pk::PrefillMoePlan plan;
+  CHECK(pk::prefill_moe_plan_attach(plan_mem, &plan) ? cudaSuccess : cudaErrorInvalidValue);
+
+  float* sink = nullptr;
+  CHECK(cudaMalloc(&sink, 4));
+  const double ms_d = time_ms([&] { read_only<<<2048, kThreads>>>(reinterpret_cast<const uint4*>(w), std::size_t(kE) * kRowW / 16, sink); }, reps);
+  CHECK(cudaFree(sink));
+  const double block_bytes = double(kRowW + kRowS);  // one expert's gate+up+down
+  const double mma_flops = 2.0 * double(kPairs) * (2.0 * kInter * kHidden + double(kHidden) * kInter);
+
+  std::printf("\nprod moe    expert block FP4 [512,2048]+[512,2048]+[2048,512] x 256  %.2f MB/block  read floor"
+              " %.3f ms for all 256 (%.0f GB/s)\n",
+              block_bytes / 1e6, ms_d, double(kE) * block_bytes / (ms_d / 1e3) / 1e9);
+  std::printf("     M  pairs uniq |  moe ms   tok/s  TFLOP/s  GB/s  flr | gemv/pair ms  chunk ms\n");
+  for (int m : {8, 64, 128, 512}) {
+    if (g_sanitize && m != 64 && m != 512) continue;
+    const int pairs = m * 8;
+    pk::PrefillMoeArgs a;
+    a.layers = table;
+    a.x = x;
+    a.ids = ids;
+    a.weights = wts;
+    a.y = y;
+    a.scratch_gate = sg;
+    a.scratch_up = su;
+    a.scratch_down = sd;
+    a.plan = plan;
+    a.m = m;
+    if (g_sanitize) {
+      CHECK(pk::prefill_moe_apply(a, 0));
+      CHECK(cudaDeviceSynchronize());
+      std::printf("%6d %6d | launched plan + gate + up + silu + down + reduce\n", m, pairs);
+      continue;
+    }
+    const double ms_moe = time_ms([&] { CHECK(pk::prefill_moe_apply(a, 0)); }, reps);
+    // unique experts of this chunk, for the bytes one pass really has to read
+    std::vector<int> counts(kE, 0);
+    CHECK(cudaMemcpy(counts.data(), plan.counts, kE * 4, cudaMemcpyDeviceToHost));
+    int uniq = 0;
+    for (int e = 0; e < kE; ++e) uniq += counts[std::size_t(e)] ? 1 : 0;
+    const double bytes = double(uniq) * block_bytes;
+    const double ms_floor = ms_d * bytes / (double(kE) * block_bytes);
+    // what the decode path costs for the same chunk: three shipped GEMVs per pair
+    const double ms_gemv = time_ms(
+        [&] {
+          for (int p = 0; p < pairs; ++p) {
+            const int e = ids_host[p];
+            const std::uint8_t* we = w + std::size_t(e) * kRowW;
+            const std::uint8_t* se = s + std::size_t(e) * kRowS;
+            const float* xp = x + std::size_t(p / 8) * kHidden;
+            {
+              const quant::Nvfp4GemvArgs g{we + kGateW, se + kGateS, 1.0f, xp, sg + std::size_t(p) * kInter, kInter, kHidden};
+              CHECK(quant::nvfp4_gemv(g, 0));
+            }
+            {
+              const quant::Nvfp4GemvArgs u{we + kUpW, se + kUpS, 1.0f, xp, su + std::size_t(p) * kInter, kInter, kHidden};
+              CHECK(quant::nvfp4_gemv(u, 0));
+            }
+            const quant::Nvfp4GemvArgs d{we + kDownW, se + kDownS, 1.0f, sg + std::size_t(p) * kInter,
+                                         sd + std::size_t(p) * kHidden, kHidden, kInter};
+            CHECK(quant::nvfp4_gemv(d, 0));
+          }
+        },
+        reps);
+    std::printf("%6d %6d %4d | %8.3f %7.1f %6.1f %5.0f %4.0f%% | %12.4f %9.2f\n", m, pairs, uniq,
+                ms_moe, m / (ms_moe / 1e3), mma_flops / (ms_moe / 1e3) / 1e12,
+                bytes / (ms_moe / 1e3) / 1e9, 100.0 * ms_floor / ms_moe, ms_gemv / pairs, ms_gemv);
+  }
+  CHECK(cudaFree(w));
+  CHECK(cudaFree(s));
+  CHECK(cudaFree(x));
+  CHECK(cudaFree(y));
+  CHECK(cudaFree(sg));
+  CHECK(cudaFree(su));
+  CHECK(cudaFree(sd));
+  CHECK(cudaFree(ids));
+  CHECK(cudaFree(wts));
+  CHECK(cudaFree(table));
+  CHECK(cudaFree(plan_mem));
+  cudaFreeHost(ids_host);
+}
+
+// Native block-scaled FP4 mma (the instruction llama.cpp's MMQ uses on Blackwell): reachability and opcode
+// rate. Every code byte is 0x22 = 1.0 and every scale 1.0, so a correct m16n8k64 leaves 64.0 in each
+// accumulator whatever the fragment mapping is.
+#define FP4_MMA                                                                    \
+  "mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue4m3 " \
+  "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3}, %10, {0, 0}, %11, {0, 0};"
+
+__global__ void fp4_mma_probe_kernel(float* out) {
+  const std::uint32_t a = 0x22222222u, sc = 0x38383838u;
+  float d0 = 0.f, d1 = 0.f, d2 = 0.f, d3 = 0.f;
+  asm volatile(FP4_MMA : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+               : "r"(a), "r"(a), "r"(a), "r"(a), "r"(a), "r"(a), "r"(sc), "r"(sc));
+  out[threadIdx.x] = d0 + d1 + d2 + d3;
+}
+
+__global__ void fp4_mma_rate_kernel(int iters, float* out) {
+  const std::uint32_t a = 0x22222222u, sc = 0x38383838u;
+  float d0 = 0.f, d1 = 0.f, d2 = 0.f, d3 = 0.f;
+  for (int i = 0; i < iters; ++i) {
+    asm volatile(FP4_MMA : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+                 : "r"(a), "r"(a), "r"(a), "r"(a), "r"(a), "r"(a), "r"(sc), "r"(sc));
+  }
+  if (d0 == 1234.5f) out[0] = d0 + d1 + d2 + d3;
+}
+
+void fp4_mma_probe() {
+  float* d = nullptr;
+  CHECK(cudaMalloc(&d, 64 * 4));
+  float host[32] = {0};
+  fp4_mma_probe_kernel<<<1, 32>>>(d);
+  const cudaError_t err = cudaDeviceSynchronize();
+  std::printf("fp4 mma probe: %s\n", cudaGetErrorString(err));
+  if (err == cudaSuccess) {
+    // Every code is 1.0 and every scale 1.0, so the four accumulators of the m16n8k64 dot hold 64 each and
+    // the lane's sum is 256; a wrong K depth or a dropped scale operand moves that number.
+    CHECK(cudaMemcpy(host, d, 32 * 4, cudaMemcpyDeviceToHost));
+    double worst = 0.0;
+    for (int i = 0; i < 32; ++i) worst = std::max(worst, std::fabs(double(host[i]) - 256.0));
+    std::printf("fp4 mma probe: lane sum %.6g (want 4 x 64 = 256), max deviation over the warp %.3g\n",
+                double(host[0]), worst);
+  }
+  // opcode rate: one warp per 32 lanes, iters chained mma, 16*8*64*2 FLOP each
+  const int iters = 20000, blocks = 70 * 8;
+  cudaEvent_t a, b;
+  CHECK(cudaEventCreate(&a));
+  CHECK(cudaEventCreate(&b));
+  fp4_mma_rate_kernel<<<blocks, 256>>>(100, d);
+  CHECK(cudaDeviceSynchronize());
+  CHECK(cudaEventRecord(a));
+  fp4_mma_rate_kernel<<<blocks, 256>>>(iters, d);
+  CHECK(cudaEventRecord(b));
+  CHECK(cudaEventSynchronize(b));
+  float ms = 0.f;
+  CHECK(cudaEventElapsedTime(&ms, a, b));
+  const double flops = double(blocks) * 8.0 * double(iters) * 16.0 * 8.0 * 64.0 * 2.0;
+  std::printf("fp4 mma rate: %.1f TFLOP/s from %.0f ms of chained m16n8k64 on %d warps\n",
+              flops / (double(ms) / 1e3) / 1e12, double(ms), blocks * 8);
+  CHECK(cudaFree(d));
+}
+
 }  // namespace
 
 int main() {
@@ -608,8 +970,19 @@ int main() {
   };
   const std::string only = std::getenv("BENCH_SHAPE") ? std::getenv("BENCH_SHAPE") : "";
   for (const auto& sh : shapes) {
-    if (!only.empty() && only != sh.name) continue;
+    if (only == "none" || (!only.empty() && only != sh.name)) continue;
     run_shape(sh, m_chunk, reps);
   }
+
+  // The committed module (kernels/prefill), same bytes, M = 8 .. 512.
+  g_sanitize = std::getenv("BENCH_SANITIZE") != nullptr;
+  const std::string prod = std::getenv("BENCH_PROD") ? std::getenv("BENCH_PROD") : "";
+  auto want = [&](const char* name) { return prod.empty() || prod == name; };
+  if (want("in_proj_qkv")) prod_dense("gdn in_proj_qkv", pk::PrefillWeight::Fp8, 8192, 2048, reps);
+  if (want("o_proj")) prod_dense("attn o_proj", pk::PrefillWeight::Fp8, 2048, 4096, reps);
+  if (want("router")) prod_dense("mlp gate (router)", pk::PrefillWeight::Bf16, 256, 2048, reps);
+  if (want("lm_head")) prod_dense("lm_head", pk::PrefillWeight::Nvfp4, 248320, 2048, reps);
+  if (want("moe")) prod_moe(reps);
+  if (std::getenv("BENCH_FP4_PROBE")) fp4_mma_probe();
   return 0;
 }

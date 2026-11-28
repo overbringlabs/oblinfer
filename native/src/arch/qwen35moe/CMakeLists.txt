@@ -66,6 +66,15 @@ target_include_directories(qwen35moe_batch PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(qwen35moe_batch PUBLIC qwen35moe_attn ingine_kernels_quant
                       PRIVATE qwen35moe_data ingine_kernels_gdn CUDA::cudart)
 
+# Prefill-width batched GEMM: the dense 64x64 tile in its fp32-FFMA and mma-f16 forms over FP8/NVFP4/BF16
+# weights, and the grouped expert GEMM over a chunk's compaction. Standalone in the same sense as the
+# verify-width pack: nothing under model/ or kernels/moe includes it, so this compiles and tests alone.
+add_library(qwen35moe_prefill OBJECT kernels/prefill/prefill_gemm.cu kernels/prefill/prefill_moe.cu)
+ingine_cuda_target(qwen35moe_prefill)
+target_include_directories(qwen35moe_prefill PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(qwen35moe_prefill PUBLIC qwen35moe_batch
+                      PRIVATE qwen35moe_data CUDA::cudart)
+
 # MTP drafter (spec-decode K4): the head's own Q4_0 K/V cache format on top of the shipped split/combine kernels
 # and the BF16 routed-expert path the NVFP4 trunk kernels do not cover.
 add_library(qwen35moe_mtp_kernels OBJECT kernels/mtp/mtp_attn.cu kernels/mtp/mtp_experts.cu)

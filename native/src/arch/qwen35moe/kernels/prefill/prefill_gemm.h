@@ -1,0 +1,68 @@
+// Prefill-width GEMM over the checkpoint's weight formats: the dense shapes of a prompt chunk (GDN
+// `in_proj_qkv` / `in_proj_z` / `out_proj`, the attention projections, the bf16 routers, `lm_head`) in one
+// pass per weight instead of one per token.
+//
+// This is the arithmetic twin of `kernels/quant/gemv.*` at width: the same bytes, the same dequantisers, the
+// same per-tensor scale applied once at the end, fp32 accumulation — but a 64-row x 64-token tile per block,
+// so the weight tile is read from DRAM once and reused by 64 tokens instead of being streamed once per
+// token. At the shapes this pack has, a 512-token chunk costs the weight read plus the arithmetic; the
+// committed `bench_prefill_gemm` table measured the tile at 8.9-21.4 TFLOP/s against 157 GB/s for the
+// per-token GEMV.
+//
+// Contract, as the rest of the pack: nothing is allocated and nothing is synchronised, so a launch is
+// stream-capturable; `y` is overwritten; x is [m, cols] and y is [m, rows] row-major at the given strides.
+//
+// Widths: `cols` must be a multiple of 64 (every tensor of this pack is), `m` is 1..PREFILL_MAX_M. `rows`
+// may be any positive width; the last row tile is masked.
+//
+// Two arithmetic forms:
+//   Ffma   — CUDA cores over a dequantized fp32 shared tile, fp32 accumulation. On real weights it agrees
+//            with the shipped single-token GEMV to fp32 reduction order (the test holds it to 1e-5 of the
+//            output scale, and measures ~1e-6).
+//   MmaF16 — the same tile staged as fp16 and fed to `mma.sync.m16n8k16` with fp32 accumulators. 2.3x to
+//            2.6x the FFMA form on the dense shapes at M = 512, and lossy: activations and weights are
+//            rounded to fp16, so the test bounds it separately (2e-3 of the output scale, measured 1e-4 to
+//            7e-4).
+#pragma once
+
+#include <cstdint>
+
+#include <cuda_runtime.h>
+
+namespace ingine::arch::qwen35moe::kernels {
+
+// Largest chunk the batched GEMM is instantiated for. Eight token tiles of 64 at this width.
+inline constexpr int PREFILL_MAX_M = 512;
+
+enum class PrefillWeight : int {
+  Fp8 = 0,    // e4m3 [rows, cols], one F32 tensor scale
+  Nvfp4 = 1,  // e2m1 [rows, cols/2] with e4m3 block scales [rows, cols/16], one F32 tensor scale
+  Bf16 = 2,   // [rows, cols] unquantized
+};
+
+enum class PrefillGemm : int { Ffma = 0, MmaF16 = 1 };
+
+struct PrefillGemmArgs {
+  const void* w = nullptr;               // see PrefillWeight
+  const std::uint8_t* scales = nullptr;  // Nvfp4 only, [rows, cols/16]
+  float scale = 1.0f;                    // per-tensor weight scale (weight_scale / weight_scale_2)
+  const float* x = nullptr;              // [m, cols] at stride `x_stride`
+  float* y = nullptr;                    // [m, rows] at stride `y_stride`
+  int rows = 0;
+  int cols = 0;
+  int m = 0;
+  int x_stride = 0;  // floats; 0 means cols
+  int y_stride = 0;  // floats; 0 means rows
+  PrefillWeight type = PrefillWeight::Fp8;
+  PrefillGemm mode = PrefillGemm::Ffma;
+};
+
+cudaError_t prefill_gemm(const PrefillGemmArgs& args, cudaStream_t stream);
+
+// Tile shape, for the cost model and the benchmark: output rows x K columns staged per block, tokens per
+// block, and the cells that blocks walk.
+inline constexpr int PREFILL_N_TILE = 64;
+inline constexpr int PREFILL_K_TILE = 64;
+inline constexpr int PREFILL_M_TILE = 64;  // 32 for a chunk of at most 32 rows
+
+}  // namespace ingine::arch::qwen35moe::kernels

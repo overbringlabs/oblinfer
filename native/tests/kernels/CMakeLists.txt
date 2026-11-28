@@ -122,8 +122,19 @@ if(TARGET qwen35moe_collective)
 endif()
 
 # Prefill GEMM bench: shipped decode GEMV vs batched tiled-FFMA and mma-f16 over the same weight bytes (plans/20261125 tail). Run manually on sm_120a.
-ingine_add_test(NAME bench_prefill_gemm SOURCES bench_prefill_gemm.cu LIBS ingine_kernels_quant CUDA::cudart GPU TIMEOUT 900)
+ingine_add_test(NAME bench_prefill_gemm SOURCES bench_prefill_gemm.cu
+                LIBS ingine_kernels_quant ingine_kernels_dense_ops qwen35moe_prefill qwen35moe_moe
+                     qwen35moe_batch CUDA::cudart GPU TIMEOUT 900)
 
+# Prefill-width GEMM parity on the real checkpoint: dense FP8 / BF16 / NVFP4 and the grouped expert path on
+# real router output at M = 1..512, against the shipped single-token kernels. Skips without QWEN35MOE_SNAPSHOT
+# and off sm_120.
+if(TARGET qwen35moe_prefill)
+  ingine_add_test(NAME kernels_qwen35moe_prefill_gemm SOURCES test_qwen35moe_prefill_gemm.cpp
+                  LIBS qwen35moe_prefill qwen35moe_batch qwen35moe_moe qwen35moe_attn qwen35moe_uploader
+                       qwen35moe_placement qwen35moe_names ingine_core ingine_kernels_quant
+                       ingine_kernels_gdn ingine_kernels_dense_ops CUDA::cudart ORACLE MODEL TIMEOUT 3600)
+endif()
 
 # Phase 2 for the qwen38 pack: the attention/rope copies at THIS geometry (24 query heads, 4 KV heads,
 # group 6, partial rotary 64/256) against FP64 host references and closed forms — single-position and
