@@ -54,6 +54,18 @@ class MtpDrafter {
   bool draft_chain(const int* tokens, const float* const* hidden0, int n, int pos, int* out_tokens,
                    std::string* error);
 
+  // The chain's row-0 h' buffer per span: after a draft_chain call, reading these device pointers
+  // (in sync order) yields the last row's mtp.norm output — the hidden input the next self-fed
+  // draft takes. Span d's pointer is a device pointer on that card.
+  float* chain_hidden(int d) { return span_[d].hrows; }
+
+  // The drafter cache needs the same rollback discipline as GDN state: a rejected round leaves
+  // wrong-token rows at positions the NEXT round's window attends (proved in spec5: R2's garbage
+  // row poisoned R3's clean-seeded draft). Snapshot covers the widest possible write window of a
+  // round (kChainMax rows at `pos`); restore rewrites them.
+  void snapshot_rows(int pos, int n);
+  void restore_rows(int pos, int n);
+
  private:
   // Chain phases. Each runs the card's work for ONE span, and the driver alternates d=0, d=1
   // between the rounds — round() keys its slot on the pair index of its two calls, so a phase
@@ -75,6 +87,9 @@ class MtpDrafter {
     float* vals = nullptr;     // [kChainMax] and its values, for the host merge
     void* kv_k = nullptr;      // [max_pos, 2, HEAD_DIM] BF16 planes, this span's two KV heads
     void* kv_v = nullptr;
+    unsigned short* snap_k = nullptr;  // [kChainMax, 2, HEAD_DIM] pre-round snapshot per plane
+    unsigned short* snap_v = nullptr;
+    int snap_pos = -1;
   };
 
   Decoder* dec_ = nullptr;

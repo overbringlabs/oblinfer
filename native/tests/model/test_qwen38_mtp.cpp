@@ -291,8 +291,10 @@ int main(int argc, char** argv) {
       h = {dr.chain_hidden(0), dr.chain_hidden(1)};
     }
     int rounds = 0;
+    int d1n = 0, d1hit = 0, prev_a = 0;
     const auto t2 = std::chrono::steady_clock::now();
     while (std::size_t(spec.size()) < std::size_t(gen)) {
+      dr.snapshot_rows(p, k);  // drafter-plane rollback base (re-drafts + chain write rows p..p+k-1)
       // Candidates: the committed token t at position p, then (k-1) self-fed drafts. Positions run
       // p, p+1, ... for the consumed tokens (t, c1, c2...): c_j is produced at row position p+j-1,
       // reading the pair (candidate, hidden-after-its-predecessor) the chain's own h' buffer feeds.
@@ -309,6 +311,10 @@ int main(int argc, char** argv) {
         hid = {dr.chain_hidden(0), dr.chain_hidden(1)};
       }
       const int w = int(W.size());
+      if (w > 1 && std::size_t(p + 1) < fed.size()) {  // first-candidate live hit rate vs truth
+        ++d1n;
+        d1hit += (W[1] == fed[std::size_t(p + 1)]);
+      }
       // Chain over the window for the model-independent proposals, then verify with a checkpoint.
       std::vector<int> props(std::size_t(w), -1);
       if (!dr.draft_chain(W.data(), h.data(), w, p, props.data(), &error)) {
@@ -336,7 +342,7 @@ int main(int argc, char** argv) {
           std::printf(" %d", fed[std::size_t(p + j)]);
         std::printf(" | m:");
         for (int j = 0; j < w; ++j) std::printf(" %d", m[std::size_t(j)]);
-        std::printf(" -> accept %d\n", a);
+        std::printf(" -> accept %d (seed a_prev=%d)\n", a, prev_a);
         std::fflush(stdout);
       }
       for (int j = 0; j <= a && std::size_t(spec.size()) < std::size_t(gen); ++j) {
@@ -344,6 +350,7 @@ int main(int argc, char** argv) {
       }
       // Roll the state back to just after the last accepted token, then replay the accepted rows.
       if (a + 1 < w) {
+        dr.restore_rows(p, w);  // drop rejected drafter-cache rows from later causal windows
         dec.restore_gdn();
         std::vector<int> sub(W.begin(), W.begin() + a + 1);
         std::vector<int> msub(std::size_t(a + 1), -1);
@@ -353,15 +360,22 @@ int main(int argc, char** argv) {
         }
         m[a] = msub[std::size_t(a)];  // the replayed (correctly-conditioned) model next
       }
-      // Next round: token = model's own next at the last accepted row. The draft pairing the alpha
-      // harness measured (alpha[2]=0.869) is (token, MTP's own h' from the previous chain row) — so
-      // the carry starts from the chain's h' row a, NOT the trunk residual; feeding trunk h makes the
-      // first draft echo m_a (measured: E collapsed to 2.03 that way). Position newp continues the
-      // chain's row numbering, matching how row a+1 would have run had its candidate been right.
+      // Next round: token = model's own next at the last accepted row; seed = THAT row's TRUNK
+      // residual (batch row a, staged to a stash slot): h'-from-h' seeding compounds drift across
+      // rounds (spec5/6: only the first trunk-hopped round hits, live draft1 = 1/60), while the
+      // harness that measured 0.836-0.869 roots every chain in trunk hidden. Replay above has
+      // already re-written batch rows to the accepted prefix, so row a is valid in both paths.
       t = m[std::size_t(a)];
+      prev_a = a;
       const int newp = p + a + 1;
-      h = {dr.chain_hidden(0) + std::size_t(a) * S::HIDDEN,
-           dr.chain_hidden(1) + std::size_t(a) * S::HIDDEN};
+      for (int d = 0; d < 2; ++d) {
+        cudaSetDevice(d == 0 ? arena.spans[0].cuda_device : arena.spans[1].cuda_device);
+        cudaMemcpyAsync(stash[d] + std::size_t(newp) * S::HIDDEN,
+                        dec.batch_hidden(d) + std::size_t(a) * S::HIDDEN, std::size_t(S::HIDDEN) * 4,
+                        cudaMemcpyDeviceToDevice, dec.graph_stream(d));
+      }
+      cudaDeviceSynchronize();
+      h = {stash[0] + std::size_t(newp) * S::HIDDEN, stash[1] + std::size_t(newp) * S::HIDDEN};
       p = newp;
       ++rounds;
       if (std::size_t(p) >= std::size_t(max_pos) - std::size_t(k)) break;
@@ -378,6 +392,7 @@ int main(int argc, char** argv) {
     }
     std::printf("INFO spec: %zu tokens in %d rounds, %.2f tok/s (%.1f ms/token)\n", spec.size(),
                 rounds, spec.size() / (sms / 1000.0), rounds ? sms / spec.size() : 0.0);
+    std::printf("INFO live draft1 hit rate: %d/%d\n", d1hit, d1n);
     if (bad == 0 && spec.size() == std::size_t(gen)) {
       std::printf("PASS speculative stream identical to greedy (%zu tokens)\n", spec.size());
     } else {

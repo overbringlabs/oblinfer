@@ -6,13 +6,20 @@ A claim older than ~15 minutes with no matching fresh write is stale — delete 
 This file is a whiteboard, not a ledger.
 
 ```
+## agent: prefill-stg   since: 2026-11-28T21:00Z
+writing: native/src/arch/qwen35moe/kernels/prefill/*  native/tests/kernels/bench_prefill_gemm.cu
+         native/tests/kernels/test_qwen35moe_prefill_gemm.cpp
+tree:    build/run in /home/tisaak/work/ob-stg on supra (rsynced from this checkout); no other ob-* touched
+next:    widen the FFMA weight staging to 32/64 compressed bytes per thread per K tile (uint4), f16/raw
+         shared tile, then retune MT/KT; target grouped M=256 at 700+ GB/s from 458.
+release: when the step's numbers are in; lock is per-run (/tmp/gpu-run.sh <one binary>).
 ## agent: qwen38-handoff   since: 2026-11-28T11:45Z
 writing: native/src/arch/qwen38/** (model/mtp.{h,cu}, decoder.{h,cu} accessors)
          native/tests/model/test_qwen38_mtp.cpp  native/tests/model/CMakeLists.txt (append-only)
-next:    resume point = todo/20261128_spec-draft-collapse.md (H1 one-line experiment, then H2 A/B,
-         then 4-D per-row snapshots). Owner decision on whether qwen38 continues this session.
-released: 4-C committed 1a046dd — correctness gate green (64/64 greedy-identical), speed parked per
-          owner rule. No GPU processes of mine left on supra; lock and queue clean.
+next:    4-D now: per-row GDN/conv state snapshots in the staged scan (kills the replay tax, ~65
+         tok/s projected), then staged-ring port. GPU: free, single gpu-run.sh rows, no zombie tails.
+released: spec loop 46.70 tok/s ids-exact (spec7); speed wall resolved (trunk-rooted seeds);
+          drafter rollback in; zombie tails killed off supra; ledger a1df130.
 released: nsys node table landed and written to plan §7 (weights ~920 GB/s ≈ peak — GEMVs are not the
           gap; exchange 4.3 ms byte-bound; Phase-4 projection ~100 tok/s at n=4). TODO rows for the
           staged-ring port + bf16-wire owner call. p3c done, lock clear of me.

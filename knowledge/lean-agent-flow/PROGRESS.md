@@ -16,6 +16,16 @@ get here".
 
 ## Last completed
 
+- 2026-11-28 (later): `qwen38` **4-C speed wall resolved by measurement, spec decode at 46.70 tok/s
+  ids-exact.** Root cause of the E-collapse (live draft1 1/60 vs harness 0.84): rounds seeded from
+  the drafter's own h' compounds drift across commit boundaries; trunk-rooted per-round seeds
+  restored **draft1 to 18/22, E 2.78** (`/tmp/qwen38-spec7.log`) — spec now beats llama.cpp's raw
+  n=1 (31.3), our unspec'd 41.6, and the replay tax's fix (4-D per-row scan snapshots → ~65) plus
+  the staged-ring port are the named path past their 80. Lesson L-20261128-03 (harness α is an
+  upper bound; live loops need their own hit counter). Drafter-plane snapshot/restore landed with
+  it. Housekeeping: six zombie monitor tails killed off supra; queue hygiene held (single
+  gpu-run.sh rows).
+
 - 2026-11-28: `qwen38` Phase 4 through 4-C correctness, with the speed half parked by owner rule.
   4-B verify (`step_batch`) gate: teacher-forced n=4, **0/72 row flips**, 36.4 ms/step = 1.49× a
   single token (inside the 1.6× bar). 4-C loop gate: **speculative stream identical to greedy, 64/64

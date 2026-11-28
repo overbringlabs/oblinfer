@@ -49,7 +49,7 @@ void MtpDrafter::release() {
   for (int d = 0; d < 2; ++d) {
     check(cudaSetDevice(devs[d]), "drafter free device");
     void* ps[] = {span_[d].hrows, span_[d].logits, span_[d].ids, span_[d].vals, span_[d].kv_k,
-                  span_[d].kv_v};
+                  span_[d].kv_v, span_[d].snap_k, span_[d].snap_v};
     for (void* p : ps) {
       if (p) cudaFree(p);
     }
@@ -88,6 +88,10 @@ bool MtpDrafter::init(Decoder& dec, int max_pos, std::string* error) {
       // One BF16 plane pair over this span's two KV heads — same row layout as the trunk cache.
       sp.kv_k = alloc_on(dev, std::size_t(max_pos) * 2 * HEAD_DIM * 2);
       sp.kv_v = alloc_on(dev, std::size_t(max_pos) * 2 * HEAD_DIM * 2);
+      sp.snap_k = static_cast<unsigned short*>(
+          alloc_on(dev, std::size_t(kChainMax) * 2 * HEAD_DIM * 2));
+      sp.snap_v = static_cast<unsigned short*>(
+          alloc_on(dev, std::size_t(kChainMax) * 2 * HEAD_DIM * 2));
     }
     check(cudaSetDevice(dec.dev0_), "drafter pinned device");
     check(cudaMallocHost((void**)&ids_pinned_, 2 * kChainMax * sizeof(int)), "drafter pinned ids");
@@ -239,6 +243,42 @@ void MtpDrafter::close_card(int d, int i) {
   // h' for this row: normed, fp32, ready for the batched head and the next row's hidden input.
   check(dense::rms_norm(a.x, dec.mtp_.norm[d], sp.hrows + std::size_t(i) * S::HIDDEN, S::HIDDEN, EPS, st),
         "mtp out norm");
+}
+
+// Row-window snapshot/restore for speculative rollback: a rejected round's chain leaves
+// wrong-token rows inside every later query's causal window; rewriting them from the pre-round
+// state bounds the damage to positions the next round legitimately owns. Rows: 2 heads x HEAD_DIM
+// bf16 each plane.
+void MtpDrafter::snapshot_rows(int pos, int n) {
+  if (!dec_ || n < 1 || n > kChainMax) return;
+  const std::size_t bytes = std::size_t(n) * 2 * HEAD_DIM * 2;
+  for (int d = 0; d < 2; ++d) {
+    PerSpan& sp = span_[d];
+    dec_->use(d);
+    check(cudaMemcpyAsync(sp.snap_k,
+                          static_cast<unsigned short*>(sp.kv_k) + std::size_t(pos) * 2 * HEAD_DIM,
+                          bytes, cudaMemcpyDeviceToDevice, dec_->stream(d)), "mtp snap k");
+    check(cudaMemcpyAsync(sp.snap_v,
+                          static_cast<unsigned short*>(sp.kv_v) + std::size_t(pos) * 2 * HEAD_DIM,
+                          bytes, cudaMemcpyDeviceToDevice, dec_->stream(d)), "mtp snap v");
+  }
+  dec_->use(0);
+  span_[0].snap_pos = pos;
+}
+
+void MtpDrafter::restore_rows(int pos, int n) {
+  if (!dec_ || span_[0].snap_pos != pos || n < 1 || n > kChainMax) return;
+  const std::size_t bytes = std::size_t(n) * 2 * HEAD_DIM * 2;
+  for (int d = 0; d < 2; ++d) {
+    PerSpan& sp = span_[d];
+    dec_->use(d);
+    check(cudaMemcpyAsync(static_cast<unsigned short*>(sp.kv_k) + std::size_t(pos) * 2 * HEAD_DIM,
+                          sp.snap_k, bytes, cudaMemcpyDeviceToDevice, dec_->stream(d)), "mtp rest k");
+    check(cudaMemcpyAsync(static_cast<unsigned short*>(sp.kv_v) + std::size_t(pos) * 2 * HEAD_DIM,
+                          sp.snap_v, bytes, cudaMemcpyDeviceToDevice, dec_->stream(d)), "mtp rest v");
+  }
+  dec_->use(0);
+  span_[0].snap_pos = -1;
 }
 
 bool MtpDrafter::draft_chain(const int* tokens, const float* const* hidden0, int n, int pos,
