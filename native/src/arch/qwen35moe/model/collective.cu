@@ -223,6 +223,45 @@ __device__ __forceinline__ void add_peer(const float* peer, float* acc, int n) {
   for (int i = vec + blockIdx.x * blockDim.x + threadIdx.x; i < n; i += tail) acc[i] += __ldcv(peer + i);
 }
 
+// Consumer add for the staged path: the peer's block has already been copied into this card's device memory,
+// so it is an ordinary cached read.
+__device__ __forceinline__ void add_staged(const float* staged, float* acc, int n) {
+  const int stride = gridDim.x * blockDim.x * 4;
+  const int vec = n & ~3;
+  for (int i = (blockIdx.x * blockDim.x + threadIdx.x) * 4; i < vec; i += stride) {
+    const float4 a = *reinterpret_cast<const float4*>(acc + i);
+    const float4 b = *reinterpret_cast<const float4*>(staged + i);
+    *reinterpret_cast<float4*>(acc + i) = make_float4(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w);
+  }
+  const int tail = gridDim.x * blockDim.x;
+  for (int i = vec + blockIdx.x * blockDim.x + threadIdx.x; i < n; i += tail) acc[i] += staged[i];
+}
+
+// Staged path: the counters around a DMA pair. The acquire precedes the D2H (the slot's previous content must
+// have been read), the publish follows it (the copy is stream order before this launch, so the fill is in host
+// memory when the counter moves), and the consumer's wait precedes its H2D. Every one of these is a one-block
+// launch whose cost is the flag round trip, not the block.
+constexpr int kAuxThreads = 32;
+
+__global__ __launch_bounds__(kAuxThreads) void acquire_kernel(ExchangeSlot slot) { exchange_acquire(slot); }
+
+__global__ __launch_bounds__(kAuxThreads) void wait_kernel(ExchangeSlot slot) { exchange_wait_peer(slot); }
+
+// The producer's publish and the consumer's wait in one launch: a fused form puts it between its D2H and its
+// H2D, so a round needs one aux launch there instead of two.
+__global__ __launch_bounds__(kAuxThreads) void publish_wait_kernel(ExchangeSlot slot) {
+  exchange_publish(slot);
+  exchange_wait_peer(slot);
+}
+
+__global__ __launch_bounds__(kAuxThreads) void publish_kernel(ExchangeSlot slot) { exchange_publish(slot); }
+
+__global__ __launch_bounds__(kRingThreads) void sum_staged_kernel(ExchangeSlot slot, const float* __restrict__ staged,
+                                                                 float* __restrict__ acc, int n) {
+  add_staged(staged, acc, n);
+  exchange_release_peer(slot);
+}
+
 __global__ __launch_bounds__(kRingThreads) void post_kernel(ExchangeSlot slot, const float* __restrict__ partial,
                                                             int n) {
   exchange_acquire(slot);
@@ -246,6 +285,19 @@ __global__ __launch_bounds__(kRingThreads) void gather_kernel(ExchangeSlot slot,
   const int base = blockIdx.x * blockDim.x + threadIdx.x;
   for (int i = base; i < own_count; i += stride) out[own_begin + i] = own[i];
   for (int i = base; i < peer_count; i += stride) out[peer_begin + i] = __ldcv(slot.peer + i);
+  exchange_release_peer(slot);
+}
+
+// The staged gather: the peer's half is in this card's device scratch, the own half is device memory.
+__global__ __launch_bounds__(kRingThreads) void gather_staged_kernel(ExchangeSlot slot,
+                                                                    const float* __restrict__ own, int own_begin,
+                                                                    int own_count, int peer_begin, int peer_count,
+                                                                    const float* __restrict__ staged,
+                                                                    float* __restrict__ out) {
+  const int stride = gridDim.x * blockDim.x;
+  const int base = blockIdx.x * blockDim.x + threadIdx.x;
+  for (int i = base; i < own_count; i += stride) out[own_begin + i] = own[i];
+  for (int i = base; i < peer_count; i += stride) out[peer_begin + i] = staged[i];
   exchange_release_peer(slot);
 }
 
@@ -282,6 +334,21 @@ __global__ __launch_bounds__(kRingThreads) void exchange_gather_kernel(ExchangeS
     float* dst = out + std::size_t(g) * std::size_t(stride);
     for (int i = base; i < own_count; i += step) dst[own_begin + i] = mine[i];
     for (int i = base; i < peer_count; i += step) dst[peer_begin + i] = __ldcv(theirs + i);
+  }
+  exchange_release_peer(slot);
+}
+
+__global__ __launch_bounds__(kRingThreads) void gather_blocks_staged_kernel(
+    ExchangeSlot slot, const float* __restrict__ own, int own_begin, int own_count, int peer_begin, int peer_count,
+    int groups, int stride, const float* __restrict__ staged, float* __restrict__ out) {
+  const int step = gridDim.x * blockDim.x;
+  const int base = blockIdx.x * blockDim.x + threadIdx.x;
+  for (int g = 0; g < groups; ++g) {
+    const float* mine = own + std::size_t(g) * std::size_t(own_count);
+    const float* theirs = staged + std::size_t(g) * std::size_t(peer_count);
+    float* dst = out + std::size_t(g) * std::size_t(stride);
+    for (int i = base; i < own_count; i += step) dst[own_begin + i] = mine[i];
+    for (int i = base; i < peer_count; i += step) dst[peer_begin + i] = theirs[i];
   }
   exchange_release_peer(slot);
 }
@@ -337,6 +404,14 @@ bool ExchangeRing::init(int device0, int device1, int cols, int slots, std::stri
       if (cudaSetDevice(current) != cudaSuccess) { /* nothing better to do */ }
       return fail(error, "ring: counter reset failed");
     }
+    // The staged path's receive block per slot: the peer's fill is copied here before the add or gather reads it.
+    for (int s = 0; s < slots; ++s) {
+      if (cudaMalloc(reinterpret_cast<void**>(&scratch_[d][s]), std::size_t(cols) * sizeof(float)) != cudaSuccess) {
+        release();
+        if (cudaSetDevice(current) != cudaSuccess) { /* nothing better to do */ }
+        return fail(error, "ring: device " + std::to_string(device_[d]) + " scratch allocation failed");
+      }
+    }
   }
   const std::size_t flag_bytes = std::size_t(2) * std::size_t(slots) * 2 * sizeof(unsigned int);
   if (cudaHostAlloc(reinterpret_cast<void**>(&flags_host_), flag_bytes,
@@ -366,6 +441,13 @@ void ExchangeRing::release() {
       if (device_[d] >= 0) cudaSetDevice(device_[d]);
       cudaFree(arrived_[d]);
       arrived_[d] = nullptr;
+    }
+    if (device_[d] >= 0) cudaSetDevice(device_[d]);
+    for (int s = 0; s < kMaxSlots; ++s) {
+      if (scratch_[d][s]) {
+        cudaFree(scratch_[d][s]);
+        scratch_[d][s] = nullptr;
+      }
     }
     if (slot_host_[d]) {
       cudaFreeHost(slot_host_[d]);
@@ -411,11 +493,36 @@ cudaError_t ExchangeRing::check_target(int card, int slot) const {
   return cudaSuccess;
 }
 
+cudaError_t ExchangeRing::stage_produce(int card, int slot, const float* src, int floats, bool and_wait,
+                                        cudaStream_t stream) {
+  acquire_kernel<<<1, kAuxThreads, 0, stream>>>(view(card, slot));
+  cudaError_t status = cudaGetLastError();
+  if (status != cudaSuccess) return status;
+  if (floats > 0) {
+    status = cudaMemcpyAsync(slot_host_[card] + slot_offset(slot), src, std::size_t(floats) * sizeof(float),
+                             cudaMemcpyDeviceToHost, stream);
+    if (status != cudaSuccess) return status;
+  }
+  if (and_wait) {
+    publish_wait_kernel<<<1, kAuxThreads, 0, stream>>>(view(card, slot));
+  } else {
+    publish_kernel<<<1, kAuxThreads, 0, stream>>>(view(card, slot));
+  }
+  return cudaGetLastError();
+}
+
+cudaError_t ExchangeRing::stage_copy_in(int card, int slot, int floats, cudaStream_t stream) {
+  if (floats <= 0) return cudaSuccess;
+  return cudaMemcpyAsync(scratch_[card][slot], slot_host_[1 - card] + slot_offset(slot),
+                         std::size_t(floats) * sizeof(float), cudaMemcpyHostToDevice, stream);
+}
+
 cudaError_t ExchangeRing::post(int card, int slot, const float* partial, int n, cudaStream_t stream) {
   if (!partial) return cudaErrorInvalidValue;
   cudaError_t status = check_target(card, slot);
   if (status != cudaSuccess) return status;
   if (n < 1 || n > cols_) return cudaErrorInvalidValue;
+  if (staged_round(n)) return stage_produce(card, slot, partial, n, false, stream);
   post_kernel<<<ring_blocks(n), kRingThreads, 0, stream>>>(view(card, slot), partial, n);
   return cudaGetLastError();
 }
@@ -425,6 +532,13 @@ cudaError_t ExchangeRing::sum(int card, int slot, float* acc, int n, cudaStream_
   cudaError_t status = check_target(card, slot);
   if (status != cudaSuccess) return status;
   if (n < 1 || n > cols_) return cudaErrorInvalidValue;
+  if (staged_round(n)) {
+    wait_kernel<<<1, kAuxThreads, 0, stream>>>(view(card, slot));
+    if ((status = cudaGetLastError()) != cudaSuccess) return status;
+    if ((status = stage_copy_in(card, slot, n, stream)) != cudaSuccess) return status;
+    sum_staged_kernel<<<ring_blocks(n), kRingThreads, 0, stream>>>(view(card, slot), scratch_[card][slot], acc, n);
+    return cudaGetLastError();
+  }
   sum_kernel<<<ring_blocks(n), kRingThreads, 0, stream>>>(view(card, slot), acc, n);
   return cudaGetLastError();
 }
@@ -446,6 +560,15 @@ cudaError_t ExchangeRing::gather(int card, int slot, const float* own, const Gat
   if (high < low) return cudaErrorInvalidValue;  // the two ranges overlap
   const int peer = 1 - card;
   const int n = std::max(shape.count[0], shape.count[1]);
+  if (staged_round(std::max(1, n))) {
+    wait_kernel<<<1, kAuxThreads, 0, stream>>>(view(card, slot));
+    if ((status = cudaGetLastError()) != cudaSuccess) return status;
+    if ((status = stage_copy_in(card, slot, shape.count[peer], stream)) != cudaSuccess) return status;
+    gather_staged_kernel<<<ring_blocks(std::max(1, n)), kRingThreads, 0, stream>>>(
+        view(card, slot), own, shape.begin[card], shape.count[card], shape.begin[peer], shape.count[peer],
+        scratch_[card][slot], out);
+    return cudaGetLastError();
+  }
   gather_kernel<<<ring_blocks(std::max(1, n)), kRingThreads, 0, stream>>>(
       view(card, slot), own, shape.begin[card], shape.count[card], shape.begin[peer], shape.count[peer], out);
   return cudaGetLastError();
@@ -457,6 +580,12 @@ cudaError_t ExchangeRing::post_sum(int card, int slot, const float* partial, flo
   cudaError_t status = check_target(card, slot);
   if (status != cudaSuccess) return status;
   if (n < 1 || n > cols_) return cudaErrorInvalidValue;
+  if (staged_round(n)) {
+    if ((status = stage_produce(card, slot, partial, n, true, stream)) != cudaSuccess) return status;
+    if ((status = stage_copy_in(card, slot, n, stream)) != cudaSuccess) return status;
+    sum_staged_kernel<<<ring_blocks(n), kRingThreads, 0, stream>>>(view(card, slot), scratch_[card][slot], acc, n);
+    return cudaGetLastError();
+  }
   exchange_sum_kernel<<<ring_blocks(n), kRingThreads, 0, stream>>>(view(card, slot), partial, acc, n);
   return cudaGetLastError();
 }
@@ -483,7 +612,18 @@ cudaError_t ExchangeRing::post_gather_blocks(int card, int slot, const float* ow
   if (high < low) return cudaErrorInvalidValue;
   const int peer = 1 - card;
   const int n = std::max(shape.count[0], shape.count[1]);
-  exchange_gather_kernel<<<ring_blocks(std::max(1, n * groups)), kRingThreads, 0, stream>>>(
+  const int floats = groups * n;
+  if (staged_round(std::max(1, floats))) {
+    if ((status = stage_produce(card, slot, own, groups * shape.count[card], true, stream)) != cudaSuccess) {
+      return status;
+    }
+    if ((status = stage_copy_in(card, slot, groups * shape.count[peer], stream)) != cudaSuccess) return status;
+    gather_blocks_staged_kernel<<<ring_blocks(std::max(1, floats)), kRingThreads, 0, stream>>>(
+        view(card, slot), own, shape.begin[card], shape.count[card], shape.begin[peer], shape.count[peer], groups,
+        stride, scratch_[card][slot], out);
+    return cudaGetLastError();
+  }
+  exchange_gather_kernel<<<ring_blocks(std::max(1, floats)), kRingThreads, 0, stream>>>(
       view(card, slot), own, shape.begin[card], shape.count[card], shape.begin[peer], shape.count[peer], groups,
       stride, out);
   return cudaGetLastError();

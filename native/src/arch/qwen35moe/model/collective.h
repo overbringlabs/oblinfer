@@ -50,8 +50,27 @@
 // producer's wait makes reuse safe however many rounds pass, because the wait is on the peer's read rather
 // than on the round's position. Every block of a producer or consumer kernel must call its acquire/release pair
 // exactly once (they contain __syncthreads), and a round's n is the producer's and the consumer's.
+//
+// THE STAGED PATH. The zero-copy ring above pays for a small round with a flag round trip, which is what makes
+// it cheap at activation width, and for a large round with write-through stores into mapped host memory. Above a
+// payload threshold the same ring therefore copies through the DMA engines instead: the producer's partial is
+// already in device memory, one cudaMemcpyAsync D2H puts it in the pinned slot, the publish happens after the
+// copy, and on the consumer side one H2D puts the peer's slot in a per-slot device scratch block that the add
+// (or gather) then reads. The counters and the cross-card edge are unchanged - the copy is stream-ordered
+// inside each half, so "TAKEN == POSTED before the overwrite" and "POSTED != TAKEN before the read" still hold -
+// and memcpy nodes are capture-legal, so a half stays capturable on its own card exactly as before.
+//
+// WHERE THAT HELPS, measured (bench_exchange.cu, supra 2x RTX 5070 Ti, the decoder's own form: one post_sum a
+// round, one stream a card, exact to 0.0 at every payload): the paths cross at 3 MB. Zero-copy wins below it -
+// 26.3 us against 9.2 at 8 KB, 141.7 against 129.1 at 1 MB - and from 3 MB up the two tie: 353.0 against 351.1
+// at 3 MB, 459.7 against 460.1 at 4 MB, 517.4 against 511.9 at the largest round. They tie because at those
+// payloads a round on both cards is bound by the pair's copy ceiling, 39.5 GB/s of aggregate link traffic
+// (measured, both cards copying at once), and the ring runs at 85-93% of it on either mechanism: the staged
+// path's three counter launches and its local add cost about what its better copy rate saves. So the threshold
+// is the crossover, and the mechanism never decides a prefill on this box - the bytes do.
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 
@@ -222,15 +241,32 @@ class ExchangeRing {
   ExchangeRing(const ExchangeRing&) = delete;
   ExchangeRing& operator=(const ExchangeRing&) = delete;
 
+  // Which mechanism a round uses. `Auto` picks by the round's payload of floats - staged at or above the
+  // threshold, zero-copy below it - and is what the decoder runs; the two fixed values exist so the bench can
+  // price both at every payload. A payload is one round's per-direction block: n for post/sum/post_sum, and
+  // groups * max(count) for the gather forms.
+  enum class Path { Auto, ZeroCopy, Staged };
+
+  // Where the staged path stops losing: the measured crossover, 3 MB (see the note above). Below it the DMA
+  // path's counter launches cost more than its copy rate saves; above it the two tie at the link's ceiling.
+  static constexpr int kDefaultStagedFloats = 786432;
+
   // `cols` floats per direction per slot (the widest payload one call moves), `slots` blocks per direction.
-  // Allocates one mapped pinned buffer per direction, one mapped flag block shared by both cards, and one
-  // device block counter per card; switches the host thread's device and restores it.
+  // Allocates one mapped pinned buffer per direction, one mapped flag block shared by both cards, one
+  // device block counter per card and, for the staged path, one device scratch block per card and slot;
+  // switches the host thread's device and restores it.
   bool init(int device0, int device1, int cols, int slots = kDefaultSlots, std::string* error = nullptr);
   void release();
   bool ready() const noexcept { return cols_ > 0; }
   int cols() const noexcept { return cols_; }
   int slots() const noexcept { return slots_; }
   int device(int card) const noexcept { return device_[card]; }
+
+  // Measurement knobs: the payload threshold, in floats, and the forced mechanism.
+  int staged_floats() const noexcept { return staged_floats_; }
+  void set_staged_floats(int floats) noexcept { staged_floats_ = floats > 0 ? floats : 1; }
+  void set_path(Path path) noexcept { path_ = path; }
+  Path path() const noexcept { return path_; }
 
   // What a matmul epilogue needs for one slot, or the four helpers above. Never switches the current device.
   ExchangeSlot view(int card, int slot) const noexcept;
@@ -266,15 +302,32 @@ class ExchangeRing {
   static constexpr int kMaxSlots = 8;
 
   cudaError_t check_target(int card, int slot) const;
+  // The staged halves: the producer's acquire, D2H and publish (the fused forms append the consumer's wait to
+  // the same aux launch), and the consumer's H2D of the peer's slot into this card's scratch. The add or gather
+  // that follows the H2D ends with exchange_release_peer.
+  cudaError_t stage_produce(int card, int slot, const float* src, int floats, bool and_wait, cudaStream_t stream);
+  cudaError_t stage_copy_in(int card, int slot, int floats, cudaStream_t stream);
+  bool staged_round(int floats) const noexcept {
+    if (path_ == Path::Staged) return true;
+    if (path_ == Path::ZeroCopy) return false;
+    return floats >= staged_floats_;
+  }
+  std::size_t slot_offset(int slot) const noexcept { return std::size_t(slot) * std::size_t(cols_); }
 
   int device_[2] = {-1, -1};
   int cols_ = 0;
   int slots_ = 0;
+  int staged_floats_ = kDefaultStagedFloats;
+  Path path_ = Path::Auto;
   float* slot_host_[2] = {nullptr, nullptr};  // [direction]: mapped pinned, slots * cols floats
   float* slot_dev_[2] = {nullptr, nullptr};   // the same addresses as the device sees them
   unsigned int* flags_host_ = nullptr;  // [direction][slot][posted, taken], mapped pinned
   unsigned int* flags_dev_ = nullptr;
-  unsigned int* arrived_[2] = {nullptr, nullptr};  // [card]: one block counter per slot, device memory
+  unsigned int* arrived_[2] = {nullptr, nullptr};     // [card]: one block counter per slot, device memory
+  // [card][slot]: the peer's staged payload, taken in, `cols` floats each. The decoder's ring is sized for its
+  // largest round, the prefill chunk's MoE stage (kChunkMoeWidth * kPrefillRows = 1,179,648 floats), so a card
+  // holds 4.5 MiB per slot here.
+  float* scratch_[2][kMaxSlots] = {};
 };
 
 }  // namespace ingine::arch::qwen35moe

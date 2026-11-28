@@ -27,6 +27,11 @@
 //   v6  the shipped primitive, ExchangeRing (model/collective.h): one post launch and one sum launch per card,
 //       both mapped host memory and device-side counters, no event and no host operation in the round.
 //   v7  the same ring used as a gather: each card posts its half of the output and the consumer assembles.
+//   v8  the same ring, forced onto its DMA-staged path: the producer's device partial is copied D2H into the
+//       pinned slot, the consumer H2Ds the peer's slot into a device scratch and adds it there.
+//   v9  the staged path used as a gather.  v10 is the ring's Auto choice at this payload.
+//   v11/v12  the decoder's own form: one post_sum launch per card, zero-copy and staged.
+//   capture  one half of a round, captured on its own card and instantiated (never executed): the graph gate.
 //   floor  the pure cudaMemcpyAsync cost of one D2H and one H2D of the same block through pinned memory, and
 //       one NCCL all-reduce over the pair when NCCL is available. Both are references, not candidates.
 //
@@ -175,6 +180,7 @@ struct Row {
   double gpu_us = -1.0;
   double host_us = -1.0;
   double max_diff = -1.0;
+  double gbs = -1.0;  // round traffic (a payload each way) over the timed round, -1 when not a round
   bool pass = false;
 };
 
@@ -361,10 +367,12 @@ double max_diff_from_reference(State& s, Ref ref) {
 
 // One variant run: warm-up, then `rounds` timed rounds, then the reference check over every timed round.
 // `enqueue` gets (round, ring slot, stream index, tag, this card's output, peer card's output) and is expected to
-// pass `s.out[0][round]` / `s.out[1][round]` for timed rounds.
+// pass `s.out[0][round]` / `s.out[1][round]` for timed rounds. `round_bytes` is one round's traffic through one
+// card's link, for the GB/s column: two payloads for a sum (one out, one in), one for a gather (each card posts
+// its own half and takes the peer's).
 template <typename Enqueue>
 Row run_variant(State& s, const char* name, const char* sync, int depth, int streams, bool in_place, Ref ref,
-                Enqueue&& enqueue) {
+                double round_bytes, Enqueue&& enqueue) {
   Row row{name, sync};
   prepare_outputs(s, in_place);
 
@@ -403,6 +411,7 @@ Row run_variant(State& s, const char* name, const char* sync, int depth, int str
 
   row.gpu_us = ms * 1000.0 / s.rounds;
   row.host_us = std::chrono::duration<double, std::micro>(host1 - host0).count() / s.rounds;
+  row.gbs = round_bytes / row.gpu_us / 1000.0;
   row.max_diff = max_diff_from_reference(s, ref);
   row.pass = row.max_diff == 0.0;
   return row;
@@ -410,7 +419,7 @@ Row run_variant(State& s, const char* name, const char* sync, int depth, int str
 
 // v1: the shipped primitive, eager. Two halves interleaved the way the decoder issues them.
 Row run_today(State& s, int depth, const char* label) {
-  return run_variant(s, label, "events", depth, 1, true, Ref::Sum,
+  return run_variant(s, label, "events", depth, 1, true, Ref::Sum, 2.0 * s.bytes,
                      [&](int r, int slot, int, int, float* o0, float* o1) {
     (void)r;
     CK(cudaSetDevice(s.dev[0]));
@@ -427,7 +436,7 @@ Row run_today(State& s, int depth, const char* label) {
 // v2: kernel D2H into the mapped ring, one event per card carries the cross-card edge, consumer reads the
 // peer's half out of host memory and adds it in place of a separate add kernel.
 Row run_event_ring(State& s, int depth) {
-  return run_variant(s, "v2 d2h ring, host event", "events", depth, 1, false, Ref::Sum,
+  return run_variant(s, "v2 d2h ring, host event", "events", depth, 1, false, Ref::Sum, 2.0 * s.bytes,
                      [&](int r, int slot, int, int tag, float* o0, float* o1) {
                        const int set = s.src(r);
                        CK(cudaSetDevice(s.dev[0]));
@@ -449,7 +458,7 @@ Row run_event_ring(State& s, int depth) {
 
 // v3: the same two kernels, but the consumer spins on the ring tag, so the round has no host-issued wait.
 Row run_flag_ring(State& s, int depth) {
-  return run_variant(s, "v3 d2h ring, device flag", "none", depth, 1, false, Ref::Sum,
+  return run_variant(s, "v3 d2h ring, device flag", "none", depth, 1, false, Ref::Sum, 2.0 * s.bytes,
                      [&](int r, int slot, int, int tag, float* o0, float* o1) {
                        const int set = s.src(r);
                        CK(cudaSetDevice(s.dev[0]));
@@ -467,7 +476,7 @@ Row run_flag_ring(State& s, int depth) {
 
 // v4/v5: one mapped buffer, one kernel per card, `depth` ring slots on `depth` streams.
 Row run_zerocopy(State& s, int depth, const char* label) {
-  return run_variant(s, label, "none", depth, depth, false, Ref::Sum,
+  return run_variant(s, label, "none", depth, depth, false, Ref::Sum, 2.0 * s.bytes,
                      [&](int r, int slot, int idx, int tag, float* o0, float* o1) {
                        const int set = s.src(r);
                        CK(cudaSetDevice(s.dev[0]));
@@ -481,32 +490,87 @@ Row run_zerocopy(State& s, int depth, const char* label) {
                      });
 }
 
-// v6/v7: the shipped ExchangeRing. One post and one consumer launch per card, ordered by the ring's own
-// counters in mapped host memory; the host does nothing inside the round. With `depth` slots on `depth`
-// streams the producer's acknowledgement (the peer's read of the same slot) is depth rounds behind, so
-// consecutive rounds overlap; at depth 1 it serialises the two cards' halves.
-Row run_ring(State& s, int depth, bool gather) {
+// v6/v7 (zero-copy) and v8/v9 (DMA-staged), the shipped ExchangeRing. One post and one consumer launch per
+// card, ordered by the ring's own counters in mapped host memory; the host does nothing inside the round. With
+// `depth` slots on `depth` streams the producer's acknowledgement (the peer's read of the same slot) is depth
+// rounds behind, so consecutive rounds overlap; at depth 1 it serialises the two cards' halves. `path` forces
+// one mechanism so both are priced at every payload; Auto is what the decoder runs.
+Row run_ring(State& s, int depth, bool gather, ExchangeRing::Path path, const char* mechanism) {
   GatherShape shape;
   shape.total = s.n;
   shape.begin[0] = 0;
   shape.count[0] = s.n / 2;
   shape.begin[1] = s.n / 2;
   shape.count[1] = s.n - s.n / 2;
-  char name[64];
-  std::snprintf(name, sizeof name, "v%d ring post+%s D=%d", gather ? 7 : 6, gather ? "gather" : "sum", depth);
-  return run_variant(s, name, "none", depth, depth, !gather, gather ? Ref::Gather : Ref::Sum,
-                     [&](int r, int slot, int idx, int, float* o0, float* o1) {
-                       const int set = s.src(r);
-                       const int n = gather ? s.n / 2 : s.n;  // each card posts its own half of a gather
-                       CK(cudaSetDevice(s.dev[0]));
-                       CK(s.ring.post(0, slot, s.in[0][set], n, s.stream[0][idx]));
-                       CK(gather ? s.ring.gather(0, slot, s.in[0][set], shape, o0, s.stream[0][idx])
-                                 : s.ring.sum(0, slot, o0, s.n, s.stream[0][idx]));
-                       CK(cudaSetDevice(s.dev[1]));
-                       CK(s.ring.post(1, slot, s.in[1][set], n, s.stream[1][idx]));
-                       CK(gather ? s.ring.gather(1, slot, s.in[1][set], shape, o1, s.stream[1][idx])
-                                 : s.ring.sum(1, slot, o1, s.n, s.stream[1][idx]));
-                     });
+  char name[96];
+  const int id = path == ExchangeRing::Path::Staged ? (gather ? 9 : 8)
+                 : path == ExchangeRing::Path::ZeroCopy ? (gather ? 7 : 6)
+                                                        : 10;
+  std::snprintf(name, sizeof name, "v%d ring post+%s %s D=%d", id, gather ? "gather" : "sum", mechanism, depth);
+  s.ring.set_path(path);
+  Row row = run_variant(s, name, "none", depth, depth, !gather, gather ? Ref::Gather : Ref::Sum,
+                        gather ? double(s.bytes) : 2.0 * double(s.bytes),
+                        [&](int r, int slot, int idx, int, float* o0, float* o1) {
+                          const int set = s.src(r);
+                          const int n = gather ? s.n / 2 : s.n;  // each card posts its own half of a gather
+                          CK(cudaSetDevice(s.dev[0]));
+                          CK(s.ring.post(0, slot, s.in[0][set], n, s.stream[0][idx]));
+                          CK(gather ? s.ring.gather(0, slot, s.in[0][set], shape, o0, s.stream[0][idx])
+                                    : s.ring.sum(0, slot, o0, s.n, s.stream[0][idx]));
+                          CK(cudaSetDevice(s.dev[1]));
+                          CK(s.ring.post(1, slot, s.in[1][set], n, s.stream[1][idx]));
+                          CK(gather ? s.ring.gather(1, slot, s.in[1][set], shape, o1, s.stream[1][idx])
+                                    : s.ring.sum(1, slot, o1, s.n, s.stream[1][idx]));
+                        });
+  s.ring.set_path(ExchangeRing::Path::Auto);
+  return row;
+}
+
+// v11/v12: the decoder's own form - one post_sum launch per card, the payload already in device memory, so the
+// round has no separate producer launch. This is what a prefill chunk issues.
+Row run_ring_fused(State& s, ExchangeRing::Path path, const char* mechanism) {
+  char name[96];
+  const int id = path == ExchangeRing::Path::Staged ? 12 : 11;
+  std::snprintf(name, sizeof name, "v%d ring post_sum %s D=1", id, mechanism);
+  s.ring.set_path(path);
+  Row row = run_variant(s, name, "none", 1, 1, true, Ref::Sum, 2.0 * s.bytes,
+                        [&](int r, int slot, int, int, float* o0, float* o1) {
+                          const int set = s.src(r);
+                          CK(cudaSetDevice(s.dev[0]));
+                          CK(s.ring.post_sum(0, slot, s.in[0][set], o0, s.n, s.stream[0][0]));
+                          CK(cudaSetDevice(s.dev[1]));
+                          CK(s.ring.post_sum(1, slot, s.in[1][set], o1, s.n, s.stream[1][0]));
+                        });
+  s.ring.set_path(ExchangeRing::Path::Auto);
+  return row;
+}
+
+// The capture gate, per card: one half of a round has to be recordable on its own card - kernels and memcpy
+// nodes are fine, a host synchronisation is not. The graph is instantiated and destroyed, never executed: a
+// replay needs the peer's half to run beside it, which is the caller's splice (decode_graph.h) and not this
+// bench's subject.
+void run_capture_check(State& s, ExchangeRing::Path path, const char* mechanism) {
+  bool ok = true;
+  for (int c = 0; c < 2 && ok; ++c) {
+    CK(cudaSetDevice(s.dev[c]));
+    s.ring.set_path(path);
+    cudaGraph_t graph = nullptr;
+    CK(cudaStreamBeginCapture(s.stream[c][0], cudaStreamCaptureModeThreadLocal));
+    const cudaError_t called = s.ring.post_sum(c, 0, s.in[c][0], s.out[c][0], s.n, s.stream[c][0]);
+    const cudaError_t ended = cudaStreamEndCapture(s.stream[c][0], &graph);
+    cudaGraphExec_t exec = nullptr;
+    if (called != cudaSuccess || ended != cudaSuccess || !graph) {
+      ok = false;
+    } else if (cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0) != cudaSuccess) {
+      ok = false;
+    }
+    if (exec) cudaGraphExecDestroy(exec);
+    if (graph) cudaGraphDestroy(graph);
+  }
+  s.ring.set_path(ExchangeRing::Path::Auto);
+  std::printf("  %-34s %-9s %s\n", (std::string("capture post_sum ") + mechanism).c_str(), "graph",
+              ok ? "PASS" : "FAIL");
+  std::fflush(stdout);
 }
 
 // The floor: one D2H and one H2D of the same block through pinned memory, and the D2H content checked against
@@ -539,6 +603,7 @@ Row run_copy_floor(State& s) {
   CK(cudaEventElapsedTime(&ms, t0, t1));
   row.gpu_us = double(ms) * 1000.0 / s.rounds;
   row.host_us = std::chrono::duration<double, std::micro>(host1 - host0).count() / s.rounds;
+  row.gbs = 2.0 * double(s.bytes) / row.gpu_us / 1000.0;
 
   // The last D2H landed in `pin` and the last H2D read it, so the copy path is exercised end to end.
   const float* got = static_cast<const float*>(pin);
@@ -946,8 +1011,8 @@ void run_production(int rounds, const std::string& filter) {
   }
   std::printf("\nproduction shape: GEMV 2048 in, fp8 and nvfp4, ring built in model/collective.h; supra 2x RTX "
               "5070 Ti\n");
-  std::printf("  %-34s %-9s %8s %8s %9s   %-6s %s\n", "row", "sync", "us/round", "host us", "max|diff|", "host",
-              "check");
+  std::printf("  %-34s %-9s %8s %8s %8s %9s   %-6s %s\n", "row", "sync", "us/round", "GB/s", "host us",
+              "max|diff|", "host", "check");
   std::fflush(stdout);
   for (int width : kProdBuckets) {
     const std::vector<float> ref = whole_reference(width);
@@ -958,6 +1023,77 @@ void run_production(int rounds, const std::string& filter) {
     }
   }
   release_prod(p);
+}
+
+// The same floor on both cards at once, one stream each: the ceiling a round with this traffic can reach when
+// both links are busy, which is what an exchange round does. Its GB/s is the pair's aggregate, four payloads a
+// round.
+Row run_copy_floor_pair(State& s) {
+  Row row{"floor pair 2x(D2H+H2D)", "memcpy", 0.0};
+  struct Side {
+    int dev = 0;
+    cudaStream_t stream = nullptr;
+    void* pin = nullptr;
+    float* scratch = nullptr;
+    const float* src = nullptr;
+    double ms = -1.0;
+    bool ok = false;
+  };
+  Side side[2];
+  for (int c = 0; c < 2; ++c) {
+    side[c].dev = s.dev[c];
+    side[c].stream = s.stream[c][0];
+    side[c].src = s.in[c][0];
+    CK(cudaSetDevice(s.dev[c]));
+    CK(cudaHostAlloc(&side[c].pin, s.bytes, cudaHostAllocDefault));
+    CK(cudaMalloc(reinterpret_cast<void**>(&side[c].scratch), s.bytes));
+  }
+  auto run = [&](Side& side_) {
+    CK(cudaSetDevice(side_.dev));
+    for (int i = 0; i < kWarmup; ++i) {
+      CK(cudaMemcpyAsync(side_.pin, side_.src, s.bytes, cudaMemcpyDeviceToHost, side_.stream));
+      CK(cudaMemcpyAsync(side_.scratch, side_.pin, s.bytes, cudaMemcpyHostToDevice, side_.stream));
+    }
+    cudaEvent_t t0 = nullptr;
+    cudaEvent_t t1 = nullptr;
+    CK(cudaEventCreate(&t0));
+    CK(cudaEventCreate(&t1));
+    CK(cudaEventRecord(t0, side_.stream));
+    for (int i = 0; i < s.rounds; ++i) {
+      CK(cudaMemcpyAsync(side_.pin, side_.src, s.bytes, cudaMemcpyDeviceToHost, side_.stream));
+      CK(cudaMemcpyAsync(side_.scratch, side_.pin, s.bytes, cudaMemcpyHostToDevice, side_.stream));
+    }
+    CK(cudaEventRecord(t1, side_.stream));
+    CK(cudaEventSynchronize(t1));
+    float ms = 0.0f;
+    CK(cudaEventElapsedTime(&ms, t0, t1));
+    side_.ms = ms;
+    side_.ok = true;
+    cudaEventDestroy(t0);
+    cudaEventDestroy(t1);
+  };
+  std::thread peer(run, std::ref(side[1]));
+  run(side[0]);
+  peer.join();
+  if (side[0].ok && side[1].ok) {
+    row.gpu_us = std::max(side[0].ms, side[1].ms) * 1000.0 / s.rounds;
+    row.gbs = 4.0 * double(s.bytes) / row.gpu_us / 1000.0;
+    double worst = 0.0;
+    for (int c = 0; c < 2; ++c) {
+      const float* got = static_cast<const float*>(side[c].pin);
+      for (int j = 0; j < s.n; ++j) {
+        worst = std::max(worst, double(std::fabs(got[j] - host_value(c, 0, j))));
+      }
+    }
+    row.max_diff = worst;
+    row.pass = worst == 0.0;
+  }
+  for (int c = 0; c < 2; ++c) {
+    CK(cudaSetDevice(s.dev[c]));
+    cudaFree(side[c].scratch);
+    cudaFreeHost(side[c].pin);
+  }
+  return row;
 }
 
 #if defined(BENCH_EXCHANGE_NCCL)
@@ -1048,7 +1184,9 @@ void print_row(const Row& row) {
     std::fflush(stdout);
     return;
   }
-  std::printf("  %-34s %-9s %8.2f %8.2f %9.1f   %-6s %s\n", row.name.c_str(), row.sync.c_str(), row.gpu_us,
+  char gbs[16] = "--";
+  if (row.gbs >= 0.0) std::snprintf(gbs, sizeof gbs, "%.1f", row.gbs);
+  std::printf("  %-34s %-9s %8.2f %8s %8.2f %9.1f   %-6s %s\n", row.name.c_str(), row.sync.c_str(), row.gpu_us, gbs,
               row.host_us, row.max_diff, row.sync == "none" ? "no" : "yes", row.pass ? "PASS" : "FAIL");
   std::fflush(stdout);
 }
@@ -1069,22 +1207,38 @@ void run_payload(int n, int rounds, const std::string& filter) {
   std::printf("\npayload %d B (%d floats), %d rounds, %d warm-up rounds, supra 2x RTX 5070 Ti (sm_120, x8/x8, "
               "no P2P)\n",
               s.bytes, s.n, s.rounds, kWarmup);
-  std::printf("  %-34s %-9s %8s %8s %9s   %-6s %s\n", "variant", "sync", "us/round", "host us", "max|diff|",
-              "host", "check");
+  std::printf("  %-34s %-9s %8s %8s %8s %9s   %-6s %s\n", "variant", "sync", "us/round", "GB/s", "host us",
+              "max|diff|", "host", "check");
   std::fflush(stdout);
 
   if (wanted(filter, "floor")) print_row(run_copy_floor(s));
+  if (wanted(filter, "floorp")) print_row(run_copy_floor_pair(s));
   if (wanted(filter, "v1 today D=1")) print_row(run_today(s, 1, "v1 today D=1"));
   if (wanted(filter, "v1 today D=4")) print_row(run_today(s, 4, "v1 today D=4"));
   if (wanted(filter, "v2 ")) print_row(run_event_ring(s, 1));
   if (wanted(filter, "v3 ")) print_row(run_flag_ring(s, 1));
   if (wanted(filter, "v6 ")) {
-    print_row(run_ring(s, 1, false));
-    print_row(run_ring(s, 3, false));
+    print_row(run_ring(s, 1, false, ExchangeRing::Path::ZeroCopy, "zero"));
+    print_row(run_ring(s, 3, false, ExchangeRing::Path::ZeroCopy, "zero"));
   }
   if (wanted(filter, "v7 ")) {
-    print_row(run_ring(s, 1, true));
-    print_row(run_ring(s, 3, true));
+    print_row(run_ring(s, 1, true, ExchangeRing::Path::ZeroCopy, "zero"));
+    print_row(run_ring(s, 3, true, ExchangeRing::Path::ZeroCopy, "zero"));
+  }
+  if (wanted(filter, "v8 ")) {
+    print_row(run_ring(s, 1, false, ExchangeRing::Path::Staged, "staged"));
+    print_row(run_ring(s, 3, false, ExchangeRing::Path::Staged, "staged"));
+  }
+  if (wanted(filter, "v9 ")) {
+    print_row(run_ring(s, 1, true, ExchangeRing::Path::Staged, "staged"));
+    print_row(run_ring(s, 3, true, ExchangeRing::Path::Staged, "staged"));
+  }
+  if (wanted(filter, "v10 ")) print_row(run_ring(s, 1, false, ExchangeRing::Path::Auto, "auto"));
+  if (wanted(filter, "v11 ")) print_row(run_ring_fused(s, ExchangeRing::Path::ZeroCopy, "zero"));
+  if (wanted(filter, "v12 ")) print_row(run_ring_fused(s, ExchangeRing::Path::Staged, "staged"));
+  if (wanted(filter, "cap")) {
+    run_capture_check(s, ExchangeRing::Path::ZeroCopy, "zero-copy");
+    run_capture_check(s, ExchangeRing::Path::Staged, "staged");
   }
   if (wanted(filter, "v4 ")) print_row(run_zerocopy(s, 1, "v4 zerocopy fused D=1"));
   if (wanted(filter, "v5 ")) print_row(run_zerocopy(s, 3, "v5 zerocopy fused D=3"));
@@ -1127,9 +1281,13 @@ int main(int argc, char** argv) {
   if (payload > 0) {
     run_payload(payload / 4, rounds, filter);
   } else {
+    // 8 KB, 32 KB and 48 KB are the decode bucket; 64 KB to 1 MB is where the staged path has to take over.
     run_payload(2048, rounds, filter);
     run_payload(8192, rounds, filter);
     run_payload(12288, rounds, filter);
+    run_payload(16384, rounds, filter);
+    run_payload(65536, rounds, filter);
+    run_payload(262144, rounds, filter);
   }
   run_production(rounds, filter);
   return 0;
