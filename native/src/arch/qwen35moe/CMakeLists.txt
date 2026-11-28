@@ -52,6 +52,7 @@ add_library(qwen35moe_decoder OBJECT model/decoder.cu model/decode_graph.cu mode
 ingine_cuda_target(qwen35moe_decoder)
 target_include_directories(qwen35moe_decoder PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(qwen35moe_decoder PUBLIC qwen35moe_uploader qwen35moe_moe qwen35moe_attn qwen35moe_batch
+                                            qwen35moe_prefill
                                             ingine_kernels_gdn
                                             ingine_kernels_quant ingine_kernels_dense_ops ingine_core
                       PRIVATE qwen35moe_data CUDA::cudart)
@@ -115,3 +116,11 @@ add_library(qwen35moe_collective OBJECT model/collective.cu)
 ingine_cuda_target(qwen35moe_collective)
 target_include_directories(qwen35moe_collective PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(qwen35moe_collective PRIVATE qwen35moe_data CUDA::cudart)
+
+# Prefill-width full attention: a whole chunk of query rows (64..512) against the layer's cache in one pass,
+# causal inside the chunk, with the decode path's split-K combine for the widths that cannot fill the card on
+# query tiles alone. Standalone like the verify-width pack: nothing under model/ or kernels/moe includes it.
+add_library(qwen35moe_prefill_attn OBJECT kernels/attn/prefill_flash.cu)
+ingine_cuda_target(qwen35moe_prefill_attn)
+target_include_directories(qwen35moe_prefill_attn PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(qwen35moe_prefill_attn PRIVATE qwen35moe_data CUDA::cudart)

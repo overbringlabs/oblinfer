@@ -118,7 +118,7 @@ Run run_prompt(qwen::Decoder& decoder, const std::vector<int>& prompt, bool chun
   if (chunked) {
     if (!qwen::prefill_last(decoder, prompt.data(), depth, 0, &r.prefill_logits, error)) return r;
     next = argmax_host(r.prefill_logits);
-    r.blocks = (depth + qwen::kernels::BATCH_MAX - 1) / qwen::kernels::BATCH_MAX;
+    r.blocks = (depth + qwen::kPrefillChunk - 1) / qwen::kPrefillChunk;
   } else {
     int step_next = 0;
     for (int i = 0; i < depth; ++i) {
@@ -149,11 +149,86 @@ Run run_prompt(qwen::Decoder& decoder, const std::vector<int>& prompt, bool chun
   return r;
 }
 
-// The driver's requested-rows path, at three rows that live in three different chunks (row 0 in chunk 0, row 8 in
-// chunk 1, row 63 in the last chunk): each row's logits are compared with the same row from the per-token prefill.
-// A row that lands in the wrong slot, or a chunk whose block is not the one the row belongs to, shows here as an
-// order-1 relative difference; the rows that come from inside the same chunk as their own token are fp32
-// reduction order, and row 63 carries the same accumulated difference the last row of the table reports.
+// The first `rows` cache rows of every full-attention layer, per band: what a prompt writes, and the only state
+// the two ingestion paths can disagree on byte for byte.
+struct KvRows {
+  std::vector<std::uint8_t> key[qwen::NUM_FULL_LAYERS][2];
+  std::vector<std::uint8_t> val[qwen::NUM_FULL_LAYERS][2];
+  std::size_t key_row[qwen::NUM_FULL_LAYERS][2] = {};
+  std::size_t val_row[qwen::NUM_FULL_LAYERS][2] = {};
+  int bands = 0;
+};
+
+bool read_first_rows(qwen::Decoder& decoder, int rows, KvRows* out, std::string* error) {
+  for (int slot = 0; slot < qwen::NUM_FULL_LAYERS; ++slot) {
+    int bands = 0;
+    std::string band_error;
+    while (bands < 2) {
+      if (!decoder.read_kv_rows(slot, bands, rows, &out->key[slot][bands], &out->val[slot][bands],
+                                &out->key_row[slot][bands], &out->val_row[slot][bands], &band_error)) {
+        break;  // no such band: the plan is narrower than two
+      }
+      ++bands;
+    }
+    if (bands == 0) {
+      if (error) *error = band_error;
+      return false;
+    }
+    out->bands = std::max(out->bands, bands);
+  }
+  return true;
+}
+
+// Byte comparison over the whole window. `first_block` rows are the gate: they come from the verify block on both
+// paths and must match exactly. Past them the two paths sum the projections in different orders, so the first
+// position whose q8 code moves is the reduction order, not a defect — unless it is inside the first block, or
+// the row differs by most of its bytes, which is what a dropped, doubled or misplaced row looks like.
+struct KvDiff {
+  int first = -1;  // first position that differs, any layer or band
+  int first_slot = -1;
+  int first_band = 0;
+  std::size_t inside_block_bytes = 0;  // bytes that differ inside the gate's first_block positions
+  int rows_differing = 0;              // (layer, band, row) triples that differ over the whole window
+  std::size_t worst_row_bytes = 0;     // the most differing bytes of one row
+};
+
+KvDiff compare_kv(const KvRows& a, const KvRows& b, int rows, int first_block) {
+  KvDiff d;
+  for (int slot = 0; slot < qwen::NUM_FULL_LAYERS; ++slot) {
+    for (int band = 0; band < a.bands; ++band) {
+      for (int side = 0; side < 2; ++side) {
+        const auto& ka = side ? a.val[slot][band] : a.key[slot][band];
+        const auto& kb = side ? b.val[slot][band] : b.key[slot][band];
+        const std::size_t row = side ? a.val_row[slot][band] : a.key_row[slot][band];
+        if (ka.size() != kb.size() || row == 0) {
+          d.inside_block_bytes += 1;  // a shape that does not match at all fails the gate
+          continue;
+        }
+        const int count = int(ka.size() / row);
+        for (int r = 0; r < count; ++r) {
+          std::size_t bad = 0;
+          for (std::size_t i = 0; i < row; ++i) bad += ka[std::size_t(r) * row + i] != kb[std::size_t(r) * row + i];
+          if (bad == 0) continue;
+          ++d.rows_differing;
+          d.worst_row_bytes = std::max(d.worst_row_bytes, bad);
+          if (r < first_block) d.inside_block_bytes += bad;
+          if (d.first < 0 || r < d.first) {
+            d.first = r;
+            d.first_slot = slot;
+            d.first_band = band;
+          }
+        }
+      }
+    }
+  }
+  return d;
+}
+
+// The driver's requested-rows path, at three rows that live in three different chunks (row 0 in the first, row 8
+// in the second, row 63 in the last): each row's logits are compared with the same row from the per-token
+// prefill. A row that lands in the wrong slot, or a chunk whose block is not the one the row belongs to, shows
+// here as an order-1 relative difference; the rows that come from inside the same chunk as their own token are
+// fp32 reduction order, and row 63 carries the same accumulated difference the last row of the table reports.
 bool check_requested_rows(qwen::Decoder& decoder, std::string* error) {
   const std::vector<int> prompt = prompt_ids(64);
   const int want_rows[] = {0, 8, 63};
@@ -391,9 +466,9 @@ void report_routes(const std::vector<int>& per_token, const std::vector<int>& ch
 bool state_diag(qwen::Decoder& decoder, int depth, bool tp, std::string* error) {
   const std::vector<int> prompt = prompt_ids(depth);
   const int spans = tp ? 2 : 1;
-  const int row = (depth - 1) % qwen::kernels::BATCH_MAX;
+  const int row = (depth - 1) % qwen::kPrefillChunk;
   std::printf("\nstate attribution: %d tokens, %s, chunk %d, last block row %d\n", depth, tp ? "tp" : "ep",
-              qwen::kernels::BATCH_MAX, row);
+              qwen::kPrefillChunk, row);
 
   Left per_token, chunked;
   std::vector<int> route_per_token, route_chunked;
@@ -491,6 +566,10 @@ bool state_diag(qwen::Decoder& decoder, int depth, bool tp, std::string* error) 
 }  // namespace
 
 int main() {
+  // A tp round spins on a mapped flag until the peer posts. A kernel module first launched behind such a round
+  // (the prefill tile, on the first chunk) would have the loader submit through the peer's blocked channel and
+  // wait on the round's own host thread; eager loading takes the load off the launch path.
+  setenv("CUDA_MODULE_LOADING", "EAGER", 1);
   const char* snapshot = std::getenv("QWEN35MOE_SNAPSHOT");
   if (!snapshot) {
     std::printf("skip: set QWEN35MOE_SNAPSHOT\n");
@@ -621,8 +700,8 @@ int main() {
     return 1;
   }
 
-  std::printf("\nprefill chunk %d rows (the batch kernels' BATCH_MAX; per-token loop is the baseline)\n",
-              qwen::kernels::BATCH_MAX);
+  std::printf("\nprefill chunk %d rows (the prefill GEMM's chunk; the first block is the verify block's;\n"
+              "per-token loop is the baseline)\n", qwen::kPrefillChunk);
   bool ok = true;
   if (do_batch && max_pos > 64 + gen) {
     const bool rows_ok = check_requested_rows(decoder, &error);
@@ -638,19 +717,15 @@ int main() {
     }
     const std::vector<int> prompt = prompt_ids(depth);
     Run token, batch;
-    // The state gate: the first block's cache rows, byte for byte. A row written at the wrong position, a block
-    // boundary that skips rows, or a base position used for every row all fail here by whole rows; the greedy ids
-    // cannot serve this purpose, because at 1024 positions the router's 8th/9th margin is 3.6e-5 and reordering
-    // the same sums flips it (QWEN35MOE_STATEDIAG=1 measures that; the routing log names the position).
-    auto first_block_rows = [&](std::vector<std::uint8_t>* out) {
-      std::vector<std::uint8_t> key, val;
-      std::size_t key_row = 0, val_row = 0;
-      if (!decoder.read_kv_rows(0, 0, 8, &key, &val, &key_row, &val_row, &error)) return false;
-      out->assign(key.begin(), key.end());
-      out->insert(out->end(), val.begin(), val.end());
-      return true;
-    };
-    std::vector<std::uint8_t> kv_token, kv_batch;
+    // The state gate: the cache rows a whole chunk wrote, byte for byte, in every full-attention layer and band.
+    // The first block is the verify block's on both paths and must be identical to the last byte; past it the
+    // chunk's reduction order differs from the per-token GEMV's, so the first position whose q8 code moves is
+    // where the two paths part. A row written at the wrong position, a chunk boundary that skips rows, or a base
+    // position used for every row fails inside the first block or by whole rows; the greedy ids cannot serve this
+    // purpose, because at 1024 positions the router's 8th/9th margin is 3.6e-5 and reordering the same sums flips
+    // it (QWEN35MOE_STATEDIAG=1 measures that; the routing log names the position).
+    const int gate_rows = std::min<int>(qwen::kPrefillChunk, depth);
+    KvRows kv_token, kv_batch;
     bool kv_read = true;
     if (do_token) {
       token = run_prompt(decoder, prompt, false, gen, &error);
@@ -658,7 +733,7 @@ int main() {
         std::printf("FAIL per-token prefill/decode at %d: %s\n", depth, error.c_str());
         return 1;
       }
-      kv_read = first_block_rows(&kv_token);
+      kv_read = read_first_rows(decoder, gate_rows, &kv_token, &error);
     }
     if (do_batch) {
       batch = run_prompt(decoder, prompt, true, gen, &error);
@@ -666,14 +741,27 @@ int main() {
         std::printf("FAIL chunked prefill/decode at %d: %s\n", depth, error.c_str());
         return 1;
       }
-      kv_read = kv_read && first_block_rows(&kv_batch);
+      kv_read = kv_read && read_first_rows(decoder, gate_rows, &kv_batch, &error);
     }
     if (!kv_read) {
       std::printf("FAIL reading the first cache rows at %d: %s\n", depth, error.c_str());
       return 1;
     }
-    const bool kv_same = do_token && do_batch && kv_token == kv_batch;
-    if (do_token && do_batch && !kv_same) ok = false;
+    const KvDiff kv_diff = (do_token && do_batch) ? compare_kv(kv_token, kv_batch, gate_rows, 8) : KvDiff{};
+    const bool first_block_same = do_token && do_batch && kv_diff.inside_block_bytes == 0;
+    if (do_token && do_batch && !first_block_same) ok = false;
+    if (do_token && do_batch) {
+      std::printf("  KV rows 0..%d in %d layers (%d band%s): first block %s; ", gate_rows - 1,
+                  qwen::NUM_FULL_LAYERS, kv_token.bands, kv_token.bands == 1 ? "" : "s",
+                  first_block_same ? "identical" : "DIFFERS");
+      if (kv_diff.first < 0) {
+        std::printf("the whole window identical\n");
+      } else {
+        std::printf("first differing position %d (layer %d, band %d), %d of %d rows differ, worst %zu bytes\n",
+                    kv_diff.first, kv_diff.first_slot, kv_diff.first_band, kv_diff.rows_differing,
+                    qwen::NUM_FULL_LAYERS * kv_token.bands * 2 * gate_rows, kv_diff.worst_row_bytes);
+      }
+    }
     const double token_rate = do_token ? depth / (token.prefill_ms / 1000.0) : 0.0;
     const double batch_rate = do_batch ? depth / (batch.prefill_ms / 1000.0) : 0.0;
     const bool same = do_token && do_batch && token.ids == batch.ids;
@@ -736,7 +824,8 @@ int main() {
     }
     std::fflush(stdout);
   }
-  std::printf("\n%s first cache block identical, ids as diagnosed above\n", ok ? "PASS" : "FAIL");
+  std::printf("\n%s first cache block identical in every layer and band, ids as diagnosed above\n",
+              ok ? "PASS" : "FAIL");
   qwen::free_text_arena(&arena);
   return ok ? 0 : 1;
 }

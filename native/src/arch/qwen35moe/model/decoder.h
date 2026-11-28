@@ -26,6 +26,8 @@
 #include "arch/qwen35moe/kernels/batch/batch_moe.h"
 #include "arch/qwen35moe/kernels/moe/fused_experts.h"
 #include "arch/qwen35moe/kernels/moe/router.h"
+#include "arch/qwen35moe/kernels/prefill/prefill_gemm.h"
+#include "arch/qwen35moe/kernels/prefill/prefill_moe.h"
 #include "arch/qwen35moe/model/collective.h"
 #include "arch/qwen35moe/model/decode_graph.h"
 #include "arch/qwen35moe/model/uploader.h"
@@ -70,6 +72,22 @@ class Decoder {
   // costs no 993 KB logits readback and no argmax. n is 1..BATCH_MAX and the block always takes the batched
   // path (the whole point); no graph is replayed.
   bool step_batch_ingest(const int* ids, int n, int pos, const int* head_rows, int head_count, float* logits,
+                         std::string* error);
+
+  // ---- prefill width: a chunk of prompt rows in one pass over the weights ----
+  //
+  // step_batch_ingest amortises one weight read over eight rows, which is where the batch kernels stop. A prompt
+  // wants the read amortised over the whole chunk instead, so this runs n rows (1..kPrefillRows) through the
+  // prefill-width member of the pack (kernels/prefill): every dense projection is one 64-row x 64-token tiled
+  // GEMM over the chunk, the routed experts are the grouped expert GEMM over the chunk's 8n pairs, and the
+  // shared expert is the same dense tile. The two stages that are serial in position keep their order: the GDN
+  // scan runs BATCH_MAX positions at a time because the recurrence advances in position, and the full-attention
+  // mixer runs BATCH_MAX rows at a time so that each sub-block's cache rows are stored before the next one
+  // queries them — row 8 of a chunk attends to rows 0..7 of it. The head runs only on `head_rows`, read back in
+  // that order, VOCAB floats each. Under tp-output the output-axis layout has no chunked form and this ingests a
+  // token at a time, exactly as step_batch_ingest does.
+  static constexpr int kPrefillRows = 128;  // the widest chunk the chunk state is allocated for
+  bool step_chunk_ingest(const int* ids, int n, int pos, const int* head_rows, int head_count, float* logits,
                          std::string* error);
   // Logits of position t of the last step_batch (VOCAB values), or null when they were not kept: the block
   // reads back one argmax per position, and the full logits only under QWEN35MOE_BATCH_LOGITS=1.
@@ -372,16 +390,58 @@ class Decoder {
   void batch_linear_layer(int l, int n);
   void batch_full_layer(int l, int pos, int n);
   void batch_moe(int l, int n, bool captured);
-  // The full-attention layer's attention at verify width, one cache or two.
-  void batch_attention_local(int slot, int pos, int n);
-  void batch_attention_bands(int slot, int pos, int n);
+  // The full-attention layer's attention at verify width, one cache or two. `m` is the block's query, its new
+  // K/V rows, its output and its split states: the verify block's own buffers for step_batch, one span's or one
+  // chunk's buffers for the prefill paths.
+  struct Mixer {
+    const float* q = nullptr;
+    const float* k = nullptr;
+    const float* v = nullptr;
+    float* out = nullptr;
+    kernels::BatchSplitState* partial = nullptr;
+  };
+  void batch_attention_local(int slot, int pos, int n, const Mixer& m);
+  void batch_attention_bands(int slot, int pos, int n, const Mixer& m);
   // The KV-head plan's verify attention: each band holds one KV head over the whole position range, and both
   // run the decode path once per query row.
-  void batch_attention_heads(int slot, int pos, int n, int splits);
+  void batch_attention_heads(int slot, int pos, int n, int splits, const Mixer& m);
   // Card 1's half of MoE layer `l` at width n, captured on its own as a child graph.
   cudaGraph_t batch_hop_graph(int l, int n) const;
   // The captured verify step for (n, `pos`'s bucket), building it on first use.
   DecodeGraph* batch_graph_for(int n, int pos);
+
+  // ---- the prefill chunk's private half: the same layers, kPrefillRows rows ----  //
+  // `chunk_*` is the expert-parallel half (all dense weights on card 0, the routed experts split), `tp_chunk_*`
+  // the tensor-parallel one (each span computes its plane and one ring round per group).
+  struct ChunkDense {
+    const void* w = nullptr;
+    const std::uint8_t* s = nullptr;  // block scales, NVFP4 only
+    float scale = 1.0f;
+    int rows = 0;
+    int cols = 0;   // this card's columns of the weight
+    int begin = 0;  // first column of this card's slice inside the activation row
+    kernels::PrefillWeight type = kernels::PrefillWeight::Fp8;
+  };
+  // One projection of the chunk on one card through the prefill GEMM, on that card's stream.
+  void chunk_gemm(int card, const ChunkDense& m, const float* x, int x_stride, float* y, int y_stride, int n);
+  ChunkDense chunk_dense(const std::string& base, int rows, int cols, kernels::PrefillWeight type) const;
+  void ensure_chunk();
+  void chunk_trunk(const int* ids, int n, int pos);
+  // The head on the requested rows only: row j of `rows` lands at logits + j * VOCAB.
+  void chunk_head_rows(const float* x, const int* rows, int count, float* logits);
+  void chunk_linear_layer(int l, int n);
+  void chunk_full_layer(int l, int pos, int n);
+  void chunk_moe(int l, int n);
+  // The mixer of one full-attention layer over n rows, in BATCH_MAX-row sub-blocks in position order.
+  void chunk_attention(int slot, int pos, int n, const float* q, const float* k, const float* v, float* out,
+                       kernels::BatchSplitState* partial);
+  // The GDN scan over n rows, in BATCH_MAX-row sub-blocks in position order.
+  void chunk_gdn_steps(int l, int n, float* state, const float* q, const float* k, const float* v,
+                       const float* beta, const float* g, float* out, cudaStream_t st);
+  void tp_chunk_trunk(const int* ids, int n, int pos);
+  void tp_chunk_linear_layer(int l, int n);
+  void tp_chunk_full_layer(int l, int pos, int n);
+  void tp_chunk_moe(int l, int n);
 
   // One token's kernels on `s_`: the embedding, the LAYERS layers, the final norm and the lm_head GEMV. The
   // eager path passes the token id as an argument; a capture reads it from token_dev_ so one graph serves every
@@ -637,6 +697,82 @@ class Decoder {
   bool batch_graph_off_ = false;      // a refused capture turns the verify path eager for the rest of the run
   bool batch_graph_reported_ = false;
   int* argmax_host_ = nullptr;  // pinned [BATCH_MAX]: the output copy's destination while capturing
+
+  // ---- prefill-width state (step_chunk_ingest) ----
+  //
+  // Every activation is [kPrefillRows, width], row-major and contiguous, so a layer's row passes are one launch
+  // over n * width. Allocated on the first chunk, so a decode-only run never touches it. `ca_[0]` is card 0's
+  // set; under tp `ca_[1]` is the peer's copy of the same block.
+  struct ChunkActs {
+    float* x = nullptr;       // [n, HIDDEN], the residual stream
+    float* h = nullptr;       // [n, HIDDEN], normed mixer input; the final norm's output on card 0
+    float* h2 = nullptr;      // [n, HIDDEN], normed MoE input
+    float* y = nullptr;       // [n, HIDDEN], mixer output; the peer's MoE partial lands here
+    float* moe = nullptr;     // [n, HIDDEN], routed-expert output (both cards merged)
+    float* shared = nullptr;  // [n, HIDDEN], shared-expert output
+    float* sh = nullptr;      // [n, SHARED_INTER]
+    float* su = nullptr;      // [n, SHARED_INTER]
+    float* qkv = nullptr;     // [n, LIN_CONV_DIM]
+    float* qkv2 = nullptr;    // [n, LIN_CONV_DIM]
+    float* z = nullptr;       // [n, LIN_VALUE_DIM_TOT]
+    float* a = nullptr;       // [n, LIN_VALUE_HEADS]
+    float* b = nullptr;
+    float* beta = nullptr;
+    float* g = nullptr;
+    float* gout = nullptr;    // [n, LIN_VALUE_DIM_TOT]
+    float* q_lin = nullptr;   // [n, LIN_KEY_DIM_TOT]
+    float* k_lin = nullptr;
+    float* v_lin = nullptr;   // [n, LIN_VALUE_DIM_TOT]
+    float* qgate = nullptr;   // [n, Q_PROJ_ROWS]
+    float* q = nullptr;       // [n, Q_DIM], post q_norm and rotary
+    float* gate = nullptr;    // [n, Q_DIM]
+    float* attn = nullptr;    // [n, Q_DIM]
+    float* k = nullptr;       // [n, KV_DIM]
+    float* v = nullptr;       // [n, KV_DIM]
+    float* router_logits = nullptr;  // [n, ROUTER_EXPERTS]
+    int* ids = nullptr;              // [n, ROUTER_TOP_K]
+    float* weights = nullptr;        // [n, ROUTER_TOP_K]
+    int* dev_ids = nullptr;          // [n]
+  };
+  // The expert-parallel chunk's grouped-expert scratch, one set per card, and its hop slot.
+  struct ChunkMoeCard {
+    float* gate = nullptr;   // [kPrefillRows * TOP_K, MOE_INTER]
+    float* up = nullptr;
+    float* down = nullptr;   // [kPrefillRows * TOP_K, HIDDEN]
+    void* plan_mem = nullptr;
+    kernels::PrefillMoePlan plan;
+    float* peer_x = nullptr;       // card 1 only
+    float* peer_y = nullptr;
+    int* peer_ids = nullptr;
+    float* peer_weights = nullptr;
+  };
+  ChunkActs ca_[2];
+  ChunkMoeCard cm_[2];
+  float* chunk_pinned_ = nullptr;  // [2 slots]: x, ids, weights, y of one chunk layer
+  float* chunk_head_ = nullptr;    // device staging for the requested head rows' logits
+  int chunk_head_rows_ = 0;
+  float* chunk_stage_[2] = {nullptr, nullptr};  // tp: [span] grouped-MoE stage, kPrefillRows * kChunkMoeWidth
+  float* chunk_mid_[2] = {nullptr, nullptr};    // tp: [span] down block, kPrefillRows * 2 * HIDDEN
+  cudaEvent_t cev_x_[2] = {};
+  cudaEvent_t cev_x_free_[2] = {};
+  cudaEvent_t cev_y_[2] = {};
+  cudaEvent_t cev_y_free_[2] = {};
+  bool chunk_ready_ = false;
+  int chunk_last_rows_ = 0;   // rows of the last ingested block, and whether it was a chunk or the verify block
+  bool chunk_last_ = false;
+  bool chunk_mma_ = false;  // QWEN35MOE_PREFILL_MMA=1: the fp16 tensor-core form instead of the fp32 one
+  // QWEN35MOE_CHUNK_PROF=1: one event per stage transition of a chunk, printed per chunk as ms. Measurement only.
+  bool prof_on_ = false;
+  std::vector<cudaEvent_t> prof_ev_;
+  std::vector<int> prof_stage_;
+  int prof_n_ = 0;
+  double prof_acc_[16] = {};
+  void prof_mark(int stage);
+  void prof_flush();
+  // The grouped MoE stage's row: the eight selected experts' gate rows, then their up rows, then the shared
+  // expert's gate and up. tp_batch_moe's `kStage`, and what one chunk round moves per row.
+  static constexpr int kChunkMoeWidth = 2 * TOP_K * MOE_INTER + 2 * SHARED_INTER;
+
 
   // ---- tensor-parallel state ----
   //

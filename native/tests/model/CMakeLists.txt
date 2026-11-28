@@ -54,6 +54,7 @@ ingine_add_test(NAME model_qwen35moe_upload SOURCES test_qwen35moe_upload.cpp
 # OBJECT libraries do not propagate their objects, so every one the decoder calls is listed here.
 ingine_add_test(NAME model_qwen35moe_decoder SOURCES test_qwen35moe_decoder.cpp
                 LIBS qwen35moe_decoder qwen35moe_uploader qwen35moe_moe qwen35moe_attn qwen35moe_batch
+                     qwen35moe_prefill
                      qwen35moe_placement qwen35moe_names ingine_kernels_gdn ingine_kernels_quant
                      ingine_kernels_dense_ops ingine_core CUDA::cudart TIMEOUT 1800)
 
@@ -83,7 +84,7 @@ ingine_add_test(NAME model_qwen35moe_mtp SOURCES test_qwen35moe_mtp.cpp
 # cost of a chain that long (needs QWEN35MOE_SNAPSHOT; ~23 GB of GPU memory)
 ingine_add_test(NAME model_qwen35moe_mtp_accept SOURCES test_qwen35moe_mtp_accept.cpp
                 LIBS qwen35moe_decoder qwen35moe_uploader qwen35moe_mtp qwen35moe_mtp_kernels qwen35moe_batch
-                     qwen35moe_moe qwen35moe_attn qwen35moe_placement qwen35moe_names
+                     qwen35moe_prefill qwen35moe_moe qwen35moe_attn qwen35moe_placement qwen35moe_names
                      ingine_kernels_gdn ingine_kernels_quant ingine_kernels_dense_ops ingine_core
                      CUDA::cudart
                 GPU MODEL TIMEOUT 3600)
@@ -93,8 +94,8 @@ ingine_add_test(NAME model_qwen35moe_mtp_accept SOURCES test_qwen35moe_mtp_accep
 # 5e-2 smoke bound, and the ms-per-step table at 1024 and 258048 (needs QWEN35MOE_SNAPSHOT; ~23 GB)
 ingine_add_test(NAME model_qwen35moe_step_batch SOURCES test_qwen35moe_step_batch.cpp
                 LIBS qwen35moe_decoder qwen35moe_uploader qwen35moe_moe qwen35moe_attn qwen35moe_batch
-                     qwen35moe_placement qwen35moe_names ingine_kernels_gdn ingine_kernels_quant
-                     ingine_kernels_dense_ops ingine_core CUDA::cudart
+                     qwen35moe_prefill qwen35moe_placement qwen35moe_names ingine_kernels_gdn
+                     ingine_kernels_quant ingine_kernels_dense_ops ingine_core CUDA::cudart
                 GPU MODEL TIMEOUT 3600)
 
 # DFlash block-diffusion drafter: the loader's refusals and its 64-byte sample check on a synthetic checkpoint

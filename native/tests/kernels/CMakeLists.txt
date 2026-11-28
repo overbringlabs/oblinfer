@@ -143,3 +143,12 @@ endif()
 # cache paths at depth. CPU oracles run everywhere; the CUDA half skips off sm_120.
 ingine_add_test(NAME kernels_qwen38_attn SOURCES test_qwen38_attn.cpp
                 LIBS qwen38_attn CUDA::cudart ORACLE TIMEOUT 600)
+
+# Chunked causal attention for prefill (kernels/attn/prefill_flash.*): n = 1..512 query rows against one cache,
+# against FP64, against the shipped single-token path, and along the causal staircase; the two-card case is the
+# KV-head split. `--bench` times a chunk against the shipped per-8-row path. Runs only on sm_120.
+if(TARGET qwen35moe_prefill_attn)
+  ingine_add_test(NAME kernels_qwen35moe_prefill_attn SOURCES test_qwen35moe_prefill_attn.cpp
+                  LIBS qwen35moe_prefill_attn qwen35moe_batch qwen35moe_attn ingine_kernels_quant
+                       CUDA::cudart ORACLE TIMEOUT 900)
+endif()

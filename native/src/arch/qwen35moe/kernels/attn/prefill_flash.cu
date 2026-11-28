@@ -1,0 +1,698 @@
+#include "arch/qwen35moe/kernels/attn/prefill_flash.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <vector>
+
+namespace ingine::arch::qwen35moe::kernels {
+namespace {
+
+constexpr int kDim = ATTN_HEAD_DIM;
+constexpr int kGroup = ATTN_HEADS / ATTN_KV_HEADS;
+static_assert(ATTN_HEADS % ATTN_KV_HEADS == 0, "query heads must divide evenly over KV heads");
+
+// How the lanes cover a query, and what that costs. One warp carries kQPW query rows of the block's single query
+// head. A lane holds eight dims of every query it carries, as two 4-dim chunks at a 128-dim stride: thirty-two
+// lanes then cover the 256 dims of a query exactly once, so a staged key row is read once per warp and reused by
+// all kQPW queries.
+//
+// The first shape here was sixteen dims per lane with two queries per sixteen-lane group, which reads a row
+// twice per warp (both halves cover the same 256 dims) and measured 3.4 TFMA/s: shared-memory bandwidth, not the
+// FMAs, was the ceiling, since the LSU serves 128 B/cycle and eight dims per lane balances the row read against
+// the arithmetic. The narrower mapping pays one more shuffle level in the score butterfly and that is the
+// cheaper of the two costs. Four queries per warp then fits 128 registers with an eight-byte spill; six does
+// not, and the wider block (sixteen warps, sixty-four rows) measured half the rate because its single barrier
+// has no second block on the SM to cover it.
+constexpr int kLaneDims = 8;                     // dims one lane owns of every query it carries
+constexpr int kChunk = 4;                        // floats per shared read, a float4
+constexpr int kChunks = kLaneDims / kChunk;      // 2
+constexpr int kChunkStride = kDim / kChunks;     // 128 dims between a lane's chunks
+constexpr int kGroupLanes = kDim / kLaneDims;    // 32 lanes cover one query: a whole warp
+constexpr int kQPW = 4;                          // query rows one warp carries
+constexpr int kTileK = 4;                        // key rows staged per tile, one warp each (the first four)
+constexpr int kRowStride = kDim + 8;             // staged row in floats: a multiple of 4, off the next row's banks
+constexpr int kDecodeDims = kDim / 32;           // 8 consecutive dims per lane when a row is decoded into shared
+static_assert(kGroupLanes * kLaneDims == kDim, "the lanes of a warp must cover the head exactly");
+static_assert(kChunkStride * kChunks == kDim, "the chunks of a lane must cover the head exactly");
+static_assert(kGroupLanes == 32, "a query is covered by one whole warp, so no lane reads a row twice");
+static_assert(kDecodeDims * 32 == kDim, "a warp must cover a staged row exactly");
+static_assert(kTileK * kRowStride * 4 * 2 /*K and V*/ * 2 /*buffers*/ <= 48 * 1024,
+              "the staged tile and its double buffer must fit the static shared budget");
+static_assert(kDecodeDims / 2 <= 4 && kDecodeDims / 4 <= 4, "the row staging holds the wider bf16 case");
+
+// exp() as one MUFU.EX2 with the base change in two terms, as the verify path's kernels use it: the scores are
+// the reference's rsqrt(256) * dot exactly, only the final base change is approximate, and the reference test
+// compares at 1e-5 of the output rms.
+constexpr double kLog2eD = 1.4426950408889634074;
+constexpr float kLog2e = float(kLog2eD);
+constexpr float kLog2eLo = float(kLog2eD - double(kLog2e));
+__device__ __forceinline__ float exp_fast(float x) { return exp2f(fmaf(x, kLog2eLo, x * kLog2e)); }
+
+__device__ __forceinline__ float q8_byte(std::uint32_t w, int shift) { return float(std::int8_t(w >> shift)); }
+__device__ __forceinline__ float q4_nibble(std::uint32_t w, int shift) {
+  return float(int((w >> shift) & 0xFu)) - 8.0f;
+}
+__device__ __forceinline__ float bf16_lo(std::uint32_t w) {
+  return __bfloat162float(__ushort_as_bfloat16(std::uint16_t(w & 0xFFFFu)));
+}
+__device__ __forceinline__ float bf16_hi(std::uint32_t w) {
+  return __bfloat162float(__ushort_as_bfloat16(std::uint16_t(w >> 16)));
+}
+
+// Sum over the whole warp, which is the group that owns one query. The two widest levels carry their rounding in
+// a second term (Knuth's two-sum, added back once): a q8_0 score is a few hundred fp32 units by then and a
+// peaked softmax turns a score error into a proportional error on a weight, which is what put the verify block
+// at 1.2e-5 against its oracle before this compensation took it to 4e-6.
+__device__ __forceinline__ float lane_sum32(float v) {
+  v += __shfl_xor_sync(0xffffffffu, v, 16);
+  v += __shfl_xor_sync(0xffffffffu, v, 8);
+  v += __shfl_xor_sync(0xffffffffu, v, 4);
+  float c = 0.0f;
+#pragma unroll
+  for (int off = 2; off > 0; off >>= 1) {
+    const float o = __shfl_xor_sync(0xffffffffu, v, off);
+    const float s = v + o;
+    const float bp = s - v;
+    c += (v - (s - bp)) + (o - bp);
+    v = s;
+  }
+  return v + c;
+}
+
+// The cache a launch reads, as the stepping code needs it: two value arrays, the KV head slot inside a row, the
+// heads per row and the value count the block scales start after. Keeping it out of PrefillAttnArgs is what lets
+// the 20-field argument struct die in the prologue instead of staying live across the whole key loop.
+struct CacheView {
+  const void* k = nullptr;
+  const void* v = nullptr;
+  std::uint64_t values = 0;
+  int kv_heads = 0;
+  int kh = 0;
+};
+
+// The lane's eight dims of one cache row on both sides, as the cache stores them. Eight consecutive dims sit
+// inside one 32-value block in every format, so one scale per side covers them; q8_0 reads an 8-byte window of
+// values, q4_0 a 4-byte window of nibbles and bf16 a 16-byte window.
+struct RawRow {
+  std::uint32_t kw[4];
+  std::uint32_t vw[4];
+  float ks = 1.0f;  // bf16 stores no block scale, and the multiplies by it are folded away
+  float vs = 1.0f;
+};
+
+template <KvType TK, KvType TV>
+__device__ __forceinline__ RawRow load_row(const CacheView& cv, int row, int lane) {
+  const int d0 = lane * kDecodeDims;
+  const std::size_t at = (std::size_t(row) * cv.kv_heads + cv.kh) * kDim + d0;
+  RawRow r;
+  if constexpr (TK == KvType::Q8_0) {
+    const int2 w = *reinterpret_cast<const int2*>(kv_q8_values(const_cast<void*>(cv.k)) + at);
+    r.kw[0] = unsigned(w.x);
+    r.kw[1] = unsigned(w.y);
+    r.ks = __half2float(kv_q8_scales(cv.k, cv.values)[at / KV_BLOCK]);
+  } else if constexpr (TK == KvType::Q4_0) {
+    r.kw[0] = *reinterpret_cast<const std::uint32_t*>(kv_q4_values(cv.k) + at / 2);
+    r.ks = __half2float(kv_q4_scales(cv.k, cv.values)[at / KV_BLOCK]);
+  } else {
+    const uint4 w = *reinterpret_cast<const uint4*>(static_cast<const __nv_bfloat16*>(cv.k) + at);
+    r.kw[0] = w.x;
+    r.kw[1] = w.y;
+    r.kw[2] = w.z;
+    r.kw[3] = w.w;
+  }
+  if constexpr (TV == KvType::Q8_0) {
+    const int2 w = *reinterpret_cast<const int2*>(kv_q8_values(const_cast<void*>(cv.v)) + at);
+    r.vw[0] = unsigned(w.x);
+    r.vw[1] = unsigned(w.y);
+    r.vs = __half2float(kv_q8_scales(cv.v, cv.values)[at / KV_BLOCK]);
+  } else if constexpr (TV == KvType::Q4_0) {
+    r.vw[0] = *reinterpret_cast<const std::uint32_t*>(kv_q4_values(cv.v) + at / 2);
+    r.vs = __half2float(kv_q4_scales(cv.v, cv.values)[at / KV_BLOCK]);
+  } else {
+    const uint4 w = *reinterpret_cast<const uint4*>(static_cast<const __nv_bfloat16*>(cv.v) + at);
+    r.vw[0] = w.x;
+    r.vw[1] = w.y;
+    r.vw[2] = w.z;
+    r.vw[3] = w.w;
+  }
+  return r;
+}
+
+// The eight staged dims of one side, decoded and scaled, so the tile's consumers read plain floats.
+template <KvType T>
+__device__ __forceinline__ void unpack_side(const std::uint32_t (&w)[4], float scale, float (&f)[kDecodeDims]) {
+  if constexpr (T == KvType::Q8_0) {
+#pragma unroll
+    for (int u = 0; u < kDecodeDims / 4; ++u) {
+#pragma unroll
+      for (int b = 0; b < 4; ++b) f[u * 4 + b] = q8_byte(w[u], 8 * b) * scale;
+    }
+  } else if constexpr (T == KvType::Q4_0) {
+#pragma unroll
+    for (int b = 0; b < kDecodeDims; ++b) f[b] = q4_nibble(w[0], 4 * b) * scale;
+  } else {
+#pragma unroll
+    for (int u = 0; u < kDecodeDims / 2; ++u) {
+      f[u * 2 + 0] = bf16_lo(w[u]);
+      f[u * 2 + 1] = bf16_hi(w[u]);
+    }
+  }
+}
+
+// One staged key row against every query a lane carries. The lane's sixteen K dims and sixteen V dims are read
+// from the staged row a 4-dim chunk at a time, so the only live load registers are the one chunk being consumed
+// by every query of the group: staging the whole row costs 32 more registers per lane, which is what pushed two
+// queries per lane into spills and cost the wide tile two thirds of its throughput. `p` is the row's global
+// position and `limit[qq]` the last position its query may see, so the causal test is one compare per (query,
+// row) and a masked row leaves the state exactly as it found it.
+template <int QPW>
+__device__ __forceinline__ void tile_row(const float* __restrict__ sk, const float* __restrict__ sv, int g,
+                                         int lim0, int p, const float (&q)[QPW][kLaneDims],
+                                         float (&acc)[QPW][kLaneDims], float (&mx)[QPW], float (&sm)[QPW]) {
+  const float* kp = sk + kChunk * g;
+  const float* vp = sv + kChunk * g;
+  // Two independent accumulator chains per query, so a lane's eight dims are four dependent multiplies deep
+  // rather than eight.
+  float d[QPW][2];
+#pragma unroll
+  for (int qq = 0; qq < QPW; ++qq) {
+    d[qq][0] = 0.0f;
+    d[qq][1] = 0.0f;
+  }
+#pragma unroll
+  for (int i = 0; i < kChunks; ++i) {
+    const float4 a = *reinterpret_cast<const float4*>(kp + i * kChunkStride);
+#pragma unroll
+    for (int qq = 0; qq < QPW; ++qq) {
+      d[qq][0] = fmaf(q[qq][i * 4 + 0], a.x, d[qq][0]);
+      d[qq][1] = fmaf(q[qq][i * 4 + 1], a.y, d[qq][1]);
+      d[qq][0] = fmaf(q[qq][i * 4 + 2], a.z, d[qq][0]);
+      d[qq][1] = fmaf(q[qq][i * 4 + 3], a.w, d[qq][1]);
+    }
+  }
+
+  // The steady state: the running max stops moving after the first rows, so the correction is exactly 1 and the
+  // rescale is a multiply per accumulator for a step that does nothing. One warp vote covers both halves of that
+  // for the whole row — the correction's exponential and the rescale — which is half the exponentials of the row.
+  float px[QPW], corr[QPW], m_new[QPW];
+  bool moved = false;
+#pragma unroll
+  for (int qq = 0; qq < QPW; ++qq) {
+    const float score = lane_sum32(d[qq][0] + d[qq][1]);
+    const bool live = p <= lim0 + qq;
+    m_new[qq] = live ? fmaxf(mx[qq], score) : mx[qq];
+    moved |= (m_new[qq] != mx[qq]);
+    px[qq] = score;
+  }
+  if (__any_sync(0xffffffffu, moved)) {
+#pragma unroll
+    for (int qq = 0; qq < QPW; ++qq) {
+      corr[qq] = m_new[qq] == mx[qq] ? 1.0f : exp_fast(mx[qq] - m_new[qq]);
+#pragma unroll
+      for (int j = 0; j < kLaneDims; ++j) acc[qq][j] *= corr[qq];
+    }
+  } else {
+#pragma unroll
+    for (int qq = 0; qq < QPW; ++qq) corr[qq] = 1.0f;
+  }
+#pragma unroll
+  for (int qq = 0; qq < QPW; ++qq) {
+    px[qq] = p <= lim0 + qq ? exp_fast(px[qq] - m_new[qq]) : 0.0f;
+    sm[qq] = fmaf(sm[qq], corr[qq], px[qq]);
+    mx[qq] = m_new[qq];
+  }
+#pragma unroll
+  for (int i = 0; i < kChunks; ++i) {
+    const float4 b = *reinterpret_cast<const float4*>(vp + i * kChunkStride);
+#pragma unroll
+    for (int qq = 0; qq < QPW; ++qq) {
+      acc[qq][i * 4 + 0] = fmaf(px[qq], b.x, acc[qq][i * 4 + 0]);
+      acc[qq][i * 4 + 1] = fmaf(px[qq], b.y, acc[qq][i * 4 + 1]);
+      acc[qq][i * 4 + 2] = fmaf(px[qq], b.z, acc[qq][i * 4 + 2]);
+      acc[qq][i * 4 + 3] = fmaf(px[qq], b.w, acc[qq][i * 4 + 3]);
+    }
+  }
+}
+
+// Where a block's rows go: `out` for an unsplit launch, otherwise this block's column of the split states. Both
+// bases are precomputed per block, so the epilogue needs neither the head index nor the argument struct.
+struct RowSink {
+  float* out = nullptr;              // out + h0 * kDim, row-major over [n, ATTN_HEADS, ATTN_HEAD_DIM]
+  PrefillSplitState* partial = nullptr;  // partial + (h_local * n + 0) * splits + split, strided by splits
+  int split_stride = 0;              // args.splits
+};
+template <int QPW>
+__device__ __forceinline__ void write_rows(const RowSink& sink, int g, int q0, int n,
+                                           const float (&acc)[QPW][kLaneDims], const float (&mx)[QPW],
+                                           const float (&sm)[QPW]) {
+#pragma unroll
+  for (int qq = 0; qq < QPW; ++qq) {
+    if (q0 + qq >= n) continue;
+    if (sink.partial == nullptr) {
+      float* dst = sink.out + std::size_t(q0 + qq) * ATTN_HEADS * kDim;
+      const float inv = 1.0f / sm[qq];
+#pragma unroll
+      for (int i = 0; i < kChunks; ++i) {
+        float* at = dst + i * kChunkStride + kChunk * g;
+#pragma unroll
+        for (int b = 0; b < kChunk; ++b) at[b] = acc[qq][i * 4 + b] * inv;
+      }
+    } else {
+      PrefillSplitState& st = sink.partial[std::size_t(q0 + qq) * sink.split_stride];
+#pragma unroll
+      for (int i = 0; i < kChunks; ++i) {
+        float* at = st.acc + i * kChunkStride + kChunk * g;
+#pragma unroll
+        for (int b = 0; b < kChunk; ++b) at[b] = acc[qq][i * 4 + b];
+      }
+      if (g == 0) {
+        st.m = mx[qq];
+        st.l = sm[qq];
+      }
+    }
+  }
+}
+
+// One block per (query head, key split, query tile). The block streams its column of the cache once: each tile
+// of eight rows is decoded into shared by eight warps (one row each, both sides, scaled), the next tile's raw
+// words are prefetched into registers while the current one is consumed, and the tile's single barrier is what
+// hands the floats to the consumers. Splitting the queries across lanes instead of across blocks is what makes
+// the row read serve 16 or 32 of them: there is no cross-warp reduction at the end, each lane normalises its
+// own accumulator and writes it.
+template <KvType TK, KvType TV, int WARPS>
+__global__ __launch_bounds__(32 * WARPS, WARPS == 8 ? 2 : 1) void prefill_flash_kernel(PrefillAttnArgs args) {
+  constexpr int QPW = kQPW;
+  constexpr int kTileQ = WARPS * kQPW;
+  const int warp = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int g = lane;  // the warp covers all 256 dims of a query, so a lane's chunks are its own
+  const int h0 = args.head_begin + int(blockIdx.x);
+  const int kh = h0 / kGroup - args.kv_head_base;
+  const int split = int(blockIdx.y);
+  const int t_base = int(blockIdx.z) * kTileQ;
+  CacheView cv{args.k_cache, args.v_cache, std::uint64_t(args.cache_rows) * args.kv_heads * kDim,
+               args.kv_heads, kh};
+  RowSink sink;
+  if (args.splits > 1) {
+    sink.partial = args.partial + (std::size_t(h0 - args.head_begin) * args.n) * args.splits + split;
+    sink.split_stride = args.splits;
+  } else {
+    sink.out = args.out + std::size_t(h0) * kDim;
+  }
+
+  // The column grid is cut from (pos0, n, splits) alone, so a band and the whole cache agree on where every
+  // split begins; a band clips the column to the rows it holds and the combine merges whatever is left.
+  const int count = args.pos0 + args.n;
+  const int per_split = (count + args.splits - 1) / args.splits;
+  const int begin = split * per_split;
+  const int end = min(count, begin + per_split);
+  const int lo = max(begin, args.pos_begin);
+  const int hi = min(end, args.pos_begin + args.cache_rows);
+
+  __shared__ __align__(16) float s_k[2][kTileK][kRowStride];
+  __shared__ __align__(16) float s_v[2][kTileK][kRowStride];
+
+  // The tile's query rows are affine in the slot: row `q0 + qq` for slot qq of this warp, so neither the row
+  // index nor its causal limit costs a register per query.
+  const int q0 = t_base + warp * kQPW;
+  const int lim0 = args.pos0 + q0;
+  float q[QPW][kLaneDims], acc[QPW][kLaneDims], mx[QPW], sm[QPW];
+#pragma unroll
+  for (int qq = 0; qq < QPW; ++qq) {
+    // A dead slot reads a live query so no load leaves the tensor; its state is never written.
+    const int tq = q0 + qq < args.n ? q0 + qq : args.n - 1;
+    const float* qp = args.q + (std::size_t(tq) * ATTN_HEADS + h0) * kDim;
+    // The 1/sqrt(256) score scale rides in the query registers: it is a power of two, so scaling q once is
+    // exact and commutes with every rounding the dot and the butterfly do.
+    constexpr float kScoreScale = 0.0625f;
+#pragma unroll
+    for (int i = 0; i < kChunks; ++i) {
+#pragma unroll
+      for (int b = 0; b < kChunk; ++b) q[qq][i * 4 + b] = qp[i * kChunkStride + kChunk * g + b] * kScoreScale;
+    }
+    mx[qq] = -INFINITY;
+    sm[qq] = 0.0f;
+#pragma unroll
+    for (int j = 0; j < kLaneDims; ++j) acc[qq][j] = 0.0f;
+  }
+
+  // A block that owns no row of the cache writes the inert state the combine skips, so a band that holds none
+  // of a column contributes nothing to it. An unsplit launch has nowhere to put that state.
+  if (lo >= hi) {
+    if (sink.partial != nullptr) write_rows<QPW>(sink, g, q0, args.n, acc, mx, sm);
+    return;
+  }
+
+  const int d0 = lane * kDecodeDims;
+  RawRow row;
+  if (warp < kTileK) row = load_row<TK, TV>(cv, min(lo + warp, hi - 1), lane);
+  int buf = 0;
+  for (int base = lo; base < hi; base += kTileK) {
+    const int rows = min(kTileK, hi - base);
+    if (warp < rows) {
+      float kf[kDecodeDims], vf[kDecodeDims];
+      unpack_side<TK>(row.kw, row.ks, kf);
+      unpack_side<TV>(row.vw, row.vs, vf);
+      float* dk = &s_k[buf][warp][d0];
+      float* dv = &s_v[buf][warp][d0];
+      *reinterpret_cast<float4*>(dk) = make_float4(kf[0], kf[1], kf[2], kf[3]);
+      *reinterpret_cast<float4*>(dk + 4) = make_float4(kf[4], kf[5], kf[6], kf[7]);
+      *reinterpret_cast<float4*>(dv) = make_float4(vf[0], vf[1], vf[2], vf[3]);
+      *reinterpret_cast<float4*>(dv + 4) = make_float4(vf[4], vf[5], vf[6], vf[7]);
+    }
+    // The next tile's rows are staged into registers here, before the barrier, so their waits overlap the
+    // arithmetic of the tile that is about to be consumed. A row past the column reads the last real row: it
+    // is staged into a slot the consumers never reach.
+    if (warp < kTileK && base + kTileK < hi) {
+      row = load_row<TK, TV>(cv, min(base + kTileK + warp, hi - 1), lane);
+    }
+    __syncthreads();
+    if (rows == kTileK) {
+#pragma unroll
+      for (int j = 0; j < kTileK; ++j) {
+        tile_row<QPW>(s_k[buf][j], s_v[buf][j], g, lim0, base + j, q, acc, mx, sm);
+      }
+    } else {
+      for (int j = 0; j < rows; ++j) {
+        tile_row<QPW>(s_k[buf][j], s_v[buf][j], g, lim0, base + j, q, acc, mx, sm);
+      }
+    }
+    // No barrier here: the next iteration writes the other buffer, and the barrier it reaches before its own
+    // consume is what orders this consume against the reuse of this buffer two tiles later.
+    buf ^= 1;
+  }
+
+  write_rows<QPW>(sink, g, q0, args.n, acc, mx, sm);
+}
+
+// Merge the splits per (head, query): log-sum-exp over the split maxima, then normalise.
+__global__ __launch_bounds__(kDim) void prefill_combine_kernel(PrefillAttnArgs args) {
+  const int h_local = int(blockIdx.x);
+  const int t = int(blockIdx.y);
+  const int d = threadIdx.x;
+  const int h = args.head_begin + h_local;
+  const PrefillSplitState* base =
+      args.partial + (std::size_t(h_local) * args.n + std::size_t(t)) * args.splits;
+
+  __shared__ float s_max, s_total;
+  if (threadIdx.x == 0) {
+    float m = -INFINITY;
+    for (int s = 0; s < args.splits; ++s) m = fmaxf(m, base[s].m);
+    float l = 0.0f;
+    if (m != -INFINITY) {
+      for (int s = 0; s < args.splits; ++s) {
+        if (base[s].m == -INFINITY) continue;
+        l += base[s].l * exp_fast(base[s].m - m);
+      }
+    }
+    s_max = m;
+    s_total = l;
+  }
+  __syncthreads();
+
+  double acc = 0.0;
+  if (s_max != -INFINITY) {
+    for (int s = 0; s < args.splits; ++s) {
+      if (base[s].m == -INFINITY) continue;
+      acc += double(base[s].acc[d]) * double(exp_fast(base[s].m - s_max));
+    }
+  }
+  args.out[(std::size_t(t) * ATTN_HEADS + h) * kDim + d] = float(acc / double(s_total));
+}
+
+// Store one new row into the cache's own window: grid (n * kv_heads), one block per (position, KV head slot of
+// the cache), 256 threads over the 256 dims. One warp per 32-value block for the block formats, one thread per
+// dim for bf16, so the block scale and the values it covers never leave the warp. A row outside the cache is
+// skipped, and the source is the absolute KV head while the destination is the cache's slot for it.
+template <KvType TYPE>
+__global__ __launch_bounds__(kDim) void prefill_kv_store_kernel(PrefillAttnArgs args, int side) {
+  const int t = int(blockIdx.x) / args.kv_heads;
+  const int slot = int(blockIdx.x) % args.kv_heads;
+  const int h = args.kv_head_base + slot;
+  const int pos = args.pos0 + t;
+  if (pos < args.pos_begin || pos >= args.pos_begin + args.cache_rows) return;
+  const float* in = (side == 0 ? args.k_new : args.v_new) + std::size_t(t) * ATTN_KV_HEADS * kDim + h * kDim;
+  void* dst = side == 0 ? args.k_cache : args.v_cache;
+  const int row = pos - args.pos_begin;
+  const std::uint64_t values = std::uint64_t(args.cache_rows) * args.kv_heads * kDim;
+
+  if constexpr (TYPE == KvType::Bf16) {
+    const std::size_t at = (std::size_t(row) * args.kv_heads + slot) * kDim + threadIdx.x;
+    static_cast<__nv_bfloat16*>(dst)[at] = __float2bfloat16(in[threadIdx.x]);
+    return;
+  }
+
+  const int warp = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int base_d = warp * KV_BLOCK;
+  const std::size_t at = (std::size_t(row) * args.kv_heads + slot) * kDim + base_d;
+  if constexpr (TYPE == KvType::Q8_0) {
+    const float v = in[base_d + lane];
+    float vmax = fabsf(v);
+    for (int off = 16; off > 0; off >>= 1) vmax = fmaxf(vmax, __shfl_down_sync(0xffffffffu, vmax, off));
+    vmax = __shfl_sync(0xffffffffu, vmax, 0);
+    const float d = vmax > 0.0f ? vmax / 127.0f : 1.0f;
+    if (lane == 0) const_cast<__half*>(kv_q8_scales(dst, values))[at / KV_BLOCK] = __float2half(d);
+    kv_q8_values(dst)[at + lane] = std::int8_t(__float2int_rn(v / d));
+  } else {
+    // q4_0: the low half-warp packs one byte per lane (values 2j and 2j + 1), a coalesced sixteen-byte store.
+    const bool packs = lane < KV_BLOCK / 2;
+    float v0 = 0.0f, v1 = 0.0f;
+    if (packs) {
+      v0 = in[base_d + 2 * lane];
+      v1 = in[base_d + 2 * lane + 1];
+    }
+    float vmax = fmaxf(fabsf(v0), fabsf(v1));
+    for (int off = 16; off > 0; off >>= 1) vmax = fmaxf(vmax, __shfl_down_sync(0xffffffffu, vmax, off));
+    vmax = __shfl_sync(0xffffffffu, vmax, 0);
+    const float d = vmax > 0.0f ? vmax / 8.0f : 1.0f;
+    if (lane == 0) const_cast<__half*>(kv_q4_scales(dst, values))[at / KV_BLOCK] = __float2half(d);
+    if (packs) {
+      kv_q4_values(dst)[at / 2 + lane] = std::uint8_t(kv_q4_nibble(v0, d) | (kv_q4_nibble(v1, d) << 4));
+    }
+  }
+}
+
+// cache_rows < 0 means "the cache covers the whole capacity", the plain single-cache case.
+PrefillAttnArgs normalised(const PrefillAttnArgs& args) {
+  if (args.cache_rows >= 0) return args;
+  PrefillAttnArgs a = args;
+  a.cache_rows = args.max_pos;
+  return a;
+}
+
+int tile_for(const PrefillAttnArgs& args) { return args.tile_q == 0 ? PREFILL_TILE_Q : args.tile_q; }
+
+bool valid_core(const PrefillAttnArgs& args) {
+  if (!args.q || !args.k_new || !args.v_new || !args.k_cache || !args.v_cache || !args.out) return false;
+  if (args.n < 1 || args.n > PREFILL_MAX_N) return false;
+  if (args.pos0 < 0 || args.pos0 + args.n > args.max_pos) return false;
+  if (args.cache_rows <= 0) return false;
+  if (args.pos_begin < 0 || args.pos_begin + args.cache_rows > args.max_pos) return false;
+  // The cache holds `kv_heads` heads from `kv_head_base` up, and every query head of the range groups onto one
+  // of them; a range whose heads group onto a head the cache does not hold would index outside the row.
+  if (args.kv_heads < 1 || args.kv_heads > ATTN_KV_HEADS) return false;
+  if (args.kv_head_base < 0 || args.kv_head_base + args.kv_heads > ATTN_KV_HEADS) return false;
+  if (!(args.head_begin >= 0 && args.head_count > 0 && args.head_count <= ATTN_HEADS - args.head_begin)) {
+    return false;
+  }
+  const int first = args.head_begin / kGroup - args.kv_head_base;
+  const int last = (args.head_begin + args.head_count - 1) / kGroup - args.kv_head_base;
+  if (first < 0 || last >= args.kv_heads) return false;
+  const int tile = tile_for(args);
+  if (tile != PREFILL_TILE_Q && tile != PREFILL_TILE_Q_WIDE) return false;
+  if (args.splits < 1 || args.splits > kMaxSplits) return false;
+  return true;
+}
+
+// The split path writes one state per (head, query, split), so above one split it needs somewhere to put them.
+bool valid_split(const PrefillAttnArgs& args) {
+  return valid_core(args) && (args.splits == 1 || args.partial != nullptr);
+}
+
+// Thirty-two query rows to a 256-thread block (two blocks an SM) or sixty-four to a 512-thread one (one, the
+// register file holds no second). Both are eight dims per lane and four queries per warp.
+constexpr int kThreadsDefault = 32 * 8;
+constexpr int kThreadsWide = 32 * 16;
+
+template <KvType TK, KvType TV>
+cudaError_t launch_flash(const PrefillAttnArgs& args, dim3 grid, int tile, cudaStream_t stream) {
+  if (tile == PREFILL_TILE_Q_WIDE) prefill_flash_kernel<TK, TV, 16><<<grid, kThreadsWide, 0, stream>>>(args);
+  else prefill_flash_kernel<TK, TV, 8><<<grid, kThreadsDefault, 0, stream>>>(args);
+  return cudaGetLastError();
+}
+
+}  // namespace
+
+cudaError_t prefill_attention_store(const PrefillAttnArgs& in, cudaStream_t stream) {
+  const PrefillAttnArgs args = normalised(in);
+  if (!valid_core(args)) return cudaErrorInvalidValue;
+  const dim3 grid(args.n * args.kv_heads);
+  const int nblocks = int(grid.x);
+  if (nblocks <= 0) return cudaErrorInvalidValue;
+  switch (args.kv_type_k) {
+    case KvType::Bf16: prefill_kv_store_kernel<KvType::Bf16><<<grid, kDim, 0, stream>>>(args, 0); break;
+    case KvType::Q8_0: prefill_kv_store_kernel<KvType::Q8_0><<<grid, kDim, 0, stream>>>(args, 0); break;
+    default: prefill_kv_store_kernel<KvType::Q4_0><<<grid, kDim, 0, stream>>>(args, 0); break;
+  }
+  cudaError_t err = cudaGetLastError();
+  if (err != cudaSuccess) return err;
+  switch (args.kv_type_v) {
+    case KvType::Bf16: prefill_kv_store_kernel<KvType::Bf16><<<grid, kDim, 0, stream>>>(args, 1); break;
+    case KvType::Q8_0: prefill_kv_store_kernel<KvType::Q8_0><<<grid, kDim, 0, stream>>>(args, 1); break;
+    default: prefill_kv_store_kernel<KvType::Q4_0><<<grid, kDim, 0, stream>>>(args, 1); break;
+  }
+  return cudaGetLastError();
+}
+
+cudaError_t prefill_attention_split(const PrefillAttnArgs& in, cudaStream_t stream) {
+  const PrefillAttnArgs args = normalised(in);
+  if (!valid_split(args)) return cudaErrorInvalidValue;
+  const int tile = tile_for(args);
+  const int tiles = (args.n + tile - 1) / tile;
+  const dim3 grid(args.head_count, args.splits, tiles);
+  const KvType tk = args.kv_type_k;
+  const KvType tv = args.kv_type_v;
+  // One instantiation per (K, V) pair, so the measured loop carries only its own decode.
+  if (tk == KvType::Bf16) {
+    if (tv == KvType::Bf16) return launch_flash<KvType::Bf16, KvType::Bf16>(args, grid, tile, stream);
+    if (tv == KvType::Q8_0) return launch_flash<KvType::Bf16, KvType::Q8_0>(args, grid, tile, stream);
+    return launch_flash<KvType::Bf16, KvType::Q4_0>(args, grid, tile, stream);
+  }
+  if (tk == KvType::Q8_0) {
+    if (tv == KvType::Bf16) return launch_flash<KvType::Q8_0, KvType::Bf16>(args, grid, tile, stream);
+    if (tv == KvType::Q8_0) return launch_flash<KvType::Q8_0, KvType::Q8_0>(args, grid, tile, stream);
+    return launch_flash<KvType::Q8_0, KvType::Q4_0>(args, grid, tile, stream);
+  }
+  if (tv == KvType::Bf16) return launch_flash<KvType::Q4_0, KvType::Bf16>(args, grid, tile, stream);
+  if (tv == KvType::Q8_0) return launch_flash<KvType::Q4_0, KvType::Q8_0>(args, grid, tile, stream);
+  return launch_flash<KvType::Q4_0, KvType::Q4_0>(args, grid, tile, stream);
+}
+
+cudaError_t prefill_attention_combine(const PrefillAttnArgs& in, cudaStream_t stream) {
+  const PrefillAttnArgs args = normalised(in);
+  if (!valid_split(args)) return cudaErrorInvalidValue;
+  if (args.splits == 1) return cudaSuccess;  // the split kernel wrote `out` itself
+  const dim3 grid(args.head_count, args.n);
+  prefill_combine_kernel<<<grid, kDim, 0, stream>>>(args);
+  return cudaGetLastError();
+}
+
+cudaError_t prefill_attention(const PrefillAttnArgs& in, cudaStream_t stream) {
+  const PrefillAttnArgs args = normalised(in);
+  if (!valid_split(args)) return cudaErrorInvalidValue;
+  cudaError_t err = prefill_attention_store(args, stream);
+  if (err != cudaSuccess) return err;
+  err = prefill_attention_split(args, stream);
+  if (err != cudaSuccess) return err;
+  return prefill_attention_combine(args, stream);
+}
+
+namespace {
+
+// Host mirror of the store kernel, per side, so the reference reads exactly the bytes the device wrote. `h` is
+// the absolute KV head in src, `slot` its index inside the cache row.
+void store_side_cpu(const float* src, void* dst, KvType type, int row, int h, int slot, int kv_heads,
+                    int cache_rows) {
+  if (type == KvType::Bf16) {
+    for (int d = 0; d < kDim; ++d) {
+      const std::size_t at = (std::size_t(row) * kv_heads + slot) * kDim + d;
+      static_cast<__nv_bfloat16*>(dst)[at] = __float2bfloat16(src[h * kDim + d]);
+    }
+    return;
+  }
+  const std::uint64_t values = std::uint64_t(cache_rows) * kv_heads * kDim;
+  for (int block = 0; block < kDim / KV_BLOCK; ++block) {
+    float vmax = 0.0f;
+    for (int i = 0; i < KV_BLOCK; ++i) vmax = std::max(vmax, std::fabs(src[h * kDim + block * KV_BLOCK + i]));
+    const float d = vmax > 0.0f ? (type == KvType::Q4_0 ? vmax / 8.0f : vmax / 127.0f) : 1.0f;
+    const std::size_t at = (std::size_t(row) * kv_heads + slot) * kDim + block * KV_BLOCK;
+    if (type == KvType::Q8_0) {
+      const_cast<__half*>(kv_q8_scales(dst, values))[at / KV_BLOCK] = __float2half(d);
+      // rintf is round-to-nearest-even, which is what the device store's __float2int_rn does; lround would
+      // round a half away from zero and write a byte the device does not.
+      for (int i = 0; i < KV_BLOCK; ++i) {
+        kv_q8_values(dst)[at + i] = std::int8_t(::rintf(src[h * kDim + block * KV_BLOCK + i] / d));
+      }
+    } else {
+      const_cast<__half*>(kv_q4_scales(dst, values))[at / KV_BLOCK] = __float2half(d);
+      // kv_q4_nibble is the kernel's own clamp and its round-to-nearest-even, so the mirror writes the bytes the
+      // device writes: a block's extreme value quantises to 15, not to a wrapped 0.
+      for (int i = 0; i < KV_BLOCK; i += 2) {
+        kv_q4_values(dst)[(at + i) / 2] = std::uint8_t(kv_q4_nibble(src[h * kDim + block * KV_BLOCK + i], d) |
+                                                       kv_q4_nibble(src[h * kDim + block * KV_BLOCK + i + 1], d)
+                                                           << 4);
+      }
+    }
+  }
+}
+
+double read_cpu(const void* base, KvType type, std::size_t index, std::uint64_t values) {
+  if (type == KvType::Bf16) return double(__bfloat162float(static_cast<const __nv_bfloat16*>(base)[index]));
+  if (type == KvType::Q4_0) {
+    const std::uint8_t packed = kv_q4_values(base)[index / 2];
+    const double q = double(int((packed >> (4 * (index & 1))) & 0xFu)) - 8.0;
+    return q * double(__half2float(kv_q4_scales(base, values)[index / KV_BLOCK]));
+  }
+  return double(kv_q8_values(const_cast<void*>(base))[index]) *
+         double(__half2float(kv_q8_scales(base, values)[index / KV_BLOCK]));
+}
+
+}  // namespace
+
+void prefill_attention_cpu(const PrefillAttnArgs& in) {
+  const PrefillAttnArgs args = normalised(in);
+  if (!valid_core(args)) return;
+  const std::uint64_t values = std::uint64_t(args.cache_rows) * args.kv_heads * kDim;
+  for (int t = 0; t < args.n; ++t) {
+    const int pos = args.pos0 + t;
+    if (pos < args.pos_begin || pos >= args.pos_begin + args.cache_rows) continue;
+    const float* kn = args.k_new + std::size_t(t) * ATTN_KV_HEADS * kDim;
+    const float* vn = args.v_new + std::size_t(t) * ATTN_KV_HEADS * kDim;
+    for (int slot = 0; slot < args.kv_heads; ++slot) {
+      const int h = args.kv_head_base + slot;
+      store_side_cpu(kn, args.k_cache, args.kv_type_k, pos - args.pos_begin, h, slot, args.kv_heads,
+                     args.cache_rows);
+      store_side_cpu(vn, args.v_cache, args.kv_type_v, pos - args.pos_begin, h, slot, args.kv_heads,
+                     args.cache_rows);
+    }
+  }
+
+  const double scale = 1.0 / std::sqrt(double(kDim));
+  std::vector<double> score;
+  for (int t = 0; t < args.n; ++t) {
+    // The causal limit: query row t sees the cache up to and including its own position.
+    const int limit = args.pos0 + t;
+    score.assign(std::size_t(limit - args.pos_begin) + 1, 0.0);
+    for (int hh = 0; hh < args.head_count; ++hh) {
+      const int h = args.head_begin + hh;
+      const int kh = h / kGroup - args.kv_head_base;
+      const float* q = args.q + (std::size_t(t) * ATTN_HEADS + h) * kDim;
+      double m = -INFINITY;
+      for (int p = args.pos_begin; p <= limit; ++p) {
+        const std::size_t row = (std::size_t(p - args.pos_begin) * args.kv_heads + kh) * kDim;
+        double dot = 0.0;
+        for (int d = 0; d < kDim; ++d) dot += double(q[d]) * read_cpu(args.k_cache, args.kv_type_k, row + d, values);
+        score[std::size_t(p - args.pos_begin)] = dot * scale;
+        m = std::max(m, score[std::size_t(p - args.pos_begin)]);
+      }
+      double sum = 0.0;
+      for (int p = args.pos_begin; p <= limit; ++p) {
+        double& s = score[std::size_t(p - args.pos_begin)];
+        s = std::exp(s - m);
+        sum += s;
+      }
+      for (int d = 0; d < kDim; ++d) {
+        double acc = 0.0;
+        for (int p = args.pos_begin; p <= limit; ++p) {
+          const std::size_t row = (std::size_t(p - args.pos_begin) * args.kv_heads + kh) * kDim;
+          acc += score[std::size_t(p - args.pos_begin)] * read_cpu(args.v_cache, args.kv_type_v, row + d, values);
+        }
+        args.out[(std::size_t(t) * ATTN_HEADS + h) * kDim + d] = float(acc / sum);
+      }
+    }
+  }
+}
+
+}  // namespace ingine::arch::qwen35moe::kernels
