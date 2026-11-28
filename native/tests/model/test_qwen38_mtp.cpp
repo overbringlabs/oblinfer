@@ -68,6 +68,13 @@ int main(int argc, char** argv) {
     const char* e = std::getenv("QWEN38_MTP_CHAIN");
     return e ? std::atoi(e) : 4;
   }();
+  // Fake depth like the bench: all passes run at positions P0+i against the zero-filled planes
+  // (a q8 zero row decodes to zeros: uniform softmax, honest depth cost, no real prefill).
+  // depth = 0 keeps the real prompt path exactly as gated.
+  const int depth = [] {
+    const char* e = std::getenv("QWEN38_MTP_DEPTH");
+    return e ? std::atoi(e) : 0;
+  }();
 
   std::printf("INFO snapshot: %s (gen %d, chain %d)\n", snapshot, gen, chain);
   ingine::SafetensorsModel model{std::filesystem::path(snapshot)};
@@ -78,8 +85,10 @@ int main(int argc, char** argv) {
     return 1;
   }
 
-  const std::vector<int> prompt = {1879, 314, 3377, 13, 271, 71093, 3237, 198};
-  const int max_pos = int(prompt.size()) + gen + 8;
+  std::vector<int> prompt = {1879, 314, 3377, 13, 271, 71093, 3237, 198};
+  if (depth) prompt = {198};  // seed token consumed at depth-1; every array index stays step-based
+  const int P0 = depth ? depth - 1 : 0;  // position of step index 0
+  const int max_pos = P0 + int(prompt.size()) + gen + 8;
   bool ok = true;
   std::vector<int> fed;                        // every token consumed, in position order
   std::vector<int> mnext;                      // the model's own next-id at each position
@@ -107,7 +116,7 @@ int main(int argc, char** argv) {
     int tok = prompt[0];
     for (int i = 0; std::size_t(i) < prompt.size() + std::size_t(gen); ++i) {
       int next = -1;
-      if (!dec.step(tok, i, &next, &error)) {
+      if (!dec.step(tok, P0 + i, &next, &error)) {
         std::printf("FAIL step %d: %s\n", i, error.c_str());
         return 1;
       }
@@ -115,7 +124,7 @@ int main(int argc, char** argv) {
       mnext.push_back(next);
       for (int d = 0; d < 2; ++d) {
         cudaSetDevice(d == 0 ? arena.spans[0].cuda_device : arena.spans[1].cuda_device);
-        cudaMemcpyAsync(stash[d] + std::size_t(i) * S::HIDDEN, dec.residual(d), std::size_t(S::HIDDEN) * 4,
+        cudaMemcpyAsync(stash[d] + std::size_t(P0 + i) * S::HIDDEN, dec.residual(d), std::size_t(S::HIDDEN) * 4,
                         cudaMemcpyDeviceToDevice, dec.graph_stream(d));
       }
       if (std::size_t(i) + 1 < prompt.size()) tok = prompt[std::size_t(i) + 1];
@@ -157,9 +166,9 @@ int main(int argc, char** argv) {
         std::fflush(stdout);
       }
       std::vector<int> tokens(fed.begin() + q, fed.begin() + q + chain);
-      std::vector<const float*> hidden0 = {stash[0] + std::size_t(q) * S::HIDDEN,
-                                           stash[1] + std::size_t(q) * S::HIDDEN};
-      if (!drafter.draft_chain(tokens.data(), hidden0.data(), chain, q, out.data(), &error)) {
+      std::vector<const float*> hidden0 = {stash[0] + std::size_t(P0 + q) * S::HIDDEN,
+                                           stash[1] + std::size_t(P0 + q) * S::HIDDEN};
+      if (!drafter.draft_chain(tokens.data(), hidden0.data(), chain, P0 + q, out.data(), &error)) {
         std::printf("FAIL draft_chain at %d: %s\n", q, error.c_str());
         return 1;
       }
@@ -204,7 +213,7 @@ int main(int argc, char** argv) {
     const auto t1 = std::chrono::steady_clock::now();
     int chunks = 0;
     for (int p = 0; std::size_t(p + chain) <= fed.size(); p += chain) {
-      if (!dec.step_batch(fed.data() + p, chain, p, next.data(), &error)) {
+      if (!dec.step_batch(fed.data() + p, chain, P0 + p, next.data(), &error)) {
         std::printf("FAIL step_batch at pos %d: %s\n", p, error.c_str());
         return 1;
       }
@@ -253,16 +262,16 @@ int main(int argc, char** argv) {
       return 1;
     }
     // Prompt prologue: single steps, staging the trunk residual at the last prompt position.
-    int p = 0;
+    int p = P0;
     int t = prompt[0];
     std::vector<int> spec;  // tokens the spec loop consumes at generation positions
-    for (; std::size_t(p) < prompt.size() - 1; ++p) {
+    for (; p < P0 + int(prompt.size()) - 1; ++p) {
       int nx = -1;
       if (!dec.step(t, p, &nx, &error)) {
         std::printf("FAIL spec prompt step: %s\n", error.c_str());
         return 1;
       }
-      t = prompt[std::size_t(p) + 1];
+      t = prompt[std::size_t(p - P0) + 1];
     }
     {
       int nx = -1;
