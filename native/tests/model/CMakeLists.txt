@@ -128,7 +128,7 @@ ingine_add_test(NAME model_qwen38_placement SOURCES test_qwen38_placement.cpp LI
 # sm_120 cards and a DaisyRose snapshot (QWEN38_SNAPSHOT or the built-in supra hub path); skips cleanly
 # without either. Runs through /tmp/gpu-run.sh on supra (one 20-GB model per box at a time).
 ingine_add_test(NAME model_qwen38_load SOURCES test_qwen38_load.cpp
-  LIBS qwen38_decoder qwen38_uploader qwen38_collective qwen38_attn qwen38_placement qwen38_names
+  LIBS qwen38_decoder qwen38_batch qwen38_uploader qwen38_collective qwen38_attn qwen38_placement qwen38_names
        ingine_core ingine_kernels_gdn ingine_kernels_quant ingine_kernels_dense_ops CUDA::cudart
   GPU MODEL TIMEOUT 3600)
 
@@ -137,18 +137,18 @@ ingine_add_test(NAME model_qwen38_load SOURCES test_qwen38_load.cpp
 # value-pres conversions replicated). Bounded residual ratio proves the row layouts, both group maps,
 # the interleaved halves and the delta rule at the wiring level, layer by layer. Skips cleanly.
 ingine_add_test(NAME model_qwen38_layers_double SOURCES test_qwen38_layers_double.cpp
-  LIBS qwen38_decoder qwen38_uploader qwen38_collective qwen38_attn qwen38_placement qwen38_names
+  LIBS qwen38_decoder qwen38_batch qwen38_uploader qwen38_collective qwen38_attn qwen38_placement qwen38_names
        ingine_core ingine_kernels_gdn ingine_kernels_quant ingine_kernels_dense_ops CUDA::cudart
   MODEL ORACLE TIMEOUT 3600)
 
 # Phase 3 depth bench: synthetic-depth decode tok/s + rounds/token, the row scoreboard rigs parse.
 ingine_add_test(NAME model_qwen38_bench SOURCES test_qwen38_bench.cpp
-  LIBS qwen38_decoder qwen38_uploader qwen38_collective qwen38_attn qwen38_placement qwen38_names
+  LIBS qwen38_decoder qwen38_batch qwen38_uploader qwen38_collective qwen38_attn qwen38_placement qwen38_names
        ingine_core ingine_kernels_gdn ingine_kernels_quant ingine_kernels_dense_ops CUDA::cudart
   GPU MODEL TIMEOUT 3600)
 
 # Phase 4-A drafter gate: greedy anchor run, teacher-forced MTP chains, per-depth alpha and E(n).
 ingine_add_test(NAME model_qwen38_mtp SOURCES test_qwen38_mtp.cpp
-  LIBS qwen38_decoder qwen38_uploader qwen38_collective qwen38_attn qwen38_placement qwen38_names
+  LIBS qwen38_decoder qwen38_batch qwen38_uploader qwen38_collective qwen38_attn qwen38_placement qwen38_names
        ingine_core ingine_kernels_gdn ingine_kernels_quant ingine_kernels_dense_ops CUDA::cudart
   GPU MODEL TIMEOUT 3600)

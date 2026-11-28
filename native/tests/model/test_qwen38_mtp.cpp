@@ -82,6 +82,7 @@ int main(int argc, char** argv) {
   const int max_pos = int(prompt.size()) + gen + 8;
   bool ok = true;
   std::vector<int> fed;                        // every token consumed, in position order
+  std::vector<int> mnext;                      // the model's own next-id at each position
   std::vector<float*> stash(2, nullptr);       // per-span residual rows, [max_pos, HIDDEN]
   {
     qwen::Decoder dec;
@@ -98,7 +99,11 @@ int main(int argc, char** argv) {
     }
 
     // Greedy anchor run; stash the trunk residual of every position for the chain inputs.
+    // mnext[i] = the MODEL's own argmax after consuming position i — the only valid teacher-forcing
+    // truth: inside the prompt fed[i+1] is a forced token the model never chose (measured: the
+    // faithful batched verify disagrees with it on exactly those rows).
     fed.reserve(prompt.size() + std::size_t(gen));
+    mnext.reserve(prompt.size() + std::size_t(gen));
     int tok = prompt[0];
     for (int i = 0; std::size_t(i) < prompt.size() + std::size_t(gen); ++i) {
       int next = -1;
@@ -107,6 +112,7 @@ int main(int argc, char** argv) {
         return 1;
       }
       fed.push_back(tok);
+      mnext.push_back(next);
       for (int d = 0; d < 2; ++d) {
         cudaSetDevice(d == 0 ? arena.spans[0].cuda_device : arena.spans[1].cuda_device);
         cudaMemcpyAsync(stash[d] + std::size_t(i) * S::HIDDEN, dec.residual(d), std::size_t(S::HIDDEN) * 4,
@@ -180,6 +186,53 @@ int main(int argc, char** argv) {
     }
     std::printf("INFO expected tokens per speculative step E(n=%d) = %.2f\n", chain, e_spec);
     ok &= hits[0] * 2 >= samples;  // first-draft acceptance at least half on coherent text
+    cudaDeviceSynchronize();
+  }
+
+  // ---- Phase 4-B gate: the batched verify step, teacher-forced over the same sequence. A fresh
+  // decoder on the same arena replays fed[0..] in windows of `chain` rows through step_batch; every
+  // row's next id must equal what greedy produced at that position. This is the ids-unchanged gate
+  // for the verify pass before any acceptance logic runs on top of it.
+  {
+    qwen::Decoder dec;
+    if (!dec.init(arena, max_pos, &error)) {
+      std::printf("FAIL verify decoder init: %s\n", error.c_str());
+      return 1;
+    }
+    std::vector<int> next(std::size_t(chain), -1);
+    int mismatches = 0, rows = 0;
+    const auto t1 = std::chrono::steady_clock::now();
+    int chunks = 0;
+    for (int p = 0; std::size_t(p + chain) <= fed.size(); p += chain) {
+      if (!dec.step_batch(fed.data() + p, chain, p, next.data(), &error)) {
+        std::printf("FAIL step_batch at pos %d: %s\n", p, error.c_str());
+        return 1;
+      }
+      for (int j = 0; j < chain; ++j) {
+        const int truth = mnext[std::size_t(p + j)];
+        ++rows;
+        if (next[j] != truth) {
+          ++mismatches;
+          if (mismatches <= 4)
+            std::printf("  flip pos %d row %d: batch %d vs greedy %d\n", p, j, next[j], truth);
+        }
+      }
+      ++chunks;
+      if (chunks == 1) std::printf("INFO verify chunk 1 ok (n=%d)\n", chain);
+    }
+    const double vms = chunks
+                           ? std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1)
+                                         .count() /
+                                 chunks
+                           : 0.0;
+    std::printf("INFO verify: %d chunks of n=%d, %.2f ms per batched step, %d/%d row flips\n", chunks,
+                chain, vms, mismatches, rows);
+    if (mismatches == 0) {
+      std::printf("PASS step_batch reproduces every greedy id (teacher-forced)\n");
+    } else {
+      std::printf("FAIL step_batch flipped %d of %d rows\n", mismatches, rows);
+      ok = false;
+    }
     cudaDeviceSynchronize();
   }
   for (int d = 0; d < 2; ++d) cudaFree(stash[d]);

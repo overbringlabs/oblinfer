@@ -21,6 +21,7 @@
 #include <cuda_bf16.h>
 
 #include "arch/qwen38/kernels/attn/decode_attn.h"
+#include "arch/qwen38/kernels/batch/batch_attn.h"
 #include "arch/qwen38/model/collective.h"
 #include "arch/qwen38/model/decode_graph.h"
 #include "arch/qwen38/model/uploader.h"
@@ -46,6 +47,14 @@ class Decoder {
   // runs as one replayed graph per card (Phase 3, decode_graph.h); a refused capture turns the run
   // eager for good and says why.
   bool step(int token, int pos, int* next_token, std::string* error);
+
+  // Phase 4-B: n rows (1..8) of teacher-forced tokens at positions pos..pos+n-1 through the whole
+  // model in one weight pass per matmul — the speculative verify step. next[j] is this row's greedy
+  // continuation, written host-side after the merge of both vocab halves. Eager driver: rounds run in
+  // the pair order lesson L-20261128-02 pins (device set, both cards consecutive per logical round).
+  // The batched GDN scan agrees with the single-row recurrence to fp32 rounding, not bitwise (the
+  // staged kernel's reduction tree); the 4-B gate measures what that costs on real ids.
+  bool step_batch(const int* ids, int n, int pos, int* next, std::string* error);
 
   // ---- the graph hooks of decode_graph.h (the capture module drives enqueue on one card's stream;
   // everything else here is the pack's own business) ----
@@ -175,6 +184,47 @@ class Decoder {
   void mlp_res_card(int d, int l);
   void head_card(int d, int pos);
   bool build_graphs(std::string* error);
+
+  // Phase 4-B batch scratch: [kBatchMax, width] row blocks per span for step_batch, allocated on the
+  // first use so single-token runs never pay. Strides follow the single-row layouts widened by rows.
+  static constexpr int kBatchMax = 8;  // kernels/batch BATCH_MAX
+  struct BatchActs {
+    float* x = nullptr;      // [8, HIDDEN] residual
+    float* h = nullptr;      // [8, HIDDEN]
+    float* h2 = nullptr;     // [8, HIDDEN]
+    float* y = nullptr;      // [8, HIDDEN]
+    float* qkvz = nullptr;   // [8, LIN_CONV_DIM + LIN_VALUE_DIM_TOT]
+    float* qkv2 = nullptr;   // [8, LIN_CONV_DIM] conv out
+    float* gq = nullptr;     // [8, LIN_KEY_DIM_TOT]
+    float* gk = nullptr;     // [8, LIN_KEY_DIM_TOT]
+    float* gv = nullptr;     // [8, LIN_VALUE_DIM_TOT]
+    float* a = nullptr;      // [8, LIN_VALUE_HEADS]
+    float* b = nullptr;
+    float* beta = nullptr;
+    float* g = nullptr;
+    float* gout = nullptr;   // [8, LIN_VALUE_DIM_TOT]
+    float* qgate = nullptr;  // [8, Q_PROJ_ROWS + 2*KV_DIM]
+    float* q = nullptr;      // [8, Q_DIM]
+    float* gate = nullptr;   // [8, Q_DIM]
+    float* kn = nullptr;     // [8, KV_DIM] gathered from qgate rows
+    float* vn = nullptr;     // [8, KV_DIM]
+    float* attn = nullptr;   // [8, Q_DIM]
+    float* gateup = nullptr; // [8, 2*INTERMEDIATE]
+    float* inter = nullptr;  // [8, INTERMEDIATE]
+    float* logits = nullptr; // [8, VOCAB/2]
+    kernels::BatchSplitState* bpartial = nullptr;  // [ATTN_HEADS/2, kMaxSplits]
+    int* ids = nullptr;      // [8] staged token ids
+    int* argmax = nullptr;   // [8] ids per row (this half)
+    float* argmax_val = nullptr;
+    int* next_host = nullptr;    // pinned [2, 8] ids and vals
+    float* next_val_host = nullptr;
+  };
+  bool ensure_batch_scratch(std::string* error);
+  // One span's n-row GEMV against a resolved plane pair: same span-column story as gemv(), widened
+  // to n rows with explicit strides; y is [n, rows] at row pitch ys.
+  void gb(int d, const TpMatmul& m, const float* x, int xs, float* y, int ys, int rows, int n);
+  BatchActs batch_[2];
+  bool batch_ready_ = false;
   bool build_matmul(const std::vector<TensorSlot>& slots, const std::string& base, Projection p, int rows,
                     int cols, TpMatmul* out, std::string* error, bool is_bf16 = false);
   float* f32_on(const std::vector<TensorSlot>& slots, const std::string& base, Projection p, bool plus_one,

@@ -6,19 +6,13 @@ A claim older than ~15 minutes with no matching fresh write is stale — delete 
 This file is a whiteboard, not a ledger.
 
 ```
-## agent: qwen35moe-attn-mma   since: 2026-11-28T14:10Z
-writing: native/src/arch/qwen35moe/kernels/attn/* (new attn_mma.cuh, prefill_flash.cu, decode_attn.{h,cu})
-         native/tests/kernels/test_qwen35moe_attn_wide.cu, test_qwen35moe_prefill_attn.cpp
-         native/src/arch/qwen35moe/model/decoder.cu (mode selection only)
-next:    f16 shared staging + mma.sync.m16n8k16 for the chunked prefill and the split decode kernel, behind
-         an impl field; FFMA stays the default. Runs on supra via /tmp/gpu-run.sh per run; ob-ann tree.
-
 ## agent: qwen38-handoff   since: 2026-11-28T11:45Z
 writing: native/src/arch/qwen38/** (model/mtp.{h,cu}, decoder.{h,cu} accessors)
          native/tests/model/test_qwen38_mtp.cpp  native/tests/model/CMakeLists.txt (append-only)
-next:    Phase 4-A: MtpDrafter (mtp.{h,cu}, draft_chain, single-card reuse of pack attn/gemv launchers)
-         + test_qwen38_mtp (α measured vs greedy ids, host-side accept simulation). Then 4-B step_batch
-         verify (batch_gemv/batch_gdn port), 4-C accept loop + graphs + checkpoint.
+next:    4-C host-side: GDN checkpoint/restore primitives (ensure_/checkpoint_/restore_ mirroring the
+         MoE shapes), accept loop in the test (longest-prefix commit), ids-unchanged end-to-end gate,
+         then the spec tok/s table (1k/12k/32k/192k/258k) — GPU only for gates, single gpu-run.sh rows.
+released: 4-B(ii) step_batch VERIFIED 0/72 flips at 36.30 ms/step (1.49× single) — commit next.
 released: nsys node table landed and written to plan §7 (weights ~920 GB/s ≈ peak — GEMVs are not the
           gap; exchange 4.3 ms byte-bound; Phase-4 projection ~100 tok/s at n=4). TODO rows for the
           staged-ring port + bf16-wire owner call. p3c done, lock clear of me.

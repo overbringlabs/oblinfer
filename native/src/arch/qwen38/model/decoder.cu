@@ -1,4 +1,6 @@
 #include "arch/qwen38/model/decoder.h"
+#include "arch/qwen38/kernels/batch/batch_gdn.h"
+#include "arch/qwen38/kernels/batch/batch_gemv.h"
 
 #include <cuda_runtime.h>
 
@@ -51,6 +53,9 @@ Decoder::Decoder() = default;
 Decoder::~Decoder() {
   qwen_graph_free(&graphs_[0]);
   qwen_graph_free(&graphs_[1]);
+  if (batch_[0].next_host) cudaFreeHost(batch_[0].next_host);  // covers both halves (shared block)
+  batch_[0].next_host = batch_[1].next_host = nullptr;
+  batch_[0].next_val_host = batch_[1].next_val_host = nullptr;
   for (auto& [dev, p] : owned_) {
     cudaSetDevice(dev);
     cudaFree(p);
@@ -379,7 +384,10 @@ bool Decoder::init(const TextArena& arena, int max_pos, std::string* error) {
     }
 
     std::string ring_error;
-    if (!ring_.init(dev0_, dev1_, 2 * S::INTERMEDIATE, ExchangeRing::kDefaultSlots, &ring_error)) {
+    // Ring slots must hold the widest round payload of any driver: the batched MLP block is
+    // kBatchMax * 2 * INTERMEDIATE floats; the single-token rounds (max 2 * INTERMEDIATE) use a
+    // leading slice. The ring is Decoder-owned host-mapped memory, outside the arena plan.
+    if (!ring_.init(dev0_, dev1_, kBatchMax * 2 * S::INTERMEDIATE, ExchangeRing::kDefaultSlots, &ring_error)) {
       if (error) *error = ring_error;
       return false;
     }
@@ -867,6 +875,388 @@ bool Decoder::build_graphs(std::string* error) {
   }
   check(cudaSetDevice(dev0_), "graph build restore");
   return true;
+}
+
+bool Decoder::ensure_batch_scratch(std::string* error) {
+  try {
+    namespace bk = kernels;
+    for (int d = 0; d < 2; ++d) {
+      const int dev = d == 0 ? dev0_ : dev1_;
+      check(cudaSetDevice(dev), "batch scratch device");
+      BatchActs& b = batch_[d];
+      auto a = [&](float** p, std::size_t floats) {
+        check(cudaMalloc(reinterpret_cast<void**>(p), floats * 4), "batch scratch alloc");
+        owned_.emplace_back(dev, static_cast<void*>(*p));
+      };
+      auto ai = [&](int** p, std::size_t count) {
+        check(cudaMalloc(reinterpret_cast<void**>(p), count * sizeof(int)), "batch scratch alloc");
+        owned_.emplace_back(dev, static_cast<void*>(*p));
+      };
+      const int K = kBatchMax;
+      const int WQKV = S::LIN_CONV_DIM + S::LIN_VALUE_DIM_TOT;
+      const int WQGATE = Q_PROJ_ROWS + 2 * S::KV_DIM;
+      a(&b.x, std::size_t(K) * S::HIDDEN);
+      a(&b.h, std::size_t(K) * S::HIDDEN);
+      a(&b.h2, std::size_t(K) * S::HIDDEN);
+      a(&b.y, std::size_t(K) * S::HIDDEN);
+      a(&b.qkvz, std::size_t(K) * WQKV);
+      a(&b.qkv2, std::size_t(K) * S::LIN_CONV_DIM);
+      a(&b.gq, std::size_t(K) * S::LIN_KEY_DIM_TOT);
+      a(&b.gk, std::size_t(K) * S::LIN_KEY_DIM_TOT);
+      a(&b.gv, std::size_t(K) * S::LIN_VALUE_DIM_TOT);
+      a(&b.a, std::size_t(K) * S::LIN_VALUE_HEADS);
+      a(&b.b, std::size_t(K) * S::LIN_VALUE_HEADS);
+      a(&b.beta, std::size_t(K) * S::LIN_VALUE_HEADS);
+      a(&b.g, std::size_t(K) * S::LIN_VALUE_HEADS);
+      a(&b.gout, std::size_t(K) * S::LIN_VALUE_DIM_TOT);
+      a(&b.qgate, std::size_t(K) * WQGATE);
+      a(&b.q, std::size_t(K) * S::Q_DIM);
+      a(&b.gate, std::size_t(K) * S::Q_DIM);
+      a(&b.kn, std::size_t(K) * S::KV_DIM);
+      a(&b.vn, std::size_t(K) * S::KV_DIM);
+      a(&b.attn, std::size_t(K) * S::Q_DIM);
+      a(&b.gateup, std::size_t(K) * 2 * S::INTERMEDIATE);
+      a(&b.inter, std::size_t(K) * S::INTERMEDIATE);
+      a(&b.logits, std::size_t(K) * (VOCAB / 2));
+      check(cudaMalloc(reinterpret_cast<void**>(&b.bpartial),
+                       std::size_t(S::HEADS / 2) * attn::kMaxSplits * sizeof(attn::BatchSplitState)),
+            "batch partial alloc");
+      owned_.emplace_back(dev, static_cast<void*>(b.bpartial));
+      ai(&b.ids, K);
+      ai(&b.argmax, K);
+      a(&b.argmax_val, K);
+    }
+    check(cudaSetDevice(dev0_), "batch pinned device");
+    check(cudaMallocHost(reinterpret_cast<void**>(&batch_[0].next_host), 2 * kBatchMax * sizeof(int)),
+          "batch pinned ids");
+    check(cudaMallocHost(reinterpret_cast<void**>(&batch_[0].next_val_host), 2 * kBatchMax * sizeof(float)),
+          "batch pinned vals");
+    batch_[1].next_host = batch_[0].next_host + kBatchMax;
+    batch_[1].next_val_host = batch_[0].next_val_host + kBatchMax;
+    batch_ready_ = true;
+    return true;
+  } catch (const std::exception& e) {
+    if (error) *error = e.what();
+    return false;
+  }
+}
+
+void Decoder::gb(int d, const TpMatmul& m, const float* x, int xs, float* y, int ys, int rows, int n) {
+  const cudaStream_t st = stream(d);
+  const float* xr = x + m.span_begin[d];
+  if (m.nvfp4()) {
+    kernels::Nvfp4GemvBatchArgs g;
+    g.w = m.w[d];
+    g.scales = m.s[d];
+    g.scale = m.scale;
+    g.x = xr;
+    g.y = y;
+    g.rows = rows;
+    g.cols = m.span_cols;
+    g.n = n;
+    g.x_stride = xs;
+    g.y_stride = ys;
+    check(kernels::nvfp4_gemv_batch(g, st), "batch nvfp4 gemv");
+    return;
+  }
+  kernels::Fp8GemvBatchArgs g;
+  g.w = m.w[d];
+  g.scale = m.scale;
+  g.x = xr;
+  g.y = y;
+  g.rows = rows;
+  g.cols = m.span_cols;
+  g.n = n;
+  g.x_stride = xs;
+  g.y_stride = ys;
+  check(kernels::fp8_gemv_batch(g, st), "batch fp8 gemv");
+}
+
+namespace {
+// One qgate row block's k/v parts into the contiguous [n, KV_DIM] rows the batch attention expects.
+__global__ __launch_bounds__(256) void qgate_gather_kernel(const float* qgate, float* kn, float* vn, int n,
+                                                           int row_pitch, int k_off, int kv_dim) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n * 2 * kv_dim) return;
+  const int t = i / (2 * kv_dim);
+  const int j = i - t * 2 * kv_dim;
+  const int kv = j >= kv_dim;
+  const int e = kv ? j - kv_dim : j;
+  const float v = qgate[std::size_t(t) * row_pitch + k_off + kv * kv_dim + e];
+  (kv ? vn : kn)[std::size_t(t) * kv_dim + e] = v;
+}
+}  // namespace
+
+bool Decoder::step_batch(const int* ids, int n, int pos, int* next, std::string* error) {
+  try {
+    if (!ids || !next) throw StepError("step_batch: null argument");
+    if (n < 1 || n > kBatchMax) throw StepError("step_batch: n outside 1..8");
+    if (pos < 0 || pos + n > max_pos_) throw StepError("step_batch: positions outside the cache");
+    if (step_trace_ || nocoll_ || capturing_) throw StepError("step_batch: not available in trace/nocoll/capture");
+    if (!batch_ready_ && !ensure_batch_scratch(error)) return false;
+    capture_hit_ = false;
+
+    constexpr int WQKV = S::LIN_CONV_DIM + S::LIN_VALUE_DIM_TOT;
+    constexpr int WQGATE = Q_PROJ_ROWS + 2 * S::KV_DIM;
+
+    for (int d = 0; d < 2; ++d) {
+      use(d);
+      check(cudaMemcpyAsync(batch_[d].ids, ids, n * sizeof(int), cudaMemcpyHostToDevice, stream(d)),
+            "ids stage");
+      check(kernels::embedding_rows(embed_[d], batch_[d].ids, batch_[d].x, n, S::HIDDEN, stream(d)),
+            "batch embed");
+    }
+
+    int lin = 0;
+    for (int l = 0; l < S::LAYERS; ++l) {
+      const TpLayer& t = layers_[l];
+      const bool full = is_full_layer(l);
+      for (int d = 0; d < 2; ++d) {
+        use(d);
+        check(kernels::rms_norm_rows(batch_[d].x, t.input_norm[d], batch_[d].h, n, S::HIDDEN, EPS,
+                                     stream(d)), "b input norm");
+      }
+      if (full) {
+        for (int d = 0; d < 2; ++d) {
+          use(d);
+          Decoder::BatchActs& b = batch_[d];
+          gb(d, t.q_proj, b.h, S::HIDDEN, b.qgate, WQGATE, Q_PROJ_ROWS, n);
+          gb(d, t.k_proj, b.h, S::HIDDEN, b.qgate + Q_PROJ_ROWS, WQGATE, S::KV_DIM, n);
+          gb(d, t.v_proj, b.h, S::HIDDEN, b.qgate + Q_PROJ_ROWS + S::KV_DIM, WQGATE, S::KV_DIM, n);
+        }
+        use(0); round(0, batch_[0].qgate, n * WQGATE);
+        use(1); round(1, batch_[1].qgate, n * WQGATE);
+        const int cache = l / FULL_ATTENTION_INTERVAL;
+        for (int d = 0; d < 2; ++d) {
+          use(d);
+          Decoder::BatchActs& b = batch_[d];
+          const cudaStream_t st = stream(d);
+          qgate_gather_kernel<<<(n * 2 * S::KV_DIM + 255) / 256, 256, 0, st>>>(
+              b.qgate, b.kn, b.vn, n, WQGATE, Q_PROJ_ROWS, S::KV_DIM);
+          check(cudaGetLastError(), "qgate gather");
+          attn::SplitQGateArgs sp;
+          sp.heads = S::HEADS;
+          sp.head_dim = HEAD_DIM;
+          for (int j = 0; j < n; ++j) {
+            sp.qgate = b.qgate + std::size_t(j) * WQGATE;
+            sp.q = b.q + std::size_t(j) * S::Q_DIM;
+            sp.gate = b.gate + std::size_t(j) * S::Q_DIM;
+            check(attn::split_q_gate(sp, st), "b split");
+          }
+          kernels::QkNormRopeRowsArgs rope;
+          rope.q = b.q;
+          rope.k = b.kn;
+          rope.q_weight = t.q_norm[d];
+          rope.k_weight = t.k_norm[d];
+          rope.pos0 = pos;
+          rope.n = n;
+          rope.eps = EPS;
+          check(kernels::qk_norm_rope_rows(rope, st), "b rope rows");
+          kernels::BatchAttnArgs ba;
+          ba.q = b.q;
+          ba.k_new = b.kn;
+          ba.v_new = b.vn;
+          ba.k_cache = acts_[d].kv_k[cache];
+          ba.v_cache = acts_[d].kv_v[cache];
+          ba.kv_type_k = kv_type_k_;
+          ba.kv_type_v = kv_type_v_;
+          ba.out = b.attn;
+          ba.pos0 = pos;
+          ba.max_pos = max_pos_;
+          ba.head_begin = d * (S::HEADS / 2);
+          ba.head_count = S::HEADS / 2;
+          ba.kv_heads = 2;
+          ba.kv_head_base = d * 2;
+          ba.partial = b.bpartial;
+          ba.splits = attn_splits_;
+          ba.n = n;
+          // Store of the n rows, the split-K verify and its combine, one call (batch_attn.cu).
+          check(kernels::batch_attention(ba, st), "b attention");
+          attn::OutputGateArgs og;
+          og.count = (S::HEADS / 2) * HEAD_DIM;
+          for (int j = 0; j < n; ++j) {
+            og.x = b.attn + std::size_t(j) * S::Q_DIM + std::size_t(d) * (S::HEADS / 2) * HEAD_DIM;
+            og.gate = b.gate + std::size_t(j) * S::Q_DIM + std::size_t(d) * (S::HEADS / 2) * HEAD_DIM;
+            check(attn::output_gate(og, st), "b outgate");
+          }
+          gb(d, t.o_proj, b.attn, S::Q_DIM, b.y, S::HIDDEN, S::HIDDEN, n);
+        }
+        use(0); round(0, batch_[0].y, n * S::HIDDEN);
+        use(1); round(1, batch_[1].y, n * S::HIDDEN);
+      } else {
+        for (int d = 0; d < 2; ++d) {
+          use(d);
+          Decoder::BatchActs& b = batch_[d];
+          gb(d, t.in_qkv, b.h, S::HIDDEN, b.qkvz, WQKV, S::LIN_CONV_DIM, n);
+          gb(d, t.in_z, b.h, S::HIDDEN, b.qkvz + S::LIN_CONV_DIM, WQKV, S::LIN_VALUE_DIM_TOT, n);
+        }
+        use(0); round(0, batch_[0].qkvz, n * WQKV);
+        use(1); round(1, batch_[1].qkvz, n * WQKV);
+        for (int d = 0; d < 2; ++d) {
+          use(d);
+          Decoder::BatchActs& b = batch_[d];
+          const cudaStream_t st = stream(d);
+          kernels::Bf16GemvBatchArgs ga;
+          ga.w = t.in_a[d];
+          ga.x = b.h;
+          ga.y = b.a;
+          ga.rows = LIN_VALUE_HEADS;
+          ga.cols = S::HIDDEN;  // in_a/in_b are replicated: full columns, no span offset
+          ga.n = n;
+          ga.x_stride = S::HIDDEN;
+          ga.y_stride = LIN_VALUE_HEADS;
+          check(kernels::bf16_gemv_batch(ga, st), "b in_a");
+          kernels::Bf16GemvBatchArgs gbb;
+          gbb.w = t.in_b[d];
+          gbb.x = b.h;
+          gbb.y = b.b;
+          gbb.rows = LIN_VALUE_HEADS;
+          gbb.cols = S::HIDDEN;
+          gbb.n = n;
+          gbb.x_stride = S::HIDDEN;
+          gbb.y_stride = LIN_VALUE_HEADS;
+          check(kernels::bf16_gemv_batch(gbb, st), "b in_b");
+          kernels::ConvStepsArgs conv;
+          conv.x = b.qkvz;
+          conv.x_stride = WQKV;
+          conv.weight = t.conv_w[d];
+          conv.history = acts_[d].conv_state + std::size_t(lin) * (CONV_K - 1) * S::LIN_CONV_DIM;
+          conv.y = b.qkv2;
+          conv.conv_dim = S::LIN_CONV_DIM;
+          conv.n = n;
+          check(kernels::conv_silu_steps(conv, st), "b conv");
+          kernels::GatherQkvRowsArgs gg;
+          gg.qkv = b.qkv2;
+          gg.q = b.gq;
+          gg.k = b.gk;
+          gg.v = b.gv;
+          gg.key_heads = LIN_KEY_HEADS;
+          gg.key_dim = LIN_KEY_DIM;
+          gg.value_heads = S::LIN_VALUE_HEADS;
+          gg.value_dim = LIN_VALUE_DIM;
+          gg.rows = n;
+          gg.qkv_stride = S::LIN_CONV_DIM;
+          gg.grouped = false;
+          check(kernels::gather_qkv_rows(gg, st), "b gather qkv");
+          kernels::GdnGatesRowsArgs gates;
+          gates.a = b.a;
+          gates.b = b.b;
+          gates.dt_bias = t.dt_bias[d];
+          gates.a_log = t.a_log[d];
+          gates.beta = b.beta;
+          gates.g = b.g;
+          gates.heads = S::LIN_VALUE_HEADS;
+          gates.rows = n;
+          check(kernels::gdn_gates_rows(gates, st), "b gates");
+          kernels::GdnStepsArgs step;
+          step.q = b.gq;
+          step.k = b.gk;
+          step.v = b.gv;
+          step.beta = b.beta;
+          step.g = b.g;
+          step.state = acts_[d].gdn_state +
+                       std::size_t(lin) * S::LIN_VALUE_HEADS * LIN_KEY_DIM * LIN_VALUE_DIM;
+          step.out = b.gout;
+          step.v_heads = S::LIN_VALUE_HEADS;
+          step.n = n;
+          check(kernels::gdn_recurrent_steps(step, st), "b gdn scan");
+          kernels::GatedNormRowsArgs norm;
+          norm.x = b.gout;
+          norm.z = b.qkvz + S::LIN_CONV_DIM;
+          norm.z_stride = WQKV;
+          norm.weight = t.gdn_norm[d];
+          norm.heads = S::LIN_VALUE_HEADS;
+          norm.v_dim = LIN_VALUE_DIM;
+          norm.rows = n;
+          norm.eps = EPS;
+          check(kernels::gated_norm_rows(norm, st), "b gated norm");
+          gb(d, t.out_proj, b.gout, S::LIN_VALUE_DIM_TOT, b.y, S::HIDDEN, S::HIDDEN, n);
+        }
+        use(0); round(0, batch_[0].y, n * S::HIDDEN);
+        use(1); round(1, batch_[1].y, n * S::HIDDEN);
+        ++lin;
+      }
+      for (int d = 0; d < 2; ++d) {
+        use(d);
+        Decoder::BatchActs& b = batch_[d];
+        const cudaStream_t st = stream(d);
+        for (int j = 0; j < n; ++j) {
+          check(attn::axpy(b.x + std::size_t(j) * S::HIDDEN, b.y + std::size_t(j) * S::HIDDEN, 1.0f,
+                           S::HIDDEN, st), "b attn residual");
+        }
+        check(kernels::rms_norm_rows(b.x, t.post_norm[d], b.h2, n, S::HIDDEN, EPS, st), "b post norm");
+      }
+      // MLP, same pairing rule: gate+up per card, one round pair over the full block, silu rows, down,
+      // one round pair.
+      for (int d = 0; d < 2; ++d) {
+        use(d);
+        Decoder::BatchActs& b = batch_[d];
+        gb(d, t.gate, b.h2, S::HIDDEN, b.gateup, 2 * S::INTERMEDIATE, S::INTERMEDIATE, n);
+        gb(d, t.up, b.h2, S::HIDDEN, b.gateup + S::INTERMEDIATE, 2 * S::INTERMEDIATE, S::INTERMEDIATE, n);
+      }
+      use(0); round(0, batch_[0].gateup, n * 2 * S::INTERMEDIATE);
+      use(1); round(1, batch_[1].gateup, n * 2 * S::INTERMEDIATE);
+      for (int d = 0; d < 2; ++d) {
+        use(d);
+        Decoder::BatchActs& b = batch_[d];
+        const cudaStream_t st = stream(d);
+        for (int j = 0; j < n; ++j) {
+          check(attn::silu_mul(b.inter + std::size_t(j) * S::INTERMEDIATE,
+                               b.gateup + std::size_t(j) * 2 * S::INTERMEDIATE,
+                               b.gateup + std::size_t(j) * 2 * S::INTERMEDIATE + S::INTERMEDIATE,
+                               S::INTERMEDIATE, st), "b silu");
+        }
+        gb(d, t.down, b.inter, S::INTERMEDIATE, b.y, S::HIDDEN, S::HIDDEN, n);
+      }
+      use(0); round(0, batch_[0].y, n * S::HIDDEN);
+      use(1); round(1, batch_[1].y, n * S::HIDDEN);
+      for (int d = 0; d < 2; ++d) {
+        use(d);
+        Decoder::BatchActs& b = batch_[d];
+        const cudaStream_t st = stream(d);
+        for (int j = 0; j < n; ++j) {
+          check(attn::axpy(b.x + std::size_t(j) * S::HIDDEN, b.y + std::size_t(j) * S::HIDDEN, 1.0f,
+                           S::HIDDEN, st), "b mlp residual");
+        }
+      }
+    }
+
+    // Final norm, the batched head, per-row argmax with values, one readback pair, host merge.
+    for (int d = 0; d < 2; ++d) {
+      use(d);
+      Decoder::BatchActs& b = batch_[d];
+      const cudaStream_t st = stream(d);
+      check(kernels::rms_norm_rows(b.x, final_norm_[d], b.h, n, S::HIDDEN, EPS, st), "b final norm");
+      kernels::Nvfp4GemvBatchArgs g;
+      g.w = head_.w[d];
+      g.scales = head_.s[d];
+      g.scale = head_.scale;
+      g.x = b.h;
+      g.y = b.logits;
+      g.rows = head_.rows[d];
+      g.cols = S::HIDDEN;
+      g.n = n;
+      g.y_stride = head_.rows[d];
+      check(kernels::nvfp4_gemv_batch(g, st), "b head");
+      check(kernels::argmax_rows(b.logits, n, head_.rows[d], b.argmax, b.argmax_val, st), "b argmax");
+      check(cudaMemcpyAsync(batch_[d].next_host, b.argmax, n * sizeof(int), cudaMemcpyDeviceToHost, st),
+            "b ids copy");
+      check(cudaMemcpyAsync(batch_[d].next_val_host, b.argmax_val, n * sizeof(float),
+                            cudaMemcpyDeviceToHost, st), "b vals copy");
+    }
+    check(cudaStreamSynchronize(s0_), "b sync 0");
+    check(cudaSetDevice(dev1_), "b sync device");
+    check(cudaStreamSynchronize(s1_), "b sync 1");
+    check(cudaSetDevice(dev0_), "b restore device");
+    for (int j = 0; j < n; ++j) {
+      const int win = batch_[1].next_val_host[j] > batch_[0].next_val_host[j] ? 1 : 0;
+      next[j] = batch_[win].next_host[j] + (win ? head_.rows[0] : 0);
+    }
+    return true;
+  } catch (const std::exception& e) {
+    if (error) *error = e.what();
+    return false;
+  }
 }
 
 bool Decoder::step(int token, int pos, int* next_token, std::string* error) {
