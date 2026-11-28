@@ -278,6 +278,18 @@ int main(int argc, char** argv) {
     // residual-after-position-i into row i, and the prologue just consumed position p-1).
     std::vector<const float*> h = {stash[0] + std::size_t(p - 1) * S::HIDDEN,
                                    stash[1] + std::size_t(p - 1) * S::HIDDEN};
+    // Bootstrap the h' chain: the live pairing that measured alpha[2]=0.869 is (token, MTP's own h'
+    // from the predecessor's row) — trunk residuals do not substitute (R0 diagnostic: 318 vs truth
+    // 1822). Run one throwaway draft at the last prompt pair so round 0 starts on an h' row.
+    {
+      int warm = -1;
+      const int ptok = prompt[prompt.size() - 1];
+      if (!dr.draft_chain(&ptok, h.data(), 1, p - 1, &warm, &error)) {
+        std::printf("FAIL spec warm draft: %s\n", error.c_str());
+        return 1;
+      }
+      h = {dr.chain_hidden(0), dr.chain_hidden(1)};
+    }
     int rounds = 0;
     const auto t2 = std::chrono::steady_clock::now();
     while (std::size_t(spec.size()) < std::size_t(gen)) {
@@ -288,7 +300,8 @@ int main(int argc, char** argv) {
       std::vector<const float*> hid = h;
       for (int j = 1; j < k && std::size_t(spec.size()) + std::size_t(j) < std::size_t(gen) + 1; ++j) {
         int one = -1;
-        if (!dr.draft_chain(W.data(), hid.data(), 1, p + j - 1, &one, &error)) {
+        const int tok_in = W.back();  // the chain continues from the LATEST candidate, not the head
+        if (!dr.draft_chain(&tok_in, hid.data(), 1, p + j - 1, &one, &error)) {
           std::printf("FAIL spec draft at round %d: %s\n", rounds, error.c_str());
           return 1;
         }
@@ -315,6 +328,17 @@ int main(int argc, char** argv) {
       // Longest accepted prefix: W[j+1] == m[j] while it holds.
       int a = 0;
       while (a + 1 < w && W[std::size_t(a + 1)] == m[std::size_t(a)]) ++a;
+      if (rounds < 5) {  // one-run diagnostic for the E-collapse: candidate vs truth vs verify
+        std::printf("  R%d p=%d W:", rounds, p);
+        for (int j = 0; j < w; ++j) std::printf(" %d", W[std::size_t(j)]);
+        std::printf(" | truth:");
+        for (int j = 1; j < w + 1 && std::size_t(p + j) < fed.size(); ++j)
+          std::printf(" %d", fed[std::size_t(p + j)]);
+        std::printf(" | m:");
+        for (int j = 0; j < w; ++j) std::printf(" %d", m[std::size_t(j)]);
+        std::printf(" -> accept %d\n", a);
+        std::fflush(stdout);
+      }
       for (int j = 0; j <= a && std::size_t(spec.size()) < std::size_t(gen); ++j) {
         spec.push_back(W[std::size_t(j)]);
       }
