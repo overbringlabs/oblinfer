@@ -46,3 +46,35 @@ What P0 also told us about the ceiling: an 8-row block costs **3.05x one token**
 row costs ~2.1 ms — the expert reads do not amortise at all, because 8 tokens x top-8 gives 64 pairs over 256 experts
 (0.25 rows per expert). Chunking to 8 amortises only the dense weights. The way past ~430 tok/s is bigger chunks with
 grouped expert GEMMs (P3/P4), which is the module now being built.
+
+## P0 committed, P3 committed, and the gate was the interesting part (2026-11-28)
+
+`70d1145` chunked ingestion at 8 rows: **166.9 -> 432.1 tok/s** at 1024 (2.59x), 429.4 at 4096, 419.0 at 16384
+under `tp`; decode unchanged after either path. The id gate that failed was **not a defect**, and the audit settled it
+by state: the first eight cache rows are byte-identical in every layer and band (so no row lands at a wrong position
+and no boundary skips rows), the first difference anywhere is position 8 and one byte, and a single driver block on a
+token-built state agrees to 7.0e-6. The divergence starts at a **discrete routing flip** — layer 3, position 830, the
+8th slot takes expert 50 or 100 where the two paths score the same expert 4.8e-5 apart and the 8th/9th margin is
+3.6-9.0e-5 — and 13,458 later routing decisions follow it. With `QWEN35MOE_SKIP_MOE=1` the logit delta falls
+7.3e-2 -> 8.0e-4, the block ladder is monotone and the ids match. At 1024 positions this model has no unique greedy
+continuation under reordering: two half-and-half orders differ from each other by 3.9e-2. The gate is therefore the
+first cache block's bytes (it fails by whole rows on the bug class it exists for) plus a strict id gate when routing
+is held fixed, with the full ids printed as a diagnostic.
+
+`6570722` the GEMM module: 64-row output tile, 64-token M tile, 64-column K stage, fp32 accumulate, FFMA and
+mma-f16 over FP8/NVFP4/BF16, plus a grouped expert GEMM over all 4096 token-expert pairs with a device-built tile
+list. Parity on real weights 5.6e-7 (dense FP8) to 1.2e-6 (`lm_head`), grouped 2.2e-7..5.7e-7, worst mma 2.4e-4,
+42/42 checks. At M=512 on one card: `in_proj_qkv` 39.2 TFLOP/s (mma) against 16.7 FFMA, `lm_head` 11.65 ms against
+296 for the GEMV chain, the whole 256-expert block 2.44 ms against 87.9.
+
+**Native FP4 mma runs on sm_120a.** `mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64` assembles
+and executes — a probe warp returns exactly 4x64 with all-ones operands, and chained dependent k64 ops sustain
+**790 TFLOP/s** across 70 SMs. Not in a production kernel yet: it needs the fp4 activation quantiser and the A-side
+4X block-scale layout. That is the step that takes the expert shapes from 19% of the read floor to the floor.
+
+## Ceiling at 8 rows, and why the next chunk size is the lever
+
+An 8-row block costs **3.05x one token** (18.50 against 6.09 ms), so each extra row costs ~2.1 ms: 8 tokens x top-8
+is 64 pairs over 256 experts, a quarter of a row per expert, so the routed weights do not amortise at all and only
+the dense weights do. Chunking to 8 therefore caps the driver near 430-600 tok/s. 64 rows gives 2 rows per expert and
+the module's tile shapes; 512 gives 16, which is the shape the bench measured at 953 GB/s of the read floor.
