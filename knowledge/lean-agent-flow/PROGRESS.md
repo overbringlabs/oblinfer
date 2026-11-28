@@ -20,7 +20,10 @@ get here".
   tensors, all planes byte-checked vs the files, 802 scales host-side); `test_qwen38_load` greedy-decodes 16 ids
   `1662 1822 271 464 318 198 197 21198 1 198 197 33338 1 198 197 57642` = `package main\n\nimport (\n\t"fmt"\n\t"os"\n\t"strconv`
   — coherent Go for the anchor prompt — and a fresh decoder reproduces them (second-run gate). Commits ce076e8→ec22e8e.
-  Open: the llama.cpp external anchor needs a llama-swap window.
+  With the serving cache types (`QWEN38_CTK=q8_0 QWEN38_CTV=q4_0`) the 16 ids `2739 1822 363 313 198 262 737 307
+  514 198 262 8611 53029 2031 77 8` decode byte-identical to llama.cpp on the same GGUF (`func main() {\n    var n
+  int\n    fmt.Scan(&n)`) — text-level parity across all 16; the bf16-cache run's split was pure cache rounding.
+  Open: literal id-for-id dump from llama.cpp (this build returns no `completion_token_ids`; needs a clean swap window).
 - 2026-11-27: `qwen38` dense 27B handoff (plan 20261127_qwen38-27b-handoff), Phase 0 host-only: the name
   classifier takes all three NVFP4 exports — 2194/2194 (NV-3.6, DaisyRose) and 2304/2304 (QAD), 0 rejected,
   MTP variant detected (native, native, grafted) — and the two-span tensor-parallel placement is equal to the
