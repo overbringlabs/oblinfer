@@ -51,17 +51,24 @@ target_include_directories(qwen38_uploader PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(qwen38_uploader PUBLIC ingine_core
   PRIVATE qwen38_data qwen38_names qwen38_placement CUDA::cudart)
 
+# Verify-width batch kernels (Phase 4): the pack copies of qwen35moe's batch_gemv (argmax_rows extended
+# with per-row values for the TP head merge) and batch_gdn (staged n-position scan, conv roll, gates and
+# gated-norm rows). Kept out of qwen38_decoder so the kernel units can be tested without the step.
+add_library(qwen38_batch OBJECT kernels/batch/batch_gemv.cu kernels/batch/batch_gdn.cu
+                                 kernels/batch/batch_attn.cu)
+ingine_cuda_target(qwen38_batch)
+target_include_directories(qwen38_batch PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(qwen38_batch PUBLIC qwen38_attn ingine_kernels_gdn ingine_kernels_quant
+  PRIVATE qwen38_data CUDA::cudart)
+
 # One-token tensor-parallel decode step: the tables resolve from the plan's slots, the GEMVs and the GDN
 # recurrence come from the shared kernel units, the mixer from this pack's attention copy, and every
 # matmul reduction from the exchange ring above. The Phase-3 graph unit captures each card's step as
 # one CUDA graph and patches the per-replay token/position (decode_graph.h). The Phase-4 drafter is the
-# MTP block replay with its own KV planes; its chain head rides the pack copy of the batch kernels
-# (kernels/batch/batch_gemv.* from qwen35moe, argmax_rows extended with per-row values — reported to
-# the qwen35moe session as an upstream shape).
-add_library(qwen38_decoder OBJECT model/decoder.cu model/decode_graph.cu model/mtp.cu
-                                   kernels/batch/batch_gemv.cu)
+# MTP block replay with its own KV planes; its chain head rides the batch unit above.
+add_library(qwen38_decoder OBJECT model/decoder.cu model/decode_graph.cu model/mtp.cu)
 ingine_cuda_target(qwen38_decoder)
 target_include_directories(qwen38_decoder PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
-target_link_libraries(qwen38_decoder PUBLIC qwen38_uploader qwen38_collective qwen38_attn
+target_link_libraries(qwen38_decoder PUBLIC qwen38_uploader qwen38_collective qwen38_attn qwen38_batch
   ingine_kernels_gdn ingine_kernels_quant ingine_kernels_dense_ops
   PRIVATE qwen38_data CUDA::cudart)

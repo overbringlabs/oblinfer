@@ -152,3 +152,8 @@ if(TARGET qwen35moe_prefill_attn)
                   LIBS qwen35moe_prefill_attn qwen35moe_batch qwen35moe_attn ingine_kernels_quant
                        CUDA::cudart ORACLE TIMEOUT 900)
 endif()
+
+# Phase 4-B(i): the batched GDN port (staged scan, conv roll, gates, gated norm) against the single-row
+# kernels the Phase 2 oracle already pinned. One sm_120 card, no snapshot.
+ingine_add_test(NAME kernels_qwen38_batch_gdn SOURCES test_qwen38_batch_gdn.cpp
+                LIBS qwen38_batch ingine_kernels_quant ingine_kernels_gdn CUDA::cudart GPU TIMEOUT 300)
