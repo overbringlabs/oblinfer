@@ -695,11 +695,17 @@ __global__ __launch_bounds__(kDim) void combine_splits_kernel(DecodeAttnArgs arg
 namespace {
 
 // Query heads one block serves, widest first: a quad divides the K/V decode over four heads, a pair over two,
-// and a range that starts or ends off a quad boundary falls back to the pair and then to the single head. The
-// group of eight query heads behind one KV head is quad-aligned, so a quad never straddles two KV heads.
+// and a range that starts or ends off a group boundary falls back to the pair and then to the single head.
+// The pairing must divide the K/V GROUP (kGroup), not just the head count: the kernel resolves one cache head
+// per block from its first head, so a pairing that straddles a group boundary feeds the second group's heads
+// the first group's cache rows. At 24/4 that is kGroup=6 — quads do not divide it, pairs do; the qwen35moe
+// original (16/2, kGroup=8) could pair by four. An even pair never straddles when kGroup is even and the
+// range starts even.
 int split_pairing(const DecodeAttnArgs& args) {
-  if (args.head_begin % 4 == 0 && args.head_count % 4 == 0 && args.head_count >= 4) return 4;
-  return (args.head_begin % 2 == 0 && args.head_count % 2 == 0) ? 2 : 1;
+  if (kGroup % 4 == 0 && args.head_begin % 4 == 0 && args.head_count % 4 == 0 && args.head_count >= 4)
+    return 4;
+  if (kGroup % 2 == 0 && args.head_begin % 2 == 0 && args.head_count % 2 == 0) return 2;
+  return 1;
 }
 
 template <KvType TK, KvType TV>
