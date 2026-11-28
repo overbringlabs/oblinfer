@@ -643,6 +643,12 @@ void Decoder::body(int token, int pos) {
     if (step_trace_) std::printf("[step] token pos=%d layer %d %s\n", pos, l, is_full_layer(l) ? "full" : "linear"), std::fflush(stdout);
     if (is_full_layer(l)) full_layer(l, pos);
     else linear_layer(l, pos);
+    if (capture_layer_ >= 0 && l == capture_layer_) {
+      // Mark only — the copy happens in step() AFTER both streams sync: card 0's work runs on the
+      // non-blocking s0_, and a synchronous default-stream memcpy would not be ordered against it.
+      capture_hit_ = true;
+      return;
+    }
     if (step_trace_ && (l == 0 || l == 1 || l == 3 || l == 63)) {
       float xv[3], norm = 0.0f;
       check(cudaSetDevice(dev0_), "dbg dev");
@@ -699,11 +705,33 @@ void Decoder::body(int token, int pos) {
 
 bool Decoder::step(int token, int pos, int* next_token, std::string* error) {
   try {
+    capture_ = LayerCapture{};
+    capture_hit_ = false;
     body(token, pos);
     check(cudaStreamSynchronize(s0_), "sync card 0");
     check(cudaSetDevice(dev1_), "sync device");
     check(cudaStreamSynchronize(s1_), "sync card 1");
     check(cudaSetDevice(dev0_), "restore device");
+    if (capture_hit_) {  // both streams drained; the default-stream copies are ordered
+      const Acts& a = acts_[0];
+      auto cp = [&](std::vector<float>& dst, const float* src, int n) {
+        dst.resize(n);
+        check(cudaMemcpy(dst.data(), src, std::size_t(n) * 4, cudaMemcpyDeviceToHost), "capture copy");
+      };
+      cp(capture_.x, a.x, S::HIDDEN);
+      cp(capture_.h, a.h, S::HIDDEN);
+      cp(capture_.h2, a.h2, S::HIDDEN);
+      cp(capture_.y, a.y, S::HIDDEN);
+      cp(capture_.qkvz, a.qkvz, S::LIN_CONV_DIM + S::LIN_VALUE_DIM_TOT);
+      cp(capture_.qkv2, a.qkv2, S::LIN_CONV_DIM);
+      cp(capture_.gout, a.gout, S::LIN_VALUE_DIM_TOT);
+      cp(capture_.gateup, a.gateup, 2 * S::INTERMEDIATE);
+      cp(capture_.inter, a.inter, S::INTERMEDIATE);
+      cp(capture_.qgate, a.qgate, Q_PROJ_ROWS + 2 * S::KV_DIM);
+      cp(capture_.attn, a.attn, S::Q_DIM);
+      *next_token = -1;
+      return true;
+    }
     // Greedy merge of the two vocab halves: each card argmaxed its own range.
     const int win = argmax_val_host_[1] > argmax_val_host_[0] ? 1 : 0;
     *next_token = argmax_host_[win] + win * head_.rows[0];

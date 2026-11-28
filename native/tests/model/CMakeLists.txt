@@ -128,3 +128,12 @@ ingine_add_test(NAME model_qwen38_load SOURCES test_qwen38_load.cpp
   LIBS qwen38_decoder qwen38_uploader qwen38_collective qwen38_attn qwen38_placement qwen38_names
        ingine_core ingine_kernels_gdn ingine_kernels_quant ingine_kernels_dense_ops CUDA::cudart
   GPU MODEL TIMEOUT 3600)
+
+# Phase 2 per-layer oracle: layers 0/1 (GDN) and 3 (full attention) of the real checkpoint against an
+# independent FP64 host forward through the capture seam (dequant fp8/nvfp4 in double, engine's exact
+# value-pres conversions replicated). Bounded residual ratio proves the row layouts, both group maps,
+# the interleaved halves and the delta rule at the wiring level, layer by layer. Skips cleanly.
+ingine_add_test(NAME model_qwen38_layers_double SOURCES test_qwen38_layers_double.cpp
+  LIBS qwen38_decoder qwen38_uploader qwen38_collective qwen38_attn qwen38_placement qwen38_names
+       ingine_core ingine_kernels_gdn ingine_kernels_quant ingine_kernels_dense_ops CUDA::cudart
+  MODEL ORACLE TIMEOUT 3600)

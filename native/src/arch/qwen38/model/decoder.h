@@ -46,6 +46,19 @@ class Decoder {
   kernels::KvType kv_type_k() const { return kv_type_k_; }
   kernels::KvType kv_type_v() const { return kv_type_v_; }
 
+  // Phase 2 test seam: run the layer stack but return after layer `l` with the card-0 residual stream
+  // captured (step() then reports next_token = -1 and skips the head). One capture per step; a second
+  // probe needs a fresh init (the per-layer state is written once per call). Debug path only.
+  // The other vectors are the card-0 buffers as the captured layer left them (normed input h, summed
+  // qkv+z block, conv output, gated-norm output, mixer/out_proj y after its round, post-norm h2,
+  // summed gate/up block, silu product) — sized by Shape; empty entries where a layer kind skips them.
+  struct LayerCapture {
+    std::vector<float> x, h, qkvz, qkv2, gout, y, h2, gateup, inter, qgate, attn;
+  };
+  void capture_after_layer(int l) { capture_layer_ = l; }
+  const LayerCapture& captured() const { return capture_; }
+  const std::vector<float>& captured_residual() const { return capture_.x; }
+
  private:
   // This span's view of an input-split weight: full rows, half the columns, plus the block-scale plane
   // for NVFP4 and the per-tensor scalar both cards share.
@@ -145,6 +158,9 @@ class Decoder {
   kernels::KvType kv_type_v_ = kernels::KvType::Bf16;
   bool step_trace_ = false;  // QWEN38_STEP_TRACE=1: per-layer progress and a per-layer drain
   bool nocoll_ = false;      // QWEN38_NOCOLL=1: rounds become no-ops (wrong math, isolates faults)
+  int capture_layer_ = -1;   // Phase 2 seam; -1 = no capture
+  bool capture_hit_ = false;
+  LayerCapture capture_;
 
   // Init-time conversions (FP32 views of BF16 planes) and their owner device, freed by the destructor.
   std::vector<std::pair<int, void*>> owned_;
