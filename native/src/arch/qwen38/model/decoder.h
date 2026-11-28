@@ -34,7 +34,7 @@ class Decoder {
 
   // Resolves the step tables from the arena's plan, converts the BF16 small tensors to FP32 once, and
   // allocates activations, the replicated GDN/conv state and the KV caches. `max_pos` bounds the caches;
-  // the KV sides use the same types the serving profile runs (Bf16 for the first parity, Q8_0/Q4_0 after).
+  // the KV sides default to the serving profile (Q8_0 K, Q4_0 V) unless QWEN38_CTK/CTV override them.
   bool init(const TextArena& arena, int max_pos, std::string* error);
 
   // Runs one token at `pos` (0-based, strictly increasing) on both spans and writes the greedy next
@@ -43,6 +43,7 @@ class Decoder {
 
   // Rounds enqueued by the steps so far (a property of the call sites, reported once per run).
   int rounds() const { return rounds_; }
+  int attn_splits() const { return attn_splits_; }
   kernels::KvType kv_type_k() const { return kv_type_k_; }
   kernels::KvType kv_type_v() const { return kv_type_v_; }
 
@@ -122,6 +123,7 @@ class Decoder {
     float* gateup = nullptr;   // [2 * INTERMEDIATE] the gate+up round block
     float* inter = nullptr;    // [INTERMEDIATE] silu(gate)*up
     float* logits = nullptr;   // [VOCAB/2] this span's vocab half
+    kernels::SplitState* partial = nullptr;  // [12 heads][attn_splits] flash columns
     float* gdn_state = nullptr;  // [NUM_LINEAR_LAYERS, heads, k_dim, v_dim] replicated
     float* conv_state = nullptr;  // [NUM_LINEAR_LAYERS, CONV_K-1, LIN_CONV_DIM]
     void* kv_k[16] = {};       // [full layers] this span's KV-head planes
@@ -158,6 +160,13 @@ class Decoder {
   kernels::KvType kv_type_v_ = kernels::KvType::Bf16;
   bool step_trace_ = false;  // QWEN38_STEP_TRACE=1: per-layer progress and a per-layer drain
   bool nocoll_ = false;      // QWEN38_NOCOLL=1: rounds become no-ops (wrong math, isolates faults)
+
+  // Flash decode columns: one wave of split blocks per card. Each column of this pack's 12-head range
+  // costs 3 blocks (HPAIR=4 pairing), so the column count is SMs/3 — fixed for the whole context, which
+  // keeps one graph bucket and a constant partial size. QWEN38_SPLITS pins it for A/B measurement.
+  int splits_at(int /*pos*/) const { return attn_splits_; }
+  int sm_count_ = 0;
+  int attn_splits_ = 1;
   int capture_layer_ = -1;   // Phase 2 seam; -1 = no capture
   bool capture_hit_ = false;
   LayerCapture capture_;

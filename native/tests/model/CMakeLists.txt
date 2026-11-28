@@ -60,6 +60,7 @@ ingine_add_test(NAME model_qwen35moe_decoder SOURCES test_qwen35moe_decoder.cpp
 # Depth benchmark: prefill then decode, tok/s only (QWEN35MOE_DEPTH, QWEN35MOE_GEN)
 ingine_add_test(NAME model_qwen35moe_bench SOURCES test_qwen35moe_bench.cpp
                 LIBS qwen35moe_decoder qwen35moe_uploader qwen35moe_moe qwen35moe_attn qwen35moe_batch
+                     qwen35moe_prefill
                      qwen35moe_placement qwen35moe_names ingine_kernels_gdn ingine_kernels_quant
                      ingine_kernels_dense_ops ingine_core CUDA::cudart TIMEOUT 5400)
 
@@ -137,3 +138,9 @@ ingine_add_test(NAME model_qwen38_layers_double SOURCES test_qwen38_layers_doubl
   LIBS qwen38_decoder qwen38_uploader qwen38_collective qwen38_attn qwen38_placement qwen38_names
        ingine_core ingine_kernels_gdn ingine_kernels_quant ingine_kernels_dense_ops CUDA::cudart
   MODEL ORACLE TIMEOUT 3600)
+
+# Phase 3 depth bench: synthetic-depth decode tok/s + rounds/token, the row scoreboard rigs parse.
+ingine_add_test(NAME model_qwen38_bench SOURCES test_qwen38_bench.cpp
+  LIBS qwen38_decoder qwen38_uploader qwen38_collective qwen38_attn qwen38_placement qwen38_names
+       ingine_core ingine_kernels_gdn ingine_kernels_quant ingine_kernels_dense_ops CUDA::cudart
+  GPU MODEL TIMEOUT 3600)

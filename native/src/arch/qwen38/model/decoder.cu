@@ -158,8 +158,10 @@ bool Decoder::init(const TextArena& arena, int max_pos, std::string* error) {
       if (std::strcmp(v, "q4_0") == 0) return kernels::KvType::Q4_0;
       return fallback;
     };
-    kv_type_k_ = kv_from_env(std::getenv("QWEN38_CTK"), kernels::KvType::Bf16);
-    kv_type_v_ = kv_from_env(std::getenv("QWEN38_CTV"), kernels::KvType::Bf16);
+    // KV side types default to the serving profile (config.yaml: -ctk q8_0 -ctv q4_0 for both NVFP4
+    // Qwen3.8 entries); the env vars exist for A/B runs, and the drafter's K4V4 arrives with Phase 4.
+    kv_type_k_ = kv_from_env(std::getenv("QWEN38_CTK"), kernels::KvType::Q8_0);
+    kv_type_v_ = kv_from_env(std::getenv("QWEN38_CTV"), kernels::KvType::Q4_0);
     arena_ = &arena;
     max_pos_ = max_pos;
     dev0_ = arena.spans[0].cuda_device;
@@ -291,6 +293,13 @@ bool Decoder::init(const TextArena& arena, int max_pos, std::string* error) {
       owned_.emplace_back(arena_->spans[std::size_t(d)].cuda_device, p);
       return p;
     };
+    check(cudaSetDevice(dev0_), "sm device");
+    check(cudaDeviceGetAttribute(&sm_count_, cudaDevAttrMultiProcessorCount, dev0_), "sm count");
+    {
+      const int pin = std::getenv("QWEN38_SPLITS") ? std::atoi(std::getenv("QWEN38_SPLITS")) : 0;
+      const int columns = sm_count_ / 3;  // 12 heads / HPAIR 4 = three blocks per column
+      attn_splits_ = std::max(1, pin > 0 ? std::min(pin, kernels::kMaxSplits) : std::min(columns, kernels::kMaxSplits));
+    }
     for (int d = 0; d < 2; ++d) {
       Acts& a = acts_[d];
       a.x = static_cast<float*>(alloc(d, std::size_t(S::HIDDEN) * 4));
@@ -312,6 +321,8 @@ bool Decoder::init(const TextArena& arena, int max_pos, std::string* error) {
       a.gateup = static_cast<float*>(alloc(d, std::size_t(2) * S::INTERMEDIATE * 4));
       a.inter = static_cast<float*>(alloc(d, std::size_t(S::INTERMEDIATE) * 4));
       a.logits = static_cast<float*>(alloc(d, std::size_t(VOCAB / 2) * 4));
+      a.partial = static_cast<kernels::SplitState*>(
+          alloc(d, std::size_t(S::HEADS / 2) * std::size_t(attn_splits_) * sizeof(kernels::SplitState)));
       const std::size_t gdn_bytes =
           std::size_t(S::NUM_LINEAR_LAYERS) * S::LIN_VALUE_HEADS * LIN_KEY_DIM * LIN_VALUE_DIM * 4;
       a.gdn_state = static_cast<float*>(alloc(d, gdn_bytes));
@@ -581,7 +592,15 @@ void Decoder::full_layer(int l, int pos) {
     dec.head_count = S::HEADS / 2;
     dec.kv_heads = 2;
     dec.kv_head_base = d * 2;
-    // Phase 1 runs the single-block-per-head pass; the flash splits arrive with the depth measurements.
+    // Flash decode: store, split into attn_splits_ columns (one wave per card), merge. Empty columns
+    // write the neutral state, so no zeroing is needed between positions.
+    dec.partial = nullptr;
+    dec.splits = 0;
+    check(attn::decode_kv_store(dec, st), "kv store");
+    dec.splits = splits_at(pos);
+    dec.partial = a.partial;
+    check(attn::decode_split(dec, dec.splits, st), "attn split");
+    check(attn::decode_combine(dec, st), "attn combine");
     dec.partial = nullptr;
     dec.splits = 0;
     check(attn::decode_attention(dec, st), "decode attention");
