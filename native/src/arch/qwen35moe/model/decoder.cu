@@ -2934,7 +2934,12 @@ void Decoder::ensure_chunk() {
   chunk_mma_ = std::getenv("QWEN35MOE_PREFILL_FFMA") == nullptr;
   // Native FP4 for the routed experts, which are NVFP4 in this checkpoint. The dense linears are FP8 and stay on
   // mma-f16, since there is no e2m1 B operand for them.
-  chunk_fp4_ = chunk_mma_ && std::getenv("QWEN35MOE_PREFILL_FP4") != nullptr;
+  // Native FP4 for the routed experts on by default: it is the only form that clears 700 GB/s of the staging
+  // floor (707 at M=128 against 435 for mma-f16), and llama.cpp's MMQ quantises the activation side the same way.
+  // The cost is e2m1 activations, ~1e-1 per matmul, which the bench's gate holds to a 3e-1 bound instead of byte
+  // equality. QWEN35MOE_PREFILL_FP4=0 pins the lossless mma-f16 form, byte-exact and 15% slower on prefill.
+  const char* fp4_env = std::getenv("QWEN35MOE_PREFILL_FP4");
+  chunk_fp4_ = chunk_mma_ && !(fp4_env && std::string(fp4_env) == "0");
   // Both serial stages have a sub-block fallback, and these knobs pin it: the A/B the chunk-width kernels are
   // measured against. The mixer's tile and split pins exist for the sweep the rule came from.
   chunk_attn_flash_ = true;
