@@ -224,6 +224,26 @@ KvDiff compare_kv(const KvRows& a, const KvRows& b, int rows, int first_block) {
   return d;
 }
 
+// FNV-1a over the whole KV window: a single number the same binary prints with and without a layout change, so
+// two runs can be compared byte for byte instead of through the per-layer diff above.
+std::uint64_t hash_kv(const KvRows& kv, int rows) {
+  std::uint64_t h = 1469598103934665603ull;
+  for (int slot = 0; slot < qwen::NUM_FULL_LAYERS; ++slot) {
+    for (int band = 0; band < kv.bands; ++band) {
+      for (int side = 0; side < 2; ++side) {
+        const auto& bytes = side ? kv.val[slot][band] : kv.key[slot][band];
+        const std::size_t row = side ? kv.val_row[slot][band] : kv.key_row[slot][band];
+        const std::size_t n = std::min(bytes.size(), std::size_t(rows) * row);
+        for (std::size_t i = 0; i < n; ++i) {
+          h ^= bytes[i];
+          h *= 1099511628211ull;
+        }
+      }
+    }
+  }
+  return h;
+}
+
 // The driver's requested-rows path, at three rows that live in three different chunks (row 0 in the first, row 8
 // in the second, row 63 in the last): each row's logits are compared with the same row from the per-token
 // prefill. A row that lands in the wrong slot, or a chunk whose block is not the one the row belongs to, shows
@@ -630,6 +650,12 @@ int main() {
   std::printf("\nplacement %s\n", arena.mode == qwen::PlacementMode::ExpertParallel ? "ep"
                               : arena.mode == qwen::PlacementMode::TensorParallelInput ? "tp"
                                                                                       : "tp-output");
+  std::printf("dense mirror: %s, %.0f MiB on span 1, chunk rows split %.2f/%.2f\n",
+              arena.dense_mirrored ? "on" : "off", double(arena.dense_mirror_bytes) / 1048576.0,
+              std::getenv("QWEN35MOE_CHUNK_SPLIT") ? std::atof(std::getenv("QWEN35MOE_CHUNK_SPLIT")) : 0.5,
+              std::getenv("QWEN35MOE_CHUNK_SPLIT")
+                  ? 1.0 - std::atof(std::getenv("QWEN35MOE_CHUNK_SPLIT"))
+                  : 0.5);
   {
     int cards = 0;
     cudaGetDeviceCount(&cards);
@@ -787,6 +813,8 @@ int main() {
                     kv_diff.first, kv_diff.first_slot, kv_diff.first_band, kv_diff.rows_differing,
                     qwen::NUM_FULL_LAYERS * kv_token.bands * 2 * gate_rows, kv_diff.worst_row_bytes);
       }
+      std::printf("  chunked KV window %d rows: %016llx (compare across layouts)\n", gate_rows,
+                  static_cast<unsigned long long>(hash_kv(kv_batch, gate_rows)));
     }
     const double token_rate = do_token ? depth / (token.prefill_ms / 1000.0) : 0.0;
     const double batch_rate = do_batch ? depth / (batch.prefill_ms / 1000.0) : 0.0;

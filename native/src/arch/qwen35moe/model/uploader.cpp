@@ -38,6 +38,9 @@ bool packed_block(const ExpertBlockPlan& block) {
   return block.slots.empty() || !is_per_expert(block.slots.front().source);
 }
 
+// The dense mirror's per-layer areas are 256-byte aligned, the unit the tensor-parallel planes use.
+std::uint64_t align_up(std::uint64_t value, std::uint64_t unit) { return (value + unit - 1) / unit * unit; }
+
 // What each span must still hold when the upload ends: the decoder's workspace, plus its share of the cache. A
 // split chosen only against free memory fills a span to the brim, and the decoder's first cache allocation then
 // fails long after the upload looked healthy.
@@ -339,6 +342,27 @@ bool upload_text_model(const std::filesystem::path& snapshot_dir, bool include_m
     }
   }
 
+  // The dense mirror: span 1 holds a copy of every layer's dense slots, so the chunk can give each card a range
+  // of its rows (decoder.h). Off by default: measured on supra (2x 5070 Ti, K8V8, 256-row chunks, 2026-11-29) it
+  // costs 6-8% of prefill, 3146 -> 2900 tok/s at 1024, 3199 -> 2934 at 4096 and 2315 -> 2175 at 16384, because
+  // the chunk is expert- and recurrence-bound rather than dense-bound and each per-layer round trip is a 2 MB
+  // activation on a 25 GB/s link. QWEN35MOE_DENSE_MIRROR=1 turns it on; decoder.h carries the staged profile.
+  const char* mirror_env = std::getenv("QWEN35MOE_DENSE_MIRROR");
+  const bool mirror = mirror_env != nullptr && std::string(mirror_env) != "0";
+  std::vector<std::uint64_t> mirror_offset(plan.layers.size(), 0);
+  std::uint64_t mirror_bytes = 0;    // the area, alignment included
+  std::uint64_t mirror_content = 0;  // the tensors in it, which is what the upload moves
+  if (mirror) {
+    for (std::size_t i = 0; i < plan.layers.size(); ++i) {
+      const LayerPlan& lp = plan.layers[i];
+      if (lp.layer == LAYERS && !include_mtp) continue;
+      if (lp.dense_bytes == 0) continue;
+      mirror_offset[i] = align_up(mirror_bytes, 256);
+      mirror_bytes = mirror_offset[i] + lp.dense_bytes;
+      mirror_content += lp.dense_bytes;
+    }
+  }
+
   int split = experts_on_first;
   ExpertSplit decision;
   if (split < 0) {
@@ -354,7 +378,8 @@ bool upload_text_model(const std::filesystem::path& snapshot_dir, bool include_m
       }
       const std::uint64_t reserve =
           kWorkspaceBytes + (d == 0 ? kKvBytesOnFirst : kKvBytesAtMaxPos - kKvBytesOnFirst);
-      const std::uint64_t needed = (d == 0 ? model_bytes + dense_bytes : 0) + reserve;
+      const std::uint64_t weights = d == 0 ? model_bytes + dense_bytes : mirror_bytes;
+      const std::uint64_t needed = weights + reserve;
       fit.room[d] = std::uint64_t(free_b) > needed ? std::uint64_t(free_b) - needed : 0;
       fit.bandwidth[d] = device_bandwidth(d);
     }
@@ -379,14 +404,15 @@ bool upload_text_model(const std::filesystem::path& snapshot_dir, bool include_m
   split = std::clamp(split, 0, EXPERTS);
 
   // Layout per span. Span 0: model area, then every layer's dense slots, then experts [0, split).
-  // Span 1: every layer's experts [split, EXPERTS).
+  // Span 1: the mirrored dense areas, then experts [split, EXPERTS). A dense slot keeps its offset inside its
+  // layer's area on both spans, so one slot offset addresses the tensor on either card.
   struct LayerSpan {
     std::uint64_t dense = 0;    // span 0 only
     std::uint64_t experts[2] = {0, 0};  // base of the layer's block on each span
     std::uint64_t experts_per_span[2] = {0, 0};
   };
   std::vector<LayerSpan> layout(plan.layers.size());
-  std::uint64_t cursor[kSpans] = {model_bytes, 0};
+  std::uint64_t cursor[kSpans] = {model_bytes, mirror_bytes};
   for (std::size_t i = 0; i < plan.layers.size(); ++i) {
     const LayerPlan& lp = plan.layers[i];
     layout[i].dense = cursor[0];
@@ -446,6 +472,11 @@ bool upload_text_model(const std::filesystem::path& snapshot_dir, bool include_m
       if (!enqueue(0, slot.source, base(0) + layout[i].dense + slot.offset)) {
         return fail("missing tensor: " + slot.source);
       }
+      if (mirror) {
+        if (!enqueue(1, slot.source, base(1) + mirror_offset[i] + slot.offset)) {
+          return fail("missing tensor: " + slot.source);
+        }
+      }
     }
     if (!lp.has_experts) continue;
     if (packed_block(lp.experts)) {
@@ -478,6 +509,15 @@ bool upload_text_model(const std::filesystem::path& snapshot_dir, bool include_m
     seconds = std::max(seconds, stats.seconds);
   }
   arena.seconds = seconds;
+  arena.dense_mirrored = mirror;
+  arena.dense_mirror_bytes = mirror_content;
+  if (mirror) {
+    std::fprintf(stderr,
+                 "[qwen35moe] ep balanced: span 1 mirrors %.0f MiB of dense weights in %.0f MiB of arena (the "
+                 "chunk splits its rows across the pair)\n",
+                 double(mirror_content) / (1u << 20), double(mirror_bytes) / (1u << 20));
+    std::fflush(stderr);
+  }
   *out = std::move(arena);
   return true;
 }

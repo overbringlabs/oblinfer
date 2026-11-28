@@ -390,6 +390,9 @@ class Decoder {
   void tp_batch_broadcast(float* const block[2], int floats);
 
   void* ptr(const std::string& name) const;
+  // One span's copy of a tensor that both cards hold whole: under the dense mirror every layer's dense slots are
+  // placed on both spans, so a chunk stage addresses card d's copy by the same name (uploader.h).
+  const void* weight_on(int card, const std::string& name) const;
   // FP32 view of a BF16 checkpoint tensor (norms, A_log, dt_bias, conv1d): converted once at first use.
   // `plus_one` applies the Qwen3_5MoeRMSNorm convention y = x/rms * (1 + w); the GDN gated norm uses w.
   const float* f32(const std::string& name, bool plus_one = false);
@@ -450,9 +453,12 @@ class Decoder {
     int begin = 0;  // first column of this card's slice inside the activation row
     kernels::PrefillWeight type = kernels::PrefillWeight::Fp8;
   };
-  // One projection of the chunk on one card through the prefill GEMM, on that card's stream.
-  void chunk_gemm(int card, const ChunkDense& m, const float* x, int x_stride, float* y, int y_stride, int n);
-  ChunkDense chunk_dense(const std::string& base, int rows, int cols, kernels::PrefillWeight type) const;
+  // One projection of the chunk on one card through the prefill GEMM, on that card's stream: `rows` rows of the
+  // chunk starting at `row_begin`, whole output rows over the weight's full reduction range.
+  void chunk_gemm(int card, const ChunkDense& m, const float* x, int x_stride, float* y, int y_stride,
+                  int row_begin, int rows);
+  ChunkDense chunk_dense(int card, const std::string& base, int rows, int cols,
+                         kernels::PrefillWeight type) const;
   void ensure_chunk();
   void chunk_trunk(const int* ids, int n, int pos);
   // The head on the requested rows only: row j of `rows` lands at logits + j * VOCAB.
@@ -482,6 +488,75 @@ class Decoder {
   void tp_chunk_linear_layer(int l, int n);
   void tp_chunk_full_layer(int l, int pos, int n);
   void tp_chunk_moe(int l, int n);
+
+  // ---- the balanced expert-parallel chunk: both cards on one layer ----------------------------------------
+  //
+  // `ep` with the dense mirror (uploader.h, QWEN35MOE_DENSE_MIRROR=1) gives the chunk a token-row range per
+  // card: card d runs every dense GEMM of the layer for rows [begin[d], begin[d] + count[d]) over the weight's
+  // full reduction range. Whole output rows, no partial sums and no change of reduction order, so a row is bit
+  // for bit what one card computes for it, and a single row — decode — stays where it is.
+  //
+  // Everything a row's shard produces stays in the shard: the norms, the residual, the shared expert and the
+  // routed experts' merged output. Only two things cross, and only where the layer makes them cross:
+  //   - the GDN scan is serial in position, so card 0's rows advance the recurrent and conv state and card 1's
+  //     rows advance it from there (2 MB of state and 96 KB of conv history a linear layer);
+  //   - the full-attention cache is card 0's, so card 1's rows of q/k/v cross on the way in (2.6 MB) and their
+  //     share of the mixer output on the way back (2 MB a full layer).
+  // The routed experts need every row on both cards, so the pair swaps its row ranges twice a layer — the MoE
+  // input with its routing, then the merged partial — through one pinned slot per parity of the layer index.
+  //
+  // MEASURED (supra, 2x 5070 Ti, K8V8, 256-row chunks, 2026-11-29): the split does not pay at this chunk width,
+  // and the staged profile says why. Per chunk at 1024 positions, one card (the `ep` path this is the A/B
+  // against) spends linear-in 14.0, GDN 9.4, linear-out 4.2, attention projections 4.7, mixer 1.7, router 8.0,
+  // experts 19.3, shared 4.7 ms; the split takes the dense stages to 8.8 / 2.9 / 3.1 / mixer 4.2 and the router
+  // to 5.5, but the GDN goes 9.4 -> 20.0 (state copies are 8.4 MB a linear layer, 10.6 ms a chunk), the expert
+  // stage 19.3 -> 24.7 (the pair now needs each other's rows before it starts) and the mixer 1.7 -> 4.2 (the
+  // q/k/v block crosses). Net prefill 3146 -> 2900 tok/s at 1024, 3199 -> 2934 at 4096 and 2315 -> 2175 at
+  // 16384. The FLOP split is 79/21 as the plan says; the wall-clock split is not, because the experts are
+  // DRAM-bound and the GDN is a 9.4 ms serial stage that the pair can only run one card at a time.
+  struct ChunkSplit {
+    int begin[2] = {0, 0};
+    int count[2] = {0, 0};
+    [[nodiscard]] bool on() const noexcept {
+      return count[0] > 0 && count[1] > 0 && begin[1] == count[0];
+    }
+  };
+  // What a stage of one card covers: `begin` rows of the chunk from `row_begin`, on `card`.
+  struct Shard {
+    int card = 0;
+    int row_begin = 0;
+    int rows = 0;
+    [[nodiscard]] bool empty() const noexcept { return rows <= 0; }
+  };
+  bool chunk_balanced() const noexcept { return dense_mirror_ && dev1_ != dev0_; }
+  void chunk_split_plan(int n);
+  // One card's shard of the chunk: the rows it owns, empty when the balanced path is not in use.
+  Shard shard(int card) const;
+  // The two-card staging of the fast path, one slot per parity of the layer index; `[dir]` is the card that
+  // posts it. A round is: the poster's device-to-host copy, its ready event, the peer's wait and host-to-device
+  // copy. The parity keeps a layer's staging out of its successor's way.
+  struct ChunkShard {
+    float* rows[2] = {nullptr, nullptr};     // [dir]: the poster's rows of an activation, HIDDEN wide
+    float* partial[2] = {nullptr, nullptr};  // [dir]: the poster's expert output, for the peer's rows
+    int* ids[2] = {nullptr, nullptr};        // [dir]: kPrefillRows x TOP_K
+    float* weights[2] = {nullptr, nullptr};
+    float* qkv = nullptr;                    // card 1 -> card 0: q, then k, then v, full rows
+    float* attn = nullptr;                   // card 0 -> card 1: the mixer's output rows
+    float* state[2] = {nullptr, nullptr};    // [dir]: the GDN state, then the conv history
+    cudaEvent_t ready_rows[2] = {};          // [dir]: the rows and their routing are staged
+    cudaEvent_t ready_part[2] = {};          // [dir]: the expert partial is staged
+    cudaEvent_t ready_state[2] = {};         // [dir]: the chained state is staged
+    cudaEvent_t ready_qkv = nullptr;
+    cudaEvent_t ready_attn = nullptr;
+  };
+  ChunkShard cshard_[2];
+  float* chunk_xstage_ = nullptr;          // the residual stream's rows, staged at both ends of the chunk
+  cudaEvent_t cx_embed_ = nullptr;         // card 0's embedding rows are staged
+  cudaEvent_t cx_gather_ = nullptr;        // card 1's rows of the trunk's output are staged
+  float* chunk_state_1_ = nullptr;         // card 1's own recurrent state and conv history
+  float* chunk_conv_1_ = nullptr;
+  bool chunk_bal_ready_ = false;
+  float chunk_split_ratio_ = 0.5f;  // QWEN35MOE_CHUNK_SPLIT: card 0's share of the chunk's rows
 
   // One token's kernels on `s_`: the embedding, the LAYERS layers, the final norm and the lm_head GEMV. The
   // eager path passes the token id as an argument; a capture reads it from token_dev_ so one graph serves every
@@ -764,6 +839,7 @@ class Decoder {
     float* h2 = nullptr;      // [n, HIDDEN], normed MoE input
     float* y = nullptr;       // [n, HIDDEN], mixer output; the peer's MoE partial lands here
     float* moe = nullptr;     // [n, HIDDEN], routed-expert output (both cards merged)
+    float* moe_peer = nullptr;  // [n, HIDDEN], the peer's share of that merge (balanced chunks only)
     float* shared = nullptr;  // [n, HIDDEN], shared-expert output
     float* sh = nullptr;      // [n, SHARED_INTER]
     float* su = nullptr;      // [n, SHARED_INTER]
@@ -804,6 +880,8 @@ class Decoder {
   ChunkActs ca_[2];
   ChunkMoeCard cm_[2];
   float* chunk_pinned_ = nullptr;  // [2 slots]: x, ids, weights, y of one chunk layer
+  bool dense_mirror_ = false;      // span 1 holds every layer's dense slots (uploader.h)
+  ChunkSplit csplit_;              // the balanced chunk's row ranges, one per card
   float* chunk_head_ = nullptr;    // device staging for the requested head rows' logits
   int chunk_head_rows_ = 0;
   float* chunk_stage_[2] = {nullptr, nullptr};  // tp: [span] grouped-MoE stage, kPrefillRows * kChunkMoeWidth

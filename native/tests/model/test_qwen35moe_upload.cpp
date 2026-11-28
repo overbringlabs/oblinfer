@@ -1089,7 +1089,10 @@ bool tensor_parallel_checks(const char* snapshot) {
 
 // ------------------------------------------------------------------ the expert-parallel load (the default)
 
-bool expert_parallel_checks(const char* snapshot) {
+bool expert_parallel_checks(const char* snapshot, bool require_mirror) {
+  // The default mode is tensor parallel, so the expert-parallel layout has to be asked for explicitly; the
+  // `mirror` run then adds span 1's copy of every layer's dense slots (the balanced chunk's placement).
+  setenv("QWEN35MOE_SPLIT_MODE", "ep", 1);
   qwen::TextArena arena;
   std::string error;
   if (!qwen::upload_text_model(snapshot, true, -1, &arena, &error)) {
@@ -1110,11 +1113,41 @@ bool expert_parallel_checks(const char* snapshot) {
     const auto ref = model.find(name);
     expected += ref->bytes;
   }
-  const bool bytes_ok = arena.uploaded_bytes == expected;
-  std::printf("%s uploaded bytes: got %llu want %llu\n", bytes_ok ? "PASS" : "FAIL",
-              static_cast<unsigned long long>(arena.uploaded_bytes), static_cast<unsigned long long>(expected));
+  const bool bytes_ok = arena.uploaded_bytes == expected + arena.dense_mirror_bytes;
+  std::printf("%s uploaded bytes: got %llu want %llu (%llu MiB of dense weights mirrored on span 1)\n",
+              bytes_ok ? "PASS" : "FAIL", static_cast<unsigned long long>(arena.uploaded_bytes),
+              static_cast<unsigned long long>(expected + arena.dense_mirror_bytes),
+              static_cast<unsigned long long>(arena.dense_mirror_bytes >> 20));
   ok &= bytes_ok;
   ok &= arena.mode == qwen::PlacementMode::ExpertParallel;
+  if (require_mirror && !arena.dense_mirrored) {
+    std::printf("FAIL dense mirror: asked for it, the arena has none\n");
+    ok = false;
+  }
+
+  // The dense mirror: every layer's dense slots on span 1 as well, whole, and byte-identical to the file.
+  {
+    std::size_t layers_mirrored = 0, slots = 0;
+    bool axis_ok = true;
+    for (const qwen::LayerPlan& lp : arena.plan.layers) {
+      bool all = !lp.dense.empty();
+      for (const qwen::TensorSlot& slot : lp.dense) {
+        const qwen::PlacedTensor* p = placed_on(arena, slot.source, 1);
+        all = all && p != nullptr;
+        // A mirror entry is the tensor whole, on span 1, with the file's own byte count.
+        if (p) axis_ok = axis_ok && p->split.axis == qwen::SplitAxis::Replicated && p->bytes ==
+                          model.find(slot.source)->bytes;
+        ++slots;
+      }
+      layers_mirrored += all ? 1 : 0;
+    }
+    const bool mirror_ok = !(arena.dense_mirrored || require_mirror) ||
+                           (layers_mirrored == arena.plan.layers.size() && axis_ok && slots > 0);
+    std::printf("%s dense mirror: %zu of %zu layers, %zu slots on span 1 (%s)\n",
+                mirror_ok ? "PASS" : "FAIL", layers_mirrored, arena.plan.layers.size(), slots,
+                arena.dense_mirrored ? "on" : "off");
+    ok &= mirror_ok;
+  }
 
   std::printf("split: %d experts on span 0, %d on span 1 (bandwidth split %d, fit range %d..%d, %s); spans:",
               arena.experts_on_first, qwen::EXPERTS - arena.experts_on_first, arena.split_policy.ideal,
@@ -1144,6 +1177,19 @@ bool expert_parallel_checks(const char* snapshot) {
   }
   void* dense_ptr = static_cast<std::byte*>(arena.spans[std::size_t(dp->span)].device) + dp->offset;
   ok &= compare_prefix("dense in_proj_qkv weight", dense_ptr, dp->bytes, model.read(dense->source));
+
+  // The mirror is a copy, so the same bytes must sit on span 1 under the same slot offset.
+  if (arena.dense_mirrored) {
+    const qwen::PlacedTensor* mp = placed_on(arena, dense->source, 1);
+    if (!mp) {
+      std::printf("FAIL: dense tensor not mirrored\n");
+      ok = false;
+    } else {
+      void* mirror_ptr = static_cast<std::byte*>(arena.spans[std::size_t(mp->span)].device) + mp->offset;
+      ok &= compare_prefix("mirrored dense in_proj_qkv weight", mirror_ptr, mp->bytes,
+                           model.read(dense->source));
+    }
+  }
 
   // Expert 5's gate weight inside the packed block.
   const auto& experts = arena.plan.layers[0].experts;
@@ -1207,7 +1253,14 @@ int main() {
     ok &= collective_checks();
     ok &= tensor_parallel_checks(snapshot);
   }
-  ok &= expert_parallel_checks(snapshot);
+  ok &= expert_parallel_checks(snapshot, false);
+  if (have_two_cards() && std::getenv("QWEN35MOE_UPLOAD_MIRROR")) {
+    // QWEN35MOE_UPLOAD_MIRROR=1 also loads the dense mirror and checks span 1's copy byte for byte.
+    setenv("QWEN35MOE_DENSE_MIRROR", "1", 1);
+    ok &= expert_parallel_checks(snapshot, true);
+    unsetenv("QWEN35MOE_DENSE_MIRROR");
+  }
+  unsetenv("QWEN35MOE_SPLIT_MODE");
 
   if (ok) std::printf("ALL PASS\n");
   return ok ? 0 : 1;

@@ -54,6 +54,12 @@ struct TextArena {
   int tensors = 0;          // source tensors enqueued
   std::uint64_t uploaded_bytes = 0;
   double seconds = 0;
+  // Expert parallel with the dense mirror: span 1 also holds a copy of every layer's dense slots (the
+  // projections, the norms, the router and the shared expert), so a chunk can run both cards on one layer
+  // (decoder.h). Their `placed` entries carry span 1 and the whole tensor's byte count; the routed experts are
+  // the only tensors that still live on one span.
+  bool dense_mirrored = false;
+  std::uint64_t dense_mirror_bytes = 0;  // the dense area span 1 holds a copy of
 };
 
 // `experts_on_first`: routed experts of each layer packed onto span 0. Negative picks the split from the read

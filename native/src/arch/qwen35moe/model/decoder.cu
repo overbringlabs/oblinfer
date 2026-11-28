@@ -833,6 +833,12 @@ void* Decoder::ptr(const std::string& name) const {
   return static_cast<std::byte*>(arena_->spans[std::size_t(p.span)].device) + p.offset;
 }
 
+const void* Decoder::weight_on(int card, const std::string& name) const {
+  if (card == 0 || !dense_mirror_) return ptr(name);
+  const PlacedTensor* p = plane(name, card);
+  return static_cast<const std::byte*>(span_base(card)) + p->offset;
+}
+
 // One span's plane of `name`. Under the expert-parallel layout a tensor lives on one span and the second entry
 // is absent; under the tensor-parallel one every tensor has a plane on both.
 const PlacedTensor* Decoder::plane(const std::string& name, int span) const {
@@ -910,10 +916,22 @@ bool Decoder::init(const TextArena& arena, int max_pos, std::string* error) {
     }
     tp_ = arena.mode != PlacementMode::ExpertParallel;
     route_log_on_ = std::getenv("QWEN35MOE_ROUTE_LOG") != nullptr;
+    // The balanced chunk needs a copy of every layer's dense slots on span 1; the uploader places them under
+    // ep unless QWEN35MOE_DENSE_MIRROR=0, which is the A/B against the one-card chunk.
+    dense_mirror_ = arena.dense_mirrored && dev1_ != dev0_;
+    if (const char* ratio = std::getenv("QWEN35MOE_CHUNK_SPLIT")) {
+      chunk_split_ratio_ = float(std::atof(ratio));
+      if (!(chunk_split_ratio_ > 0.0f && chunk_split_ratio_ < 1.0f)) {
+        throw std::runtime_error(std::string("QWEN35MOE_CHUNK_SPLIT must be in (0, 1), got ") + ratio);
+      }
+    }
 
     // Every 4-byte F32 tensor ending in a scale name is a per-tensor scalar.
     for (const PlacedTensor& p : arena.placed) {
       if (p.bytes != 4) continue;
+      // A mirrored dense tensor has one entry per span; the value is the same and the copy below resolves the
+      // name to its first placement, so one entry per name is read.
+      if (placed_.at(p.name) != &p) continue;
       if (p.name.ends_with(".weight_scale") || p.name.ends_with(".weight_scale_2") ||
           p.name.ends_with(".input_scale")) {
         float value = 0.0f;
@@ -2978,7 +2996,8 @@ void Decoder::ensure_chunk() {
     for (cudaEvent_t& e : prof_ev_) check(cudaEventCreate(&e), "prof event create");
   }
   const int rows = kPrefillRows;
-  const int spans = tp_ ? 2 : 1;
+  // Under the dense mirror the peer has a chunk state too: the balanced chunk runs half of the rows on each card.
+  const int spans = (tp_ || dense_mirror_) ? 2 : 1;
   // The mixer's split states, the two-band peer scratch and the batch hop slots are the verify block's own.
   if (tp_) {
     ensure_tp_batch();
@@ -3018,6 +3037,7 @@ void Decoder::ensure_chunk() {
     c.weights = allocate(attn::ROUTER_TOP_K);
     c.ids = static_cast<int*>(alloc(std::size_t(rows) * attn::ROUTER_TOP_K * 4));
     c.dev_ids = static_cast<int*>(alloc(std::size_t(rows) * 4));
+    if (dense_mirror_) c.moe_peer = allocate(HIDDEN);
     // The chunk mixer's split states: a span runs at most its own half of the query heads under a KV-head
     // cache plan, all of them otherwise.
     const int attn_heads = tp_head_split_ ? HEADS / 2 : HEADS;
@@ -3032,7 +3052,7 @@ void Decoder::ensure_chunk() {
   if (!tp_) {
     // The ep KV-head band plan runs the peer's half of the chunk mixer on card 1, which has no chunk state: only
     // that half's split states live there.
-    if (kv_bands_on_ && kv_bands_[0].count == 2 && kv_bands_[0].by_head) {
+    if (kv_bands_on_ && kv_bands_[0].count == 2 && kv_bands_[0].by_head && !chunk_partial_[1]) {
       check(cudaSetDevice(dev1_), "chunk peer partial");
       chunk_partial_[1] = static_cast<kernels::PrefillSplitState*>(
           alloc(std::size_t(rows) * (HEADS / 2) * kChunkAttnSplits * sizeof(kernels::PrefillSplitState)));
@@ -3075,16 +3095,77 @@ void Decoder::ensure_chunk() {
       }
       check(cudaSetDevice(dev0_), "chunk device 0");
     }
+    if (dense_mirror_ && dev1_ != dev0_) {
+      // The balanced chunk's staging: one pinned slot per parity of the layer index, `[dir]` being the card
+      // that posts. Everything a round moves is one contiguous block per direction, so a round is two copies
+      // and one event pair.
+      const std::size_t rows_f = std::size_t(rows);
+      const std::size_t state_f = std::size_t(LIN_VALUE_HEADS) * LIN_KEY_DIM * LIN_VALUE_DIM +
+                                   std::size_t(CONV_K - 1) * LIN_CONV_DIM;
+      for (int parity = 0; parity < 2; ++parity) {
+        ChunkShard& slot = cshard_[parity];
+        for (int dir = 0; dir < 2; ++dir) {
+          check(cudaHostAlloc(reinterpret_cast<void**>(&slot.rows[dir]), rows_f * HIDDEN * 4,
+                              cudaHostAllocDefault),
+                "chunk shard rows");
+          check(cudaHostAlloc(reinterpret_cast<void**>(&slot.partial[dir]), rows_f * HIDDEN * 4,
+                              cudaHostAllocDefault),
+                "chunk shard partial");
+          check(cudaHostAlloc(reinterpret_cast<void**>(&slot.ids[dir]), rows_f * TOP_K * 4, cudaHostAllocDefault),
+                "chunk shard ids");
+          check(cudaHostAlloc(reinterpret_cast<void**>(&slot.weights[dir]), rows_f * TOP_K * 4,
+                              cudaHostAllocDefault),
+                "chunk shard weights");
+          check(cudaHostAlloc(reinterpret_cast<void**>(&slot.state[dir]), state_f * 4, cudaHostAllocDefault),
+                "chunk shard state");
+          // An event is recorded on the stream of the card that created it, so each direction's belongs to the
+          // card that posts it.
+          check(cudaSetDevice(dir == 0 ? dev0_ : dev1_), "chunk shard event device");
+          check(cudaEventCreateWithFlags(&slot.ready_rows[dir], cudaEventDisableTiming), "chunk shard event rows");
+          check(cudaEventCreateWithFlags(&slot.ready_part[dir], cudaEventDisableTiming), "chunk shard event part");
+          check(cudaEventCreateWithFlags(&slot.ready_state[dir], cudaEventDisableTiming), "chunk shard event state");
+        }
+        // q, then k, then v of one card's rows, and the mixer's output rows of one card.
+        check(cudaHostAlloc(reinterpret_cast<void**>(&slot.qkv),
+                            rows_f * (std::size_t(Q_DIM) + 2 * std::size_t(KV_DIM)) * 4, cudaHostAllocDefault),
+              "chunk shard qkv");
+        check(cudaHostAlloc(reinterpret_cast<void**>(&slot.attn), rows_f * Q_DIM * 4, cudaHostAllocDefault),
+              "chunk shard attn");
+        // q/k/v are posted by card 1 and the mixer's rows by card 0.
+        check(cudaSetDevice(dev1_), "chunk shard event device");
+        check(cudaEventCreateWithFlags(&slot.ready_qkv, cudaEventDisableTiming), "chunk shard event qkv");
+        check(cudaSetDevice(dev0_), "chunk shard event device");
+        check(cudaEventCreateWithFlags(&slot.ready_attn, cudaEventDisableTiming), "chunk shard event attn");
+      }
+      check(cudaHostAlloc(reinterpret_cast<void**>(&chunk_xstage_), rows_f * HIDDEN * 4, cudaHostAllocDefault),
+            "chunk x staging");
+      check(cudaSetDevice(dev0_), "chunk x event device");
+      check(cudaEventCreateWithFlags(&cx_embed_, cudaEventDisableTiming), "chunk embed event");
+      check(cudaSetDevice(dev1_), "chunk x event device");
+      check(cudaEventCreateWithFlags(&cx_gather_, cudaEventDisableTiming), "chunk gather event");
+      check(cudaSetDevice(dev1_), "chunk state device");
+      chunk_state_1_ = static_cast<float*>(
+          alloc(std::size_t(NUM_LINEAR_LAYERS) * LIN_VALUE_HEADS * LIN_KEY_DIM * LIN_VALUE_DIM * 4));
+      chunk_conv_1_ = static_cast<float*>(alloc(std::size_t(NUM_LINEAR_LAYERS) * (CONV_K - 1) * LIN_CONV_DIM * 4));
+      check(cudaSetDevice(dev0_), "chunk device 0");
+      chunk_bal_ready_ = true;
+      std::fprintf(stderr,
+                   "[qwen35moe] chunk: %d rows split %.0f/%.0f across the pair, %.0f MiB of mirrored weights\n",
+                   rows, double(rows) * double(chunk_split_ratio_),
+                   double(rows) - double(rows) * double(chunk_split_ratio_),
+                   double(arena_->dense_mirror_bytes) / (1u << 20));
+      std::fflush(stderr);
+    }
   }
   chunk_ready_ = true;
 }
 
-Decoder::ChunkDense Decoder::chunk_dense(const std::string& base, int rows, int cols,
+Decoder::ChunkDense Decoder::chunk_dense(int card, const std::string& base, int rows, int cols,
                                          kernels::PrefillWeight type) const {
   ChunkDense d;
-  d.w = ptr(base + ".weight");
+  d.w = weight_on(card, base + ".weight");
   if (type == kernels::PrefillWeight::Nvfp4) {
-    d.s = static_cast<const std::uint8_t*>(ptr(base + ".weight_scale"));
+    d.s = static_cast<const std::uint8_t*>(weight_on(card, base + ".weight_scale"));
   }
   d.scale = scalar(base + (type == kernels::PrefillWeight::Nvfp4 ? ".weight_scale_2" : ".weight_scale"), 1.0f);
   d.rows = rows;
@@ -3094,18 +3175,23 @@ Decoder::ChunkDense Decoder::chunk_dense(const std::string& base, int rows, int 
 }
 
 void Decoder::chunk_gemm(int card, const ChunkDense& m, const float* x, int x_stride, float* y, int y_stride,
-                         int n) {
+                         int row_begin, int rows) {
+  if (rows <= 0) return;
   kernels::PrefillGemmArgs a;
   a.w = m.w;
   a.scales = m.s;
   a.scale = m.scale;
-  a.x = x + m.begin;
-  a.y = y;
+  const int xs = x_stride > 0 ? x_stride : m.cols;
+  const int ys = y_stride > 0 ? y_stride : m.rows;
+  // Whole output rows of the chunk: `x` is read whole for every row (the weight's full reduction range) and `y`
+  // is written whole for the rows this card owns.
+  a.x = x + std::size_t(row_begin) * std::size_t(xs) + m.begin;
+  a.y = y + std::size_t(row_begin) * std::size_t(ys);
   a.rows = m.rows;
   a.cols = m.cols;
-  a.m = n;
-  a.x_stride = x_stride;
-  a.y_stride = y_stride;
+  a.m = rows;
+  a.x_stride = xs;
+  a.y_stride = ys;
   a.type = m.type;
   a.mode = chunk_mma_ ? kernels::PrefillGemm::MmaF16 : kernels::PrefillGemm::Ffma;
   // The current device is restored, not forced to card 0: a caller that keeps launching on the peer's stream
@@ -3279,114 +3365,343 @@ void Decoder::chunk_attention(int slot, int pos, int n, const float* q, const fl
   }
 }
 
+// ------------------------------------------------------------- the chunk's shards: two cards on one layer
+//
+// A chunk arrives here through chunk_trunk. When the arena holds the dense mirror (uploader.h) and both cards
+// are present, `csplit_` gives each card a range of the chunk's rows, and every dense stage below runs for that
+// range only: whole output rows over the weight's full reduction range, so nothing is summed and no reduction
+// order changes. Decode has one row and no such split, which is why this is the chunk's path alone.
+//
+// What a shard produces stays inside it: the norms, the residual, the shared expert and the routed experts'
+// merged output are all per row. Only the two stages that are serial in position cross, and only where they
+// have to — the GDN scan (state, then the conv history, in position order) and the mixer (the card that owns
+// the cache runs every row of the chunk).
+
+Decoder::Shard Decoder::shard(int card) const {
+  return Shard{card, csplit_.begin[card], csplit_.count[card]};
+}
+
+void Decoder::chunk_split_plan(int n) {
+  csplit_ = ChunkSplit{};
+  csplit_.count[0] = n;
+  // A shard cannot stay inside itself across the mixer: card 0 owns the cache, so the whole chunk's queries and
+  // new KV rows have to reach it. A banded or KV-head plan gives each card a cache of its own, which is the other
+  // way to balance the mixer and not this one, so the split needs the single-cache plan below the band
+  // break-even. One-row chunks keep one card.
+  if (!chunk_balanced() || n < 2) return;
+  if (kv_bands_on_ && kv_bands_[0].count != 1) return;
+  const int first = std::clamp(int(std::lround(double(n) * double(chunk_split_ratio_))), 1, n - 1);
+  csplit_.count[0] = first;
+  csplit_.begin[1] = first;
+  csplit_.count[1] = n - first;
+}
+
 void Decoder::chunk_linear_layer(int l, int n) {
   const std::string p = layer_name(l, "linear_attn.");
-  ChunkActs& a = ca_[0];
-  check(cudaSetDevice(dev0_), "chunk device 0");
-  prof_mark(2);
-  chunk_gemm(0, chunk_dense(p + "in_proj_qkv", LIN_CONV_DIM, HIDDEN, kernels::PrefillWeight::Fp8), a.h, HIDDEN,
-             a.qkv, LIN_CONV_DIM, n);
-  chunk_gemm(0, chunk_dense(p + "in_proj_z", LIN_VALUE_DIM_TOT, HIDDEN, kernels::PrefillWeight::Fp8), a.h, HIDDEN,
-             a.z, LIN_VALUE_DIM_TOT, n);
-  chunk_gemm(0, chunk_dense(p + "in_proj_a", LIN_VALUE_HEADS, HIDDEN, kernels::PrefillWeight::Bf16), a.h, HIDDEN,
-             a.a, LIN_VALUE_HEADS, n);
-  chunk_gemm(0, chunk_dense(p + "in_proj_b", LIN_VALUE_HEADS, HIDDEN, kernels::PrefillWeight::Bf16), a.h, HIDDEN,
-             a.b, LIN_VALUE_HEADS, n);
-
   int slot = 0;
   for (int i = 0; i < l; ++i) slot += is_full_layer(i) ? 0 : 1;
-  prof_mark(3);
-  float* conv_hist = conv_state_ + std::size_t(slot) * (CONV_K - 1) * LIN_CONV_DIM;
-  chunk_conv_kernel<<<(LIN_CONV_DIM + kChunkThreads - 1) / kChunkThreads, kChunkThreads, 0, s_>>>(
-      a.qkv, f32(p + "conv1d.weight"), conv_hist, a.qkv2, LIN_CONV_DIM, n);
-  check(cudaGetLastError(), "chunk conv");
-
-  const int gate_count = n * LIN_VALUE_HEADS;
-  chunk_gates_kernel<<<(gate_count + 127) / 128, 128, 0, s_>>>(a.a, a.b, f32(p + "dt_bias"), f32(p + "A_log"),
-                                                              a.beta, a.g, LIN_VALUE_HEADS, gate_count);
-  check(cudaGetLastError(), "chunk gdn gates");
-
+  const bool balanced = csplit_.on();
+  const Shard s0 = shard(0), s1 = shard(1);
+  ChunkShard& stage = cshard_[l & 1];
+  constexpr std::size_t kStateFloats = std::size_t(LIN_VALUE_HEADS) * LIN_KEY_DIM * LIN_VALUE_DIM;
+  constexpr std::size_t kConvFloats = std::size_t(CONV_K - 1) * LIN_CONV_DIM;
+  const std::size_t conv_at = std::size_t(slot) * kConvFloats;
+  const std::size_t state_at = std::size_t(slot) * kStateFloats;
   const int per_row = 2 * LIN_KEY_DIM_TOT + LIN_VALUE_DIM_TOT;
-  chunk_gather_kernel<<<(n * per_row + 255) / 256, 256, 0, s_>>>(
-      a.qkv2, a.q_lin, a.k_lin, a.v_lin, LIN_KEY_HEADS, LIN_KEY_DIM, LIN_VALUE_HEADS, LIN_VALUE_DIM, n,
-      grouped_qkv_);
-  check(cudaGetLastError(), "chunk gather qkv");
 
-  chunk_gdn_steps(l, n, gdn_state_ + std::size_t(slot) * LIN_VALUE_HEADS * LIN_KEY_DIM * LIN_VALUE_DIM, a.q_lin,
-                  a.k_lin, a.v_lin, a.beta, a.g, a.gout, s_);
-  chunk_gated_norm_kernel<<<n * LIN_VALUE_HEADS, 128, 0, s_>>>(a.gout, a.z, f32(p + "norm.weight"), LIN_VALUE_DIM,
-                                                               EPS);
-  check(cudaGetLastError(), "chunk gdn norm");
+  check(cudaSetDevice(dev0_), "chunk device 0");
+  prof_mark(2);
+  for (int d = 0; d < 2; ++d) {
+    const Shard s = d == 0 ? s0 : s1;
+    if (s.empty()) continue;
+    check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "chunk device");
+    ChunkActs& a = ca_[d];
+    chunk_gemm(d, chunk_dense(d, p + "in_proj_qkv", LIN_CONV_DIM, HIDDEN, kernels::PrefillWeight::Fp8), a.h,
+               HIDDEN, a.qkv, LIN_CONV_DIM, s.row_begin, s.rows);
+    chunk_gemm(d, chunk_dense(d, p + "in_proj_z", LIN_VALUE_DIM_TOT, HIDDEN, kernels::PrefillWeight::Fp8), a.h,
+               HIDDEN, a.z, LIN_VALUE_DIM_TOT, s.row_begin, s.rows);
+    chunk_gemm(d, chunk_dense(d, p + "in_proj_a", LIN_VALUE_HEADS, HIDDEN, kernels::PrefillWeight::Bf16), a.h,
+               HIDDEN, a.a, LIN_VALUE_HEADS, s.row_begin, s.rows);
+    chunk_gemm(d, chunk_dense(d, p + "in_proj_b", LIN_VALUE_HEADS, HIDDEN, kernels::PrefillWeight::Bf16), a.h,
+               HIDDEN, a.b, LIN_VALUE_HEADS, s.row_begin, s.rows);
+    check(cudaGetLastError(), "chunk linear projections");
+  }
 
+  check(cudaSetDevice(dev0_), "chunk device 0");
+  prof_mark(3);
+  // Card 0's rows, then card 1's. The conv rolls the history across the chunk, so the pair runs in position
+  // order and the state (recurrent, then conv history) crosses between them: one 2.1 MB buffer each way.
+  for (int d = 0; d < 2; ++d) {
+    const Shard s = d == 0 ? s0 : s1;
+    if (s.empty()) continue;
+    check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "chunk device");
+    const cudaStream_t st = d == 0 ? s_ : s1_;
+    ChunkActs& a = ca_[d];
+    const std::size_t at = std::size_t(s.row_begin);
+    float* conv = d == 0 ? conv_state_ + conv_at : chunk_conv_1_ + conv_at;
+    if (balanced && d == 1) {
+      check(cudaStreamWaitEvent(st, stage.ready_state[0], 0), "chunk state wait");
+      check(cudaMemcpyAsync(chunk_state_1_ + state_at, stage.state[0], kStateFloats * 4, cudaMemcpyHostToDevice, st),
+            "chunk state in");
+      check(cudaMemcpyAsync(conv, stage.state[0] + kStateFloats, kConvFloats * 4, cudaMemcpyHostToDevice, st),
+            "chunk conv history in");
+    }
+    chunk_conv_kernel<<<(LIN_CONV_DIM + kChunkThreads - 1) / kChunkThreads, kChunkThreads, 0, st>>>(
+        a.qkv + at * LIN_CONV_DIM, f32_on(p + "conv1d.weight", false, d), conv, a.qkv2 + at * LIN_CONV_DIM,
+        LIN_CONV_DIM, s.rows);
+    check(cudaGetLastError(), "chunk conv");
+    const int gate_count = s.rows * LIN_VALUE_HEADS;
+    chunk_gates_kernel<<<(gate_count + 127) / 128, 128, 0, st>>>(
+        a.a + at * LIN_VALUE_HEADS, a.b + at * LIN_VALUE_HEADS, f32_on(p + "dt_bias", false, d),
+        f32_on(p + "A_log", false, d), a.beta + at * LIN_VALUE_HEADS, a.g + at * LIN_VALUE_HEADS, LIN_VALUE_HEADS,
+        gate_count);
+    check(cudaGetLastError(), "chunk gdn gates");
+    chunk_gather_kernel<<<(s.rows * per_row + 255) / 256, 256, 0, st>>>(
+        a.qkv2 + at * LIN_CONV_DIM, a.q_lin + at * LIN_KEY_DIM_TOT, a.k_lin + at * LIN_KEY_DIM_TOT,
+        a.v_lin + at * LIN_VALUE_DIM_TOT, LIN_KEY_HEADS, LIN_KEY_DIM, LIN_VALUE_HEADS, LIN_VALUE_DIM, s.rows,
+        grouped_qkv_);
+    check(cudaGetLastError(), "chunk gather qkv");
+    float* state = d == 0 ? gdn_state_ + state_at : chunk_state_1_ + state_at;
+    chunk_gdn_steps(l, s.rows, state, a.q_lin + at * LIN_KEY_DIM_TOT, a.k_lin + at * LIN_KEY_DIM_TOT,
+                    a.v_lin + at * LIN_VALUE_DIM_TOT, a.beta + at * LIN_VALUE_HEADS, a.g + at * LIN_VALUE_HEADS,
+                    a.gout + at * LIN_VALUE_DIM_TOT, st);
+    if (!balanced) continue;
+    check(cudaMemcpyAsync(stage.state[d], state, kStateFloats * 4, cudaMemcpyDeviceToHost, st), "chunk state out");
+    check(cudaMemcpyAsync(stage.state[d] + kStateFloats, conv, kConvFloats * 4, cudaMemcpyDeviceToHost, st),
+          "chunk conv history out");
+    check(cudaEventRecord(stage.ready_state[d], st), "chunk state ready");
+    if (d == 1) {
+      // Card 1's rows end the chunk, so its state is the one the next chunk starts from.
+      check(cudaSetDevice(dev0_), "chunk device 0");
+      check(cudaStreamWaitEvent(s_, stage.ready_state[1], 0), "chunk state back wait");
+      check(cudaMemcpyAsync(gdn_state_ + state_at, stage.state[1], kStateFloats * 4, cudaMemcpyHostToDevice, s_),
+            "chunk state back");
+      check(cudaMemcpyAsync(conv_state_ + conv_at, stage.state[1] + kStateFloats, kConvFloats * 4,
+                            cudaMemcpyHostToDevice, s_),
+            "chunk conv history back");
+    }
+  }
+
+  check(cudaSetDevice(dev0_), "chunk device 0");
   prof_mark(4);
-  chunk_gemm(0, chunk_dense(p + "out_proj", HIDDEN, LIN_VALUE_DIM_TOT, kernels::PrefillWeight::Fp8), a.gout,
-             LIN_VALUE_DIM_TOT, a.y, HIDDEN, n);
+  for (int d = 0; d < 2; ++d) {
+    const Shard s = d == 0 ? s0 : s1;
+    if (s.empty()) continue;
+    check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "chunk device");
+    const cudaStream_t st = d == 0 ? s_ : s1_;
+    ChunkActs& a = ca_[d];
+    const std::size_t at = std::size_t(s.row_begin);
+    chunk_gated_norm_kernel<<<s.rows * LIN_VALUE_HEADS, 128, 0, st>>>(
+        a.gout + at * LIN_VALUE_DIM_TOT, a.z + at * LIN_VALUE_DIM_TOT, f32_on(p + "norm.weight", false, d),
+        LIN_VALUE_DIM, EPS);
+    check(cudaGetLastError(), "chunk gdn norm");
+    chunk_gemm(d, chunk_dense(d, p + "out_proj", HIDDEN, LIN_VALUE_DIM_TOT, kernels::PrefillWeight::Fp8),
+               a.gout, LIN_VALUE_DIM_TOT, a.y, HIDDEN, s.row_begin, s.rows);
+  }
+  check(cudaSetDevice(dev0_), "chunk device 0");
 }
 
 void Decoder::chunk_full_layer(int l, int pos, int n) {
   const std::string p = layer_name(l, "self_attn.");
   const int slot = l / FULL_ATTENTION_INTERVAL;
-  ChunkActs& a = ca_[0];
+  const bool balanced = csplit_.on();
+  const Shard s0 = shard(0), s1 = shard(1);
+  ChunkShard& stage = cshard_[l & 1];
+  // The staging holds the peer's q, then its k, then its v: one block per tensor, `s1.rows` rows each.
+  const std::size_t q_at = 0;
+  const std::size_t k_at = std::size_t(s1.rows) * Q_DIM;
+  const std::size_t v_at = k_at + std::size_t(s1.rows) * KV_DIM;
+
   check(cudaSetDevice(dev0_), "chunk device 0");
   prof_mark(5);
-  chunk_gemm(0, chunk_dense(p + "q_proj", Q_PROJ_ROWS, HIDDEN, kernels::PrefillWeight::Fp8), a.h, HIDDEN, a.qgate,
-             Q_PROJ_ROWS, n);
-  chunk_gemm(0, chunk_dense(p + "k_proj", KV_DIM, HIDDEN, kernels::PrefillWeight::Fp8), a.h, HIDDEN, a.k, KV_DIM,
-             n);
-  chunk_gemm(0, chunk_dense(p + "v_proj", KV_DIM, HIDDEN, kernels::PrefillWeight::Fp8), a.h, HIDDEN, a.v, KV_DIM,
-             n);
+  for (int d = 0; d < 2; ++d) {
+    const Shard s = d == 0 ? s0 : s1;
+    if (s.empty()) continue;
+    check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "chunk device");
+    ChunkActs& a = ca_[d];
+    chunk_gemm(d, chunk_dense(d, p + "q_proj", Q_PROJ_ROWS, HIDDEN, kernels::PrefillWeight::Fp8), a.h, HIDDEN,
+               a.qgate, Q_PROJ_ROWS, s.row_begin, s.rows);
+    chunk_gemm(d, chunk_dense(d, p + "k_proj", KV_DIM, HIDDEN, kernels::PrefillWeight::Fp8), a.h, HIDDEN, a.k,
+               KV_DIM, s.row_begin, s.rows);
+    chunk_gemm(d, chunk_dense(d, p + "v_proj", KV_DIM, HIDDEN, kernels::PrefillWeight::Fp8), a.h, HIDDEN, a.v,
+               KV_DIM, s.row_begin, s.rows);
+    check(cudaGetLastError(), "chunk attention projections");
+  }
 
+  check(cudaSetDevice(dev0_), "chunk device 0");
   prof_mark(6);
-  attn::SplitQGateArgs split;
-  split.qgate = a.qgate;
-  split.q = a.q;
-  split.gate = a.gate;
-  split.heads = n * HEADS;
-  split.head_dim = HEAD_DIM;
-  check(attn::split_q_gate(split, s_), "chunk split q gate");
-  chunk_rope_kernel<<<dim3(HEADS + KV_HEADS, n), HEAD_DIM, 0, s_>>>(
-      a.q, a.k, f32(p + "q_norm.weight", true), f32(p + "k_norm.weight", true), pos, EPS);
-  check(cudaGetLastError(), "chunk qk norm rope");
+  for (int d = 0; d < 2; ++d) {
+    const Shard s = d == 0 ? s0 : s1;
+    if (s.empty()) continue;
+    check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "chunk device");
+    const cudaStream_t st = d == 0 ? s_ : s1_;
+    ChunkActs& a = ca_[d];
+    const std::size_t at = std::size_t(s.row_begin);
+    attn::SplitQGateArgs split;
+    split.qgate = a.qgate + at * Q_PROJ_ROWS;
+    split.q = a.q + at * Q_DIM;
+    split.gate = a.gate + at * Q_DIM;
+    split.heads = s.rows * HEADS;
+    split.head_dim = HEAD_DIM;
+    check(attn::split_q_gate(split, st), "chunk split q gate");
+    // The rope reads each row's position, so a shard starts at the position its first row has.
+    chunk_rope_kernel<<<dim3(HEADS + KV_HEADS, s.rows), HEAD_DIM, 0, st>>>(
+        a.q + at * Q_DIM, a.k + at * KV_DIM, f32_on(p + "q_norm.weight", true, d),
+        f32_on(p + "k_norm.weight", true, d), pos + s.row_begin, EPS);
+    check(cudaGetLastError(), "chunk qk norm rope");
+  }
 
-  chunk_attention(slot, pos, n, a.q, a.k, a.v, a.attn, ba_.partial);
-
-  attn::OutputGateArgs gate;
-  gate.x = a.attn;
-  gate.gate = a.gate;
-  gate.count = n * Q_DIM;
-  check(attn::output_gate(gate, s_), "chunk output gate");
+  // The mixer runs on the card that owns the cache, over every row of the chunk: the peer's rows of q/k/v
+  // travel whole, and its share of the mixer's output comes back for its own output gate.
+  check(cudaSetDevice(dev0_), "chunk device 0");
+  if (balanced) {
+    const std::size_t at = std::size_t(s1.row_begin);
+    check(cudaSetDevice(dev1_), "chunk device 1");
+    check(cudaMemcpyAsync(stage.qkv + q_at, ca_[1].q + at * Q_DIM, std::size_t(s1.rows) * Q_DIM * 4,
+                          cudaMemcpyDeviceToHost, s1_),
+          "chunk q out");
+    check(cudaMemcpyAsync(stage.qkv + k_at, ca_[1].k + at * KV_DIM, std::size_t(s1.rows) * KV_DIM * 4,
+                          cudaMemcpyDeviceToHost, s1_),
+          "chunk k out");
+    check(cudaMemcpyAsync(stage.qkv + v_at, ca_[1].v + at * KV_DIM, std::size_t(s1.rows) * KV_DIM * 4,
+                          cudaMemcpyDeviceToHost, s1_),
+          "chunk v out");
+    check(cudaEventRecord(stage.ready_qkv, s1_), "chunk qkv ready");
+    check(cudaSetDevice(dev0_), "chunk device 0");
+    check(cudaStreamWaitEvent(s_, stage.ready_qkv, 0), "chunk qkv wait");
+    check(cudaMemcpyAsync(ca_[0].q + at * Q_DIM, stage.qkv + q_at, std::size_t(s1.rows) * Q_DIM * 4,
+                          cudaMemcpyHostToDevice, s_),
+          "chunk q in");
+    check(cudaMemcpyAsync(ca_[0].k + at * KV_DIM, stage.qkv + k_at, std::size_t(s1.rows) * KV_DIM * 4,
+                          cudaMemcpyHostToDevice, s_),
+          "chunk k in");
+    check(cudaMemcpyAsync(ca_[0].v + at * KV_DIM, stage.qkv + v_at, std::size_t(s1.rows) * KV_DIM * 4,
+                          cudaMemcpyHostToDevice, s_),
+          "chunk v in");
+  }
+  ChunkActs& a0 = ca_[0];
+  chunk_attention(slot, pos, n, a0.q, a0.k, a0.v, a0.attn, ba_.partial);
+  if (balanced) {
+    const std::size_t at = std::size_t(s1.row_begin);
+    const std::size_t bytes = std::size_t(s1.rows) * Q_DIM * 4;
+    check(cudaMemcpyAsync(stage.attn, a0.attn + at * Q_DIM, bytes, cudaMemcpyDeviceToHost, s_), "chunk attn out");
+    check(cudaEventRecord(stage.ready_attn, s_), "chunk attn ready");
+    check(cudaSetDevice(dev1_), "chunk device 1");
+    check(cudaStreamWaitEvent(s1_, stage.ready_attn, 0), "chunk attn wait");
+    check(cudaMemcpyAsync(ca_[1].attn + at * Q_DIM, stage.attn, bytes, cudaMemcpyHostToDevice, s1_),
+          "chunk attn in");
+    check(cudaSetDevice(dev0_), "chunk device 0");
+  }
 
   prof_mark(7);
-  chunk_gemm(0, chunk_dense(p + "o_proj", HIDDEN, Q_DIM, kernels::PrefillWeight::Fp8), a.attn, Q_DIM, a.y, HIDDEN,
-             n);
+  for (int d = 0; d < 2; ++d) {
+    const Shard s = d == 0 ? s0 : s1;
+    if (s.empty()) continue;
+    check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "chunk device");
+    const cudaStream_t st = d == 0 ? s_ : s1_;
+    ChunkActs& a = ca_[d];
+    const std::size_t at = std::size_t(s.row_begin);
+    attn::OutputGateArgs gate;
+    gate.x = a.attn + at * Q_DIM;
+    gate.gate = a.gate + at * Q_DIM;
+    gate.count = s.rows * Q_DIM;
+    check(attn::output_gate(gate, st), "chunk output gate");
+    chunk_gemm(d, chunk_dense(d, p + "o_proj", HIDDEN, Q_DIM, kernels::PrefillWeight::Fp8), a.attn, Q_DIM, a.y,
+               HIDDEN, s.row_begin, s.rows);
+  }
+  check(cudaSetDevice(dev0_), "chunk device 0");
 }
 
 void Decoder::chunk_moe(int l, int n) {
-  ChunkActs& a = ca_[0];
+  const bool balanced = csplit_.on();
+  const Shard s0 = shard(0), s1 = shard(1);
+  const int parity = l & 1;
+  ChunkShard& stage = cshard_[parity];
   check(cudaSetDevice(dev0_), "chunk device 0");
   prof_mark(8);
-  // One routing pass for the chunk: the warp-per-expert dot of kernels/moe/router.cu over eight rows a block.
-  const __nv_bfloat16* router = static_cast<const __nv_bfloat16*>(ptr(layer_name(l, "mlp.gate.weight")));
-  chunk_router_logits_kernel<<<dim3((attn::ROUTER_EXPERTS + 7) / 8, (n + 7) / 8), 256, 0, s_>>>(
-      router, a.h2, a.router_logits, n);
-  chunk_router_select_kernel<<<n, attn::ROUTER_EXPERTS, 0, s_>>>(a.router_logits, a.ids, a.weights);
-  check(cudaGetLastError(), "chunk router");
-  log_route(l, last_pos_ - n + 1, n, a.ids, a.router_logits);
+  // One routing pass per card over its own rows: the router is per row, so the shards' ids are the block's.
+  for (int d = 0; d < 2; ++d) {
+    const Shard s = d == 0 ? s0 : s1;
+    if (s.empty()) continue;
+    check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "chunk router device");
+    const cudaStream_t st = d == 0 ? s_ : s1_;
+    ChunkActs& a = ca_[d];
+    const __nv_bfloat16* router =
+        static_cast<const __nv_bfloat16*>(weight_on(d, layer_name(l, "mlp.gate.weight")));
+    const std::size_t at = std::size_t(s.row_begin);
+    chunk_router_logits_kernel<<<dim3((attn::ROUTER_EXPERTS + 7) / 8, (s.rows + 7) / 8), 256, 0, st>>>(
+        router, a.h2 + at * HIDDEN, a.router_logits + at * attn::ROUTER_EXPERTS, s.rows);
+    chunk_router_select_kernel<<<s.rows, attn::ROUTER_EXPERTS, 0, st>>>(
+        a.router_logits + at * attn::ROUTER_EXPERTS, a.ids + at * TOP_K, a.weights + at * TOP_K);
+    check(cudaGetLastError(), "chunk router");
+  }
 
+  check(cudaSetDevice(dev0_), "chunk device 0");
   prof_mark(9);
   const bool hop = dev1_ != dev0_;
-  const int parity = l & 1;
-  const std::size_t slot_floats = 2 * std::size_t(kPrefillRows) * HIDDEN + 2 * std::size_t(kPrefillRows) * TOP_K;
-  float* slot = chunk_pinned_ + std::size_t(parity) * slot_floats;
-  float* slot_x = slot;
-  int* slot_ids = reinterpret_cast<int*>(slot + std::size_t(kPrefillRows) * HIDDEN);
-  float* slot_w = reinterpret_cast<float*>(slot_ids + std::size_t(kPrefillRows) * TOP_K);
-  float* slot_y = slot_w + std::size_t(kPrefillRows) * TOP_K;
-
-  const std::size_t row_bytes = std::size_t(n) * HIDDEN * 4;
-  const std::size_t routing = std::size_t(n) * TOP_K;
-
-  if (hop) {
+  if (balanced) {
+    // The routed experts need every row on both cards, so the pair swaps its row ranges: the MoE input and its
+    // routing first, the merged partial after. Each direction's rows land at the poster's offsets.
+    for (int d = 0; d < 2; ++d) {
+      const Shard s = d == 0 ? s0 : s1;
+      if (s.empty()) continue;
+      check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "chunk device");
+      const cudaStream_t st = d == 0 ? s_ : s1_;
+      ChunkActs& a = ca_[d];
+      const std::size_t at = std::size_t(s.row_begin);
+      check(cudaMemcpyAsync(stage.rows[d], a.h2 + at * HIDDEN, std::size_t(s.rows) * HIDDEN * 4,
+                            cudaMemcpyDeviceToHost, st),
+            "chunk rows out");
+      check(cudaMemcpyAsync(stage.ids[d], a.ids + at * TOP_K, std::size_t(s.rows) * TOP_K * 4,
+                            cudaMemcpyDeviceToHost, st),
+            "chunk ids out");
+      check(cudaMemcpyAsync(stage.weights[d], a.weights + at * TOP_K, std::size_t(s.rows) * TOP_K * 4,
+                            cudaMemcpyDeviceToHost, st),
+            "chunk weights out");
+      check(cudaEventRecord(stage.ready_rows[d], st), "chunk rows ready");
+    }
+    for (int d = 0; d < 2; ++d) {
+      const Shard own = d == 0 ? s0 : s1;
+      const Shard peer = d == 0 ? s1 : s0;
+      if (own.empty() || peer.empty()) continue;
+      check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "chunk device");
+      const cudaStream_t st = d == 0 ? s_ : s1_;
+      ChunkActs& a = ca_[d];
+      const std::size_t at = std::size_t(peer.row_begin);
+      check(cudaStreamWaitEvent(st, stage.ready_rows[1 - d], 0), "chunk rows wait");
+      check(cudaMemcpyAsync(a.h2 + at * HIDDEN, stage.rows[1 - d], std::size_t(peer.rows) * HIDDEN * 4,
+                            cudaMemcpyHostToDevice, st),
+            "chunk rows in");
+      check(cudaMemcpyAsync(a.ids + at * TOP_K, stage.ids[1 - d], std::size_t(peer.rows) * TOP_K * 4,
+                            cudaMemcpyHostToDevice, st),
+            "chunk ids in");
+      check(cudaMemcpyAsync(a.weights + at * TOP_K, stage.weights[1 - d], std::size_t(peer.rows) * TOP_K * 4,
+                            cudaMemcpyHostToDevice, st),
+            "chunk weights in");
+    }
+    check(cudaSetDevice(dev0_), "chunk device 0");
+    if (route_log_on_) {
+      // The routing log needs every row's logits on card 0. The router is per row, so one pass over the block
+      // reproduces the two shards' ids and weights exactly; only the diagnostic pays for it.
+      const __nv_bfloat16* router =
+          static_cast<const __nv_bfloat16*>(weight_on(0, layer_name(l, "mlp.gate.weight")));
+      chunk_router_logits_kernel<<<dim3((attn::ROUTER_EXPERTS + 7) / 8, (n + 7) / 8), 256, 0, s_>>>(
+          router, ca_[0].h2, ca_[0].router_logits, n);
+      chunk_router_select_kernel<<<n, attn::ROUTER_EXPERTS, 0, s_>>>(ca_[0].router_logits, ca_[0].ids,
+                                                                    ca_[0].weights);
+      check(cudaGetLastError(), "chunk router log");
+      log_route(l, last_pos_ - n + 1, n, ca_[0].ids, ca_[0].router_logits);
+    }
+  } else if (hop) {
+    // One card's rows: the whole chunk's MoE input and routing cross to the peer, its expert partial comes back.
+    const std::size_t slot_floats = 2 * std::size_t(kPrefillRows) * HIDDEN + 2 * std::size_t(kPrefillRows) * TOP_K;
+    float* slot = chunk_pinned_ + std::size_t(parity) * slot_floats;
+    float* slot_x = slot;
+    int* slot_ids = reinterpret_cast<int*>(slot + std::size_t(kPrefillRows) * HIDDEN);
+    float* slot_w = reinterpret_cast<float*>(slot_ids + std::size_t(kPrefillRows) * TOP_K);
+    ChunkActs& a = ca_[0];
+    const std::size_t row_bytes = std::size_t(n) * HIDDEN * 4;
+    const std::size_t routing = std::size_t(n) * TOP_K;
     if (l >= 2) check(cudaStreamWaitEvent(s_, cev_x_free_[parity], 0), "chunk x free");
     check(cudaMemcpyAsync(slot_x, a.h2, row_bytes, cudaMemcpyDeviceToHost, s_), "chunk x out");
     check(cudaMemcpyAsync(slot_ids, a.ids, routing * 4, cudaMemcpyDeviceToHost, s_), "chunk ids out");
@@ -3399,64 +3714,100 @@ void Decoder::chunk_moe(int l, int n) {
     check(cudaMemcpyAsync(c1.peer_x, slot_x, row_bytes, cudaMemcpyHostToDevice, s1_), "chunk x in");
     check(cudaMemcpyAsync(c1.peer_ids, slot_ids, routing * 4, cudaMemcpyHostToDevice, s1_), "chunk ids in");
     check(cudaMemcpyAsync(c1.peer_weights, slot_w, routing * 4, cudaMemcpyHostToDevice, s1_), "chunk weights in");
-    kernels::PrefillMoeArgs a1;
-    a1.layers = batch_[1].layers + std::size_t(l) * EXPERTS;
-    a1.x = c1.peer_x;
-    a1.ids = c1.peer_ids;
-    a1.weights = c1.peer_weights;
-    a1.y = c1.peer_y;
-    a1.scratch_gate = c1.gate;
-    a1.scratch_up = c1.up;
-    a1.scratch_down = c1.down;
-    a1.plan = c1.plan;
-    a1.m = n;
-    a1.gemm = chunk_fp4_ ? kernels::PrefillGemm::Fp4Mma
-                         : chunk_mma_ ? kernels::PrefillGemm::MmaF16 : kernels::PrefillGemm::Ffma;
-    check(kernels::prefill_moe_apply(a1, s1_), "chunk moe dev1");
     check(cudaEventRecord(cev_x_free_[parity], s1_), "chunk x consumed");
-    if (l >= 2) check(cudaStreamWaitEvent(s1_, cev_y_free_[parity], 0), "chunk y free");
-    check(cudaMemcpyAsync(slot_y, c1.peer_y, row_bytes, cudaMemcpyDeviceToHost, s1_), "chunk y back");
-    check(cudaEventRecord(cev_y_[parity], s1_), "chunk y ready");
     check(cudaSetDevice(dev0_), "chunk device 0");
+    log_route(l, last_pos_ - n + 1, n, a.ids, a.router_logits);
+  } else {
+    log_route(l, last_pos_ - n + 1, n, ca_[0].ids, ca_[0].router_logits);
   }
 
-  ChunkMoeCard& c0 = cm_[0];
-  kernels::PrefillMoeArgs a0;
-  a0.layers = batch_[0].layers + std::size_t(l) * EXPERTS;
-  a0.x = a.h2;
-  a0.ids = a.ids;
-  a0.weights = a.weights;
-  a0.y = a.moe;
-  a0.scratch_gate = c0.gate;
-  a0.scratch_up = c0.up;
-  a0.scratch_down = c0.down;
-  a0.plan = c0.plan;
-  a0.m = n;
-  a0.gemm = chunk_fp4_ ? kernels::PrefillGemm::Fp4Mma
-                       : chunk_mma_ ? kernels::PrefillGemm::MmaF16 : kernels::PrefillGemm::Ffma;
-  check(kernels::prefill_moe_apply(a0, s_), "chunk moe dev0");
+  // The routed experts: every card runs its own experts over the whole chunk, so both start them together.
+  for (int d = 0; d < 2; ++d) {
+    if (d == 1 && dev1_ == dev0_) continue;
+    check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "chunk moe device");
+    const cudaStream_t st = d == 0 ? s_ : s1_;
+    ChunkMoeCard& c = cm_[d];
+    kernels::PrefillMoeArgs args;
+    args.layers = batch_[d].layers + std::size_t(l) * EXPERTS;
+    args.x = balanced ? ca_[d].h2 : (d == 0 ? ca_[0].h2 : c.peer_x);
+    args.ids = balanced ? ca_[d].ids : (d == 0 ? ca_[0].ids : c.peer_ids);
+    args.weights = balanced ? ca_[d].weights : (d == 0 ? ca_[0].weights : c.peer_weights);
+    args.y = balanced ? ca_[d].moe : (d == 0 ? ca_[0].moe : c.peer_y);
+    args.scratch_gate = c.gate;
+    args.scratch_up = c.up;
+    args.scratch_down = c.down;
+    args.plan = c.plan;
+    args.m = n;
+    args.gemm = chunk_fp4_ ? kernels::PrefillGemm::Fp4Mma
+                           : chunk_mma_ ? kernels::PrefillGemm::MmaF16 : kernels::PrefillGemm::Ffma;
+    check(kernels::prefill_moe_apply(args, st), "chunk moe");
+  }
 
-  if (hop) {
+  if (balanced) {
+    // Each card holds its own experts' output for every row; the other card needs the rows this one owns.
+    for (int d = 0; d < 2; ++d) {
+      const Shard peer = d == 0 ? s1 : s0;
+      check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "chunk device");
+      const cudaStream_t st = d == 0 ? s_ : s1_;
+      check(cudaMemcpyAsync(stage.partial[d], ca_[d].moe + std::size_t(peer.row_begin) * HIDDEN,
+                            std::size_t(peer.rows) * HIDDEN * 4, cudaMemcpyDeviceToHost, st),
+            "chunk partial out");
+      check(cudaEventRecord(stage.ready_part[d], st), "chunk partial ready");
+    }
+    for (int d = 0; d < 2; ++d) {
+      const Shard own = d == 0 ? s0 : s1;
+      check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "chunk device");
+      const cudaStream_t st = d == 0 ? s_ : s1_;
+      ChunkActs& a = ca_[d];
+      const std::size_t at = std::size_t(own.row_begin);
+      check(cudaStreamWaitEvent(st, stage.ready_part[1 - d], 0), "chunk partial wait");
+      check(cudaMemcpyAsync(a.moe_peer + at * HIDDEN, stage.partial[1 - d], std::size_t(own.rows) * HIDDEN * 4,
+                            cudaMemcpyHostToDevice, st),
+            "chunk partial in");
+      check(attn::axpy(a.moe + at * HIDDEN, a.moe_peer + at * HIDDEN, 1.0f, own.rows * HIDDEN, st),
+            "chunk merge expert partials");
+    }
+    check(cudaSetDevice(dev0_), "chunk device 0");
+  } else if (hop) {
+    ChunkActs& a = ca_[0];
+    const std::size_t slot_floats = 2 * std::size_t(kPrefillRows) * HIDDEN + 2 * std::size_t(kPrefillRows) * TOP_K;
+    float* slot = chunk_pinned_ + std::size_t(parity) * slot_floats;
+    float* slot_y = slot + std::size_t(kPrefillRows) * HIDDEN + 2 * std::size_t(kPrefillRows) * TOP_K;
+    const std::size_t row_bytes = std::size_t(n) * HIDDEN * 4;
+    // The expert loop above left the peer's device current; the event and the stream are card 0's.
+    check(cudaSetDevice(dev0_), "chunk device 0");
     check(cudaStreamWaitEvent(s_, cev_y_[parity], 0), "chunk wait y");
     check(cudaMemcpyAsync(a.y, slot_y, row_bytes, cudaMemcpyHostToDevice, s_), "chunk y in");
     check(attn::axpy(a.moe, a.y, 1.0f, n * HIDDEN, s_), "chunk merge expert partials");
     check(cudaEventRecord(cev_y_free_[parity], s_), "chunk y consumed");
   }
 
-  // The shared expert: the same dense tile over the chunk, then the silu product and the bf16 scalar gate.
+  // The shared expert: the same dense tile, one shard a card, then the silu product and the bf16 scalar gate.
+  check(cudaSetDevice(dev0_), "chunk device 0");
   prof_mark(10);
   const std::string base = layer_name(l, "mlp.shared_expert.");
-  chunk_gemm(0, chunk_dense(base + "gate_proj", SHARED_INTER, HIDDEN, kernels::PrefillWeight::Nvfp4), a.h2, HIDDEN,
-             a.sh, SHARED_INTER, n);
-  chunk_gemm(0, chunk_dense(base + "up_proj", SHARED_INTER, HIDDEN, kernels::PrefillWeight::Nvfp4), a.h2, HIDDEN,
-             a.su, SHARED_INTER, n);
-  check(kernels::silu_mul_batch(a.sh, a.su, n * SHARED_INTER, s_), "chunk shared silu");
-  chunk_gemm(0, chunk_dense(base + "down_proj", HIDDEN, SHARED_INTER, kernels::PrefillWeight::Nvfp4), a.sh,
-             SHARED_INTER, a.shared, HIDDEN, n);
-  chunk_scale_sigmoid_kernel<<<n, 256, 0, s_>>>(
-      a.shared, static_cast<const __nv_bfloat16*>(ptr(layer_name(l, "mlp.shared_expert_gate.weight"))), a.h2,
-      HIDDEN);
-  check(cudaGetLastError(), "chunk shared gate");
+  for (int d = 0; d < 2; ++d) {
+    const Shard s = d == 0 ? s0 : s1;
+    if (s.empty()) continue;
+    check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "chunk device");
+    const cudaStream_t st = d == 0 ? s_ : s1_;
+    ChunkActs& a = ca_[d];
+    const std::size_t at = std::size_t(s.row_begin);
+    chunk_gemm(d, chunk_dense(d, base + "gate_proj", SHARED_INTER, HIDDEN, kernels::PrefillWeight::Nvfp4), a.h2,
+               HIDDEN, a.sh, SHARED_INTER, s.row_begin, s.rows);
+    chunk_gemm(d, chunk_dense(d, base + "up_proj", SHARED_INTER, HIDDEN, kernels::PrefillWeight::Nvfp4), a.h2,
+               HIDDEN, a.su, SHARED_INTER, s.row_begin, s.rows);
+    check(kernels::silu_mul_batch(a.sh + at * SHARED_INTER, a.su + at * SHARED_INTER, s.rows * SHARED_INTER, st),
+          "chunk shared silu");
+    chunk_gemm(d, chunk_dense(d, base + "down_proj", HIDDEN, SHARED_INTER, kernels::PrefillWeight::Nvfp4), a.sh,
+               SHARED_INTER, a.shared, HIDDEN, s.row_begin, s.rows);
+    chunk_scale_sigmoid_kernel<<<s.rows, 256, 0, st>>>(
+        a.shared + at * HIDDEN,
+        static_cast<const __nv_bfloat16*>(weight_on(d, layer_name(l, "mlp.shared_expert_gate.weight"))),
+        a.h2 + at * HIDDEN, HIDDEN);
+    check(cudaGetLastError(), "chunk shared gate");
+  }
+  check(cudaSetDevice(dev0_), "chunk device 0");
 }
 
 void Decoder::chunk_trunk(const int* ids, int n, int pos) {
@@ -3464,6 +3815,9 @@ void Decoder::chunk_trunk(const int* ids, int n, int pos) {
     tp_chunk_trunk(ids, n, pos);
     return;
   }
+  chunk_split_plan(n);
+  const bool balanced = csplit_.on();
+  const Shard s0 = shard(0), s1 = shard(1);
   ChunkActs& a = ca_[0];
   check(cudaSetDevice(dev0_), "chunk device 0");
   const __nv_bfloat16* embed =
@@ -3473,39 +3827,106 @@ void Decoder::chunk_trunk(const int* ids, int n, int pos) {
   chunk_embedding_kernel<<<dim3((HIDDEN + kChunkThreads - 1) / kChunkThreads, n), kChunkThreads, 0, s_>>>(
       embed, a.dev_ids, a.x, HIDDEN);
   check(cudaGetLastError(), "chunk embedding");
+  if (balanced) {
+    // Card 1's rows of the residual stream start from the same embedding rows; the table stays on card 0.
+    const std::size_t at = std::size_t(s1.row_begin);
+    const std::size_t bytes = std::size_t(s1.rows) * HIDDEN * 4;
+    check(cudaMemcpyAsync(chunk_xstage_, a.x + at * HIDDEN, bytes, cudaMemcpyDeviceToHost, s_), "chunk x out");
+    check(cudaEventRecord(cx_embed_, s_), "chunk x ready");
+    check(cudaSetDevice(dev1_), "chunk device 1");
+    check(cudaStreamWaitEvent(s1_, cx_embed_, 0), "chunk x wait");
+    check(cudaMemcpyAsync(ca_[1].x + at * HIDDEN, chunk_xstage_, bytes, cudaMemcpyHostToDevice, s1_), "chunk x in");
+    check(cudaSetDevice(dev0_), "chunk device 0");
+  }
   const bool skip_attn = std::getenv("QWEN35MOE_SKIP_ATTN") != nullptr;
   const bool skip_moe = std::getenv("QWEN35MOE_SKIP_MOE") != nullptr;
-  const std::size_t rows = std::size_t(n) * HIDDEN * 4;
 
   for (int l = 0; l < LAYERS; ++l) {
     prof_mark(1);
-    chunk_rms_norm_kernel<<<n, kChunkThreads, 0, s_>>>(a.x, f32(layer_name(l, "input_layernorm.weight"), true),
-                                                       a.h, HIDDEN, EPS);
-    check(cudaGetLastError(), "chunk input norm");
+    for (int d = 0; d < 2; ++d) {
+      const Shard s = d == 0 ? s0 : s1;
+      if (s.empty()) continue;
+      check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "chunk device");
+      ChunkActs& ad = ca_[d];
+      const std::size_t at = std::size_t(s.row_begin);
+      chunk_rms_norm_kernel<<<s.rows, kChunkThreads, 0, d == 0 ? s_ : s1_>>>(
+          ad.x + at * HIDDEN, f32_on(layer_name(l, "input_layernorm.weight"), true, d), ad.h + at * HIDDEN, HIDDEN,
+          EPS);
+      check(cudaGetLastError(), "chunk input norm");
+    }
+    check(cudaSetDevice(dev0_), "chunk device 0");
     if (is_full_layer(l) && skip_attn) {
-      clear(a.y, rows);
+      for (int d = 0; d < 2; ++d) {
+        const Shard s = d == 0 ? s0 : s1;
+        if (s.empty()) continue;
+        check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "chunk device");
+        check(cudaMemsetAsync(ca_[d].y + std::size_t(s.row_begin) * HIDDEN, 0, std::size_t(s.rows) * HIDDEN * 4,
+                              d == 0 ? s_ : s1_),
+              "chunk clear y");
+      }
+      check(cudaSetDevice(dev0_), "chunk device 0");
     } else if (is_full_layer(l)) {
       chunk_full_layer(l, pos, n);
     } else {
       chunk_linear_layer(l, n);
     }
     prof_mark(11);
-    check(attn::axpy(a.x, a.y, 1.0f, n * HIDDEN, s_), "chunk residual");
+    for (int d = 0; d < 2; ++d) {
+      const Shard s = d == 0 ? s0 : s1;
+      if (s.empty()) continue;
+      check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "chunk device");
+      const cudaStream_t st = d == 0 ? s_ : s1_;
+      ChunkActs& ad = ca_[d];
+      const std::size_t at = std::size_t(s.row_begin);
+      check(attn::axpy(ad.x + at * HIDDEN, ad.y + at * HIDDEN, 1.0f, s.rows * HIDDEN, st), "chunk residual");
+      chunk_rms_norm_kernel<<<s.rows, kChunkThreads, 0, st>>>(
+          ad.x + at * HIDDEN, f32_on(layer_name(l, "post_attention_layernorm.weight"), true, d),
+          ad.h2 + at * HIDDEN, HIDDEN, EPS);
+      check(cudaGetLastError(), "chunk post norm");
+    }
+    check(cudaSetDevice(dev0_), "chunk device 0");
     prof_mark(1);
-    chunk_rms_norm_kernel<<<n, kChunkThreads, 0, s_>>>(
-        a.x, f32(layer_name(l, "post_attention_layernorm.weight"), true), a.h2, HIDDEN, EPS);
-    check(cudaGetLastError(), "chunk post norm");
     if (skip_moe) {
-      clear(a.moe, rows);
-      clear(a.shared, rows);
+      for (int d = 0; d < 2; ++d) {
+        const Shard s = d == 0 ? s0 : s1;
+        if (s.empty()) continue;
+        check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "chunk device");
+        const cudaStream_t st = d == 0 ? s_ : s1_;
+        const std::size_t at = std::size_t(s.row_begin);
+        check(cudaMemsetAsync(ca_[d].moe + at * HIDDEN, 0, std::size_t(s.rows) * HIDDEN * 4, st), "chunk clear moe");
+        check(cudaMemsetAsync(ca_[d].shared + at * HIDDEN, 0, std::size_t(s.rows) * HIDDEN * 4, st),
+              "chunk clear shared");
+      }
+      check(cudaSetDevice(dev0_), "chunk device 0");
     } else {
       chunk_moe(l, n);
     }
     prof_mark(11);
-    check(attn::axpy(a.x, a.moe, 1.0f, n * HIDDEN, s_), "chunk moe residual");
-    check(attn::axpy(a.x, a.shared, 1.0f, n * HIDDEN, s_), "chunk shared residual");
+    for (int d = 0; d < 2; ++d) {
+      const Shard s = d == 0 ? s0 : s1;
+      if (s.empty()) continue;
+      check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "chunk device");
+      const cudaStream_t st = d == 0 ? s_ : s1_;
+      ChunkActs& ad = ca_[d];
+      const std::size_t at = std::size_t(s.row_begin);
+      check(attn::axpy(ad.x + at * HIDDEN, ad.moe + at * HIDDEN, 1.0f, s.rows * HIDDEN, st), "chunk moe residual");
+      check(attn::axpy(ad.x + at * HIDDEN, ad.shared + at * HIDDEN, 1.0f, s.rows * HIDDEN, st),
+            "chunk shared residual");
+    }
+    check(cudaSetDevice(dev0_), "chunk device 0");
   }
 
+  // Card 1's rows of the residual stream come back, so the final norm and the head read one block on card 0.
+  if (balanced) {
+    const std::size_t at = std::size_t(s1.row_begin);
+    const std::size_t bytes = std::size_t(s1.rows) * HIDDEN * 4;
+    check(cudaSetDevice(dev1_), "chunk device 1");
+    check(cudaMemcpyAsync(chunk_xstage_, ca_[1].x + at * HIDDEN, bytes, cudaMemcpyDeviceToHost, s1_), "chunk x back");
+    check(cudaEventRecord(cx_gather_, s1_), "chunk x back ready");
+    check(cudaSetDevice(dev0_), "chunk device 0");
+    check(cudaStreamWaitEvent(s_, cx_gather_, 0), "chunk x back wait");
+    check(cudaMemcpyAsync(a.x + at * HIDDEN, chunk_xstage_, bytes, cudaMemcpyHostToDevice, s_), "chunk x back in");
+  }
   prof_mark(12);
   chunk_rms_norm_kernel<<<n, kChunkThreads, 0, s_>>>(a.x, f32("model.language_model.norm.weight", true), a.h,
                                                      HIDDEN, EPS);
@@ -3535,12 +3956,12 @@ void Decoder::tp_chunk_linear_layer(int l, int n) {
   };
 
   for (int d = 0; d < 2; ++d) {
-    chunk_gemm(d, view(t.in_qkv, d), ca_[d].h, HIDDEN, ca_[d].qkv, LIN_CONV_DIM, n);
+    chunk_gemm(d, view(t.in_qkv, d), ca_[d].h, HIDDEN, ca_[d].qkv, LIN_CONV_DIM, 0, n);
   }
   float* qkv[2] = {ca_[0].qkv, ca_[1].qkv};
   tp_batch_round(qkv, n * LIN_CONV_DIM);
   for (int d = 0; d < 2; ++d) {
-    chunk_gemm(d, view(t.in_z, d), ca_[d].h, HIDDEN, ca_[d].z, LIN_VALUE_DIM_TOT, n);
+    chunk_gemm(d, view(t.in_z, d), ca_[d].h, HIDDEN, ca_[d].z, LIN_VALUE_DIM_TOT, 0, n);
   }
   float* z[2] = {ca_[0].z, ca_[1].z};
   tp_batch_round(z, n * LIN_VALUE_DIM_TOT);
@@ -3557,9 +3978,9 @@ void Decoder::tp_chunk_linear_layer(int l, int n) {
     small.rows = LIN_VALUE_HEADS;
     small.cols = HIDDEN;
     small.type = kernels::PrefillWeight::Bf16;
-    chunk_gemm(d, small, a.h, HIDDEN, a.a, LIN_VALUE_HEADS, n);
+    chunk_gemm(d, small, a.h, HIDDEN, a.a, LIN_VALUE_HEADS, 0, n);
     small.w = t.in_b[d];
-    chunk_gemm(d, small, a.h, HIDDEN, a.b, LIN_VALUE_HEADS, n);
+    chunk_gemm(d, small, a.h, HIDDEN, a.b, LIN_VALUE_HEADS, 0, n);
 
     float* conv_hist = acts_[d].conv_state + std::size_t(slot) * (CONV_K - 1) * LIN_CONV_DIM;
     chunk_conv_kernel<<<(LIN_CONV_DIM + kChunkThreads - 1) / kChunkThreads, kChunkThreads, 0, st>>>(
@@ -3578,7 +3999,7 @@ void Decoder::tp_chunk_linear_layer(int l, int n) {
     check(cudaGetLastError(), "tp chunk gdn norm");
   }
   for (int d = 0; d < 2; ++d) {
-    chunk_gemm(d, view(t.out_proj, d), ca_[d].gout, LIN_VALUE_DIM_TOT, ca_[d].y, HIDDEN, n);
+    chunk_gemm(d, view(t.out_proj, d), ca_[d].gout, LIN_VALUE_DIM_TOT, ca_[d].y, HIDDEN, 0, n);
   }
   float* y[2] = {ca_[0].y, ca_[1].y};
   tp_batch_round(y, n * HIDDEN);
@@ -3600,17 +4021,17 @@ void Decoder::tp_chunk_full_layer(int l, int pos, int n) {
   };
 
   for (int d = 0; d < 2; ++d) {
-    chunk_gemm(d, view(t.q_proj, d), ca_[d].h, HIDDEN, ca_[d].qgate, Q_PROJ_ROWS, n);
+    chunk_gemm(d, view(t.q_proj, d), ca_[d].h, HIDDEN, ca_[d].qgate, Q_PROJ_ROWS, 0, n);
   }
   float* qgate[2] = {ca_[0].qgate, ca_[1].qgate};
   tp_batch_round(qgate, n * Q_PROJ_ROWS);
   for (int d = 0; d < 2; ++d) {
-    chunk_gemm(d, view(t.k_proj, d), ca_[d].h, HIDDEN, ca_[d].k, KV_DIM, n);
+    chunk_gemm(d, view(t.k_proj, d), ca_[d].h, HIDDEN, ca_[d].k, KV_DIM, 0, n);
   }
   float* knew[2] = {ca_[0].k, ca_[1].k};
   tp_batch_round(knew, n * KV_DIM);
   for (int d = 0; d < 2; ++d) {
-    chunk_gemm(d, view(t.v_proj, d), ca_[d].h, HIDDEN, ca_[d].v, KV_DIM, n);
+    chunk_gemm(d, view(t.v_proj, d), ca_[d].h, HIDDEN, ca_[d].v, KV_DIM, 0, n);
   }
   float* vnew[2] = {ca_[0].v, ca_[1].v};
   tp_batch_round(vnew, n * KV_DIM);
@@ -3721,7 +4142,7 @@ void Decoder::tp_chunk_full_layer(int l, int pos, int n) {
   }
 
   for (int d = 0; d < 2; ++d) {
-    chunk_gemm(d, view(t.o_proj, d), ca_[d].attn, Q_DIM, ca_[d].y, HIDDEN, n);
+    chunk_gemm(d, view(t.o_proj, d), ca_[d].attn, Q_DIM, ca_[d].y, HIDDEN, 0, n);
   }
   float* y[2] = {ca_[0].y, ca_[1].y};
   tp_batch_round(y, n * HIDDEN);
@@ -3780,9 +4201,9 @@ void Decoder::tp_chunk_moe(int l, int n) {
     check(cudaGetLastError(), "tp chunk expert gate/up");
 
     chunk_gemm(d, view(t.shared_gate, d), a.h2, HIDDEN, stage[d] + std::size_t(2 * TOP_K * MOE_INTER),
-               kChunkMoeWidth, n);
+               kChunkMoeWidth, 0, n);
     chunk_gemm(d, view(t.shared_up, d), a.h2, HIDDEN,
-               stage[d] + std::size_t(2 * TOP_K * MOE_INTER + SHARED_INTER), kChunkMoeWidth, n);
+               stage[d] + std::size_t(2 * TOP_K * MOE_INTER + SHARED_INTER), kChunkMoeWidth, 0, n);
   }
   tp_batch_round(stage, n * kChunkMoeWidth);
 
@@ -3821,7 +4242,7 @@ void Decoder::tp_chunk_moe(int l, int n) {
     check(cudaGetLastError(), "tp chunk expert down");
 
     chunk_gemm(d, view(t.shared_down, d), stage[d] + std::size_t(2 * TOP_K * MOE_INTER), kChunkMoeWidth,
-               mid[d] + HIDDEN, 2 * HIDDEN, n);
+               mid[d] + HIDDEN, 2 * HIDDEN, 0, n);
   }
   tp_batch_round(mid, n * 2 * HIDDEN);
 
