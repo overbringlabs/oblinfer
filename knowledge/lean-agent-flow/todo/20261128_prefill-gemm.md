@@ -25,3 +25,24 @@ per-block quantised dequantisation, which is what llama.cpp's MMQ does and the o
 
 Note the interaction with tensor parallel: prefill wants large batches through one card's planes, which is a
 different split from the decode path's row split, and the ring's payload grows with n.
+
+## P0 landed, gate failing, under audit (2026-11-28)
+
+The chunk driver works and the speed is real: prefill **166.9 → 432.1 tok/s at 1024** (2.59x), 429.4 at 4096,
+419.0 at 16384 under `tp`, and 413.5 / 407.1 / 387.2 under `ep`, with decode unchanged after either prefill. Chunk
+is 8 (`BATCH_MAX`), head and readback only for the requested rows.
+
+It is **not committed**: the id gate fails at tp/1024. The last prompt row's logits differ by **1.72 of a 23.7
+maximum (7.3e-2 relative)**, which is three orders of magnitude above the 3.1e-7 a single 8-row block produces, and
+the chunked run emits the prompt's own tail ("Paris.") where the per-token run does not, then re-aligns exactly. Five
+of six mode x length cells are identical; ep passes all three lengths.
+
+Under audit now: dump and compare KV rows, GDN recurrent and conv state, and the residual after both paths on the
+same 1024 ids, report the first position that differs, and check the head-row scatter at a non-zero row and the
+per-row store position. A 7.3e-2 delta is not reduction order; either the last rows land at the wrong position or the
+head reads the wrong row.
+
+What P0 also told us about the ceiling: an 8-row block costs **3.05x one token** (18.50 vs 6.09 ms), so each extra
+row costs ~2.1 ms — the expert reads do not amortise at all, because 8 tokens x top-8 gives 64 pairs over 256 experts
+(0.25 rows per expert). Chunking to 8 amortises only the dense weights. The way past ~430 tok/s is bigger chunks with
+grouped expert GEMMs (P3/P4), which is the module now being built.
