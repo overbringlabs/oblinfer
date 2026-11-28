@@ -101,6 +101,7 @@ Two facts from their source settle the ranking:
 | 3 | **verify step at <=1.3x** | their n=2 verify is ~1.1x (one graph, weights once, device dedup); ours is 1.68x ep / 2.2x tp | decode **250-290** at 32k with alpha 0.85 | accept loop + dedup over split planes + attention over n |
 | 4 | attention at depth with MMA + PDL | ours 2.95 ms at 258k; their 172 tok/s at 192k implies ~1.8 ms | 258k 118.7 -> ~150 | kernel work |
 | 5 | adaptive draft count | our alpha rises 0.758 -> 0.900 by the eighth draft; **their own config caps n at 2** | +25% on top of 3 at code-like acceptance | small |
+| 6 | **fuse the GDN step** | they have ONE `GGML_OP_GATED_DELTA_NET` with a dedicated kernel *and* an MMA variant (`gated_delta_net.cu`, `gated-delta-net-mma.cu`), fused into neighbouring ops at `fusion.cu:2033`; we issue 5-6 launches per layer | our GDN term 10.0 ms of the 109 ms block, plus a slice of decode's 3.1-3.5 ms "rest" | one kernel + fusion |
 
 **Their own slack, quantified**: even with FP4 mma they reach 37.7 TFLOP/s where the instruction sustains 790
 TFLOP/s of opcode rate on this part — the same 2x headroom our FP4 path would target. They also lose at short
