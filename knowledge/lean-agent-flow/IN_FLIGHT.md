@@ -9,11 +9,10 @@ This file is a whiteboard, not a ledger.
 ## agent: qwen38-handoff   since: 2026-11-28T11:45Z
 writing: native/src/arch/qwen38/** (model/mtp.{h,cu}, decoder.{h,cu} accessors)
          native/tests/model/test_qwen38_mtp.cpp  native/tests/model/CMakeLists.txt (append-only)
-next:    PARKED per owner rule (second wall on live-draft quality): E-live 1.09 vs harness 3.42 — two
-         named hypotheses + one experiment each in todo/20261128_spec-draft-collapse.md, plus 4-D
-         per-row state snapshots (kills the ~30 ms replay tax). Correctness gate is done.
-released: 4-C correctness: spec stream identical to greedy (64/64), verify 0/72 flips re-confirmed in
-          the same run; checkpoint/restore + accept loop + round-position fix committed with this step.
+next:    resume point = todo/20261128_spec-draft-collapse.md (H1 one-line experiment, then H2 A/B,
+         then 4-D per-row snapshots). Owner decision on whether qwen38 continues this session.
+released: 4-C committed 1a046dd — correctness gate green (64/64 greedy-identical), speed parked per
+          owner rule. No GPU processes of mine left on supra; lock and queue clean.
 released: nsys node table landed and written to plan §7 (weights ~920 GB/s ≈ peak — GEMVs are not the
           gap; exchange 4.3 ms byte-bound; Phase-4 projection ~100 tok/s at n=4). TODO rows for the
           staged-ring port + bf16-wire owner call. p3c done, lock clear of me.
