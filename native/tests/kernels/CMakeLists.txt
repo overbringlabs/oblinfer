@@ -123,3 +123,12 @@ endif()
 
 # Prefill GEMM bench: shipped decode GEMV vs batched tiled-FFMA and mma-f16 over the same weight bytes (plans/20261125 tail). Run manually on sm_120a.
 ingine_add_test(NAME bench_prefill_gemm SOURCES bench_prefill_gemm.cu LIBS ingine_kernels_quant CUDA::cudart GPU TIMEOUT 900)
+
+
+# Phase 2 for the qwen38 pack: the attention/rope copies at THIS geometry (24 query heads, 4 KV heads,
+# group 6, partial rotary 64/256) against FP64 host references and closed forms — single-position and
+# uniform-softmax pins, group-boundary reads, the unrotated tail, the interleaved q|gate split, the
+# head-plane split rejoin (card ranges against the whole-cache reference, bitwise), and the q8_0/q4_0
+# cache paths at depth. CPU oracles run everywhere; the CUDA half skips off sm_120.
+ingine_add_test(NAME kernels_qwen38_attn SOURCES test_qwen38_attn.cpp
+                LIBS qwen38_attn CUDA::cudart ORACLE TIMEOUT 600)
