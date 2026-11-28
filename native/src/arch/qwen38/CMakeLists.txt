@@ -54,8 +54,12 @@ target_link_libraries(qwen38_uploader PUBLIC ingine_core
 # One-token tensor-parallel decode step: the tables resolve from the plan's slots, the GEMVs and the GDN
 # recurrence come from the shared kernel units, the mixer from this pack's attention copy, and every
 # matmul reduction from the exchange ring above. The Phase-3 graph unit captures each card's step as
-# one CUDA graph and patches the per-replay token/position (decode_graph.h).
-add_library(qwen38_decoder OBJECT model/decoder.cu model/decode_graph.cu)
+# one CUDA graph and patches the per-replay token/position (decode_graph.h). The Phase-4 drafter is the
+# MTP block replay with its own KV planes; its chain head rides the pack copy of the batch kernels
+# (kernels/batch/batch_gemv.* from qwen35moe, argmax_rows extended with per-row values — reported to
+# the qwen35moe session as an upstream shape).
+add_library(qwen38_decoder OBJECT model/decoder.cu model/decode_graph.cu model/mtp.cu
+                                   kernels/batch/batch_gemv.cu)
 ingine_cuda_target(qwen38_decoder)
 target_include_directories(qwen38_decoder PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(qwen38_decoder PUBLIC qwen38_uploader qwen38_collective qwen38_attn

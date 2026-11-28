@@ -1,0 +1,87 @@
+// The MTP drafter of Qwen3.8-27B (plan 20261127_qwen38-27b-handoff.md, Phase 4-A): the checkpoint's
+// single nextn block, replayed to propose candidate continuations for speculative verify.
+//
+// The block is a full-attention layer (24 q heads with the output gate, 4 KV heads, 256 head dims —
+// the same geometry the trunk's full layers run) plus a dense BF16 MLP, entered through the fc over
+// concat([rms(embed), rms(hidden)]) and exited through mtp.norm into the shared lm_head. Because the
+// MTP matrices are placed Input-split like every trunk matmul, the forward is a TP replay on both
+// spans — five exchange rounds, fp32 wire, exactly the step's parity conventions — and it reuses the
+// step's activation workspace between steps (nothing else runs on these streams in that window; the
+// trunk residual a.x the chain needs as h_0 is staged by the caller before the next step overwrites
+// it). The drafter's KV is its own BF16 plane pair per span, indexed by the same positions as the
+// trunk cache; rejected rows are simply overwritten by the next chain.
+//
+// The hidden that enters a chain row is FP32: unlike the qwen35moe drafter there is no bf16 round
+// trip — this pack's streams never leave fp32 — and row i>0 reads the previous row's mtp.norm output
+// directly, the way draft_chain() of the MoE module feeds chain_bf16_.
+//
+// draft_chain() runs the n forwards on the stream, then scores all n h' rows with ONE pass of the
+// batched NVFP4 head per span (kernels/batch/batch_gemv.h, the pack copy) and merges the vocab halves
+// on the host like step() merges its argmax pair. Positions are per-forward by-value arguments, so a
+// future graph pass registers each row's nodes individually (§4's note for the MoE chain applies
+// unchanged). This module is eager-only until Phase 4-C graphs it.
+#pragma once
+
+#include <string>
+
+#include <cuda_runtime.h>
+
+namespace ingine::arch::qwen38 {
+
+class Decoder;
+
+class MtpDrafter {
+ public:
+  // The verify-width bound of the batched head kernels (kernels/batch/batch_gemv.h BATCH_MAX).
+  static constexpr int kChainMax = 8;
+
+  MtpDrafter() = default;
+  ~MtpDrafter();
+  MtpDrafter(const MtpDrafter&) = delete;
+  MtpDrafter& operator=(const MtpDrafter&) = delete;
+
+  // Resolves against an initialized decoder (its tables, ring, streams, and activation workspace are
+  // borrowed, never copied), allocates the drafter's chain rows, per-span logits and KV planes.
+  // `max_pos` bounds the cache and must not exceed the decoder's.
+  bool init(Decoder& dec, int max_pos, std::string* error);
+  void release();
+
+  // Proposes n continuations of the candidate prefix `tokens[0..n-1]`, whose rows sit at positions
+  // pos..pos+n-1. `hidden0[d]` is the trunk residual stream on span d (acts_[d].x after the step that
+  // produced tokens[0]) staged by the caller to survive until the chain runs; rows i>0 chain through
+  // the module's own h' rows. Enqueues on both step streams, syncs them, writes the n proposed ids to
+  // the host array `out_tokens`. Round calls land in the decoder's rounds() like the step's.
+  bool draft_chain(const int* tokens, const float* const* hidden0, int n, int pos, int* out_tokens,
+                   std::string* error);
+
+ private:
+  // Chain phases. Each runs the card's work for ONE span, and the driver alternates d=0, d=1
+  // between the rounds — round() keys its slot on the pair index of its two calls, so a phase
+  // that let one card run all its rounds before the peer started deadlocks the ring (the first
+  // 4-A run hung exactly there, 2026-11-28). These mirror the step's per-card phase methods.
+  void enter_card(int d, int token, const float* const* hidden0, int i);  // embed/pre-norm/fc half
+  void qkv_card(int d, int i);          // input norm, q/k/v gemv
+  void mixer_card(int d, int i, int pos);  // rope, cache, flash splits, combine, gate, o_proj
+  void post_card(int d, int i);         // attention residual, post norm, gate/up gemv
+  void down_card(int d, int i);         // silu, down gemv
+  void close_card(int d, int i);        // mlp residual, mtp.norm into hrows[i]
+
+  // Per-span buffers the chain allocates beside the borrowed workspace (the step's acts_ cover the
+  // wide temporaries; these are the drafter-only additions).
+  struct PerSpan {
+    float* hrows = nullptr;    // [kChainMax, HIDDEN] mtp.norm outputs feeding the batched head
+    float* logits = nullptr;   // [kChainMax, this span's head rows]
+    int* ids = nullptr;        // [kChainMax] this half's argmax
+    float* vals = nullptr;     // [kChainMax] and its values, for the host merge
+    void* kv_k = nullptr;      // [max_pos, 2, HEAD_DIM] BF16 planes, this span's two KV heads
+    void* kv_v = nullptr;
+  };
+
+  Decoder* dec_ = nullptr;
+  int max_pos_ = 0;
+  PerSpan span_[2];
+  int* ids_pinned_ = nullptr;   // [2, kChainMax] ids and values of both halves, read once per chain
+  float* vals_pinned_ = nullptr;
+};
+
+}  // namespace ingine::arch::qwen38

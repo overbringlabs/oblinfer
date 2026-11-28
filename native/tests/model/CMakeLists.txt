@@ -146,3 +146,9 @@ ingine_add_test(NAME model_qwen38_bench SOURCES test_qwen38_bench.cpp
   LIBS qwen38_decoder qwen38_uploader qwen38_collective qwen38_attn qwen38_placement qwen38_names
        ingine_core ingine_kernels_gdn ingine_kernels_quant ingine_kernels_dense_ops CUDA::cudart
   GPU MODEL TIMEOUT 3600)
+
+# Phase 4-A drafter gate: greedy anchor run, teacher-forced MTP chains, per-depth alpha and E(n).
+ingine_add_test(NAME model_qwen38_mtp SOURCES test_qwen38_mtp.cpp
+  LIBS qwen38_decoder qwen38_uploader qwen38_collective qwen38_attn qwen38_placement qwen38_names
+       ingine_core ingine_kernels_gdn ingine_kernels_quant ingine_kernels_dense_ops CUDA::cudart
+  GPU MODEL TIMEOUT 3600)

@@ -6,14 +6,25 @@ A claim older than ~15 minutes with no matching fresh write is stale — delete 
 This file is a whiteboard, not a ledger.
 
 ```
+## agent: qwen35moe-attn-mma   since: 2026-11-28T14:10Z
+writing: native/src/arch/qwen35moe/kernels/attn/* (new attn_mma.cuh, prefill_flash.cu, decode_attn.{h,cu})
+         native/tests/kernels/test_qwen35moe_attn_wide.cu, test_qwen35moe_prefill_attn.cpp
+         native/src/arch/qwen35moe/model/decoder.cu (mode selection only)
+next:    f16 shared staging + mma.sync.m16n8k16 for the chunked prefill and the split decode kernel, behind
+         an impl field; FFMA stays the default. Runs on supra via /tmp/gpu-run.sh per run; ob-ann tree.
+
 ## agent: qwen38-handoff   since: 2026-11-28T11:45Z
-writing: native/src/arch/qwen38/**  native/tests/model/** (qwen38 files)
-         native/src/arch/qwen38/CMakeLists.txt  knowledge ledgers (this step's rows)
-next:    Phase 4 MTP (mtp.{h,cu} variant switch + accept loop + GDN checkpoint rollback) on the graphed
-         step; measurements per-run through gpu-run.sh only (C-20261128-02).
+writing: native/src/arch/qwen38/** (model/mtp.{h,cu}, decoder.{h,cu} accessors)
+         native/tests/model/test_qwen38_mtp.cpp  native/tests/model/CMakeLists.txt (append-only)
+next:    Phase 4-A: MtpDrafter (mtp.{h,cu}, draft_chain, single-card reuse of pack attn/gemv launchers)
+         + test_qwen38_mtp (α measured vs greedy ids, host-side accept simulation). Then 4-B step_batch
+         verify (batch_gemv/batch_gdn port), 4-C accept loop + graphs + checkpoint.
 released: nsys node table landed and written to plan §7 (weights ~920 GB/s ≈ peak — GEMVs are not the
           gap; exchange 4.3 ms byte-bound; Phase-4 projection ~100 tok/s at n=4). TODO rows for the
           staged-ring port + bf16-wire owner call. p3c done, lock clear of me.
+          Phase 4-A MtpDrafter GATE GREEN: alpha[1]=0.836 (beats llama.cpp's 0.77 on this checkpoint),
+          E(n=4)=3.42, 3.49 ms/chain, ALL PASS; load regression ALL PASS after the MTP init change.
+          Two ring bugs found+fixed (pairing order, device pin) — lesson L-20261128-02. Lock clear.
 released: graph decode step committed b096ed6 — ids gate green twice (eager refactor = Phase-1 record,
           graph = eager, fresh decoder rebuild reproduces), ledger step 2b78951; Phase-3 table+A/B
           corrections in this commit; nsys p3b killed, queue released

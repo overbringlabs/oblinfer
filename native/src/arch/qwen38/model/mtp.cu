@@ -1,0 +1,335 @@
+#include "arch/qwen38/model/mtp.h"
+
+#include <exception>
+
+#include "arch/qwen38/kernels/batch/batch_gemv.h"
+#include "arch/qwen38/kernels/attn/rope_norm.h"
+#include "arch/qwen38/model/decoder.h"
+#include "kernels/dense/dense_ops.h"
+
+namespace ingine::arch::qwen38 {
+namespace {
+
+// The same alias map the step TU uses: the pack's attention/elementwise copy, the shared dense and
+// quant GEMV units, and this pack's batch kernels for the chain head.
+namespace attn = kernels;
+namespace dense = ::ingine::kernels::dense;
+using S = Qwen38Shape;
+
+void check(cudaError_t status, const char* what) {
+  if (status != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(status));
+}
+
+void* alloc_on(int dev, std::size_t bytes) {
+  check(cudaSetDevice(dev), "drafter alloc device");
+  void* p = nullptr;
+  check(cudaMalloc(&p, bytes), "drafter alloc");
+  return p;
+}
+
+// One span's half of the fc: the plane is [HIDDEN, span_cols] contiguous and the input is exactly
+// this span's half of the conceptual concat (embedding rows on span 0, hidden rows on span 1), so no
+// column offset enters the call — unlike the trunk matmul gemv(), which reads through span_begin.
+// Implemented as a macro-free file-local template because Decoder::TpMatmul is a private nested type:
+// the friend member below passes the plane pointers in directly.
+namespace {
+inline void fc_gemv_planes(const std::uint8_t* w, int cols, const float* x, float* y, cudaStream_t st) {
+  check(dense::gemv_bf16(reinterpret_cast<const __nv_bfloat16*>(w), x, y, S::HIDDEN, cols, st),
+        "mtp fc half");
+}
+}  // namespace
+
+}  // namespace
+
+MtpDrafter::~MtpDrafter() { release(); }
+
+void MtpDrafter::release() {
+  if (!dec_) return;
+  const int devs[2] = {dec_->dev0_, dec_->dev1_};
+  for (int d = 0; d < 2; ++d) {
+    check(cudaSetDevice(devs[d]), "drafter free device");
+    void* ps[] = {span_[d].hrows, span_[d].logits, span_[d].ids, span_[d].vals, span_[d].kv_k,
+                  span_[d].kv_v};
+    for (void* p : ps) {
+      if (p) cudaFree(p);
+    }
+    span_[d] = PerSpan{};
+  }
+  if (ids_pinned_) {
+    check(cudaSetDevice(devs[0]), "drafter free pinned");
+    cudaFreeHost(ids_pinned_);
+    cudaFreeHost(vals_pinned_);
+    ids_pinned_ = nullptr;
+    vals_pinned_ = nullptr;
+  }
+  dec_ = nullptr;
+  max_pos_ = 0;
+}
+
+bool MtpDrafter::init(Decoder& dec, int max_pos, std::string* error) {
+  if (!dec.arena_) {
+    *error = "MtpDrafter: decoder not initialized";
+    return false;
+  }
+  if (max_pos < 4 || max_pos > dec.max_pos_) {
+    *error = "MtpDrafter: max_pos outside the decoder cache";
+    return false;
+  }
+  dec_ = &dec;
+  max_pos_ = max_pos;
+  try {
+    for (int d = 0; d < 2; ++d) {
+      const int dev = d == 0 ? dec.dev0_ : dec.dev1_;
+      PerSpan& sp = span_[d];
+      sp.hrows = static_cast<float*>(alloc_on(dev, std::size_t(kChainMax) * S::HIDDEN * 4));
+      sp.logits = static_cast<float*>(alloc_on(dev, std::size_t(kChainMax) * std::size_t(dec.head_.rows[d]) * 4));
+      sp.ids = static_cast<int*>(alloc_on(dev, std::size_t(kChainMax) * sizeof(int)));
+      sp.vals = static_cast<float*>(alloc_on(dev, std::size_t(kChainMax) * sizeof(float)));
+      // One BF16 plane pair over this span's two KV heads — same row layout as the trunk cache.
+      sp.kv_k = alloc_on(dev, std::size_t(max_pos) * 2 * HEAD_DIM * 2);
+      sp.kv_v = alloc_on(dev, std::size_t(max_pos) * 2 * HEAD_DIM * 2);
+    }
+    check(cudaSetDevice(dec.dev0_), "drafter pinned device");
+    check(cudaMallocHost((void**)&ids_pinned_, 2 * kChainMax * sizeof(int)), "drafter pinned ids");
+    check(cudaMallocHost((void**)&vals_pinned_, 2 * kChainMax * sizeof(float)), "drafter pinned vals");
+    return true;
+  } catch (const std::exception& e) {
+    if (error) *error = e.what();
+    release();
+    return false;
+  }
+}
+
+// The chain driver. Six card phases between five round pairs per row, in the main step's pairing:
+// each phase runs d=0 then d=1, then the round runs d=0 then d=1, so the two cards' calls of one
+// logical round are consecutive (round() keys the slot on the pair index of its call sequence).
+// The first draft of this function ran a whole card forward before the peer's and deadlocked the
+// ring exactly as predicted: 600 s of GPU spin, timeout-KILL, no host error (2026-11-28).
+
+void MtpDrafter::enter_card(int d, int token, const float* const* hidden0, int i) {
+  Decoder& dec = *dec_;
+  dec.use(d);
+  Decoder::Acts& a = dec.acts_[d];
+  PerSpan& sp = span_[d];
+  const cudaStream_t st = dec.stream(d);
+  const float* hidden_in = i == 0 ? hidden0[d] : sp.hrows + std::size_t(i - 1) * S::HIDDEN;
+  // Span 0 owns the fc's embedding columns, span 1 the hidden columns — each half multiplies its
+  // own pre-normed input and the round sums the pair into the residual stream.
+  if (d == 0) {
+    check(dense::embedding_row(dec.embed_[d], token, a.qkv2, S::HIDDEN, st), "mtp embed");
+    check(dense::rms_norm(a.qkv2, dec.mtp_.pre_fc_embedding[d], a.h, S::HIDDEN, EPS, st), "mtp pre-norm e");
+    fc_gemv_planes(dec.mtp_.fc.w[0], dec.mtp_.fc.span_cols, a.h, a.x, st);
+  } else {
+    check(dense::rms_norm(hidden_in, dec.mtp_.pre_fc_hidden[d], a.h2, S::HIDDEN, EPS, st), "mtp pre-norm h");
+    fc_gemv_planes(dec.mtp_.fc.w[1], dec.mtp_.fc.span_cols, a.h2, a.x, st);
+  }
+}
+
+void MtpDrafter::qkv_card(int d, int i) {
+  Decoder& dec = *dec_;
+  dec.use(d);
+  Decoder::Acts& a = dec.acts_[d];
+  const Decoder::TpLayer& t = dec.layers_[S::LAYERS];
+  const cudaStream_t st = dec.stream(d);
+  check(dense::rms_norm(a.x, t.input_norm[d], a.h, S::HIDDEN, EPS, st), "mtp input norm");
+  check(dense::gemv_bf16(reinterpret_cast<const __nv_bfloat16*>(t.q_proj.w[d]), a.h + t.q_proj.span_begin[d],
+                         a.qgate, Q_PROJ_ROWS, t.q_proj.span_cols, st), "mtp q_proj");
+  check(dense::gemv_bf16(reinterpret_cast<const __nv_bfloat16*>(t.k_proj.w[d]), a.h + t.k_proj.span_begin[d],
+                         a.qgate + Q_PROJ_ROWS, S::KV_DIM, t.k_proj.span_cols, st), "mtp k_proj");
+  check(dense::gemv_bf16(reinterpret_cast<const __nv_bfloat16*>(t.v_proj.w[d]), a.h + t.v_proj.span_begin[d],
+                         a.qgate + Q_PROJ_ROWS + S::KV_DIM, S::KV_DIM, t.v_proj.span_cols, st), "mtp v_proj");
+  (void)i;
+}
+
+void MtpDrafter::mixer_card(int d, int i, int pos) {
+  Decoder& dec = *dec_;
+  dec.use(d);
+  Decoder::Acts& a = dec.acts_[d];
+  PerSpan& sp = span_[d];
+  const Decoder::TpLayer& t = dec.layers_[S::LAYERS];
+  const cudaStream_t st = dec.stream(d);
+
+  attn::SplitQGateArgs split;
+  split.qgate = a.qgate;
+  split.q = a.q;
+  split.gate = a.gate;
+  split.heads = S::HEADS;
+  split.head_dim = HEAD_DIM;
+  check(attn::split_q_gate(split, st), "mtp split q/gate");
+
+  attn::NormRopeArgs rope;
+  rope.q = a.q;
+  rope.k = a.qgate + Q_PROJ_ROWS;
+  rope.q_weight = t.q_norm[d];
+  rope.k_weight = t.k_norm[d];
+  rope.pos = pos + i;
+  rope.eps = EPS;
+  check(attn::qk_norm_rope(rope, st), "mtp norm rope");
+
+  // The drafter's own BF16 cache, positions shared with the trunk; rejected rows are overwritten by
+  // the next chain (the plane is indexed by position, monotonicity is not required of it).
+  attn::DecodeAttnArgs da;
+  da.q = a.q;
+  da.k_new = a.qgate + Q_PROJ_ROWS;
+  da.v_new = a.qgate + Q_PROJ_ROWS + S::KV_DIM;
+  da.k_cache = sp.kv_k;
+  da.v_cache = sp.kv_v;
+  da.kv_type_k = attn::KvType::Bf16;
+  da.kv_type_v = attn::KvType::Bf16;
+  da.out = a.attn;
+  da.pos = pos + i;
+  da.max_pos = max_pos_;
+  da.head_begin = d * (S::HEADS / 2);
+  da.head_count = S::HEADS / 2;
+  da.kv_heads = 2;
+  da.kv_head_base = d * 2;
+  da.partial = nullptr;
+  da.splits = 0;
+  check(attn::decode_kv_store(da, st), "mtp kv store");
+  da.splits = dec.splits_at(pos + i);
+  da.partial = a.partial;
+  check(attn::decode_split(da, da.splits, st), "mtp attn split");
+  check(attn::decode_combine(da, st), "mtp attn combine");
+
+  attn::OutputGateArgs gate;
+  gate.x = a.attn + std::size_t(d) * (S::HEADS / 2) * HEAD_DIM;
+  gate.gate = a.gate + std::size_t(d) * (S::HEADS / 2) * HEAD_DIM;
+  gate.count = (S::HEADS / 2) * HEAD_DIM;
+  check(attn::output_gate(gate, st), "mtp output gate");
+
+  check(dense::gemv_bf16(reinterpret_cast<const __nv_bfloat16*>(t.o_proj.w[d]),
+                         a.attn + t.o_proj.span_begin[d], a.y, S::HIDDEN, t.o_proj.span_cols, st),
+        "mtp o_proj");
+}
+
+void MtpDrafter::post_card(int d, int i) {
+  (void)i;
+  Decoder& dec = *dec_;
+  dec.use(d);
+  Decoder::Acts& a = dec.acts_[d];
+  const Decoder::TpLayer& t = dec.layers_[S::LAYERS];
+  const cudaStream_t st = dec.stream(d);
+  check(attn::axpy(a.x, a.y, 1.0f, S::HIDDEN, st), "mtp attention residual");
+  check(dense::rms_norm(a.x, t.post_norm[d], a.h2, S::HIDDEN, EPS, st), "mtp post norm");
+  check(dense::gemv_bf16(reinterpret_cast<const __nv_bfloat16*>(t.gate.w[d]), a.h2 + t.gate.span_begin[d],
+                         a.gateup, S::INTERMEDIATE, t.gate.span_cols, st), "mtp gate");
+  check(dense::gemv_bf16(reinterpret_cast<const __nv_bfloat16*>(t.up.w[d]), a.h2 + t.up.span_begin[d],
+                         a.gateup + S::INTERMEDIATE, S::INTERMEDIATE, t.up.span_cols, st), "mtp up");
+}
+
+void MtpDrafter::down_card(int d, int i) {
+  (void)i;
+  Decoder& dec = *dec_;
+  dec.use(d);
+  Decoder::Acts& a = dec.acts_[d];
+  const Decoder::TpLayer& t = dec.layers_[S::LAYERS];
+  const cudaStream_t st = dec.stream(d);
+  check(attn::silu_mul(a.inter, a.gateup, a.gateup + S::INTERMEDIATE, S::INTERMEDIATE, st), "mtp silu");
+  check(dense::gemv_bf16(reinterpret_cast<const __nv_bfloat16*>(t.down.w[d]), a.inter + t.down.span_begin[d],
+                         a.y, S::HIDDEN, t.down.span_cols, st), "mtp down");
+}
+
+void MtpDrafter::close_card(int d, int i) {
+  Decoder& dec = *dec_;
+  dec.use(d);
+  Decoder::Acts& a = dec.acts_[d];
+  PerSpan& sp = span_[d];
+  const cudaStream_t st = dec.stream(d);
+  check(attn::axpy(a.x, a.y, 1.0f, S::HIDDEN, st), "mtp mlp residual");
+  // h' for this row: normed, fp32, ready for the batched head and the next row's hidden input.
+  check(dense::rms_norm(a.x, dec.mtp_.norm[d], sp.hrows + std::size_t(i) * S::HIDDEN, S::HIDDEN, EPS, st),
+        "mtp out norm");
+}
+
+bool MtpDrafter::draft_chain(const int* tokens, const float* const* hidden0, int n, int pos,
+                             int* out_tokens, std::string* error) {
+  if (!dec_) {
+    *error = "MtpDrafter: not initialised";
+    return false;
+  }
+  if (!tokens || !hidden0 || !hidden0[0] || !hidden0[1] || !out_tokens || n < 1 || n > kChainMax) {
+    *error = "MtpDrafter: bad chain call";
+    return false;
+  }
+  if (pos < 0 || pos + n > max_pos_) {
+    *error = "MtpDrafter: positions outside the drafter cache";
+    return false;
+  }
+  for (int i = 0; i < n; ++i) {
+    if (tokens[i] < 0 || tokens[i] >= VOCAB) {
+      *error = "MtpDrafter: candidate token outside the vocabulary";
+      return false;
+    }
+  }
+  Decoder& dec = *dec_;
+  try {
+    for (int i = 0; i < n; ++i) {
+      enter_card(0, tokens[i], hidden0, i);
+      enter_card(1, tokens[i], hidden0, i);
+      dec.use(0); dec.round(0, dec.acts_[0].x, S::HIDDEN);
+      dec.use(1); dec.round(1, dec.acts_[1].x, S::HIDDEN);
+
+      qkv_card(0, i);
+      qkv_card(1, i);
+      dec.use(0); dec.round(0, dec.acts_[0].qgate, Q_PROJ_ROWS + 2 * S::KV_DIM);
+      dec.use(1); dec.round(1, dec.acts_[1].qgate, Q_PROJ_ROWS + 2 * S::KV_DIM);
+
+      mixer_card(0, i, pos);
+      mixer_card(1, i, pos);
+      dec.use(0); dec.round(0, dec.acts_[0].y, S::HIDDEN);
+      dec.use(1); dec.round(1, dec.acts_[1].y, S::HIDDEN);
+
+      post_card(0, i);
+      post_card(1, i);
+      dec.use(0); dec.round(0, dec.acts_[0].gateup, 2 * S::INTERMEDIATE);
+      dec.use(1); dec.round(1, dec.acts_[1].gateup, 2 * S::INTERMEDIATE);
+
+      down_card(0, i);
+      down_card(1, i);
+      dec.use(0); dec.round(0, dec.acts_[0].y, S::HIDDEN);
+      dec.use(1); dec.round(1, dec.acts_[1].y, S::HIDDEN);
+
+      close_card(0, i);
+      close_card(1, i);
+    }
+
+    // One batched head pass per span over the n h' rows, argmax with values, one readback, host
+    // merge exactly like step() merges its two argmax floats.
+    for (int d = 0; d < 2; ++d) {
+      dec.use(d);
+      PerSpan& sp = span_[d];
+      const cudaStream_t st = dec.stream(d);
+      attn::Nvfp4GemvBatchArgs g;
+      g.w = dec.head_.w[d];
+      g.scales = dec.head_.s[d];
+      g.scale = dec.head_.scale;
+      g.x = sp.hrows;
+      g.y = sp.logits;
+      g.rows = dec.head_.rows[d];
+      g.cols = S::HIDDEN;
+      g.n = n;
+      check(attn::nvfp4_gemv_batch(g, st), "mtp head batch");
+      check(attn::argmax_rows(sp.logits, n, dec.head_.rows[d], sp.ids, sp.vals, st), "mtp head argmax");
+      check(cudaMemcpyAsync(ids_pinned_ + d * kChainMax, sp.ids, n * sizeof(int), cudaMemcpyDeviceToHost, st),
+            "mtp ids copy");
+      check(cudaMemcpyAsync(vals_pinned_ + d * kChainMax, sp.vals, n * sizeof(float), cudaMemcpyDeviceToHost,
+                            st), "mtp vals copy");
+    }
+    dec.use(0);
+    check(cudaStreamSynchronize(dec.stream(0)), "mtp sync 0");
+    check(cudaSetDevice(dec.dev1_), "mtp sync device");
+    check(cudaStreamSynchronize(dec.stream(1)), "mtp sync 1");
+    dec.use(0);
+    const int rows0 = dec.head_.rows[0];
+    for (int i = 0; i < n; ++i) {
+      const int win = vals_pinned_[kChainMax + i] > vals_pinned_[i] ? 1 : 0;
+      out_tokens[i] = ids_pinned_[win * kChainMax + i] + (win ? rows0 : 0);
+    }
+    return true;
+  } catch (const std::exception& e) {
+    if (error) *error = e.what();
+    return false;
+  }
+}
+
+}  // namespace ingine::arch::qwen38

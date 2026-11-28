@@ -78,7 +78,7 @@ Decoder::~Decoder() {
 // per-tensor scalar from the host side of the load. Both scale paths (FP8 weight_scale, NVFP4
 // weight_scale_2) are the scalar names the uploader parked in TextArena::scalars.
 bool Decoder::build_matmul(const std::vector<TensorSlot>& slots, const std::string& base, Projection p,
-                           int rows, int cols, TpMatmul* out, std::string* error) {
+                           int rows, int cols, TpMatmul* out, std::string* error, bool is_bf16) {
   const TensorSlot* w = find_slot(slots, p, Artifact::Weight);
   if (!w) {
     if (error) *error = base + ": weight slot missing from the plan";
@@ -93,6 +93,15 @@ bool Decoder::build_matmul(const std::vector<TensorSlot>& slots, const std::stri
   out->span_cols = cols / 2;
   out->span_begin[0] = 0;
   out->span_begin[1] = cols / 2;
+  for (int d = 0; d < 2; ++d) {
+    out->w[d] = static_cast<const std::uint8_t*>(arena_->spans[d].device) + w->span_offset[d];
+  }
+  // The MTP block is unquantised: a BF16 plane carries no scale and nvfp4() stays false (s[] null),
+  // which is exactly what the drafter's dense::gemv_bf16 path expects.
+  if (is_bf16) {
+    out->scale = 1.0f;
+    return true;
+  }
   // A matrix weight_scale (not in the host scalar table) marks NVFP4; a 0-D one marks FP8.
   const TensorSlot* s = find_slot(slots, p, Artifact::WeightScale);
   const bool matrix_scale = s != nullptr && arena_->scalars.count(s->source) == 0;
@@ -113,9 +122,6 @@ bool Decoder::build_matmul(const std::vector<TensorSlot>& slots, const std::stri
       return false;
     }
     out->scale = it->second;
-  }
-  for (int d = 0; d < 2; ++d) {
-    out->w[d] = static_cast<const std::uint8_t*>(arena_->spans[d].device) + w->span_offset[d];
   }
   return true;
 }
@@ -217,21 +223,25 @@ bool Decoder::init(const TextArena& arena, int max_pos, std::string* error) {
     if (hscale == arena.scalars.end()) throw StepError("lm_head: no weight_scale_2");
     head_.scale = hscale->second;
 
-    // ------------------------------------------------------------------ layer tables
-    for (int l = 0; l < S::LAYERS; ++l) {
+    // ------------------------------------------------------------------ layer tables (the MTP block is
+    // entry LAYERS of the plan, resolved like a full layer; the trunk loop below never steps it)
+    for (int l = 0; l < S::LAYERS + 1; ++l) {
       const LayerPlan& lp = arena.plan.layers[std::size_t(l)];
       if (lp.layer != l) throw StepError("plan: layer order changed");
       TpLayer& t = layers_[l];
+      const bool bf16 = (l == S::LAYERS);  // the MTP block is unquantised
       const std::string p = "model.language_model.layers." + std::to_string(l) + ".";
-      if (is_full_layer(l)) {
+      // The MTP block is a full-attention layer outside the trunk's 3/1 cycle; lookup is by
+      // Projection, so the name prefix is only the error label.
+      if (is_full_layer(l) || l == S::LAYERS) {
         if (!build_matmul(lp.slots, p + "self_attn.q_proj", Projection::QProj, Q_PROJ_ROWS, S::HIDDEN,
-                          &t.q_proj, error) ||
+                          &t.q_proj, error, bf16) ||
             !build_matmul(lp.slots, p + "self_attn.k_proj", Projection::KProj, S::KV_DIM, S::HIDDEN,
-                          &t.k_proj, error) ||
+                          &t.k_proj, error, bf16) ||
             !build_matmul(lp.slots, p + "self_attn.v_proj", Projection::VProj, S::KV_DIM, S::HIDDEN,
-                          &t.v_proj, error) ||
+                          &t.v_proj, error, bf16) ||
             !build_matmul(lp.slots, p + "self_attn.o_proj", Projection::OProj, S::HIDDEN, S::Q_DIM,
-                          &t.o_proj, error))
+                          &t.o_proj, error, bf16))
           return false;
         t.q_norm[0] = f32_on(lp.slots, p + "self_attn.q_norm", Projection::QNorm, true, 0, error);
         t.q_norm[1] = f32_on(lp.slots, p + "self_attn.q_norm", Projection::QNorm, true, 1, error);
@@ -268,11 +278,11 @@ bool Decoder::init(const TextArena& arena, int max_pos, std::string* error) {
         if (!t.conv_w[0] || !t.dt_bias[0] || !t.a_log[0] || !t.gdn_norm[0] || !t.conv_w[1]) return false;
       }
       if (!build_matmul(lp.slots, p + "mlp.gate_proj", Projection::GateProj, S::INTERMEDIATE, S::HIDDEN,
-                        &t.gate, error) ||
+                        &t.gate, error, bf16) ||
           !build_matmul(lp.slots, p + "mlp.up_proj", Projection::UpProj, S::INTERMEDIATE, S::HIDDEN,
-                        &t.up, error) ||
+                        &t.up, error, bf16) ||
           !build_matmul(lp.slots, p + "mlp.down_proj", Projection::DownProj, S::HIDDEN, S::INTERMEDIATE,
-                        &t.down, error))
+                        &t.down, error, bf16))
         return false;
       t.input_norm[0] = f32_on(lp.slots, p + "input_layernorm", Projection::NormIn, true, 0, error);
       t.input_norm[1] = f32_on(lp.slots, p + "input_layernorm", Projection::NormIn, true, 1, error);
@@ -295,7 +305,20 @@ bool Decoder::init(const TextArena& arena, int max_pos, std::string* error) {
         std::fflush(stdout);
       }
     }
-    // The MTP block (plan layer LAYERS) is placed in the arena and tabled by the Phase 4 module.
+    // MTP glue (fc, the two pre-norms, the drafter norm): resolved from the MTP block's plan entry.
+    {
+      const LayerPlan& mp = arena.plan.layers[std::size_t(S::LAYERS)];
+      if (!build_matmul(mp.slots, "mtp.fc", Projection::MtpFc, S::HIDDEN, 2 * S::HIDDEN, &mtp_.fc, error, true))
+        return false;
+      for (int d = 0; d < 2; ++d) {
+        mtp_.norm[d] = f32_on(mp.slots, "mtp.norm", Projection::MtpNorm, true, d, error);
+        mtp_.pre_fc_embedding[d] =
+            f32_on(mp.slots, "mtp.pre_fc_norm_embedding", Projection::MtpPreFcEmbedding, true, d, error);
+        mtp_.pre_fc_hidden[d] =
+            f32_on(mp.slots, "mtp.pre_fc_norm_hidden", Projection::MtpPreFcHidden, true, d, error);
+        if (!mtp_.norm[d] || !mtp_.pre_fc_embedding[d] || !mtp_.pre_fc_hidden[d]) return false;
+      }
+    }
 
     // ------------------------------------------------------------------ activations, state, caches
     auto alloc = [&](int d, std::size_t bytes) -> void* {

@@ -29,6 +29,8 @@ namespace ingine::arch::qwen38 {
 
 class Decoder {
  public:
+  friend class MtpDrafter;  // model/mtp.h — the pack's own Phase-4 module; shares the step's tables
+
   Decoder();
   ~Decoder();
   Decoder(const Decoder&) = delete;
@@ -47,6 +49,8 @@ class Decoder {
 
   // ---- the graph hooks of decode_graph.h (the capture module drives enqueue on one card's stream;
   // everything else here is the pack's own business) ----
+  // The trunk residual row of span d after the last step (the MTP chain's h_0 input source).
+  const float* residual(int d) const { return acts_[d].x; }
   int max_pos() const { return max_pos_; }
   int capture_pos() const { return kGraphCapturePos; }
   int graph_device(int d) const { return d == 0 ? dev0_ : dev1_; }
@@ -172,7 +176,7 @@ class Decoder {
   void head_card(int d, int pos);
   bool build_graphs(std::string* error);
   bool build_matmul(const std::vector<TensorSlot>& slots, const std::string& base, Projection p, int rows,
-                    int cols, TpMatmul* out, std::string* error);
+                    int cols, TpMatmul* out, std::string* error, bool is_bf16 = false);
   float* f32_on(const std::vector<TensorSlot>& slots, const std::string& base, Projection p, bool plus_one,
                 int span, std::string* error);
 
@@ -185,6 +189,17 @@ class Decoder {
   cudaStream_t stream(int d) const { return d == 0 ? s0_ : s1_; }
 
   TpLayer layers_[Qwen38Shape::LAYERS + 1];  // index LAYERS is the MTP block (loaded, not stepped yet)
+
+  // MTP glue tensors (plan §6): the fc over the concat of the two pre-norms, and the three norms. The
+  // fc is Input-split like every matmul — each span holds half its columns, which for this matrix is
+  // exactly the embedding half (span 0) and the hidden half (span 1).
+  struct TpMtp {
+    TpMatmul fc;
+    const float* norm[2] = {nullptr, nullptr};             // [HIDDEN] drafter output norm
+    const float* pre_fc_embedding[2] = {nullptr, nullptr};  // [HIDDEN]
+    const float* pre_fc_hidden[2] = {nullptr, nullptr};     // [HIDDEN]
+  };
+  TpMtp mtp_;
   HeadMatmul head_;
   const __nv_bfloat16* embed_[2] = {nullptr, nullptr};
   const float* final_norm_[2] = {nullptr, nullptr};
