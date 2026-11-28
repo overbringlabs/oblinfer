@@ -1,8 +1,9 @@
 ---
 id: T-20261128-03
 date: 2026-11-28
-status: parked
-trigger: Next session on qwen38 Phase 4. Correctness is done and committed; this is the speed half of 4-C.
+status: resolved
+trigger: resolved 2026-11-28 (spec7): cross-round h'-seeding compounded hidden drift; trunk-rooted
+  per-round seeds restored live draft1 to 18/22. Kept as the analysis record for 4-D.
 areas: [gpu, qwen38, spec-decode]
 question: >
   Live draft acceptance collapsed (E≈1.09 vs the harness-measured 3.42). Which of two named causes is real?
@@ -61,8 +62,28 @@ positions < newp — NOT overwritten by the next round (drafts start AT newp). H
 either (a) checkpoint the drafter planes too (D2D of the row range, cheap: w rows × 2 KB), or
 (b) rewrite rows p+a+1.. by re-drafting the accepted prefix (extra chain rows). Option (a) is one
 memcpy of ≤ 8 rows — do that.
-EXPERIMENT (one run): restore the drafter planes' row range [p, p+w) from a per-round snapshot
-taken BEFORE the chain call; R2-pattern should flip to accept≥1 broadly; expect E ≈ 3+.
+**FINAL STATE 2026-11-28 (spec6, `/tmp/qwen38-spec6.log`, two fixes + rollback + stats landed):**
+ids gate STILL green (64/64). Drafter-plane snapshot/restore now implemented (`snapshot_rows`/
+`restore_rows` in mtp.cu, wired into the test) — the poison-row hole is closed regardless.
+**live draft1 hit = 1/60** vs harness alpha[1] = 0.836 IN THE SAME BINARY AND RUN. The surviving
+contradiction: R1's draft1 hit with the exact pair form the harness scores at 0.87 —
+(token=fed[9], hrows[a_prev] = MTP h' after the predecessor row) — and R2, same form, same seed
+depth, missed; after R1, every round misses (R3/R4 seeds are clean per the audit above: rows
+below the window are rewritten before read, rejected rows restored, hrows untouched by n=1 calls).
+Two suspects left, in order of cheapness:
+1. **The props chain's row-a h' is subtly not the harness row-a h'** — both are `close_card` rms
+   outputs, but the props call runs AFTER the round's own n=1 draft calls touched hrows rows and
+   the cache rows p.. — dump `hrows[a]` fp32 (64 floats) after a FULL-ACCEPT round and diff against
+   the harness pass's hrows for the same position, one small test addition, one run.
+2. mtp-cache WINDOW divergence for rounds whose drafts start mid-window (R2 starts at 13 where the
+   last chain ended at 12 — but R1 started at 9 where R0 ended at 11 — OVERWRITING downward may be
+   the issue: drafter cache rows above the new chain start hold future-position garbage from the
+   prior round's tail, and the store-then-attend order only cleans them as the chain walks up —
+   R1 attended rows ≤9 clean (10-11 garbage ABOVE window); R2 attended ≤13... rows 13+ garbage
+   ABOVE — same shape — so this only bites if splits read beyond pos. Check the batch store/split
+   bounds for pos+n reach.)
+If both come up clean, E-collapse gets a fresh session; do not burn a third here. The 4-D snapshot
+kernel and staged-ring remain the named speed items after E is restored.
 
 **Unchanged regardless**: 4-D per-row state snapshots (the replay tax) and the staged-ring port are
 the speed items after E restores; correctness is done (`1a046dd` + fixes in this file's commit).
