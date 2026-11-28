@@ -2729,6 +2729,9 @@ void Decoder::ensure_chunk() {
   // against the fp32 tile's 1,270 / 1,276 / 1,095, with the first cache block still byte-identical and decode
   // untouched. QWEN35MOE_PREFILL_FFMA=1 pins the fp32 arithmetic for an A/B.
   chunk_mma_ = std::getenv("QWEN35MOE_PREFILL_FFMA") == nullptr;
+  // Native FP4 for the routed experts, which are NVFP4 in this checkpoint. The dense linears are FP8 and stay on
+  // mma-f16, since there is no e2m1 B operand for them.
+  chunk_fp4_ = chunk_mma_ && std::getenv("QWEN35MOE_PREFILL_FP4") != nullptr;
   // Both serial stages have a sub-block fallback, and these knobs pin it: the A/B the chunk-width kernels are
   // measured against. The mixer's tile and split pins exist for the sweep the rule came from.
   chunk_attn_flash_ = true;
@@ -3192,7 +3195,8 @@ void Decoder::chunk_moe(int l, int n) {
     a1.scratch_down = c1.down;
     a1.plan = c1.plan;
     a1.m = n;
-    a1.gemm = chunk_mma_ ? kernels::PrefillGemm::MmaF16 : kernels::PrefillGemm::Ffma;
+    a1.gemm = chunk_fp4_ ? kernels::PrefillGemm::Fp4Mma
+                         : chunk_mma_ ? kernels::PrefillGemm::MmaF16 : kernels::PrefillGemm::Ffma;
     check(kernels::prefill_moe_apply(a1, s1_), "chunk moe dev1");
     check(cudaEventRecord(cev_x_free_[parity], s1_), "chunk x consumed");
     if (l >= 2) check(cudaStreamWaitEvent(s1_, cev_y_free_[parity], 0), "chunk y free");
@@ -3213,7 +3217,8 @@ void Decoder::chunk_moe(int l, int n) {
   a0.scratch_down = c0.down;
   a0.plan = c0.plan;
   a0.m = n;
-  a0.gemm = chunk_mma_ ? kernels::PrefillGemm::MmaF16 : kernels::PrefillGemm::Ffma;
+  a0.gemm = chunk_fp4_ ? kernels::PrefillGemm::Fp4Mma
+                       : chunk_mma_ ? kernels::PrefillGemm::MmaF16 : kernels::PrefillGemm::Ffma;
   check(kernels::prefill_moe_apply(a0, s_), "chunk moe dev0");
 
   if (hop) {

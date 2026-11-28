@@ -773,7 +773,8 @@ class Decoder {
   bool chunk_ready_ = false;
   int chunk_last_rows_ = 0;   // rows of the last ingested block, and whether it was a chunk or the verify block
   bool chunk_last_ = false;
-  bool chunk_mma_ = false;  // QWEN35MOE_PREFILL_MMA=1: the fp16 tensor-core form instead of the fp32 one
+  bool chunk_mma_ = false;
+  bool chunk_fp4_ = false;  // QWEN35MOE_PREFILL_MMA=1: the fp16 tensor-core form instead of the fp32 one
   // The serial stages at chunk width. QWEN35MOE_PREFILL_ATTN=0 and QWEN35MOE_GDN_CHUNK=0 pin the BATCH_MAX-row
   // loop for either, which is the A/B against the sub-block path; QWEN35MOE_PREFILL_ATTN_TILE (32|64) and
   // QWEN35MOE_PREFILL_ATTN_SPLITS (1..kChunkAttnSplits) pin the mixer's shape for a sweep.
