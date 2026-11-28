@@ -9,10 +9,11 @@ This file is a whiteboard, not a ledger.
 ## agent: qwen38-handoff   since: 2026-11-28T11:45Z
 writing: native/src/arch/qwen38/** (model/mtp.{h,cu}, decoder.{h,cu} accessors)
          native/tests/model/test_qwen38_mtp.cpp  native/tests/model/CMakeLists.txt (append-only)
-next:    4-C host-side: GDN checkpoint/restore primitives (ensure_/checkpoint_/restore_ mirroring the
-         MoE shapes), accept loop in the test (longest-prefix commit), ids-unchanged end-to-end gate,
-         then the spec tok/s table (1k/12k/32k/192k/258k) — GPU only for gates, single gpu-run.sh rows.
-released: 4-B(ii) step_batch VERIFIED 0/72 flips at 36.30 ms/step (1.49× single) — commit next.
+next:    PARKED per owner rule (second wall on live-draft quality): E-live 1.09 vs harness 3.42 — two
+         named hypotheses + one experiment each in todo/20261128_spec-draft-collapse.md, plus 4-D
+         per-row state snapshots (kills the ~30 ms replay tax). Correctness gate is done.
+released: 4-C correctness: spec stream identical to greedy (64/64), verify 0/72 flips re-confirmed in
+          the same run; checkpoint/restore + accept loop + round-position fix committed with this step.
 released: nsys node table landed and written to plan §7 (weights ~920 GB/s ≈ peak — GEMVs are not the
           gap; exchange 4.3 ms byte-bound; Phase-4 projection ~100 tok/s at n=4). TODO rows for the
           staged-ring port + bf16-wire owner call. p3c done, lock clear of me.

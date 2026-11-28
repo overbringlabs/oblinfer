@@ -67,6 +67,16 @@ class Decoder {
   int* token_dev(int d) const { return token_dev_[d]; }
   int graph_pos_nodes_expected() const { return 3 * Qwen38Shape::NUM_FULL_LAYERS; }
   bool prepare_graph(int d, std::string* error);
+  // The verify step's per-row trunk residuals [kBatchMax, HIDDEN] (device, this span's card): after
+  // step_batch returns, row j is the hidden the next speculative round's draft needs for an
+  // accepted depth j. Valid until the next step_batch call.
+  const float* batch_hidden(int d) const { return batch_[d].x; }
+  // Speculative rollback surface (used by the 4-C loop before it lands inside the decoder itself):
+  // checkpoint the GDN/conv state before a verify, restore on rejection. KV needs neither: positions
+  // rewind and the next verify overwrites the rejected rows.
+  bool ensure_checkpoint(std::string* error);
+  void checkpoint_gdn();
+  void restore_gdn();
   // One card's whole step, enqueued in the same relative order the eager per-card calls produce. The
   // three position-bearing launches register their nodes with `cap`. Never switches the device and
   // never syncs: the caller holds the capture window and the device this card owns.
@@ -220,6 +230,13 @@ class Decoder {
     float* next_val_host = nullptr;
   };
   bool ensure_batch_scratch(std::string* error);
+  // Phase 4-C rollback state: a second copy of the GDN recurrent + conv state per span, checkpointed
+  // before a speculative verify and restored on rejection (the trunk KV needs no copy — positions
+  // rewind and the next verify overwrites the stale rows).
+  // Phase 4-C rollback state: a second copy of the GDN recurrent + conv state per span. The buffers
+  // are owned here; the public entry points above drive the copies.
+  float* ckpt_state_[2] = {nullptr, nullptr};  // [NUM_LINEAR_LAYERS, heads, k, v] + conv tail
+  float* ckpt_conv_[2] = {nullptr, nullptr};
   // One span's n-row GEMV against a resolved plane pair: same span-column story as gemv(), widened
   // to n rows with explicit strides; y is [n, rows] at row pitch ys.
   void gb(int d, const TpMatmul& m, const float* x, int xs, float* y, int ys, int rows, int n);

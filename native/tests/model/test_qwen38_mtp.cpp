@@ -235,6 +235,132 @@ int main(int argc, char** argv) {
     }
     cudaDeviceSynchronize();
   }
+
+  // ---- Phase 4-C gate: the full speculative loop, end to end. Prompt via step(), then rounds of
+  // [chain-draft window, checkpoint, batched verify, longest-prefix commit, self-fed re-drafts].
+  // Gate: the committed token stream equals the greedy run's exactly, ids in order, until the same
+  // count. Speed is reported, not gated — that's the optimization pass (staged ring, k tuning).
+  {
+    const int k = chain;
+    qwen::Decoder dec;
+    if (!dec.init(arena, max_pos, &error)) {
+      std::printf("FAIL spec decoder init: %s\n", error.c_str());
+      return 1;
+    }
+    qwen::MtpDrafter dr;
+    if (!dr.init(dec, max_pos, &error)) {
+      std::printf("FAIL spec drafter init: %s\n", error.c_str());
+      return 1;
+    }
+    // Prompt prologue: single steps, staging the trunk residual at the last prompt position.
+    int p = 0;
+    int t = prompt[0];
+    std::vector<int> spec;  // tokens the spec loop consumes at generation positions
+    for (; std::size_t(p) < prompt.size() - 1; ++p) {
+      int nx = -1;
+      if (!dec.step(t, p, &nx, &error)) {
+        std::printf("FAIL spec prompt step: %s\n", error.c_str());
+        return 1;
+      }
+      t = prompt[std::size_t(p) + 1];
+    }
+    {
+      int nx = -1;
+      if (!dec.step(t, p, &nx, &error)) {
+        std::printf("FAIL spec prompt end: %s\n", error.c_str());
+        return 1;
+      }
+      t = nx;  // first generated token, to consume at position p+1
+      ++p;
+    }
+    cudaDeviceSynchronize();
+    // h = trunk residual after the last consumed prompt token: stash row p-1 (the loop staged
+    // residual-after-position-i into row i, and the prologue just consumed position p-1).
+    std::vector<const float*> h = {stash[0] + std::size_t(p - 1) * S::HIDDEN,
+                                   stash[1] + std::size_t(p - 1) * S::HIDDEN};
+    int rounds = 0;
+    const auto t2 = std::chrono::steady_clock::now();
+    while (std::size_t(spec.size()) < std::size_t(gen)) {
+      // Candidates: the committed token t at position p, then (k-1) self-fed drafts. Positions run
+      // p, p+1, ... for the consumed tokens (t, c1, c2...): c_j is produced at row position p+j-1,
+      // reading the pair (candidate, hidden-after-its-predecessor) the chain's own h' buffer feeds.
+      std::vector<int> W = {t};
+      std::vector<const float*> hid = h;
+      for (int j = 1; j < k && std::size_t(spec.size()) + std::size_t(j) < std::size_t(gen) + 1; ++j) {
+        int one = -1;
+        if (!dr.draft_chain(W.data(), hid.data(), 1, p + j - 1, &one, &error)) {
+          std::printf("FAIL spec draft at round %d: %s\n", rounds, error.c_str());
+          return 1;
+        }
+        W.push_back(one);
+        hid = {dr.chain_hidden(0), dr.chain_hidden(1)};
+      }
+      const int w = int(W.size());
+      // Chain over the window for the model-independent proposals, then verify with a checkpoint.
+      std::vector<int> props(std::size_t(w), -1);
+      if (!dr.draft_chain(W.data(), h.data(), w, p, props.data(), &error)) {
+        std::printf("FAIL spec chain: %s\n", error.c_str());
+        return 1;
+      }
+      if (!dec.ensure_checkpoint(&error)) {
+        std::printf("FAIL checkpoint: %s\n", error.c_str());
+        return 1;
+      }
+      dec.checkpoint_gdn();
+      std::vector<int> m(std::size_t(w), -1);
+      if (!dec.step_batch(W.data(), w, p, m.data(), &error)) {
+        std::printf("FAIL spec verify: %s\n", error.c_str());
+        return 1;
+      }
+      // Longest accepted prefix: W[j+1] == m[j] while it holds.
+      int a = 0;
+      while (a + 1 < w && W[std::size_t(a + 1)] == m[std::size_t(a)]) ++a;
+      for (int j = 0; j <= a && std::size_t(spec.size()) < std::size_t(gen); ++j) {
+        spec.push_back(W[std::size_t(j)]);
+      }
+      // Roll the state back to just after the last accepted token, then replay the accepted rows.
+      if (a + 1 < w) {
+        dec.restore_gdn();
+        std::vector<int> sub(W.begin(), W.begin() + a + 1);
+        std::vector<int> msub(std::size_t(a + 1), -1);
+        if (!dec.step_batch(sub.data(), a + 1, p, msub.data(), &error)) {
+          std::printf("FAIL spec replay: %s\n", error.c_str());
+          return 1;
+        }
+        m[a] = msub[std::size_t(a)];  // the replayed (correctly-conditioned) model next
+      }
+      // Next round: token = model's own next at the last accepted row. The draft pairing the alpha
+      // harness measured (alpha[2]=0.869) is (token, MTP's own h' from the previous chain row) — so
+      // the carry starts from the chain's h' row a, NOT the trunk residual; feeding trunk h makes the
+      // first draft echo m_a (measured: E collapsed to 2.03 that way). Position newp continues the
+      // chain's row numbering, matching how row a+1 would have run had its candidate been right.
+      t = m[std::size_t(a)];
+      const int newp = p + a + 1;
+      h = {dr.chain_hidden(0) + std::size_t(a) * S::HIDDEN,
+           dr.chain_hidden(1) + std::size_t(a) * S::HIDDEN};
+      p = newp;
+      ++rounds;
+      if (std::size_t(p) >= std::size_t(max_pos) - std::size_t(k)) break;
+    }
+    const double sms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t2).count();
+    // Ground truth: the greedy pass consumed fed[8 .. 8+gen-1] at the generation positions.
+    int bad = 0;
+    for (std::size_t i = 0; i < spec.size() && i < std::size_t(gen); ++i) {
+      if (spec[i] != fed[prompt.size() + i]) {
+        if (bad < 4) std::printf("  spec diverges at %zu: %d vs %d\n", i, spec[i], fed[prompt.size() + i]);
+        ++bad;
+      }
+    }
+    std::printf("INFO spec: %zu tokens in %d rounds, %.2f tok/s (%.1f ms/token)\n", spec.size(),
+                rounds, spec.size() / (sms / 1000.0), rounds ? sms / spec.size() : 0.0);
+    if (bad == 0 && spec.size() == std::size_t(gen)) {
+      std::printf("PASS speculative stream identical to greedy (%zu tokens)\n", spec.size());
+    } else {
+      std::printf("FAIL speculative stream: %d mismatches, %zu/%d tokens\n", bad, spec.size(), gen);
+      ok = false;
+    }
+  }
   for (int d = 0; d < 2; ++d) cudaFree(stash[d]);
   qwen::free_text_arena(&arena);
   std::printf(ok ? "ALL PASS\n" : "FAILURES\n");

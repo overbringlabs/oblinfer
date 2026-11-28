@@ -879,7 +879,6 @@ bool Decoder::build_graphs(std::string* error) {
 
 bool Decoder::ensure_batch_scratch(std::string* error) {
   try {
-    namespace bk = kernels;
     for (int d = 0; d < 2; ++d) {
       const int dev = d == 0 ? dev0_ : dev1_;
       check(cudaSetDevice(dev), "batch scratch device");
@@ -939,6 +938,55 @@ bool Decoder::ensure_batch_scratch(std::string* error) {
     if (error) *error = e.what();
     return false;
   }
+}
+
+bool Decoder::ensure_checkpoint(std::string* error) {
+  if (ckpt_state_[0] && ckpt_state_[1]) return true;
+  try {
+    const std::size_t state_f = std::size_t(NUM_LINEAR_LAYERS) * S::LIN_VALUE_HEADS * LIN_KEY_DIM * LIN_VALUE_DIM;
+    const std::size_t conv_f = std::size_t(NUM_LINEAR_LAYERS) * (CONV_K - 1) * S::LIN_CONV_DIM;
+    for (int d = 0; d < 2; ++d) {
+      const int dev = d == 0 ? dev0_ : dev1_;
+      check(cudaSetDevice(dev), "ckpt device");
+      check(cudaMalloc(reinterpret_cast<void**>(&ckpt_state_[d]), state_f * 4), "ckpt state alloc");
+      owned_.emplace_back(dev, static_cast<void*>(ckpt_state_[d]));
+      check(cudaMalloc(reinterpret_cast<void**>(&ckpt_conv_[d]), conv_f * 4), "ckpt conv alloc");
+      owned_.emplace_back(dev, static_cast<void*>(ckpt_conv_[d]));
+    }
+    check(cudaSetDevice(dev0_), "ckpt restore device");
+    return true;
+  } catch (const std::exception& e) {
+    if (error) *error = e.what();
+    return false;
+  }
+}
+
+// One D2D pair each way per span; ~157 MB each copy, ~0.35 ms per span at streaming bandwidth, the two
+// cards' copies run on their own streams (MoE pack's measured checkpoint cost, same shape of buffer).
+void Decoder::checkpoint_gdn() {
+  const std::size_t state_f = std::size_t(NUM_LINEAR_LAYERS) * S::LIN_VALUE_HEADS * LIN_KEY_DIM * LIN_VALUE_DIM;
+  const std::size_t conv_f = std::size_t(NUM_LINEAR_LAYERS) * (CONV_K - 1) * S::LIN_CONV_DIM;
+  for (int d = 0; d < 2; ++d) {
+    use(d);
+    check(cudaMemcpyAsync(ckpt_state_[d], acts_[d].gdn_state, state_f * 4, cudaMemcpyDeviceToDevice,
+                          stream(d)), "ckpt state");
+    check(cudaMemcpyAsync(ckpt_conv_[d], acts_[d].conv_state, conv_f * 4, cudaMemcpyDeviceToDevice,
+                          stream(d)), "ckpt conv");
+  }
+  use(0);
+}
+
+void Decoder::restore_gdn() {
+  const std::size_t state_f = std::size_t(NUM_LINEAR_LAYERS) * S::LIN_VALUE_HEADS * LIN_KEY_DIM * LIN_VALUE_DIM;
+  const std::size_t conv_f = std::size_t(NUM_LINEAR_LAYERS) * (CONV_K - 1) * S::LIN_CONV_DIM;
+  for (int d = 0; d < 2; ++d) {
+    use(d);
+    check(cudaMemcpyAsync(acts_[d].gdn_state, ckpt_state_[d], state_f * 4, cudaMemcpyDeviceToDevice,
+                          stream(d)), "restore state");
+    check(cudaMemcpyAsync(acts_[d].conv_state, ckpt_conv_[d], conv_f * 4, cudaMemcpyDeviceToDevice,
+                          stream(d)), "restore conv");
+  }
+  use(0);
 }
 
 void Decoder::gb(int d, const TpMatmul& m, const float* x, int xs, float* y, int ys, int rows, int n) {

@@ -16,6 +16,19 @@ get here".
 
 ## Last completed
 
+- 2026-11-28: `qwen38` Phase 4 through 4-C correctness, with the speed half parked by owner rule.
+  4-B verify (`step_batch`) gate: teacher-forced n=4, **0/72 row flips**, 36.4 ms/step = 1.49× a
+  single token (inside the 1.6× bar). 4-C loop gate: **speculative stream identical to greedy, 64/64
+  tokens** — draft chain, GDN/conv checkpoint, batched verify, longest-prefix commit, replay
+  rollback, all deterministic. Speed parked at 16.96 tok/s (E_live 1.09 vs measured harness E 3.42):
+  two named hypotheses, one experiment each, plus the 4-D per-row state-snapshot design that kills
+  the ~30 ms replay tax — `todo/20261128_spec-draft-collapse.md`. Also today: drafter alpha
+  measured 0.836 (beats llama.cpp's published 0.77 on this checkpoint), the llama.cpp A/B that
+  retired the plan's §1 speculation assumption (their 80 = 2.32× over a raw 31.3), the nsys node
+  table that retired the graphs-are-the-lever assumption (weights ≈ peak DRAM; gap = exchange +
+  elementwise), supra's dual-5070 pair confirmed as the standing constraint, and the GPU-lock
+  discipline adopted after my sweep blocked a colleague's queue (~70 min, acknowledged on the board).
+
 - 2026-11-28: `qwen38` Phase 3 measured through, with a reference correction that reorders the roadmap.
   The CUDA-graph decode step landed (`b096ed6`): one 1366-node graph per card, ids 16/16 identical to
   eager, determinism green, and the eager path itself re-gated byte-identical after the per-card
