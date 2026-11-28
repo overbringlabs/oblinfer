@@ -16,6 +16,19 @@ get here".
 
 ## Last completed
 
+- 2026-11-28: `qwen38` Phase 3 measured through, with a reference correction that reorders the roadmap.
+  The CUDA-graph decode step landed (`b096ed6`): one 1366-node graph per card, ids 16/16 identical to
+  eager, determinism green, and the eager path itself re-gated byte-identical after the per-card
+  refactor. Full eager→graphed table on the dual-5070 pair: 1k 40.1→41.6, 128k 35.9→36.0, 258k
+  32.4→33.0 — graphs bought ~+1.5 tok/s because the eager launches were already hiding under the GPU
+  work; nocoll probe prices the 512-round exchange chain at ~4.3 ms/token. Decisive A/B on the
+  reference (`/tmp/qwen38-ab.log`): llama.cpp DaisyRose with the draft-mtp flags toggled runs 72.6
+  ON vs 31.3 OFF at the same depth — their 80 IS the 2.32× speculation multiplier over a raw n=1
+  BELOW ours (41.6), disproving handoff §1's paper inference "their speculation buys nothing"
+  (lesson L-20261128-01: toggle the mechanism and measure before crediting it). Consequence: Phase 4
+  (MTP + batched verify) is now the path past 80, riding on a substrate that already leads theirs at
+  n=1; closing 41.6→floor stays what multiplies the final number.
+
 - 2026-11-28: `qwen38` Phase 1+2 green. Phase 1 (owner-closed at text-level parity): TP loader places 1,861 tensors
   into two 11,251 MiB arenas, planes byte-checked, decode deterministic, llama.cpp 16/16 byte-identical at matched
   cache types (`func main()…`). Phase 2: `kernels_qwen38_attn` 16/16 PASS at the 24/4 geometry incl. bitwise
