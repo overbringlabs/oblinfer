@@ -8,8 +8,9 @@
 // mixer is head-split (card d owns KV heads 2d, 2d+1 in its own cache and query heads 12d..12d+11);
 // lm_head keeps the vocab split, each card argmaxes its own half, and the step merges two host floats.
 //
-// This is the eager, unbatched, graph-free path: parity first. Flash attention splits, the verify batch,
-// the MTP drafter and CUDA graphs are the later phases' (plan 20261127_qwen38-27b-handoff.md §7).
+// The eager path is the Phase 1 correctness path; Phase 3 added the per-card CUDA-graph step (pass
+// QWEN38_GRAPH=1, decode_graph.h) and the flash-attention splits. The verify batch and the MTP drafter
+// are Phase 4 (plan 20261127_qwen38-27b-handoff.md §7).
 #pragma once
 
 #include <cstdint>
@@ -21,6 +22,7 @@
 
 #include "arch/qwen38/kernels/attn/decode_attn.h"
 #include "arch/qwen38/model/collective.h"
+#include "arch/qwen38/model/decode_graph.h"
 #include "arch/qwen38/model/uploader.h"
 
 namespace ingine::arch::qwen38 {
@@ -38,11 +40,28 @@ class Decoder {
   bool init(const TextArena& arena, int max_pos, std::string* error);
 
   // Runs one token at `pos` (0-based, strictly increasing) on both spans and writes the greedy next
-  // token. Returns false with `error` set when a launch or a round fails.
+  // token. Returns false with `error` set when a launch or a round fails. With QWEN38_GRAPH=1 the step
+  // runs as one replayed graph per card (Phase 3, decode_graph.h); a refused capture turns the run
+  // eager for good and says why.
   bool step(int token, int pos, int* next_token, std::string* error);
 
+  // ---- the graph hooks of decode_graph.h (the capture module drives enqueue on one card's stream;
+  // everything else here is the pack's own business) ----
+  int max_pos() const { return max_pos_; }
+  int capture_pos() const { return kGraphCapturePos; }
+  int graph_device(int d) const { return d == 0 ? dev0_ : dev1_; }
+  cudaStream_t graph_stream(int d) const { return stream(d); }
+  int* token_dev(int d) const { return token_dev_[d]; }
+  int graph_pos_nodes_expected() const { return 3 * Qwen38Shape::NUM_FULL_LAYERS; }
+  bool prepare_graph(int d, std::string* error);
+  // One card's whole step, enqueued in the same relative order the eager per-card calls produce. The
+  // three position-bearing launches register their nodes with `cap`. Never switches the device and
+  // never syncs: the caller holds the capture window and the device this card owns.
+  void enqueue_graph_card(int d, int pos, GraphCapture* cap);
+
   // Rounds enqueued by the steps so far (a property of the call sites, reported once per run).
-  int rounds() const { return rounds_; }
+  // A replayed graph never calls round(), so its fixed per-token count is added here instead.
+  int rounds() const { return rounds_ + graph_replays_ * kRoundsPerToken; }
   int attn_splits() const { return attn_splits_; }
   kernels::KvType kv_type_k() const { return kv_type_k_; }
   kernels::KvType kv_type_v() const { return kv_type_v_; }
@@ -136,6 +155,22 @@ class Decoder {
   void body(int token, int pos);
   void round(int d, float* block, int n);
   void gemv(int d, const TpMatmul& m, const float* x, float* y, int rows);
+
+  // The per-card phase units both drivers share: the eager layer functions run each phase for d=0
+  // then d=1 (the Phase-1/2/3 sequence, unchanged), and the capture pass runs the same units for one
+  // card in sequence order. A unit never calls cudaSetDevice and never syncs; the eager driver owns
+  // the span switch (use(d)), and the graph module owns the device for a capture window.
+  void use(int d);  // .cu: the eager drivers' span switch (the capture pass never calls it)
+  void norm_in_card(int d, int l);
+  void gdn_qkv_card(int d, int l);
+  void gdn_body_card(int d, int l, int lin);
+  void attn_proj_card(int d, int l);
+  void attn_body_card(int d, int l, int pos, int cache, GraphCapture* cap);
+  void mlp_up_card(int d, int l);
+  void mlp_down_card(int d, int l);
+  void mlp_res_card(int d, int l);
+  void head_card(int d, int pos);
+  bool build_graphs(std::string* error);
   bool build_matmul(const std::vector<TensorSlot>& slots, const std::string& base, Projection p, int rows,
                     int cols, TpMatmul* out, std::string* error);
   float* f32_on(const std::vector<TensorSlot>& slots, const std::string& base, Projection p, bool plus_one,
@@ -170,6 +205,18 @@ class Decoder {
   int capture_layer_ = -1;   // Phase 2 seam; -1 = no capture
   bool capture_hit_ = false;
   LayerCapture capture_;
+
+  // Phase 3 graph decode. use_graph_ is QWEN38_GRAPH=1, cleared for good by the first capture
+  // refusal. The capture pass routes round() through the frozen per-card sequence (cap_rounds_),
+  // identical for both cards so the replayed slot pairings agree; the eager counter is untouched.
+  bool use_graph_ = false;
+  CardGraph graphs_[2];
+  int* token_dev_[2] = {nullptr, nullptr};
+  bool capturing_ = false;
+  int cap_rounds_ = 0;
+  int graph_replays_ = 0;
+  static constexpr int kGraphCapturePos = 2;      // any in-cache pos; the replay patches it
+  static constexpr int kRoundsPerToken = 2 * Qwen38Shape::LAYERS * 4;  // round() calls per step
 
   // Init-time conversions (FP32 views of BF16 planes) and their owner device, freed by the destructor.
   std::vector<std::pair<int, void*>> owned_;

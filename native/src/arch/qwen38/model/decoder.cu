@@ -3,6 +3,7 @@
 #include <cuda_runtime.h>
 
 #include <cmath>
+#include <cstddef>
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
@@ -48,6 +49,8 @@ const TensorSlot* find_slot(const std::vector<TensorSlot>& slots, Projection p, 
 Decoder::Decoder() = default;
 
 Decoder::~Decoder() {
+  qwen_graph_free(&graphs_[0]);
+  qwen_graph_free(&graphs_[1]);
   for (auto& [dev, p] : owned_) {
     cudaSetDevice(dev);
     cudaFree(p);
@@ -162,6 +165,15 @@ bool Decoder::init(const TextArena& arena, int max_pos, std::string* error) {
     // Qwen3.8 entries); the env vars exist for A/B runs, and the drafter's K4V4 arrives with Phase 4.
     kv_type_k_ = kv_from_env(std::getenv("QWEN38_CTK"), kernels::KvType::Q8_0);
     kv_type_v_ = kv_from_env(std::getenv("QWEN38_CTV"), kernels::KvType::Q4_0);
+    // Phase 3 graph decode: one captured replay per card (decode_graph.h). The step trace and the
+    // NOCOLL fault-hunt are eager diagnostics and switch the graphs off.
+    use_graph_ = std::getenv("QWEN38_GRAPH") && std::string(std::getenv("QWEN38_GRAPH")) == "1";
+    if (use_graph_ && (step_trace_ || nocoll_)) {
+      std::fprintf(stderr, "[qwen38] QWEN38_GRAPH=1 ignored: %s runs eager\n",
+                   step_trace_ ? "QWEN38_STEP_TRACE" : "QWEN38_NOCOLL");
+      std::fflush(stderr);
+      use_graph_ = false;
+    }
     arena_ = &arena;
     max_pos_ = max_pos;
     dev0_ = arena.spans[0].cuda_device;
@@ -401,28 +413,209 @@ void Decoder::gemv(int d, const TpMatmul& m, const float* x, float* y, int rows)
 void Decoder::round(int d, float* block, int n) {
   if (nocoll_) return;  // QWEN38_NOCOLL=1: skip the handshake so a kernel fault surfaces on its own
   // round() is called once per card for each logical round (d=0 then d=1), so both cards of a round
-  // must share a slot: key it on the pair index, not the per-call count.
-  const int slot = (rounds_ / 2) % ring_.slots();
+  // must share a slot: key it on the pair index, not the per-call count. The capture pass sees one
+  // card only; its slot sequence is the same 0,1,2,... the eager pairing produces per card, and the
+  // frozen order repeats identically on the other card's graph, keeping every round paired.
+  const int seq = capturing_ ? cap_rounds_++ : rounds_ / 2;
+  const int slot = seq % ring_.slots();
   check(ring_.post_sum(d, slot, block, block, n, stream(d)), "exchange round");
   if (step_trace_) std::printf("[round] card %d slot %d n %d\n", d, slot, n), std::fflush(stdout);
-  ++rounds_;
+  if (!capturing_) ++rounds_;
 }
 
-void Decoder::linear_layer(int l, int pos) {
-  (void)pos;
+// ------------------------------------------------------------------ per-card phase units
+//
+// Each unit enqueues strictly on stream(d) and assumes the caller made this span's device current:
+// the eager drivers call use(d) between spans, and the graph module sets the device once for a whole
+// capture window (a cudaSetDevice inside a capture would execute the peer's launch once at capture
+// time instead of holding it — plan §8). The eager sequence is the Phase-1..3 order unchanged:
+// every phase runs for d=0 then d=1, so the per-card relative order the capture pass enqueues is
+// exactly what the eager path produced on that stream all along.
+
+void Decoder::use(int d) {
+  check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "span device");
+}
+
+void Decoder::norm_in_card(int d, int l) {
+  const Acts& a = acts_[d];
+  check(dense::rms_norm(a.x, layers_[l].input_norm[d], a.h, S::HIDDEN, EPS, stream(d)), "input norm");
+}
+
+void Decoder::gdn_qkv_card(int d, int l) {
   const TpLayer& t = layers_[l];
-  for (int d = 0; d < 2; ++d) {
-    const Acts& a = acts_[d];
-    check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "span device");
-    check(dense::rms_norm(a.x, t.input_norm[d], a.h, S::HIDDEN, EPS, stream(d)), "input norm");
-  }
+  const Acts& a = acts_[d];
   // Group: qkv + z read the same sliced residual; one summed block feeds conv and the gate norm.
+  gemv(d, t.in_qkv, a.h, a.qkvz, S::LIN_CONV_DIM);
+  gemv(d, t.in_z, a.h, a.qkvz + S::LIN_CONV_DIM, S::LIN_VALUE_DIM_TOT);
+  round(d, a.qkvz, S::LIN_CONV_DIM + S::LIN_VALUE_DIM_TOT);
+}
+
+void Decoder::gdn_body_card(int d, int l, int lin) {
+  const TpLayer& t = layers_[l];
+  const Acts& a = acts_[d];
+  const cudaStream_t st = stream(d);
+  if (step_trace_) std::printf("[host] layer %d d %d body start\n", l, d), std::fflush(stdout);
+  check(dense::gemv_bf16(t.in_a[d], a.h, a.a, S::LIN_VALUE_HEADS, S::HIDDEN, st), "in_proj_a");
+  check(dense::gemv_bf16(t.in_b[d], a.h, a.b, S::LIN_VALUE_HEADS, S::HIDDEN, st), "in_proj_b");
+  if (step_trace_) std::printf("[host] layer %d d %d gates gemv ok\n", l, d), std::fflush(stdout);
+
+  gdn::ConvStepArgs conv;
+  conv.x = a.qkvz;
+  conv.weight = t.conv_w[d];
+  conv.history = a.conv_state + std::size_t(lin) * (CONV_K - 1) * S::LIN_CONV_DIM;
+  conv.y = a.qkv2;
+  conv.conv_dim = S::LIN_CONV_DIM;
+  check(gdn::conv_silu_step(conv, st), "conv step");
+
+  gdn::GdnGateArgs gates;
+  gates.a = a.a;
+  gates.b = a.b;
+  gates.dt_bias = t.dt_bias[d];
+  gates.a_log = t.a_log[d];
+  gates.beta = a.beta;
+  gates.g = a.g;
+  gates.heads = S::LIN_VALUE_HEADS;
+  check(gdn::gdn_gates(gates, st), "gdn gates");
+  if (step_trace_) std::printf("[host] layer %d d %d conv+gates ok\n", l, d), std::fflush(stdout);
+
+  gdn::GdnStepArgs step;
+  step.q = a.qkv2;
+  step.k = a.qkv2 + S::LIN_KEY_DIM_TOT;
+  step.v = a.qkv2 + 2 * S::LIN_KEY_DIM_TOT;
+  step.beta = a.beta;
+  step.g = a.g;
+  step.state = a.gdn_state + std::size_t(lin) * S::LIN_VALUE_HEADS * LIN_KEY_DIM * LIN_VALUE_DIM;
+  step.out = a.gout;
+  step.v_heads = S::LIN_VALUE_HEADS;
+  check(gdn::gdn_recurrent_step(step, st), "gdn step");
+
+  gdn::GatedNormArgs norm;
+  norm.x = a.gout;
+  norm.z = a.qkvz + S::LIN_CONV_DIM;
+  norm.weight = t.gdn_norm[d];
+  norm.v_heads = S::LIN_VALUE_HEADS;
+  norm.v_dim = LIN_VALUE_DIM;
+  norm.eps = EPS;
+  check(gdn::gated_norm(norm, st), "gdn norm");
+  if (step_trace_) std::printf("[host] layer %d d %d gdn step+norm ok\n", l, d), std::fflush(stdout);
+
+  gemv(d, t.out_proj, a.gout, a.y, S::HIDDEN);
+  round(d, a.y, S::HIDDEN);
+  if (step_trace_) std::printf("[host] layer %d d %d round returned\n", l, d), std::fflush(stdout);
+  check(attn::axpy(a.x, a.y, 1.0f, S::HIDDEN, st), "attention residual");
+  if (step_trace_) std::printf("[host] layer %d d %d axpy ok\n", l, d), std::fflush(stdout);
+  check(dense::rms_norm(a.x, t.post_norm[d], a.h2, S::HIDDEN, EPS, st), "post norm");
+  if (step_trace_) std::printf("[host] layer %d d %d post norm ok\n", l, d), std::fflush(stdout);
+}
+
+void Decoder::attn_proj_card(int d, int l) {
+  const TpLayer& t = layers_[l];
+  const Acts& a = acts_[d];
+  gemv(d, t.q_proj, a.h, a.qgate, Q_PROJ_ROWS);
+  gemv(d, t.k_proj, a.h, a.qgate + Q_PROJ_ROWS, S::KV_DIM);
+  gemv(d, t.v_proj, a.h, a.qgate + Q_PROJ_ROWS + S::KV_DIM, S::KV_DIM);
+  round(d, a.qgate, Q_PROJ_ROWS + 2 * S::KV_DIM);
+}
+
+void Decoder::attn_body_card(int d, int l, int pos, int cache, GraphCapture* cap) {
+  const TpLayer& t = layers_[l];
+  Acts& a = acts_[d];
+  const cudaStream_t st = stream(d);
+
+  attn::SplitQGateArgs split;
+  split.qgate = a.qgate;
+  split.q = a.q;
+  split.gate = a.gate;
+  split.heads = S::HEADS;
+  split.head_dim = HEAD_DIM;
+  check(attn::split_q_gate(split, st), "split q/gate");
+
+  attn::NormRopeArgs rope;
+  rope.q = a.q;
+  rope.k = a.qgate + Q_PROJ_ROWS;
+  rope.q_weight = t.q_norm[d];
+  rope.k_weight = t.k_norm[d];
+  rope.pos = pos;
+  rope.eps = EPS;
+  if (cap != nullptr) cap->begin(st);
+  check(attn::qk_norm_rope(rope, st), "qk norm rope");
+  if (cap != nullptr) cap->end(st, &rope, sizeof(rope), offsetof(attn::NormRopeArgs, pos));
+
+  attn::DecodeAttnArgs dec;
+  dec.q = a.q;
+  dec.k_new = a.qgate + Q_PROJ_ROWS;
+  dec.v_new = a.qgate + Q_PROJ_ROWS + S::KV_DIM;
+  dec.k_cache = a.kv_k[cache];
+  dec.v_cache = a.kv_v[cache];
+  dec.kv_type_k = kv_type_k_;
+  dec.kv_type_v = kv_type_v_;
+  dec.out = a.attn;
+  dec.pos = pos;
+  dec.max_pos = max_pos_;
+  dec.head_begin = d * (S::HEADS / 2);
+  dec.head_count = S::HEADS / 2;
+  dec.kv_heads = 2;
+  dec.kv_head_base = d * 2;
+  // Flash decode: store, split into attn_splits_ columns (one wave per card), merge. Empty columns
+  // write the neutral state, so no zeroing is needed between positions.
+  dec.partial = nullptr;
+  dec.splits = 0;
+  if (cap != nullptr) cap->begin(st);
+  check(attn::decode_kv_store(dec, st), "kv store");
+  if (cap != nullptr) cap->end(st, &dec, sizeof(dec), offsetof(attn::DecodeAttnArgs, pos));
+  dec.splits = splits_at(pos);
+  dec.partial = a.partial;
+  if (cap != nullptr) cap->begin(st);
+  check(attn::decode_split(dec, dec.splits, st), "attn split");
+  if (cap != nullptr) cap->end(st, &dec, sizeof(dec), offsetof(attn::DecodeAttnArgs, pos));
+  // The combine reads only the partial columns, never the position: no window around it.
+  check(attn::decode_combine(dec, st), "attn combine");
+
+  attn::OutputGateArgs gate;
+  gate.x = a.attn + std::size_t(d) * (S::HEADS / 2) * HEAD_DIM;
+  gate.gate = a.gate + std::size_t(d) * (S::HEADS / 2) * HEAD_DIM;
+  gate.count = (S::HEADS / 2) * HEAD_DIM;
+  check(attn::output_gate(gate, st), "output gate");
+
+  gemv(d, t.o_proj, a.attn, a.y, S::HIDDEN);
+  round(d, a.y, S::HIDDEN);
+  check(attn::axpy(a.x, a.y, 1.0f, S::HIDDEN, st), "attention residual");
+  check(dense::rms_norm(a.x, t.post_norm[d], a.h2, S::HIDDEN, EPS, st), "post norm");
+}
+
+void Decoder::mlp_up_card(int d, int l) {
+  const TpLayer& t = layers_[l];
+  const Acts& a = acts_[d];
+  gemv(d, t.gate, a.h2, a.gateup, S::INTERMEDIATE);
+  gemv(d, t.up, a.h2, a.gateup + S::INTERMEDIATE, S::INTERMEDIATE);
+  round(d, a.gateup, 2 * S::INTERMEDIATE);
+}
+
+void Decoder::mlp_down_card(int d, int l) {
+  const TpLayer& t = layers_[l];
+  const Acts& a = acts_[d];
+  check(attn::silu_mul(a.inter, a.gateup, a.gateup + S::INTERMEDIATE, S::INTERMEDIATE, stream(d)),
+        "silu mul");
+  gemv(d, t.down, a.inter, a.y, S::HIDDEN);
+  round(d, a.y, S::HIDDEN);
+}
+
+void Decoder::mlp_res_card(int d, int l) {
+  (void)l;
+  const Acts& a = acts_[d];
+  check(attn::axpy(a.x, a.y, 1.0f, S::HIDDEN, stream(d)), "mlp residual");
+}
+
+// ---------------------------------------------------------------------------------------------- drivers
+
+void Decoder::linear_layer(int l, int pos) {
   for (int d = 0; d < 2; ++d) {
-    const Acts& a = acts_[d];
-    check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "span device");
-    gemv(d, t.in_qkv, a.h, a.qkvz, S::LIN_CONV_DIM);
-    gemv(d, t.in_z, a.h, a.qkvz + S::LIN_CONV_DIM, S::LIN_VALUE_DIM_TOT);
-    round(d, a.qkvz, S::LIN_CONV_DIM + S::LIN_VALUE_DIM_TOT);
+    use(d);
+    norm_in_card(d, l);
+  }
+  for (int d = 0; d < 2; ++d) {
+    use(d);
+    gdn_qkv_card(d, l);
   }
   if (step_trace_) {
     // Report what each stream sync and each round launch actually returned; a silent 0/0 direction
@@ -442,61 +635,8 @@ void Decoder::linear_layer(int l, int pos) {
   int lin = 0;
   for (int i = 0; i < l; ++i) lin += is_full_layer(i) ? 0 : 1;
   for (int d = 0; d < 2; ++d) {
-    const Acts& a = acts_[d];
-    const cudaStream_t st = stream(d);
-    check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "span device");
-    if (step_trace_) std::printf("[host] layer %d d %d body start\n", l, d), std::fflush(stdout);
-    check(dense::gemv_bf16(t.in_a[d], a.h, a.a, S::LIN_VALUE_HEADS, S::HIDDEN, st), "in_proj_a");
-    check(dense::gemv_bf16(t.in_b[d], a.h, a.b, S::LIN_VALUE_HEADS, S::HIDDEN, st), "in_proj_b");
-    if (step_trace_) std::printf("[host] layer %d d %d gates gemv ok\n", l, d), std::fflush(stdout);
-
-    gdn::ConvStepArgs conv;
-    conv.x = a.qkvz;
-    conv.weight = t.conv_w[d];
-    conv.history = a.conv_state + std::size_t(lin) * (CONV_K - 1) * S::LIN_CONV_DIM;
-    conv.y = a.qkv2;
-    conv.conv_dim = S::LIN_CONV_DIM;
-    check(gdn::conv_silu_step(conv, st), "conv step");
-
-    gdn::GdnGateArgs gates;
-    gates.a = a.a;
-    gates.b = a.b;
-    gates.dt_bias = t.dt_bias[d];
-    gates.a_log = t.a_log[d];
-    gates.beta = a.beta;
-    gates.g = a.g;
-    gates.heads = S::LIN_VALUE_HEADS;
-    check(gdn::gdn_gates(gates, st), "gdn gates");
-    if (step_trace_) std::printf("[host] layer %d d %d conv+gates ok\n", l, d), std::fflush(stdout);
-
-    gdn::GdnStepArgs step;
-    step.q = a.qkv2;
-    step.k = a.qkv2 + S::LIN_KEY_DIM_TOT;
-    step.v = a.qkv2 + 2 * S::LIN_KEY_DIM_TOT;
-    step.beta = a.beta;
-    step.g = a.g;
-    step.state = a.gdn_state + std::size_t(lin) * S::LIN_VALUE_HEADS * LIN_KEY_DIM * LIN_VALUE_DIM;
-    step.out = a.gout;
-    step.v_heads = S::LIN_VALUE_HEADS;
-    check(gdn::gdn_recurrent_step(step, st), "gdn step");
-
-    gdn::GatedNormArgs norm;
-    norm.x = a.gout;
-    norm.z = a.qkvz + S::LIN_CONV_DIM;
-    norm.weight = t.gdn_norm[d];
-    norm.v_heads = S::LIN_VALUE_HEADS;
-    norm.v_dim = LIN_VALUE_DIM;
-    norm.eps = EPS;
-    check(gdn::gated_norm(norm, st), "gdn norm");
-    if (step_trace_) std::printf("[host] layer %d d %d gdn step+norm ok\n", l, d), std::fflush(stdout);
-
-    gemv(d, t.out_proj, a.gout, a.y, S::HIDDEN);
-    round(d, a.y, S::HIDDEN);
-    if (step_trace_) std::printf("[host] layer %d d %d round returned\n", l, d), std::fflush(stdout);
-    check(attn::axpy(a.x, a.y, 1.0f, S::HIDDEN, st), "attention residual");
-    if (step_trace_) std::printf("[host] layer %d d %d axpy ok\n", l, d), std::fflush(stdout);
-    check(dense::rms_norm(a.x, t.post_norm[d], a.h2, S::HIDDEN, EPS, st), "post norm");
-    if (step_trace_) std::printf("[host] layer %d d %d post norm ok\n", l, d), std::fflush(stdout);
+    use(d);
+    gdn_body_card(d, l, lin);
   }
   if (step_trace_ && !nocoll_) {
     check(cudaSetDevice(dev0_), "t0");
@@ -509,6 +649,7 @@ void Decoder::linear_layer(int l, int pos) {
   if (step_trace_ && l == 0 && pos == 0) {
     float v[6];
     const Acts& a0 = acts_[0];
+    const TpLayer& t = layers_[l];
     check(cudaSetDevice(dev0_), "dbg dev");
     std::vector<float> hv(S::HIDDEN), xv(S::HIDDEN);
     check(cudaMemcpy(xv.data(), a0.x, S::HIDDEN * 4, cudaMemcpyDeviceToHost), "dbg xfull");
@@ -535,120 +676,81 @@ void Decoder::linear_layer(int l, int pos) {
   }
   mlp(l);
   for (int d = 0; d < 2; ++d) {
-    const Acts& a = acts_[d];
-    check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "span device");
-    check(attn::axpy(a.x, a.y, 1.0f, S::HIDDEN, stream(d)), "mlp residual");
+    use(d);
+    mlp_res_card(d, l);
   }
 }
 
 void Decoder::full_layer(int l, int pos) {
-  const TpLayer& t = layers_[l];
   for (int d = 0; d < 2; ++d) {
-    const Acts& a = acts_[d];
-    check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "span device");
-    check(dense::rms_norm(a.x, t.input_norm[d], a.h, S::HIDDEN, EPS, stream(d)), "input norm");
+    use(d);
+    norm_in_card(d, l);
   }
   for (int d = 0; d < 2; ++d) {
-    const Acts& a = acts_[d];
-    check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "span device");
-    gemv(d, t.q_proj, a.h, a.qgate, Q_PROJ_ROWS);
-    gemv(d, t.k_proj, a.h, a.qgate + Q_PROJ_ROWS, S::KV_DIM);
-    gemv(d, t.v_proj, a.h, a.qgate + Q_PROJ_ROWS + S::KV_DIM, S::KV_DIM);
-    round(d, a.qgate, Q_PROJ_ROWS + 2 * S::KV_DIM);
+    use(d);
+    attn_proj_card(d, l);
   }
   const int cache = l / FULL_ATTENTION_INTERVAL;  // this layer's KV plane index (FULL_INDEX table order)
   for (int d = 0; d < 2; ++d) {
-    Acts& a = acts_[d];
-    const cudaStream_t st = stream(d);
-    check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "span device");
-
-    attn::SplitQGateArgs split;
-    split.qgate = a.qgate;
-    split.q = a.q;
-    split.gate = a.gate;
-    split.heads = S::HEADS;
-    split.head_dim = HEAD_DIM;
-    check(attn::split_q_gate(split, st), "split q/gate");
-
-    attn::NormRopeArgs rope;
-    rope.q = a.q;
-    rope.k = a.qgate + Q_PROJ_ROWS;
-    rope.q_weight = t.q_norm[d];
-    rope.k_weight = t.k_norm[d];
-    rope.pos = pos;
-    rope.eps = EPS;
-    check(attn::qk_norm_rope(rope, st), "qk norm rope");
-
-    attn::DecodeAttnArgs dec;
-    dec.q = a.q;
-    dec.k_new = a.qgate + Q_PROJ_ROWS;
-    dec.v_new = a.qgate + Q_PROJ_ROWS + S::KV_DIM;
-    dec.k_cache = a.kv_k[cache];
-    dec.v_cache = a.kv_v[cache];
-    dec.kv_type_k = kv_type_k_;
-    dec.kv_type_v = kv_type_v_;
-    dec.out = a.attn;
-    dec.pos = pos;
-    dec.max_pos = max_pos_;
-    dec.head_begin = d * (S::HEADS / 2);
-    dec.head_count = S::HEADS / 2;
-    dec.kv_heads = 2;
-    dec.kv_head_base = d * 2;
-    // Flash decode: store, split into attn_splits_ columns (one wave per card), merge. Empty columns
-    // write the neutral state, so no zeroing is needed between positions.
-    dec.partial = nullptr;
-    dec.splits = 0;
-    check(attn::decode_kv_store(dec, st), "kv store");
-    dec.splits = splits_at(pos);
-    dec.partial = a.partial;
-    check(attn::decode_split(dec, dec.splits, st), "attn split");
-    check(attn::decode_combine(dec, st), "attn combine");
-
-    attn::OutputGateArgs gate;
-    gate.x = a.attn + std::size_t(d) * (S::HEADS / 2) * HEAD_DIM;
-    gate.gate = a.gate + std::size_t(d) * (S::HEADS / 2) * HEAD_DIM;
-    gate.count = (S::HEADS / 2) * HEAD_DIM;
-    check(attn::output_gate(gate, st), "output gate");
-
-    gemv(d, t.o_proj, a.attn, a.y, S::HIDDEN);
-    round(d, a.y, S::HIDDEN);
-    check(attn::axpy(a.x, a.y, 1.0f, S::HIDDEN, st), "attention residual");
-    check(dense::rms_norm(a.x, t.post_norm[d], a.h2, S::HIDDEN, EPS, st), "post norm");
+    use(d);
+    attn_body_card(d, l, pos, cache, nullptr);
   }
   mlp(l);
   for (int d = 0; d < 2; ++d) {
-    const Acts& a = acts_[d];
-    check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "span device");
-    check(attn::axpy(a.x, a.y, 1.0f, S::HIDDEN, stream(d)), "mlp residual");
+    use(d);
+    mlp_res_card(d, l);
   }
 }
 
 void Decoder::mlp(int l) {
-  const TpLayer& t = layers_[l];
   // Two groups, one round each: the round slot rotation (and the stream pairing) assumes exactly one
   // round per d-step, so the summed gate/up block and the down partial must sit in separate loops.
   for (int d = 0; d < 2; ++d) {
-    const Acts& a = acts_[d];
-    check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "span device");
-    gemv(d, t.gate, a.h2, a.gateup, S::INTERMEDIATE);
-    gemv(d, t.up, a.h2, a.gateup + S::INTERMEDIATE, S::INTERMEDIATE);
-    round(d, a.gateup, 2 * S::INTERMEDIATE);
+    use(d);
+    mlp_up_card(d, l);
   }
   for (int d = 0; d < 2; ++d) {
-    const Acts& a = acts_[d];
-    check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "span device");
-    check(attn::silu_mul(a.inter, a.gateup, a.gateup + S::INTERMEDIATE, S::INTERMEDIATE, stream(d)),
-          "silu mul");
-    gemv(d, t.down, a.inter, a.y, S::HIDDEN);
-    round(d, a.y, S::HIDDEN);
+    use(d);
+    mlp_down_card(d, l);
   }
+}
+
+void Decoder::head_card(int d, int pos) {
+  const Acts& a = acts_[d];
+  // Final norm on both spans (identical input, identical weight): each card needs its own h for its
+  // vocab half of the head. The head is NVFP4 output-split, so each GEMV reads the full row.
+  check(dense::rms_norm(a.x, final_norm_[d], a.h, S::HIDDEN, EPS, stream(d)), "final norm");
+  quant::Nvfp4GemvArgs g;
+  g.w = head_.w[d];
+  g.scales = head_.s[d];
+  g.scale = head_.scale;
+  g.x = a.h;
+  g.y = a.logits;
+  g.rows = head_.rows[d];
+  g.cols = head_.cols;
+  check(quant::nvfp4_gemv(g, stream(d)), "lm_head half");
+  check(dense::argmax(a.logits, head_.rows[d], argmax_dev_[d], argmax_val_dev_[d], stream(d)), "argmax");
+  if (step_trace_ && d == 0) {
+    // Dump the chain: residual x, normed h, first logits — one line per step, for the collapse hunt.
+    float hx[3], hh[3], hl[3];
+    check(cudaSetDevice(dev0_), "dbg dev");
+    check(cudaMemcpy(hx, a.x, 12, cudaMemcpyDeviceToHost), "dbg x");
+    check(cudaMemcpy(hh, a.h, 12, cudaMemcpyDeviceToHost), "dbg h");
+    check(cudaMemcpy(hl, a.logits, 12, cudaMemcpyDeviceToHost), "dbg logits");
+    std::printf("[dbg] pos %d x %.4f %.4f %.4f | h %.4f %.4f %.4f | logits %.4f %.4f %.4f\n", pos,
+                hx[0], hx[1], hx[2], hh[0], hh[1], hh[2], hl[0], hl[1], hl[2]);
+    std::fflush(stdout);
+  }
+  check(cudaMemcpyAsync(argmax_host_ + d, argmax_dev_[d], 4, cudaMemcpyDeviceToHost, stream(d)),
+        "argmax idx copy");
+  check(cudaMemcpyAsync(argmax_val_host_ + d, argmax_val_dev_[d], 4, cudaMemcpyDeviceToHost, stream(d)),
+        "argmax val copy");
 }
 
 void Decoder::body(int token, int pos) {
   for (int d = 0; d < 2; ++d) {
-    const Acts& a = acts_[d];
-    check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "span device");
-    check(dense::embedding_row(embed_[d], token, a.x, S::HIDDEN, stream(d)), "embedding");
+    use(d);
+    check(dense::embedding_row(embed_[d], token, acts_[d].x, S::HIDDEN, stream(d)), "embedding");
   }
   if (step_trace_) {
     float ev[3];
@@ -687,45 +789,91 @@ void Decoder::body(int token, int pos) {
                         cudaGetErrorString(e0 != cudaSuccess ? e0 : e1));
     }
   }
-  // Final norm on both spans (identical input, identical weight): each card needs its own h for its
-  // vocab half of the head. The head is NVFP4 output-split, so each GEMV reads the full row.
   for (int d = 0; d < 2; ++d) {
-    const Acts& a = acts_[d];
-    check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "span device");
-    check(dense::rms_norm(a.x, final_norm_[d], a.h, S::HIDDEN, EPS, stream(d)), "final norm");
-    quant::Nvfp4GemvArgs g;
-    g.w = head_.w[d];
-    g.scales = head_.s[d];
-    g.scale = head_.scale;
-    g.x = a.h;
-    g.y = a.logits;
-    g.rows = head_.rows[d];
-    g.cols = head_.cols;
-    check(quant::nvfp4_gemv(g, stream(d)), "lm_head half");
-    check(dense::argmax(a.logits, head_.rows[d], argmax_dev_[d], argmax_val_dev_[d], stream(d)), "argmax");
-    if (step_trace_ && d == 0) {
-      // Dump the chain: residual x, normed h, first logits — one line per step, for the collapse hunt.
-      float hx[3], hh[3], hl[3];
-      check(cudaSetDevice(dev0_), "dbg dev");
-      check(cudaMemcpy(hx, a.x, 12, cudaMemcpyDeviceToHost), "dbg x");
-      check(cudaMemcpy(hh, a.h, 12, cudaMemcpyDeviceToHost), "dbg h");
-      check(cudaMemcpy(hl, a.logits, 12, cudaMemcpyDeviceToHost), "dbg logits");
-      std::printf("[dbg] pos %d x %.4f %.4f %.4f | h %.4f %.4f %.4f | logits %.4f %.4f %.4f\n", pos,
-                  hx[0], hx[1], hx[2], hh[0], hh[1], hh[2], hl[0], hl[1], hl[2]);
-      std::fflush(stdout);
-    }
-    check(cudaMemcpyAsync(argmax_host_ + d, argmax_dev_[d], 4, cudaMemcpyDeviceToHost, stream(d)),
-          "argmax idx copy");
-    check(cudaMemcpyAsync(argmax_val_host_ + d, argmax_val_dev_[d], 4, cudaMemcpyDeviceToHost, stream(d)),
-          "argmax val copy");
+    use(d);
+    head_card(d, pos);
   }
+}
+
+// ---------------------------------------------------------------------------------------------- graphs
+
+bool Decoder::prepare_graph(int d, std::string* error) {
+  (void)error;
+  if (token_dev_[d] != nullptr) return true;
+  check(cudaSetDevice(graph_device(d)), "graph token device");
+  check(cudaMalloc(reinterpret_cast<void**>(&token_dev_[d]), sizeof(int)), "graph token int");
+  owned_.emplace_back(graph_device(d), token_dev_[d]);
+  return true;
+}
+
+void Decoder::enqueue_graph_card(int d, int pos, GraphCapture* cap) {
+  // One card's whole step, in the eager path's per-card relative order. No use(d) inside: the
+  // capture window belongs to this card's stream and the caller holds its device current. The
+  // embedding reads the token from token_dev_[d], so one graph serves every token; the position is
+  // an argument the capture records and qwen_graph_run rewrites per replay (decode_graph.h).
+  capturing_ = true;
+  cap_rounds_ = 0;
+  const Acts& a = acts_[d];
+  check(embedding_row_dev(embed_[d], token_dev_[d], a.x, S::HIDDEN, stream(d)), "graph embedding");
+  for (int l = 0; l < S::LAYERS; ++l) {
+    norm_in_card(d, l);
+    if (is_full_layer(l)) {
+      attn_proj_card(d, l);
+      attn_body_card(d, l, pos, l / FULL_ATTENTION_INTERVAL, cap);
+    } else {
+      int lin = 0;
+      for (int i = 0; i < l; ++i) lin += is_full_layer(i) ? 0 : 1;
+      gdn_qkv_card(d, l);
+      gdn_body_card(d, l, lin);
+    }
+    mlp_up_card(d, l);
+    mlp_down_card(d, l);
+    mlp_res_card(d, l);
+  }
+  head_card(d, pos);
+  capturing_ = false;
+}
+
+bool Decoder::build_graphs(std::string* error) {
+  for (int d = 0; d < 2; ++d) {
+    if (!qwen_graph_build(&graphs_[d], *this, d, error)) {
+      qwen_graph_free(&graphs_[0]);
+      qwen_graph_free(&graphs_[1]);
+      return false;
+    }
+  }
+  check(cudaSetDevice(dev0_), "graph build restore");
+  return true;
 }
 
 bool Decoder::step(int token, int pos, int* next_token, std::string* error) {
   try {
     capture_ = LayerCapture{};
     capture_hit_ = false;
-    body(token, pos);
+    // Phase 3: the graphed path replaces body() with one replay per card; the sync, the capture
+    // seam (eager-only) and the greedy merge below are the same for both paths.
+    bool graphed = false;
+    if (use_graph_ && capture_layer_ < 0) {
+      if (!graphs_[0].ready()) {
+        std::string gerr;
+        if (!build_graphs(&gerr)) {
+          capturing_ = false;  // a failed capture may have left the window flag set
+          std::fprintf(stderr, "[qwen38] graph refused, stepping eager: %s\n", gerr.c_str());
+          std::fflush(stderr);
+          use_graph_ = false;
+        }
+      }
+      if (use_graph_) {
+        use(0);
+        if (!qwen_graph_run(&graphs_[0], *this, 0, token, pos, error)) return false;
+        use(1);
+        if (!qwen_graph_run(&graphs_[1], *this, 1, token, pos, error)) return false;
+        use(0);
+        ++graph_replays_;
+        graphed = true;
+      }
+    }
+    if (!graphed) body(token, pos);
     check(cudaStreamSynchronize(s0_), "sync card 0");
     check(cudaSetDevice(dev1_), "sync device");
     check(cudaStreamSynchronize(s1_), "sync card 1");
