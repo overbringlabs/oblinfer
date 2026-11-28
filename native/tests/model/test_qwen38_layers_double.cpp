@@ -389,8 +389,11 @@ int main() {
       tag = "L" + std::to_string(layer) + " gout";
       ok &= bound(tag.c_str(), cap.gout, st.gout, 2e-3).ok;
     } else {
-      tag = "L" + std::to_string(layer) + " attn";
-      ok &= bound(tag.c_str(), cap.attn, st.attn, 2e-3).ok;  // gated attention output, o_proj's input
+      // Card 0's attn buffer holds only ITS head range (0..11); rows 12..23 belong to card 1's copy.
+      tag = "L" + std::to_string(layer) + " attn(h0..11)";
+      const std::vector<double> st_head(st.attn.begin(), st.attn.begin() + 12 * 256);
+      const std::vector<float> cap_head(cap.attn.begin(), cap.attn.begin() + 12 * 256);
+      ok &= bound(tag.c_str(), cap_head, st_head, 2e-3).ok;  // gated attention output, o_proj's input
     }
     tag = "L" + std::to_string(layer) + " h2";
     ok &= bound(tag.c_str(), cap.h2, st.h2, 2e-3).ok;
