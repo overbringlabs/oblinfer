@@ -110,3 +110,33 @@ prompts (241 tok/s at 17 tokens) and they cap drafts at 2.
 **Where the time should go, in order**: 1 (cheap, 2.5x prefill), 3 (the decode bar), 2 (parity-to-ahead on prefill),
 then 4 and 5. Opportunity 1 is measured, built, and switched off — that is the one to take first, and it needs only
 the driver, which the running agent holds.
+
+## Opportinity 1 taken, and what it measured (2026-11-28 late)
+
+`c720fae`: the chunk's dense and routed-expert call sites now select the module's mma-f16 mode, on by default
+(`QWEN35MOE_PREFILL_FFMA=1` pins fp32 for an A/B). ep, K8V8:
+
+| depth | fp32 tile | mma-f16 | llama.cpp |
+|---|---|---|---|
+| 1024 | 1270 | **2138** | — |
+| 4096 | 1276 | **2159** | 6,288 |
+| 16384 | 1095 | **1716** | 6,693 |
+
+tp gains less (807 -> 877, 814 -> 887, 765 -> 831) because it is exchange-bound. Decode untouched: 156.1 / 143.3 at
+1k / 32k under ep, 162.7 / 156.0 under tp; anchor ids unchanged in both.
+
+`d32308f` then landed native FP4 tensor cores as a third mode, correctness-first: 80 checks, a checkpoint-free layout
+pin that is bit-exact (four distinct power-of-two block scales per k64 step, an activation the quantiser reproduces
+exactly, compared against a host product from the same bytes), and a SASS diff showing 12/12 dense and 17/17 grouped
+kernels instruction-for-instruction unchanged.
+
+`14d3822` reached it from the decoder and **switched it off**, on a measurement rather than an opinion: with e2m1
+activations the state gate fails — requested rows go 0.0 / 5.1e-2 / 1.0e-1 where mma-f16 keeps the first cache block
+byte-identical — and the module's per-tensor error is 8.1e-2..1.3e-1. Two mantissa bits on the activation side is too
+coarse, and the block-scaled instruction admits no eight-bit-activation variant.
+
+So prefill stands at **2,138 / 2,159 / 1,716 tok/s** (ep) against llama.cpp's 6,288 / 6,693: 34% of them, from 2% this
+morning. The remaining 2.9x is a 128-row block of 59.9 ms whose expert term is ~20 ms at 458 GB/s of a 950 GB/s
+floor, plus dense and serial-stage work that scales with chunk width. The two levers left are chunk 256 (an expert
+sees eight rows instead of four) and the expert tile's staging, which the ablation already identified as 61% of that
+kernel.

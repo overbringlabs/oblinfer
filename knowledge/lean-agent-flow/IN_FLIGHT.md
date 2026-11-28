@@ -9,8 +9,9 @@ This file is a whiteboard, not a ledger.
 ## agent: qwen38-handoff   since: 2026-11-28T11:45Z
 writing: native/src/arch/qwen38/**  native/tests/model/** (qwen38 files)
          native/src/arch/qwen38/CMakeLists.txt  knowledge ledgers (this step's rows)
-next:    Phase 4 MTP (drafter variant switch + accept loop + GDN checkpoint rollback) on the graphed step;
-         run measurements per-run through gpu-run.sh only (C-20261128-02).
+next:    Phase 3 close-out: nsys node-level table of the graphed step (/tmp/qwen38_p3c.sh, ONE gpu-run.sh
+         row, ~8 min card time, queued behind the ob-z14 FP4 sweep; per-run lock per C-20261128-02).
+         Then Phase 4 MTP (mtp.{h,cu} variant switch + accept loop + GDN checkpoint rollback).
 released: graph decode step committed b096ed6 — ids gate green twice (eager refactor = Phase-1 record,
           graph = eager, fresh decoder rebuild reproduces), ledger step 2b78951; Phase-3 table+A/B
           corrections in this commit; nsys p3b killed, queue released
