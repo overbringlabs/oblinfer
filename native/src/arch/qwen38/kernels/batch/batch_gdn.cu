@@ -126,6 +126,11 @@ __global__ __launch_bounds__(kThreads) void gdn_steps_kernel(const GdnStepsArgs 
       sreg[j] = s;
       o += s * qhp[i0 + j];
     }
+    if (args.snaps && p + 1 < args.n) {  // qwen38 4-D: state snapshot after this position
+      float* sn = args.snaps + std::size_t(p) * args.v_heads * kK * kV + std::size_t(h) * kK * kV + d;
+#pragma unroll
+      for (int j = 0; j < kRowsPerThread; ++j) sn[std::size_t(i0 + j) * kV] = sreg[j];
+    }
     sh_o[rc][cg] = o;
     __syncthreads();
     if (rc == 0) {
@@ -252,6 +257,12 @@ __global__ __launch_bounds__(kConvThreads) void conv_silu_steps_kernel(const Con
     x0 = x1;
     x1 = x2;
     x2 = xn;
+    if (args.snaps && p + 1 < args.n) {  // qwen38 4-D: history snapshot after this position
+      float* sn = args.snaps + std::size_t(p) * 3 * d;
+      sn[c] = x0;
+      sn[d + c] = x1;
+      sn[2 * d + c] = x2;
+    }
   }
   h0[c] = x0;
   h1[c] = x1;

@@ -321,11 +321,7 @@ int main(int argc, char** argv) {
         std::printf("FAIL spec chain: %s\n", error.c_str());
         return 1;
       }
-      if (!dec.ensure_checkpoint(&error)) {
-        std::printf("FAIL checkpoint: %s\n", error.c_str());
-        return 1;
-      }
-      dec.checkpoint_gdn();
+      // 4-D: no pre-verify checkpoint — the scan's row snapshots are the rollback state.
       std::vector<int> m(std::size_t(w), -1);
       if (!dec.step_batch(W.data(), w, p, m.data(), &error)) {
         std::printf("FAIL spec verify: %s\n", error.c_str());
@@ -348,17 +344,12 @@ int main(int argc, char** argv) {
       for (int j = 0; j <= a && std::size_t(spec.size()) < std::size_t(gen); ++j) {
         spec.push_back(W[std::size_t(j)]);
       }
-      // Roll the state back to just after the last accepted token, then replay the accepted rows.
+      // Roll the state back to just after the last accepted row using the scan's per-row snapshots
+      // (4-D): no checkpoint, no replay. Row a's verify output is already the correctly-conditioned
+      // model next — rows 0..a ran on the accepted prefix.
       if (a + 1 < w) {
-        dr.restore_rows(p, w);  // drop rejected drafter-cache rows from later causal windows
-        dec.restore_gdn();
-        std::vector<int> sub(W.begin(), W.begin() + a + 1);
-        std::vector<int> msub(std::size_t(a + 1), -1);
-        if (!dec.step_batch(sub.data(), a + 1, p, msub.data(), &error)) {
-          std::printf("FAIL spec replay: %s\n", error.c_str());
-          return 1;
-        }
-        m[a] = msub[std::size_t(a)];  // the replayed (correctly-conditioned) model next
+        dr.restore_rows(p, w);   // drop rejected drafter-cache rows from later causal windows
+        dec.restore_gdn_row(a);
       }
       // Next round: token = model's own next at the last accepted row; seed = THAT row's TRUNK
       // residual (batch row a, staged to a stash slot): h'-from-h' seeding compounds drift across

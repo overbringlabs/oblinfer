@@ -921,6 +921,10 @@ bool Decoder::ensure_batch_scratch(std::string* error) {
                        std::size_t(S::HEADS / 2) * attn::kMaxSplits * sizeof(attn::BatchSplitState)),
             "batch partial alloc");
       owned_.emplace_back(dev, static_cast<void*>(b.bpartial));
+      // 4-D row snapshots: state after each verify row, per linear layer (rollback without replay).
+      const std::size_t statelen = std::size_t(S::LIN_VALUE_HEADS) * LIN_KEY_DIM * LIN_VALUE_DIM;
+      a(&b.gsnaps, std::size_t(NUM_LINEAR_LAYERS) * kBatchMax * statelen);
+      a(&b.csnaps, std::size_t(NUM_LINEAR_LAYERS) * kBatchMax * (CONV_K - 1) * S::LIN_CONV_DIM);
       ai(&b.ids, K);
       ai(&b.argmax, K);
       a(&b.argmax_val, K);
@@ -985,6 +989,25 @@ void Decoder::restore_gdn() {
                           stream(d)), "restore state");
     check(cudaMemcpyAsync(acts_[d].conv_state, ckpt_conv_[d], conv_f * 4, cudaMemcpyDeviceToDevice,
                           stream(d)), "restore conv");
+  }
+  use(0);
+}
+
+// 4-D rollback: restore the linear-layer state + conv history to "just after verify row a" from the
+// scan's own snapshots (96 D2D copies, ~157 MB, ~0.35 ms) — no checkpoint, no replay.
+void Decoder::restore_gdn_row(int a) {
+  const std::size_t statelen = std::size_t(S::LIN_VALUE_HEADS) * LIN_KEY_DIM * LIN_VALUE_DIM;
+  const std::size_t convlen = std::size_t((CONV_K - 1) * S::LIN_CONV_DIM);
+  for (int d = 0; d < 2; ++d) {
+    use(d);
+    for (int lin = 0; lin < NUM_LINEAR_LAYERS; ++lin) {
+      check(cudaMemcpyAsync(acts_[d].gdn_state + std::size_t(lin) * statelen,
+                            batch_[d].gsnaps + (std::size_t(lin) * kBatchMax + a) * statelen,
+                            statelen * 4, cudaMemcpyDeviceToDevice, stream(d)), "row snap state");
+      check(cudaMemcpyAsync(acts_[d].conv_state + std::size_t(lin) * convlen,
+                            batch_[d].csnaps + (std::size_t(lin) * kBatchMax + a) * convlen,
+                            convlen * 4, cudaMemcpyDeviceToDevice, stream(d)), "row snap conv");
+    }
   }
   use(0);
 }
@@ -1172,6 +1195,7 @@ bool Decoder::step_batch(const int* ids, int n, int pos, int* next, std::string*
           conv.y = b.qkv2;
           conv.conv_dim = S::LIN_CONV_DIM;
           conv.n = n;
+          conv.snaps = b.csnaps + std::size_t(lin) * kBatchMax * (CONV_K - 1) * S::LIN_CONV_DIM;
           check(kernels::conv_silu_steps(conv, st), "b conv");
           kernels::GatherQkvRowsArgs gg;
           gg.qkv = b.qkv2;
@@ -1207,6 +1231,8 @@ bool Decoder::step_batch(const int* ids, int n, int pos, int* next, std::string*
           step.out = b.gout;
           step.v_heads = S::LIN_VALUE_HEADS;
           step.n = n;
+          step.snaps = b.gsnaps +
+                       std::size_t(lin) * kBatchMax * S::LIN_VALUE_HEADS * LIN_KEY_DIM * LIN_VALUE_DIM;
           check(kernels::gdn_recurrent_steps(step, st), "b gdn scan");
           kernels::GatedNormRowsArgs norm;
           norm.x = b.gout;

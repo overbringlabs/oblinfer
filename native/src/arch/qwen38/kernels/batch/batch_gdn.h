@@ -33,6 +33,10 @@ struct GdnStepsArgs {
   float* out = nullptr;         // [n, v_heads, GDN_V_DIM]
   int v_heads = 0;              // 32 for this pack
   int n = 0;                    // 1..BATCH_MAX
+  // qwen38 4-D: per-position state snapshots for speculative rollback. snaps[p] (pitch
+  // v_heads*GDN_K_DIM*GDN_V_DIM) = state AFTER position p, written for p < n-1 (the last position's
+  // state is args.state). Null = current behaviour.
+  float* snaps = nullptr;
 };
 
 // Runs positions 0..n-1 in order, holding the state in registers between them. Allocates nothing,
@@ -63,6 +67,9 @@ struct ConvStepsArgs {
   int conv_dim = 0;
   int n = 0;
   int x_stride = 0;               // qwen38: row pitch of x; 0 = conv_dim
+  // qwen38 4-D: history snapshots, snaps[p] (pitch (CONV_K-1)*conv_dim) = history AFTER position p,
+  // written for p < n-1. Null = current behaviour.
+  float* snaps = nullptr;
 };
 // qwen38 addition (pack copy): the verify driver keeps conv rows inside the wider [q|k|v|z] round
 // block, so x may arrive with a row stride; 0 means the natural conv_dim.

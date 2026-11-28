@@ -77,6 +77,9 @@ class Decoder {
   bool ensure_checkpoint(std::string* error);
   void checkpoint_gdn();
   void restore_gdn();
+  // 4-D: with per-row snapshots written by step_batch, rollback to "state after accepted row a" is
+  // one D2D sweep (~157 MB, ~0.35 ms) instead of restore + replay of a+1 verify rows.
+  void restore_gdn_row(int a);
   // One card's whole step, enqueued in the same relative order the eager per-card calls produce. The
   // three position-bearing launches register their nodes with `cap`. Never switches the device and
   // never syncs: the caller holds the capture window and the device this card owns.
@@ -223,6 +226,8 @@ class Decoder {
     float* inter = nullptr;  // [8, INTERMEDIATE]
     float* logits = nullptr; // [8, VOCAB/2]
     kernels::BatchSplitState* bpartial = nullptr;  // [ATTN_HEADS/2, kMaxSplits]
+    float* gsnaps = nullptr;   // [NUM_LINEAR_LAYERS][kBatchMax][heads,kd,vd] 4-D row snapshots
+    float* csnaps = nullptr;   // [NUM_LINEAR_LAYERS][kBatchMax][(CONV_K-1)*conv_dim]
     int* ids = nullptr;      // [8] staged token ids
     int* argmax = nullptr;   // [8] ids per row (this half)
     float* argmax_val = nullptr;
