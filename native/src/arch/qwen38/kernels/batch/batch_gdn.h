@@ -37,6 +37,7 @@ struct GdnStepsArgs {
   // v_heads*GDN_K_DIM*GDN_V_DIM) = state AFTER position p, written for p < n-1 (the last position's
   // state is args.state). Null = current behaviour.
   float* snaps = nullptr;
+  int snap_end = 0;               // 0 = n-1; else write snapshots for p < snap_end only
 };
 
 // Runs positions 0..n-1 in order, holding the state in registers between them. Allocates nothing,
@@ -70,6 +71,7 @@ struct ConvStepsArgs {
   // qwen38 4-D: history snapshots, snaps[p] (pitch (CONV_K-1)*conv_dim) = history AFTER position p,
   // written for p < n-1. Null = current behaviour.
   float* snaps = nullptr;
+  int snap_end = 0;               // 0 = n-1; else write snapshots for p < snap_end only
 };
 // qwen38 addition (pack copy): the verify driver keeps conv rows inside the wider [q|k|v|z] round
 // block, so x may arrive with a row stride; 0 means the natural conv_dim.

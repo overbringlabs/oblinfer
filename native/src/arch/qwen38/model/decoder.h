@@ -78,8 +78,9 @@ class Decoder {
   void checkpoint_gdn();
   void restore_gdn();
   // 4-D: with per-row snapshots written by step_batch, rollback to "state after accepted row a" is
-  // one D2D sweep (~157 MB, ~0.35 ms) instead of restore + replay of a+1 verify rows.
-  void restore_gdn_row(int a);
+  // one D2D sweep (~157 MB, ~0.35 ms) instead of restore + replay of a+1 verify rows. False = a is
+  // outside the window; the caller falls back to restore_gdn + a replay verify.
+  bool restore_gdn_row(int a);
   // One card's whole step, enqueued in the same relative order the eager per-card calls produce. The
   // three position-bearing launches register their nodes with `cap`. Never switches the device and
   // never syncs: the caller holds the capture window and the device this card owns.
@@ -201,6 +202,7 @@ class Decoder {
   // Phase 4-B batch scratch: [kBatchMax, width] row blocks per span for step_batch, allocated on the
   // first use so single-token runs never pay. Strides follow the single-row layouts widened by rows.
   static constexpr int kBatchMax = 8;  // kernels/batch BATCH_MAX
+  static constexpr int kSnapWin = 4;   // 4-D snapshot rows per layer; deeper rejects replay
   struct BatchActs {
     float* x = nullptr;      // [8, HIDDEN] residual
     float* h = nullptr;      // [8, HIDDEN]

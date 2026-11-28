@@ -85,10 +85,13 @@ class MtpDrafter {
     float* logits = nullptr;   // [kChainMax, this span's head rows]
     int* ids = nullptr;        // [kChainMax] this half's argmax
     float* vals = nullptr;     // [kChainMax] and its values, for the host merge
-    void* kv_k = nullptr;      // [max_pos, 2, HEAD_DIM] BF16 planes, this span's two KV heads
-    void* kv_v = nullptr;
-    unsigned short* snap_k = nullptr;  // [kChainMax, 2, HEAD_DIM] pre-round snapshot per plane
-    unsigned short* snap_v = nullptr;
+    void* kv_k = nullptr;      // Q8_0 plane pair for this span's two KV heads (serving types,
+    void* kv_v = nullptr;      // Q4_0 — the drafter must not be the BF16 memory hog at 258k)
+    unsigned char* snap_k = nullptr;   // [kChainMax] row windows: values rows then scale rows
+    unsigned char* snap_v = nullptr;
+    std::size_t kb_bytes = 0, vb_bytes = 0;   // full plane sizes (alloc + clear only)
+    std::size_t vrow[2] = {0, 0};             // bytes per position in the values array, K then V
+    std::size_t voff[2] = {0, 0};             // offset where each plane's scale array begins
     int snap_pos = -1;
   };
 

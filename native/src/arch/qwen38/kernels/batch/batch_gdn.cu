@@ -126,7 +126,7 @@ __global__ __launch_bounds__(kThreads) void gdn_steps_kernel(const GdnStepsArgs 
       sreg[j] = s;
       o += s * qhp[i0 + j];
     }
-    if (args.snaps && p + 1 < args.n) {  // qwen38 4-D: state snapshot after this position
+    if (args.snaps && p + 1 < args.n && p < args.snap_end) {  // 4-D: snapshot after position p
       float* sn = args.snaps + std::size_t(p) * args.v_heads * kK * kV + std::size_t(h) * kK * kV + d;
 #pragma unroll
       for (int j = 0; j < kRowsPerThread; ++j) sn[std::size_t(i0 + j) * kV] = sreg[j];
@@ -257,7 +257,7 @@ __global__ __launch_bounds__(kConvThreads) void conv_silu_steps_kernel(const Con
     x0 = x1;
     x1 = x2;
     x2 = xn;
-    if (args.snaps && p + 1 < args.n) {  // qwen38 4-D: history snapshot after this position
+    if (args.snaps && p + 1 < args.n && p < args.snap_end) {  // 4-D: history snapshot after position p
       float* sn = args.snaps + std::size_t(p) * 3 * d;
       sn[c] = x0;
       sn[d + c] = x1;
@@ -344,11 +344,13 @@ cudaError_t gdn_recurrent_steps(const GdnStepsArgs& args, cudaStream_t stream) {
   if (args.n < 1 || args.n > BATCH_MAX) return cudaErrorInvalidValue;
   // qwen38 port extension: Shape27 runs 48 value heads per card (group 3 over 16 key heads) next to
   // the MoE shape's 32 (group 2); the plan's §4 note about the fixed template is exactly this.
-  const dim3 grid(args.v_heads, kColGroups);
-  if (args.v_heads == 48) {
-    gdn_steps_kernel<48><<<grid, kThreads, 0, stream>>>(args);
-  } else if (args.v_heads == 32) {
-    gdn_steps_kernel<32><<<grid, kThreads, 0, stream>>>(args);
+  GdnStepsArgs a2 = args;  // snap_end 0 = "all writable rows", normalized for the kernel
+  if (!a2.snap_end) a2.snap_end = a2.snaps ? a2.n - 1 : 0;
+  const dim3 grid(a2.v_heads, kColGroups);
+  if (a2.v_heads == 48) {
+    gdn_steps_kernel<48><<<grid, kThreads, 0, stream>>>(a2);
+  } else if (a2.v_heads == 32) {
+    gdn_steps_kernel<32><<<grid, kThreads, 0, stream>>>(a2);
   } else {
     return cudaErrorInvalidValue;
   }
@@ -370,7 +372,9 @@ cudaError_t conv_silu_steps(const ConvStepsArgs& args, cudaStream_t stream) {
   if (!args.x || !args.weight || !args.history || !args.y) return cudaErrorInvalidValue;
   if (args.conv_dim <= 0 || args.n < 1 || args.n > BATCH_MAX) return cudaErrorInvalidValue;
   const int blocks = (args.conv_dim + kConvThreads - 1) / kConvThreads;
-  conv_silu_steps_kernel<<<blocks, kConvThreads, 0, stream>>>(args);
+  ConvStepsArgs a2 = args;
+  if (!a2.snap_end) a2.snap_end = a2.snaps ? a2.n - 1 : 0;
+  conv_silu_steps_kernel<<<blocks, kConvThreads, 0, stream>>>(a2);
   return cudaGetLastError();
 }
 

@@ -92,7 +92,8 @@ int main(int argc, char** argv) {
   bool ok = true;
   std::vector<int> fed;                        // every token consumed, in position order
   std::vector<int> mnext;                      // the model's own next-id at each position
-  std::vector<float*> stash(2, nullptr);       // per-span residual rows, [max_pos, HIDDEN]
+  std::vector<float*> stash(2, nullptr);       // per-span residual RING, 64 rows (live window only)
+  auto srow = [](int pos) { return (pos < 0 ? pos + 64 : pos) % 64; };
   {
     qwen::Decoder dec;
     if (!dec.init(arena, max_pos, &error)) {
@@ -101,7 +102,7 @@ int main(int argc, char** argv) {
     }
     for (int d = 0; d < 2; ++d) {
       cudaSetDevice(d == 0 ? arena.spans[0].cuda_device : arena.spans[1].cuda_device);
-      if (cudaMalloc((void**)&stash[d], std::size_t(max_pos) * S::HIDDEN * 4) != cudaSuccess) {
+      if (cudaMalloc((void**)&stash[d], std::size_t(64) * S::HIDDEN * 4) != cudaSuccess) {
         std::printf("FAIL stash alloc\n");
         return 1;
       }
@@ -124,7 +125,7 @@ int main(int argc, char** argv) {
       mnext.push_back(next);
       for (int d = 0; d < 2; ++d) {
         cudaSetDevice(d == 0 ? arena.spans[0].cuda_device : arena.spans[1].cuda_device);
-        cudaMemcpyAsync(stash[d] + std::size_t(P0 + i) * S::HIDDEN, dec.residual(d), std::size_t(S::HIDDEN) * 4,
+        cudaMemcpyAsync(stash[d] + std::size_t(srow(P0 + i)) * S::HIDDEN, dec.residual(d), std::size_t(S::HIDDEN) * 4,
                         cudaMemcpyDeviceToDevice, dec.graph_stream(d));
       }
       if (std::size_t(i) + 1 < prompt.size()) tok = prompt[std::size_t(i) + 1];
@@ -166,8 +167,8 @@ int main(int argc, char** argv) {
         std::fflush(stdout);
       }
       std::vector<int> tokens(fed.begin() + q, fed.begin() + q + chain);
-      std::vector<const float*> hidden0 = {stash[0] + std::size_t(P0 + q) * S::HIDDEN,
-                                           stash[1] + std::size_t(P0 + q) * S::HIDDEN};
+      std::vector<const float*> hidden0 = {stash[0] + std::size_t(srow(P0 + q)) * S::HIDDEN,
+                                           stash[1] + std::size_t(srow(P0 + q)) * S::HIDDEN};
       if (!drafter.draft_chain(tokens.data(), hidden0.data(), chain, P0 + q, out.data(), &error)) {
         std::printf("FAIL draft_chain at %d: %s\n", q, error.c_str());
         return 1;
@@ -285,8 +286,8 @@ int main(int argc, char** argv) {
     cudaDeviceSynchronize();
     // h = trunk residual after the last consumed prompt token: stash row p-1 (the loop staged
     // residual-after-position-i into row i, and the prologue just consumed position p-1).
-    std::vector<const float*> h = {stash[0] + std::size_t(p - 1) * S::HIDDEN,
-                                   stash[1] + std::size_t(p - 1) * S::HIDDEN};
+    std::vector<const float*> h = {stash[0] + std::size_t(srow(p - 1)) * S::HIDDEN,
+                                   stash[1] + std::size_t(srow(p - 1)) * S::HIDDEN};
     // Bootstrap the h' chain: the live pairing that measured alpha[2]=0.869 is (token, MTP's own h'
     // from the predecessor's row) — trunk residuals do not substitute (R0 diagnostic: 318 vs truth
     // 1822). Run one throwaway draft at the last prompt pair so round 0 starts on an h' row.
@@ -320,9 +321,9 @@ int main(int argc, char** argv) {
         hid = {dr.chain_hidden(0), dr.chain_hidden(1)};
       }
       const int w = int(W.size());
-      if (w > 1 && std::size_t(p + 1) < fed.size()) {  // first-candidate live hit rate vs truth
+      if (w > 1 && std::size_t(p - P0 + 1) < fed.size()) {  // first-candidate live hit vs truth
         ++d1n;
-        d1hit += (W[1] == fed[std::size_t(p + 1)]);
+        d1hit += (W[1] == fed[std::size_t(p - P0 + 1)]);
       }
       // Chain over the window for the model-independent proposals, then verify with a checkpoint.
       std::vector<int> props(std::size_t(w), -1);
@@ -330,7 +331,16 @@ int main(int argc, char** argv) {
         std::printf("FAIL spec chain: %s\n", error.c_str());
         return 1;
       }
-      // 4-D: no pre-verify checkpoint — the scan's row snapshots are the rollback state.
+      // k=6 rounds can reject at depths past the snapshot window (a >= kSnapWin); only those need
+      // the pre-verify checkpoint. k <= 5 never leaves the window.
+      const bool ckpt_needed = w > 5;
+      if (ckpt_needed) {
+        if (!dec.ensure_checkpoint(&error)) {
+          std::printf("FAIL checkpoint: %s\n", error.c_str());
+          return 1;
+        }
+        dec.checkpoint_gdn();
+      }
       std::vector<int> m(std::size_t(w), -1);
       if (!dec.step_batch(W.data(), w, p, m.data(), &error)) {
         std::printf("FAIL spec verify: %s\n", error.c_str());
@@ -358,7 +368,16 @@ int main(int argc, char** argv) {
       // model next — rows 0..a ran on the accepted prefix.
       if (a + 1 < w) {
         dr.restore_rows(p, w);   // drop rejected drafter-cache rows from later causal windows
-        dec.restore_gdn_row(a);
+        if (!dec.restore_gdn_row(a)) {  // outside the window (k=6 deep reject): replay fallback
+          dec.restore_gdn();
+          std::vector<int> sub(W.begin(), W.begin() + a + 1);
+          std::vector<int> msub(std::size_t(a + 1), -1);
+          if (!dec.step_batch(sub.data(), a + 1, p, msub.data(), &error)) {
+            std::printf("FAIL spec replay: %s\n", error.c_str());
+            return 1;
+          }
+          m[a] = msub[std::size_t(a)];
+        }
       }
       // Next round: token = model's own next at the last accepted row; seed = THAT row's TRUNK
       // residual (batch row a, staged to a stash slot): h'-from-h' seeding compounds drift across
@@ -370,12 +389,12 @@ int main(int argc, char** argv) {
       const int newp = p + a + 1;
       for (int d = 0; d < 2; ++d) {
         cudaSetDevice(d == 0 ? arena.spans[0].cuda_device : arena.spans[1].cuda_device);
-        cudaMemcpyAsync(stash[d] + std::size_t(newp) * S::HIDDEN,
+        cudaMemcpyAsync(stash[d] + std::size_t(srow(newp)) * S::HIDDEN,
                         dec.batch_hidden(d) + std::size_t(a) * S::HIDDEN, std::size_t(S::HIDDEN) * 4,
                         cudaMemcpyDeviceToDevice, dec.graph_stream(d));
       }
       cudaDeviceSynchronize();
-      h = {stash[0] + std::size_t(newp) * S::HIDDEN, stash[1] + std::size_t(newp) * S::HIDDEN};
+      h = {stash[0] + std::size_t(srow(newp)) * S::HIDDEN, stash[1] + std::size_t(srow(newp)) * S::HIDDEN};
       p = newp;
       ++rounds;
       if (std::size_t(p) >= std::size_t(max_pos) - std::size_t(k)) break;
