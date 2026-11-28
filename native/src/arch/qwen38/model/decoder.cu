@@ -298,7 +298,9 @@ bool Decoder::init(const TextArena& arena, int max_pos, std::string* error) {
     {
       const int pin = std::getenv("QWEN38_SPLITS") ? std::atoi(std::getenv("QWEN38_SPLITS")) : 0;
       const int columns = sm_count_ / 3;  // 12 heads / HPAIR 4 = three blocks per column
-      attn_splits_ = std::max(1, pin > 0 ? std::min(pin, kernels::kMaxSplits) : std::min(columns, kernels::kMaxSplits));
+      // The pin escapes the wave rule entirely: A/B measurements need counts far above it (the
+      // natural count sits at ~1 block/SM and the kernel is latency-bound there).
+      attn_splits_ = std::max(1, pin > 0 ? pin : std::min(columns, kernels::kMaxSplits));
     }
     for (int d = 0; d < 2; ++d) {
       Acts& a = acts_[d];
@@ -601,9 +603,6 @@ void Decoder::full_layer(int l, int pos) {
     dec.partial = a.partial;
     check(attn::decode_split(dec, dec.splits, st), "attn split");
     check(attn::decode_combine(dec, st), "attn combine");
-    dec.partial = nullptr;
-    dec.splits = 0;
-    check(attn::decode_attention(dec, st), "decode attention");
 
     attn::OutputGateArgs gate;
     gate.x = a.attn + std::size_t(d) * (S::HEADS / 2) * HEAD_DIM;
