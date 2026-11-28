@@ -58,3 +58,24 @@ n× physically, and they pay it too (`mmid.cu:87`).
 7. Do not put PDL on prefill first; their PDL is on decode-shaped kernels only.
 8. Do not copy their KV restriction under tensor mode — the docs claim a guard that is not in the tree; our K8V8 head
    split is worth ~10% and half the bytes.
+
+## The accept loop measured on the committed tree (2026-11-29)
+
+Before acting on the ranked list, the loop itself, `QWEN35MOE_MTP_ACCEPT_MODE=spec`, 32 tokens, ids gated:
+
+| depth | plain | loop on | gain |
+|---|---|---|---|
+| 1024 | 171.48 tok/s | **211.18** (4.74 ms/token, 21.65 ms/round) | +23% |
+| 32768 | 163.72 | **205.62** (4.86 ms/token, 19.45 ms/round) | +26% |
+
+Both PASS id-for-id against plain decode. At 32k that is 70% of llama.cpp's 293, and the acceptance was 2.88-3.43
+tokens a round.
+
+Two defects the run exposed:
+- **Under `ep` the loop FAILs outright** ("FAIL accept loop"), where the earlier agent's table had it beating tp
+  (227.5 against 191.3). The likely cause is the drafter's 1.69 GB not fitting beside card 0's experts — the same
+  reason that agent found `QWEN35MOE_SPLIT=96` necessary at depth. So the "run the loop under ep" recommendation is
+  unproven until the drafter's placement in ep is fixed.
+- **Ingest at a 32k prompt is 50 s**, of which the drafter's cache catch-up is ~36 s at 1.1 ms a prompt token against
+  the trunk prefill's 11 s. That is now the dominant cost of serving a long prompt, and batching the drafter fill is
+  worth more wall-clock than any further decode tuning.
