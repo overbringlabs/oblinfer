@@ -140,3 +140,30 @@ morning. The remaining 2.9x is a 128-row block of 59.9 ms whose expert term is ~
 floor, plus dense and serial-stage work that scales with chunk width. The two levers left are chunk 256 (an expert
 sees eight rows instead of four) and the expert tile's staging, which the ablation already identified as 61% of that
 kernel.
+
+## End-of-day table, including real 258k (2026-11-28)
+
+With 256-row chunks committed and the cards quiet, measured on supra, K8V8:
+
+| axis | ep | tp | llama.cpp |
+|---|---|---|---|
+| prefill 1024 | **2695** | 924 | — |
+| prefill 4096 | **2724** | 932 | 6,288 |
+| prefill 16384 | **2057** | 893 | 6,693 |
+| prefill real 258048 | 595 | 419 | not measured at depth |
+| decode 1024 | 156.4 | **163.6** | — |
+| decode 32768 | 143.0 | **156.3** | 293 (with MTP n=2) |
+| decode real 258048 | 110.1 | **118.3** | 172 @192k |
+
+Prefill at 258,048 costs 434 s (ep) / 616 s (tp) for the full prompt because a chunk attends to every earlier
+position — the work is quadratic in depth and the same is true of llama.cpp's path. Decode at real depth matches the
+synthetic figure (118.3 against 118.7), so the depth column was never inflated.
+
+**Two defects found, both in measurement paths rather than the engine:**
+1. `QWEN35MOE_FAKE_DEPTH` no longer runs: at any depth, bands on or off, it fails with `attention: invalid argument`.
+   Real-depth decode is fine, so this is the bench's synthetic path. It was the only affordable way to test 258k until
+   today; now prefill is fast enough to use a real prompt, and `QWEN35MOE_PREFILL=batch` skips the per-token
+   comparison leg (which alone costs 27 minutes at that depth).
+2. The attention-mma chunk path produces no result at a 16384-token prompt on this tree, though it passes its state
+   gate and runs at 2768 tok/s at 1024, and the agent that built it measured 2420 at 16384. Unresolved: either a
+   depth-specific bug or a resource limit.
