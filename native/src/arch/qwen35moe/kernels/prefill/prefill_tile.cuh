@@ -1,22 +1,33 @@
 // The block body shared by the dense and the grouped prefill GEMMs: one launch block owns a 64-row output
-// tile (kNT), a 64-column K tile (kKT) and MT token rows, stages the weight tile once per K tile into shared
-// memory and runs every token of the tile against it. The FFMA form dequantizes the weight tile and runs a
-// float4 dot; the MmaF16 form stages both sides as half fragments; the Fp4Mma form keeps an NVFP4 weight tile
-// in the checkpoint's packed bytes and scales and runs the native block-scaled FP4 tensor-core instruction.
+// tile (kNT), a K tile of KT columns and MT token rows, stages the weight tile once per K tile into shared
+// memory and runs every token of the tile against it. The FFMA form stages the weights as two bytes per
+// column (an exact narrowing for e4m3 and e2m1) and runs an eight-value fp32 dot; the MmaF16 form stages both
+// sides as half fragments; the Fp4Mma form keeps an NVFP4 weight tile in the checkpoint's packed bytes and
+// runs the native block-scaled FP4 tensor-core instruction.
 //
-// Tile geometry, why it is 64 x 64:
+// Weight staging. A K tile of packed weights is small (KT/2 bytes per e2m1 row), so every form copies it with
+// cp.async into a ring of CP compressed stages and expands or feeds it from there, and the next tile's bytes
+// are in flight while the current tile is expanded and multiplied. At the eight bytes a single 64-column tile
+// gives one thread the staging was memory-level-parallelism bound at about a third of the DRAM floor; the ring
+// plus a two-byte weight tile is what lifts it. The fp32-accumulate form expands the compressed bytes to
+// two-byte values and keeps its fp32 arithmetic (the same left-to-right reduction order as before); the native
+// FP4 form reads the packed nibbles as they are, so its ring stage is its weight tile and it has no expansion
+// pass at all.
+//
+// Tile geometry, why it is 64 rows:
 //   * 64 output rows per block and 8 rows per warp means a warp reads a weight row once and every lane of it
 //     keeps 8 accumulators per token, so a K column costs one broadcast LDS.128 per lane group and four FFMA
 //     per row.
-//   * 64 tokens per block is two tokens per lane. That halves the weight bytes staged per token against a
-//     32-token tile and lifts the inner loop to 64 FFMA per 10 shared loads.
-//   * A block that owns a whole 64 x 64 weight tile lets the launcher put the token blocks of one row tile
-//     next to each other in blockIdx.x, so the weight tile is read from DRAM once and every other token block
-//     hits L2.
+//   * The token count per block (MT) amortises the staged weight bytes; the grouped path picks 8 or 16 from the
+//     chunk width, and a 64-token tile halves the weight bytes staged per token against a 32-token tile.
+//   * A block that owns a whole 64-row weight tile lets the launcher put the token blocks of one row tile next
+//     to each other in blockIdx.x, so the weight tile is read from DRAM once and every other token block hits
+//     L2.
 //
-// Shared pitch: kPitch = kKT + 4 floats. An LDS.128 of one tile row covers four banks per lane, and a lane's
-// row offset is 68 floats, so eight lanes of one phase cover all 32 banks. kPitchH = kKT + 8 halves keeps the
-// mma fragments on 32 distinct banks for the same reason.
+// Shared pits: the fp32 activation tile is KT + 4 floats per row, the two-byte weight tile KT/2 + 4 u32 words,
+// the half tile KT + 8 halves. The pad keeps consecutive rows off the same bank column, and every row start is
+// 16-byte aligned so the tile loads stay LDS.128. The compressed ring stages are 16-byte aligned too, which is
+// what cp.async needs.
 //
 // The row mapping is a parameter (Rows below) so the same body serves a dense block (rows m0 + t of the
 // activation matrix) and a grouped block (row `slot_pair[slot0 + t]`, the pair's token or its own scratch
@@ -40,6 +51,8 @@ enum : int { kTypeFp8 = 0, kTypeNvfp4 = 1, kTypeBf16 = 2 };
 constexpr int kThreads = 256;  // eight warps, one warp owns eight output rows
 constexpr int kNT = 64;        // output rows per block
 constexpr int kKT = 64;        // K columns staged per pass
+constexpr int kFfmaKT = 128;   // K columns per pass on the fp32-accumulate form (16 compressed bytes per thread)
+constexpr int kCpStages = 2;   // compressed stages of the cp.async ring (one tile in flight)
 constexpr int kPitch = kKT + 4;
 constexpr int kPitchH = kKT + 8;
 
@@ -73,12 +86,22 @@ template <int MT, int RPW> struct GeomWide {
 // Bytes of the shared tile of one arithmetic form. FP4 keeps both operands in the checkpoint's packed form:
 // a weight row is KT/2 nibble bytes plus one ue4m3 byte per 16 columns, an activation row is the same, and each
 // row carries eight bytes of pad so the staging stores are 8-aligned and consecutive rows do not share banks.
-template <int MT, bool MMA, int KT = kKT, int NT = kNT, bool FP4 = false> constexpr int smem_bytes() {
+template <int WT, int MT, bool MMA, int KT = kKT, int NT = kNT, bool FP4 = false, int CP = 0>
+constexpr int smem_bytes() {
   if constexpr (FP4) {
-    return NT * (KT / 2 + 8) + NT * (KT / 16) + MT * (KT / 2 + 8) + MT * (KT / 16);
+    // The native FP4 path already stores the checkpoint's packed nibbles, so the ring stage is the weight tile
+    // itself: CP stages of it, then the quantized activation tile.
+    constexpr int stages = CP > 0 ? CP : 1;
+    constexpr int wq = KT / 2 + 8, ws = KT / 16;
+    return stages * NT * (wq + ws) + MT * (KT / 2 + 8) + MT * (KT / 16);
   }
-  constexpr int pitch = KT + 4, pitch_h = KT + 8;
-  return MMA ? NT * (pitch_h / 2) * 4 + MT * pitch_h * 2 : NT * pitch * 4 + MT * pitch * 4;
+  constexpr int pitch = KT + 4, pitch_h = KT + 8, pitch_w = KT / 2 + 4;
+  constexpr int tile_wb = weight_row_bytes(WT, KT);
+  constexpr int raw_pitch = ((tile_wb + 15) / 16) * 16 + 16;
+  if constexpr (MMA) return NT * (pitch_h / 2) * 4 + MT * pitch_h * 2 + CP * NT * raw_pitch;
+  // The fp32-accumulate tile stages the activations as fp32, the weights as two bytes per column (one u32 word per
+  // two columns; an exact narrowing for e4m3 and e2m1 weights), and CP compressed stages of the cp.async ring.
+  return NT * pitch_w * 4 + MT * pitch * 4 + CP * NT * raw_pitch;
 }
 
 // Ablation switches, all off in production. They make one stage of the block body cheap so the bench can
@@ -152,42 +175,59 @@ __device__ __forceinline__ std::uint32_t e4m3x2_f16(std::uint16_t pair) {
   return r;
 }
 
-// 16 consecutive columns of one weight row as fp32. `wr` is the row's first byte, `sr` its block-scale row
-// (NVFP4 only, null otherwise), `col` the column of the tile's first of the 16.
+// Byte offset of column `col` inside a weight row (e4m3: one byte, e2m1: half a byte, bf16: two).
+__host__ __device__ __forceinline__ constexpr int weight_col_byte(int type, int col) {
+  return type == kTypeFp8 ? col : (type == kTypeNvfp4 ? col / 2 : 2 * col);
+}
+
+// ---- asynchronous compressed staging ----------------------------------------------------------------------
+//
+// cp.async moves the packed weight row from global to shared without passing through registers, so one thread
+// can keep several K tiles of the row in flight and the next tile's bytes arrive while the current tile
+// computes. Eight-byte copies are used because the checkpoint's per-expert stride is only 8-byte aligned (the
+// artifacts between expert blocks leave a 24-byte tail), and cp.async.ca accepts 4, 8 and 16 bytes.
+__device__ __forceinline__ void cp_async8(void* dst, const void* src) {
+  const unsigned s = static_cast<unsigned>(__cvta_generic_to_shared(dst));
+  asm volatile("cp.async.ca.shared.global [%0], [%1], 8;\n" ::"r"(s), "l"(src));
+}
+
+__device__ __forceinline__ void cp_async_commit() { asm volatile("cp.async.commit_group;\n" ::); }
+
+template <int N>
+__device__ __forceinline__ void cp_async_wait() {
+  asm volatile("cp.async.wait_group %0;\n" ::"n"(N));
+}
+
+// 16 compressed bytes of one weight row, decoded into eight u32 words (16 two-byte values) of the staged tile.
+// e4m3 and e2m1 are exactly representable as f16 (four and three significant bits against f16's eleven), and the
+// e2m1 level times its ue4m3 block scale is exact in f16, so the fp32 arithmetic downstream is bit-for-bit the
+// arithmetic of the fp32-staged tile. bf16 is copied verbatim and widened to fp32 in the inner loop, which is
+// also exact. `gidx` is the absolute 16-column group index, used for the e2m1 block scale.
 template <int WT>
-__device__ __forceinline__ void w16_f32(const std::uint8_t* wr, const std::uint8_t* sr, int col, float* dst,
-                                        const std::uint32_t* lut) {
+__device__ __forceinline__ void raw_decode16(const std::uint8_t* tile_row, const std::uint8_t* srow, int gidx,
+                                             std::uint32_t* dst, const std::uint32_t* lut) {
+  const std::uint32_t* p = reinterpret_cast<const std::uint32_t*>(tile_row);
   if constexpr (WT == kTypeFp8) {
 #pragma unroll
     for (int q = 0; q < 4; ++q) {
-      const std::uint32_t word = ld32(wr + col + 4 * q);
-      const float2 lo = bd::e4m3x2_decode(std::uint16_t(word & 0xffffu));
-      const float2 hi = bd::e4m3x2_decode(std::uint16_t(word >> 16));
-      dst[4 * q] = lo.x;
-      dst[4 * q + 1] = lo.y;
-      dst[4 * q + 2] = hi.x;
-      dst[4 * q + 3] = hi.y;
+      dst[2 * q] = e4m3x2_f16(std::uint16_t(p[q] & 0xffffu));
+      dst[2 * q + 1] = e4m3x2_f16(std::uint16_t(p[q] >> 16));
     }
   } else if constexpr (WT == kTypeNvfp4) {
-    const float block = bd::e4m3_decode(sr[col / 16]);  // 16 columns never straddle a block
+    const __half2 sb = __float2half2_rn(bd::e4m3_decode(srow[gidx]));
 #pragma unroll
     for (int q = 0; q < 2; ++q) {
       std::uint32_t dec[4];
-      bd::deq4w(ld32(wr + col / 2 + 4 * q), lut, dec);
+      bd::deq4w(p[q], lut, dec);
 #pragma unroll
       for (int b = 0; b < 4; ++b) {
-        const float2 v = bd::halves(dec[b]);
-        dst[8 * q + 2 * b] = v.x * block;
-        dst[8 * q + 2 * b + 1] = v.y * block;
+        const __half2 v = __hmul2(*reinterpret_cast<const __half2*>(&dec[b]), sb);
+        dst[4 * q + b] = *reinterpret_cast<const std::uint32_t*>(&v);
       }
     }
   } else {
 #pragma unroll
-    for (int q = 0; q < 8; ++q) {
-      const float2 v = bd::bfloats(ld32(wr + 2 * col + 4 * q));
-      dst[2 * q] = v.x;
-      dst[2 * q + 1] = v.y;
-    }
+    for (int q = 0; q < 8; ++q) dst[q] = p[q];
   }
 }
 
@@ -245,37 +285,64 @@ __device__ __forceinline__ void raw16_load(const std::uint8_t* wr, const std::ui
   r->s = sr ? sr[col / 16] : 0;
 }
 
+// The same 16 columns into the two-byte shared tile, from the register-held compressed words of the synchronous
+// (non-cp.async) path.
 template <int WT>
-__device__ __forceinline__ void raw16_store(const Raw16<WT>& r, float* dst, const std::uint32_t* lut) {
+__device__ __forceinline__ void raw16_store16(const Raw16<WT>& r, std::uint32_t* dst, const std::uint32_t* lut) {
   if constexpr (WT == kTypeFp8) {
 #pragma unroll
     for (int q = 0; q < 4; ++q) {
-      const float2 lo = bd::e4m3x2_decode(std::uint16_t(r.w[q] & 0xffffu));
-      const float2 hi = bd::e4m3x2_decode(std::uint16_t(r.w[q] >> 16));
-      dst[4 * q] = lo.x;
-      dst[4 * q + 1] = lo.y;
-      dst[4 * q + 2] = hi.x;
-      dst[4 * q + 3] = hi.y;
+      dst[2 * q] = e4m3x2_f16(std::uint16_t(r.w[q] & 0xffffu));
+      dst[2 * q + 1] = e4m3x2_f16(std::uint16_t(r.w[q] >> 16));
     }
   } else if constexpr (WT == kTypeNvfp4) {
-    const float block = bd::e4m3_decode(r.s);  // 16 columns never straddle a block
+    const __half2 sb = __float2half2_rn(bd::e4m3_decode(r.s));
 #pragma unroll
     for (int q = 0; q < 2; ++q) {
       std::uint32_t dec[4];
       bd::deq4w(r.w[q], lut, dec);
 #pragma unroll
       for (int b = 0; b < 4; ++b) {
-        const float2 v = bd::halves(dec[b]);
-        dst[8 * q + 2 * b] = v.x * block;
-        dst[8 * q + 2 * b + 1] = v.y * block;
+        const __half2 v = __hmul2(*reinterpret_cast<const __half2*>(&dec[b]), sb);
+        dst[4 * q + b] = *reinterpret_cast<const std::uint32_t*>(&v);
+      }
+    }
+  } else {
+#pragma unroll
+    for (int q = 0; q < 8; ++q) dst[q] = r.w[q];
+  }
+}
+
+// The same 16 compressed bytes into eight fp16x2 words for the mma tile. bf16 weights are rounded to fp16 here,
+// which is the mma form's own 2e-3 contract (the fp32-accumulate form keeps bf16 verbatim instead).
+template <int WT>
+__device__ __forceinline__ void raw_decode16_f16(const std::uint8_t* tile_row, const std::uint8_t* srow, int gidx,
+                                                 std::uint32_t* dst, const std::uint32_t* lut) {
+  const std::uint32_t* p = reinterpret_cast<const std::uint32_t*>(tile_row);
+  if constexpr (WT == kTypeFp8) {
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+      dst[2 * q] = e4m3x2_f16(std::uint16_t(p[q] & 0xffffu));
+      dst[2 * q + 1] = e4m3x2_f16(std::uint16_t(p[q] >> 16));
+    }
+  } else if constexpr (WT == kTypeNvfp4) {
+    const __half2 sb = __float2half2_rn(bd::e4m3_decode(srow[gidx]));
+#pragma unroll
+    for (int q = 0; q < 2; ++q) {
+      std::uint32_t dec[4];
+      bd::deq4w(p[q], lut, dec);
+#pragma unroll
+      for (int b = 0; b < 4; ++b) {
+        const __half2 v = __hmul2(*reinterpret_cast<const __half2*>(&dec[b]), sb);
+        dst[4 * q + b] = *reinterpret_cast<const std::uint32_t*>(&v);
       }
     }
   } else {
 #pragma unroll
     for (int q = 0; q < 8; ++q) {
-      const float2 v = bd::bfloats(r.w[q]);
-      dst[2 * q] = v.x;
-      dst[2 * q + 1] = v.y;
+      const float2 v = bd::bfloats(p[q]);
+      const __half2 h = __floats2half2_rn(v.x, v.y);
+      dst[q] = *reinterpret_cast<const std::uint32_t*>(&h);
     }
   }
 }
@@ -432,16 +499,17 @@ __device__ __forceinline__ void mma_fp4(float* d, const std::uint32_t* a, const 
 // has already applied the expert base and the projection offset), `n0` is the tile's first output row within
 // the projection.
 //
-// KT is the K columns staged per pass (64 in production; the ablation bench varies it). PFD = 1 prefetches the
-// next K tile's compressed weight words into registers before the current inner product and decodes them after
-// it, so their global latency sits behind arithmetic; the staging is memory-level-parallelism bound, not
-// bandwidth or decode bound, at the eight bytes per thread one tile gives. ABL disables one stage for the
-// ablation bench. WIDE selects the wide warp mapping (GeomWide) instead of the eight-row warp (Geom). FP4
-// replaces the fp16 tensor-core inner loop with the native NVFP4 block-scaled one (MMA must be set and the
-// weight type NVFP4); `act_scale` is the checkpoint's per-tensor activation scale, applied by the quantizer and
-// multiplied back into the output, and is 1 for every other form.
+// KT is the K columns staged per pass. CP > 0 runs the cp.async ring: CP compressed stages of the weight tile
+// are in flight and the stage the tile is expanded from is awaited one tile behind, so the global latency of
+// the weights sits behind the expansion and the inner product. CP = 0 keeps the synchronous staging, which
+// copies the packed words to registers and expands them before the tile runs (the dense path's default). PFD =
+// 1 is the register prefetch of the synchronous path. ABL disables one stage for the ablation bench. WIDE
+// selects the wide warp mapping (GeomWide) instead of the eight-row warp (Geom). FP4 replaces the fp16
+// tensor-core inner loop with the native NVFP4 block-scaled one (MMA must be set and the weight type NVFP4);
+// `act_scale` is the checkpoint's per-tensor activation scale, applied by the quantizer and multiplied back
+// into the output, and is 1 for every other form.
 template <int WT, int MT, bool MMA, typename Rows, int KT = kKT, int ABL = 0, int PFD = 0, int NT = kNT,
-          bool WIDE = false, bool FP4 = false>
+          bool WIDE = false, bool FP4 = false, int CP = 0>
 __device__ __forceinline__ void tile_gemm(char* smem, const std::uint8_t* w, const std::uint8_t* s, float scale,
                                           int n_rows, int k, int n0, const Rows& rows,
                                           const std::uint32_t* lut, float act_scale = 1.0f) {
@@ -461,8 +529,18 @@ __device__ __forceinline__ void tile_gemm(char* smem, const std::uint8_t* w, con
   if constexpr (!MMA) {
     constexpr int kRPL = WIDE ? GeomWide<MT, kRowsPerWarp>::kRowsPerLane : Geom<MT>::kRowsPerLane;
     constexpr int kTPL = WIDE ? GeomWide<MT, kRowsPerWarp>::kTokensPerLane : Geom<MT>::kTokensPerLane;
-    float* const ws = reinterpret_cast<float*>(smem);
-    float* const xs = ws + NT * kPitchT;
+    constexpr int kPitchW = KT / 2 + 4;  // two columns per u32 word of the two-byte weight tile
+    constexpr int kTileWB = weight_row_bytes(WT, KT);
+    constexpr int kRawPitch = ((kTileWB + 15) / 16) * 16 + 16;
+    constexpr int kChunksPerRow = kTileWB / 8;
+    constexpr int kChunks = NT * kChunksPerRow;
+    static_assert(CP >= 0 && CP <= 8, "cp.async ring depth");
+    static_assert(KT % 16 == 0, "the staging unit is a 16-column group");
+    std::uint32_t* const ws = reinterpret_cast<std::uint32_t*>(smem);
+    float* const xs = reinterpret_cast<float*>(smem + NT * kPitchW * 4);
+    // Compressed stages of the cp.async ring, behind the two tiles. Each stage holds the K tile's packed weight
+    // bytes verbatim, so a stage is KT/2 bytes per e2m1 row (KT for e4m3, 2KT for bf16).
+    std::uint8_t* const raw = reinterpret_cast<std::uint8_t*>(smem) + NT * kPitchW * 4 + MT * kPitchT * 4;
     // Legacy: lanes split tokens, the warp owns eight rows and a lane kRPL of them. Wide: lanes split into row
     // groups and token groups, so the warp owns kRowsPerWarp rows and a lane kRPL rows by kTPL tokens.
     constexpr int kRowGroups = WIDE ? GeomWide<MT, kRowsPerWarp>::kRowGroups : Geom<MT>::kLanesPerToken;
@@ -502,17 +580,50 @@ __device__ __forceinline__ void tile_gemm(char* smem, const std::uint8_t* w, con
         for (int i = 0; i < kWPerThread; ++i) {
           const int task = int(threadIdx.x) + i * kThreads;
           const int gr = task / kGroups, gc = (task % kGroups) * 16;
+          std::uint32_t* const dst = ws + gr * kPitchW + gc / 2;
           if (gr < nrows_tile) {
             if constexpr (ABL & kAblRawWeight) {
 #pragma unroll
-              for (int q = 0; q < 16; ++q)
-                ws[gr * kPitchT + gc + q] = __uint_as_float(wraw[slot][i].w[q % Raw16<WT>::kWords]);
+              for (int q = 0; q < 8; ++q) dst[q] = wraw[slot][i].w[q % Raw16<WT>::kWords];
             } else {
-              raw16_store<WT>(wraw[slot][i], ws + gr * kPitchT + gc, lut);
+              raw16_store16<WT>(wraw[slot][i], dst, lut);
             }
           } else {
 #pragma unroll
-            for (int q = 0; q < 16; ++q) ws[gr * kPitchT + gc + q] = 0.0f;
+            for (int q = 0; q < 8; ++q) dst[q] = 0u;
+          }
+        }
+      }
+    };
+    // cp.async staging: the tile's packed bytes go straight to shared with no register copy, one 16-byte chunk
+    // per thread per step. `stage` picks the ring slot; the decode pass below is a shared-only pass.
+    auto cp_issue = [&](int k0, int stage) {
+      if constexpr (!(ABL & kAblNoWeight)) {
+        const std::uint8_t* const base = w + std::size_t(n0) * wrow_bytes + weight_col_byte(WT, k0);
+        std::uint8_t* const dstbase = raw + std::size_t(stage) * NT * kRawPitch;
+        for (int i = int(threadIdx.x); i < kChunks; i += kThreads) {
+          const int gr = i / kChunksPerRow, off = (i % kChunksPerRow) * 8;
+          if (gr < nrows_tile)
+            cp_async8(dstbase + gr * kRawPitch + off, base + std::size_t(gr) * wrow_bytes + off);
+        }
+      }
+      cp_async_commit();
+    };
+    auto wdecode = [&](int k0, int stage) {
+      if constexpr (!(ABL & (kAblNoWeight | kAblRawWeight))) {
+#pragma unroll
+        for (int i = 0; i < kWPerThread; ++i) {
+          const int task = int(threadIdx.x) + i * kThreads;
+          const int gr = task / kGroups, gc = (task % kGroups) * 16;
+          std::uint32_t* const dst = ws + gr * kPitchW + gc / 2;
+          if (gr < nrows_tile) {
+            const std::uint8_t* const rr =
+                raw + std::size_t(stage) * NT * kRawPitch + gr * kRawPitch + weight_col_byte(WT, gc);
+            const std::uint8_t* const sr = s ? s + std::size_t(n0 + gr) * srow_bytes : nullptr;
+            raw_decode16<WT>(rr, sr, (k0 + gc) / 16, dst, lut);
+          } else {
+#pragma unroll
+            for (int q = 0; q < 8; ++q) dst[q] = 0u;
           }
         }
       }
@@ -547,26 +658,78 @@ __device__ __forceinline__ void tile_gemm(char* smem, const std::uint8_t* w, con
     constexpr int kTokStep = WIDE ? 1 : 32;
     auto compute = [&]() {
       if constexpr (!(ABL & kAblNoCompute)) {
-        for (int c = 0; c < KT; c += 4) {
-          float4 av[kTPL];
+        for (int c = 0; c < KT; c += 8) {
+          float av[kTPL][8];
 #pragma unroll
-          for (int j = 0; j < kTPL; ++j)
-            av[j] = *reinterpret_cast<const float4*>(xs + (t0 + kTokStep * j) * kPitchT + c);
+          for (int j = 0; j < kTPL; ++j) {
+            const float* const xp = xs + (t0 + kTokStep * j) * kPitchT + c;
+            const float4 a0 = *reinterpret_cast<const float4*>(xp);
+            const float4 a1 = *reinterpret_cast<const float4*>(xp + 4);
+            av[j][0] = a0.x;
+            av[j][1] = a0.y;
+            av[j][2] = a0.z;
+            av[j][3] = a0.w;
+            av[j][4] = a1.x;
+            av[j][5] = a1.y;
+            av[j][6] = a1.z;
+            av[j][7] = a1.w;
+          }
 #pragma unroll
           for (int r = 0; r < kRPL; ++r) {
-            const float4 wv = *reinterpret_cast<const float4*>(ws + (r0 + r) * kPitchT + c);
+            const uint4 wv = *reinterpret_cast<const uint4*>(ws + (r0 + r) * kPitchW + c / 2);
+            float w[8];
+            if constexpr (WT == kTypeBf16) {
+              const float2 f0 = bd::bfloats(wv.x), f1 = bd::bfloats(wv.y);
+              const float2 f2 = bd::bfloats(wv.z), f3 = bd::bfloats(wv.w);
+              w[0] = f0.x; w[1] = f0.y; w[2] = f1.x; w[3] = f1.y;
+              w[4] = f2.x; w[5] = f2.y; w[6] = f3.x; w[7] = f3.y;
+            } else {
+              const float2 f0 = bd::halves(wv.x), f1 = bd::halves(wv.y);
+              const float2 f2 = bd::halves(wv.z), f3 = bd::halves(wv.w);
+              w[0] = f0.x; w[1] = f0.y; w[2] = f1.x; w[3] = f1.y;
+              w[4] = f2.x; w[5] = f2.y; w[6] = f3.x; w[7] = f3.y;
+            }
 #pragma unroll
-            for (int j = 0; j < kTPL; ++j)
-              acc[r][j] += wv.x * av[j].x + wv.y * av[j].y + wv.z * av[j].z + wv.w * av[j].w;
+            for (int j = 0; j < kTPL; ++j) {
+              // Two four-column chains per step, which is the same left-to-right fp32 reduction order the
+              // four-column tile produced: the two-byte staging changes the representation, not the arithmetic.
+              acc[r][j] += w[0] * av[j][0] + w[1] * av[j][1] + w[2] * av[j][2] + w[3] * av[j][3];
+              acc[r][j] += w[4] * av[j][4] + w[5] * av[j][5] + w[6] * av[j][6] + w[7] * av[j][7];
+            }
           }
         }
       } else {
         // Keep both staged tiles live so the ablation measures the staging it asked for.
-        acc[0][0] += ws[int(threadIdx.x)] + xs[int(threadIdx.x)];
+        acc[0][0] += reinterpret_cast<float*>(ws)[int(threadIdx.x)] + xs[int(threadIdx.x)];
       }
     };
 
-    if constexpr (PFD == 0) {
+    if constexpr (CP > 0) {
+      // CP-deep ring: CP-1 tiles of packed weight bytes are in flight while the current tile decodes and computes.
+      // The tile's cp.async group is awaited just before its decode; the activation loads issue ahead of the wait
+      // so their latency overlaps the weight copy. At the tail fewer groups are outstanding, so the wait falls
+      // back to wait-all for those iterations.
+      static_assert(CP >= 2, "the ring needs a stage being filled and one being decoded");
+      const int ntiles = (k + KT - 1) / KT;
+      for (int t = 0; t < CP - 1 && t < ntiles; ++t) cp_issue(t * KT, t % CP);
+      for (int i = 0; i < ntiles; ++i) {
+        const int stage = i % CP;
+        xload(i * KT);
+        if (ntiles - 1 - i >= CP - 2) {
+          cp_async_wait<CP - 2>();
+        } else {
+          cp_async_wait<0>();
+        }
+        __syncthreads();
+        wdecode(i * KT, stage);
+        xstore();
+        __syncthreads();
+        const int nxt = i + CP - 1;
+        if (nxt < ntiles) cp_issue(nxt * KT, nxt % CP);
+        compute();
+        __syncthreads();
+      }
+    } else if constexpr (PFD == 0) {
       for (int k0 = 0; k0 < k; k0 += KT) {
         wload(k0, 0);
         xload(k0);
@@ -617,8 +780,13 @@ __device__ __forceinline__ void tile_gemm(char* smem, const std::uint8_t* w, con
     // the tile's tokens in 16-row fragments; B is shared by every fragment of a k step.
     constexpr int kSlices = MT / 16;
     static_assert(NT == kNT, "the mma path is the 64-row tile");
+    constexpr int kTileWB = weight_row_bytes(WT, KT);
+    constexpr int kRawPitch = ((kTileWB + 15) / 16) * 16 + 16;
+    constexpr int kChunksPerRow = kTileWB / 8;
+    constexpr int kChunks = NT * kChunksPerRow;
     std::uint32_t* const wsh = reinterpret_cast<std::uint32_t*>(smem);
     __half* const xsh = reinterpret_cast<__half*>(smem + NT * (kPitchHT / 2) * 4);
+    std::uint8_t* const raw = reinterpret_cast<std::uint8_t*>(xsh) + MT * kPitchHT * 2;
     const int g = lane >> 2, t = lane & 3;
     const int row_base = warp * (NT / (kThreads / 32));
     float d[kSlices][4];
@@ -627,7 +795,14 @@ __device__ __forceinline__ void tile_gemm(char* smem, const std::uint8_t* w, con
 #pragma unroll
       for (int q = 0; q < 4; ++q) d[sl][q] = 0.0f;
 
-    for (int k0 = 0; k0 < k; k0 += KT) {
+    auto xstage = [&](int k0) {
+      for (int task = threadIdx.x; task < MT * kGroups; task += kThreads) {
+        const int gr = task / kGroups, gc = (task % kGroups) * 16;
+        const float* src = rows.in(gr);
+        x16_f16(src ? src + k0 + gc : nullptr, reinterpret_cast<std::uint32_t*>(xsh + gr * kPitchHT + gc));
+      }
+    };
+    auto wstage = [&](int k0) {
       for (int task = threadIdx.x; task < NT * kGroups; task += kThreads) {
         const int gr = task / kGroups, gc = (task % kGroups) * 16;
         if (gr < nrows_tile) {
@@ -639,13 +814,33 @@ __device__ __forceinline__ void tile_gemm(char* smem, const std::uint8_t* w, con
           for (int q = 0; q < 8; ++q) wsh[gr * (kPitchHT / 2) + gc / 2 + q] = 0u;
         }
       }
-      for (int task = threadIdx.x; task < MT * kGroups; task += kThreads) {
-        const int gr = task / kGroups, gc = (task % kGroups) * 16;
-        const float* src = rows.in(gr);
-        x16_f16(src ? src + k0 + gc : nullptr, reinterpret_cast<std::uint32_t*>(xsh + gr * kPitchHT + gc));
+    };
+    auto cp_issue = [&](int k0, int stage) {
+      const std::uint8_t* const base = w + std::size_t(n0) * wrow_bytes + weight_col_byte(WT, k0);
+      std::uint8_t* const dstbase = raw + std::size_t(stage) * NT * kRawPitch;
+      for (int i = int(threadIdx.x); i < kChunks; i += kThreads) {
+        const int gr = i / kChunksPerRow, off = (i % kChunksPerRow) * 8;
+        if (gr < nrows_tile)
+          cp_async8(dstbase + gr * kRawPitch + off, base + std::size_t(gr) * wrow_bytes + off);
       }
-      __syncthreads();
-
+      cp_async_commit();
+    };
+    auto wdecode = [&](int k0, int stage) {
+      for (int task = threadIdx.x; task < NT * kGroups; task += kThreads) {
+        const int gr = task / kGroups, gc = (task % kGroups) * 16;
+        std::uint32_t* const dst = wsh + gr * (kPitchHT / 2) + gc / 2;
+        if (gr < nrows_tile) {
+          const std::uint8_t* const rr =
+              raw + std::size_t(stage) * NT * kRawPitch + gr * kRawPitch + weight_col_byte(WT, gc);
+          const std::uint8_t* const sr = s ? s + std::size_t(n0 + gr) * srow_bytes : nullptr;
+          raw_decode16_f16<WT>(rr, sr, (k0 + gc) / 16, dst, lut);
+        } else {
+#pragma unroll
+          for (int q = 0; q < 8; ++q) dst[q] = 0u;
+        }
+      }
+    };
+    auto mma_step = [&]() {
       for (int kk = 0; kk < KT; kk += 16) {
         const std::uint32_t b0 = wsh[(row_base + g) * (kPitchHT / 2) + (kk + 2 * t) / 2];
         const std::uint32_t b1 = wsh[(row_base + g) * (kPitchHT / 2) + (kk + 8 + 2 * t) / 2];
@@ -666,7 +861,38 @@ __device__ __forceinline__ void tile_gemm(char* smem, const std::uint8_t* w, con
               : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
         }
       }
-      __syncthreads();
+    };
+
+    if constexpr (CP > 0) {
+      // The ring stages the next tile's compressed bytes while the current tile is decoded and multiplied: the
+      // copy is issued right after the wait, so its latency sits behind the decode pass, not behind the mma.
+      static_assert(CP >= 2, "the ring needs a stage being filled and one being decoded");
+      const int ntiles = (k + KT - 1) / KT;
+      for (int tt = 0; tt < CP - 1 && tt < ntiles; ++tt) cp_issue(tt * KT, tt % CP);
+      for (int i = 0; i < ntiles; ++i) {
+        const int stage = i % CP;
+        xstage(i * KT);
+        if (ntiles - 1 - i >= CP - 2) {
+          cp_async_wait<CP - 2>();
+        } else {
+          cp_async_wait<0>();
+        }
+        __syncthreads();
+        wdecode(i * KT, stage);
+        __syncthreads();
+        const int nxt = i + CP - 1;
+        if (nxt < ntiles) cp_issue(nxt * KT, nxt % CP);
+        mma_step();
+        __syncthreads();
+      }
+    } else {
+      for (int k0 = 0; k0 < k; k0 += KT) {
+        wstage(k0);
+        xstage(k0);
+        __syncthreads();
+        mma_step();
+        __syncthreads();
+      }
     }
 
     // D is 16 tokens x 8 rows: a lane holds tokens {g, g+8} at rows {2t, 2t+1} of the warp's slice.
@@ -698,9 +924,14 @@ __device__ __forceinline__ void tile_gemm(char* smem, const std::uint8_t* w, con
     constexpr int kXQ = KT / 2 + 8;   // nibble bytes per staged activation row
     constexpr int kWS = KT / 16;      // ue4m3 bytes per staged weight row
     constexpr int kXS = KT / 16;      // ue4m3 bytes per staged activation row
-    std::uint8_t* const wq = reinterpret_cast<std::uint8_t*>(smem);
-    std::uint8_t* const ws = wq + NT * kWQ;
-    std::uint8_t* const xq = ws + NT * kWS;
+    constexpr int kStages = CP > 0 ? CP : 1;
+    constexpr int kStageBytes = NT * kWQ + NT * kWS;
+    constexpr int kWChunksPerRow = (KT / 2) / 8;
+    constexpr int kWChunks = NT * kWChunksPerRow;
+    constexpr int kSChunksPerRow = kWS / 8;
+    constexpr int kSChunks = kSChunksPerRow > 0 ? NT * kSChunksPerRow : 0;
+    std::uint8_t* const ring = reinterpret_cast<std::uint8_t*>(smem);
+    std::uint8_t* const xq = ring + kStages * kStageBytes;
     std::uint8_t* const xs = xq + MT * kXQ;
     const int g = lane >> 2, t = lane & 3;
     const int row_base = warp * (NT / (kThreads / 32));
@@ -714,31 +945,41 @@ __device__ __forceinline__ void tile_gemm(char* smem, const std::uint8_t* w, con
 #pragma unroll
       for (int q = 0; q < 4; ++q) d[sl][q] = 0.0f;
 
-    for (int k0 = 0; k0 < k; k0 += KT) {
-      for (int task = threadIdx.x; task < NT * kGroups; task += kThreads) {
-        const int gr = task / kGroups, gc = (task % kGroups) * 16;
-        std::uint8_t* const dq = wq + gr * kWQ + gc / 2;
-        if (gr < nrows_tile) {
-          Raw16<kTypeNvfp4> r;
-          const std::uint8_t* srow = s ? s + std::size_t(n0 + gr) * srow_bytes : nullptr;
-          raw16_load<kTypeNvfp4>(w + std::size_t(n0 + gr) * wrow_bytes, srow, k0 + gc, &r);
-          *reinterpret_cast<std::uint32_t*>(dq) = r.w[0];
-          *reinterpret_cast<std::uint32_t*>(dq + 4) = r.w[1];
-          ws[gr * kWS + gc / 16] = r.s;
-        } else {
-          *reinterpret_cast<std::uint32_t*>(dq) = 0u;
-          *reinterpret_cast<std::uint32_t*>(dq + 4) = 0u;
-          ws[gr * kWS + gc / 16] = 0u;
-        }
-      }
+    auto xstage = [&](int k0) {
       for (int task = threadIdx.x; task < MT * kGroups; task += kThreads) {
         const int gr = task / kGroups, gc = (task % kGroups) * 16;
         const float* src = rows.in(gr);
         x16_fp4(src ? src + k0 + gc : nullptr, inv_input,
                 reinterpret_cast<std::uint32_t*>(xq + gr * kXQ + gc / 2), &xs[gr * kXS + gc / 16]);
       }
-      __syncthreads();
-
+    };
+    // The packed nibbles and their ue4m3 block scales are the weight tile, so cp.async copies them straight into
+    // the stage the mma reads; there is no decode pass at all on this path.
+    auto cp_issue = [&](int k0, int stage) {
+      std::uint8_t* const wq = ring + std::size_t(stage) * kStageBytes;
+      std::uint8_t* const ws = wq + NT * kWQ;
+      const std::uint8_t* const wbase = w + std::size_t(n0) * wrow_bytes + weight_col_byte(kTypeNvfp4, k0);
+      const std::uint8_t* const sbase = s + std::size_t(n0) * srow_bytes + k0 / 16;
+      for (int i = int(threadIdx.x); i < kWChunks; i += kThreads) {
+        const int gr = i / kWChunksPerRow, off = (i % kWChunksPerRow) * 8;
+        if (gr < nrows_tile) cp_async8(wq + gr * kWQ + off, wbase + std::size_t(gr) * wrow_bytes + off);
+      }
+      if constexpr (kSChunksPerRow > 0) {
+        for (int i = int(threadIdx.x); i < kSChunks; i += kThreads) {
+          const int gr = i / kSChunksPerRow, off = (i % kSChunksPerRow) * 8;
+          if (gr < nrows_tile) cp_async8(ws + gr * kWS + off, sbase + std::size_t(gr) * srow_bytes + off);
+        }
+      } else {
+        for (int i = int(threadIdx.x); i < NT * kWS; i += kThreads) {
+          const int gr = i / kWS, off = i % kWS;
+          ws[gr * kWS + off] = gr < nrows_tile ? sbase[std::size_t(gr) * srow_bytes + off] : 0;
+        }
+      }
+      cp_async_commit();
+    };
+    auto mma_step = [&](int stage) {
+      const std::uint8_t* const wq = ring + std::size_t(stage) * kStageBytes;
+      const std::uint8_t* const ws = wq + NT * kWQ;
       for (int kk = 0; kk < KT; kk += 64) {
         const int kb = kk / 2;   // first nibble byte of the k64 step inside a staged row
         const int sb = kk / 16;  // first of its four scale bytes
@@ -761,7 +1002,51 @@ __device__ __forceinline__ void tile_gemm(char* smem, const std::uint8_t* w, con
           mma_fp4(d[sl], a, b, ascale, bscale);
         }
       }
-      __syncthreads();
+    };
+
+    if constexpr (CP > 0) {
+      static_assert(CP >= 2, "the ring needs a stage being filled and one being consumed");
+      const int ntiles = (k + KT - 1) / KT;
+      for (int tt = 0; tt < CP - 1 && tt < ntiles; ++tt) cp_issue(tt * KT, tt % CP);
+      for (int i = 0; i < ntiles; ++i) {
+        const int stage = i % CP;
+        xstage(i * KT);
+        if (ntiles - 1 - i >= CP - 2) {
+          cp_async_wait<CP - 2>();
+        } else {
+          cp_async_wait<0>();
+        }
+        __syncthreads();
+        const int nxt = i + CP - 1;
+        if (nxt < ntiles) cp_issue(nxt * KT, nxt % CP);
+        mma_step(stage);
+        __syncthreads();
+      }
+    } else {
+      for (int k0 = 0; k0 < k; k0 += KT) {
+        std::uint8_t* const wq = ring;
+        std::uint8_t* const ws = wq + NT * kWQ;
+        for (int task = threadIdx.x; task < NT * kGroups; task += kThreads) {
+          const int gr = task / kGroups, gc = (task % kGroups) * 16;
+          std::uint8_t* const dq = wq + gr * kWQ + gc / 2;
+          if (gr < nrows_tile) {
+            Raw16<kTypeNvfp4> r;
+            const std::uint8_t* srow = s ? s + std::size_t(n0 + gr) * srow_bytes : nullptr;
+            raw16_load<kTypeNvfp4>(w + std::size_t(n0 + gr) * wrow_bytes, srow, k0 + gc, &r);
+            *reinterpret_cast<std::uint32_t*>(dq) = r.w[0];
+            *reinterpret_cast<std::uint32_t*>(dq + 4) = r.w[1];
+            ws[gr * kWS + gc / 16] = r.s;
+          } else {
+            *reinterpret_cast<std::uint32_t*>(dq) = 0u;
+            *reinterpret_cast<std::uint32_t*>(dq + 4) = 0u;
+            ws[gr * kWS + gc / 16] = 0u;
+          }
+        }
+        xstage(k0);
+        __syncthreads();
+        mma_step(0);
+        __syncthreads();
+      }
     }
 
     const int r_out = n0 + row_base + 2 * t;

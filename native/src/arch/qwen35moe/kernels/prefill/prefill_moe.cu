@@ -72,9 +72,13 @@ __global__ __launch_bounds__(pf::kThreads) void expert_kernel(const BatchExpertB
   constexpr int kRows = kIsDown ? MOE_HIDDEN : MOE_INTER;
   constexpr int kCols = kIsDown ? MOE_INTER : MOE_HIDDEN;
   constexpr int kXStride = kIsDown ? MOE_INTER : MOE_HIDDEN;
-  // The fp32 tile expands every weight byte to four, so it keeps the 64-column K tile; the fp16 mma tile is
-  // half the size per column and buys back the occupancy a 128-column tile would cost.
-  constexpr int kKT = MMA ? 128 : pf::kKT;
+  // K pass per form: the native FP4 path has no expansion pass, so it runs 256 columns (128-byte weight rows)
+  // from its ring; the fp16 mma tile is built by a decode pass over the compressed ring, which measures best at
+  // 128 columns; the two-byte fp32-accumulate tile is 128 for the 8-row grouped tiles and 64 for the wider ones,
+  // where the larger activation tile and extra compressed stages would push the block past the static shared
+  // budget (the 16-row tile measures 178 GB/s at 64 columns against 156 at 128 at M = 512).
+  constexpr int kKT = FP4 ? 256 : (MMA ? 128 : (MT <= 8 ? pf::kFfmaKT : pf::kKT));
+  constexpr int kCP = MT <= 16 ? pf::kCpStages : 2;
   const int nrows_tile = min(pf::kNT, kRows - n0);
   const BatchExpertBlock& L = layers[td.x];
 
@@ -94,12 +98,12 @@ __global__ __launch_bounds__(pf::kThreads) void expert_kernel(const BatchExpertB
   const std::uint8_t* se = L.s_base + std::size_t(td.x) * std::size_t(L.scale_stride_bytes) + s_off;
   const pf::MoeRows rows{x, y, slot_pair, kIsDown ? pair_weight : nullptr, kXStride, kRows, td.y, td.z,
                          kIsDown ? 1 : MOE_TOP_K};
-  __shared__ __align__(16) char smem[pf::smem_bytes<MT, MMA, kKT, pf::kNT, FP4>()];
+  __shared__ __align__(16) char smem[pf::smem_bytes<pf::kTypeNvfp4, MT, MMA, kKT, pf::kNT, FP4, kCP>()];
   // Per-tensor activation scale of this projection of this expert (W4A4 only; 1 elsewhere).
   const float act_scale = input_scale ? input_scale[std::size_t(td.x) * 3 + PROJ] : 1.0f;
-  // One tile of the compressed weights is prefetched ahead of the inner product on the fp32 path; the mma path
-  // already hides the global latency behind its K tile and does not need the registers.
-  pf::tile_gemm<pf::kTypeNvfp4, MT, MMA, pf::MoeRows, kKT, 0, MMA ? 0 : 1, pf::kNT, false, FP4>(
+  // All three forms stage through the cp.async ring: the compressed stages are in flight while the current tile
+  // is expanded (or, on the native FP4 path, consumed as the weight tile itself).
+  pf::tile_gemm<pf::kTypeNvfp4, MT, MMA, pf::MoeRows, kKT, 0, MMA ? 0 : 1, pf::kNT, false, FP4, kCP>(
       smem, we, se, scale2, kRows, kCols, n0, rows, lut, act_scale);
 }
 

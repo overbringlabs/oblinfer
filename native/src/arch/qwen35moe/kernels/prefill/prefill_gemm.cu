@@ -16,7 +16,7 @@ __global__ __launch_bounds__(pf::kThreads) void dense_kernel(const std::uint8_t*
                                                             float* __restrict__ y, int x_stride, int y_stride,
                                                             int m, float act_scale) {
   INGINE_BATCH_E2M1_TABLE(s_lut, pf::kThreads);
-  __shared__ __align__(16) char smem[pf::smem_bytes<MT, MMA, pf::kKT, pf::kNT, FP4>()];
+  __shared__ __align__(16) char smem[pf::smem_bytes<WT, MT, MMA, pf::kKT, pf::kNT, FP4>()];
   const int n0 = blockIdx.y * pf::kNT;
   const pf::DenseRows rows{x, y, x_stride, y_stride, m, int(blockIdx.x) * MT};
   pf::tile_gemm<WT, MT, MMA, pf::DenseRows, pf::kKT, 0, 0, pf::kNT, false, FP4>(smem, w, s, scale, n_rows, k, n0,

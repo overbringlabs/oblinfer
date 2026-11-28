@@ -16,9 +16,10 @@
 // may be any positive width; the last row tile is masked.
 //
 // Two arithmetic forms:
-//   Ffma   — CUDA cores over a dequantized fp32 shared tile, fp32 accumulation. On real weights it agrees
-//            with the shipped single-token GEMV to fp32 reduction order (the test holds it to 1e-5 of the
-//            output scale, and measures ~1e-6).
+//   Ffma   — CUDA cores over the dequantized weight tile held as two-byte values (an exact narrowing for e4m3
+//            and e2m1; bf16 kept verbatim and widened in the loop), fp32 accumulation. On real weights it
+//            agrees with the shipped single-token GEMV to fp32 reduction order (the test holds it to 1e-5 of
+//            the output scale, and measures ~1e-6).
 //   MmaF16 — the same tile staged as fp16 and fed to `mma.sync.m16n8k16` with fp32 accumulators. 2.3x to
 //            2.6x the FFMA form on the dense shapes at M = 512, and lossy: activations and weights are
 //            rounded to fp16, so the test bounds it separately (2e-3 of the output scale, measured 1e-4 to

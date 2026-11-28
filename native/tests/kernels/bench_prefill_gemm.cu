@@ -681,7 +681,7 @@ void prod_dense(const char* name, pk::PrefillWeight type, int n, int k, int reps
               type_name(type), n, k, wbytes / 1e6, ms_d, gbs_d);
   std::printf("     M |  gemv/tok ms |  ffma ms   tok/s  TFLOP/s   GB/s  flr |   mma ms   tok/s  TFLOP/s  flr\n");
   for (int m : {8, 64, 128, 512}) {
-    if (g_sanitize && m != 64 && m != 128 && m != 512) continue;
+    if (g_sanitize && m != 64 && m != 256 && m != 512) continue;
     pk::PrefillGemmArgs a;
     a.w = w;
     a.scales = s;
@@ -739,7 +739,8 @@ void prod_dense(const char* name, pk::PrefillWeight type, int n, int k, int reps
 // prefill_tile.cuh. It is launched over one projection's worst-case tile grid, with the plan the production
 // path built, so a variant differs from production only in the term under test.
 
-template <int MT, int KT, int ABL, int PFD, bool MMA, int NT = pk::prefill::kNT, bool WIDE = false>
+template <int MT, int KT, int ABL, int PFD, bool MMA, int NT = pk::prefill::kNT, bool WIDE = false, int CP = 0,
+          bool FP4 = false>
 __global__ __launch_bounds__(pk::prefill::kThreads) void ablate_gate_kernel(
     const pk::BatchExpertBlock* __restrict__ layers, const int4* __restrict__ tiles,
     const int* __restrict__ tile_count, const int* __restrict__ slot_pair, const float* __restrict__ x,
@@ -763,12 +764,13 @@ __global__ __launch_bounds__(pk::prefill::kThreads) void ablate_gate_kernel(
   const std::uint8_t* we = L.w_base + std::size_t(td.x) * std::size_t(L.stride_bytes) + L.gate_w;
   const std::uint8_t* se = L.s_base + std::size_t(td.x) * std::size_t(L.scale_stride_bytes) + L.gate_s;
   const pf::MoeRows rows{x, y, slot_pair, nullptr, kCols, kRows, td.y, td.z, pk::MOE_TOP_K};
-  __shared__ __align__(16) char smem[pf::smem_bytes<MT, MMA, KT, NT>()];
-  pf::tile_gemm<pf::kTypeNvfp4, MT, MMA, pf::MoeRows, KT, ABL, PFD, NT, WIDE>(smem, we, se, L.gate_scale2, kRows,
+  __shared__ __align__(16) char smem[pf::smem_bytes<pf::kTypeNvfp4, MT, MMA, KT, NT, FP4, CP>()];
+  pf::tile_gemm<pf::kTypeNvfp4, MT, MMA, pf::MoeRows, KT, ABL, PFD, NT, WIDE, FP4, CP>(smem, we, se, L.gate_scale2, kRows,
                                                                                kCols, n0, rows, lut);
 }
 
-template <int MT, int KT, int ABL, int PFD, bool MMA, int NT = pk::prefill::kNT, bool WIDE = false>
+template <int MT, int KT, int ABL, int PFD, bool MMA, int NT = pk::prefill::kNT, bool WIDE = false, int CP = 0,
+          bool FP4 = false>
 void ablate_run(const pk::PrefillMoeArgs& a, int m, int reps, const char* tag) {
   namespace pf = pk::prefill;
   // The plan's tile list was built at the production row tile; size the grid for the narrowest one so no tile
@@ -777,7 +779,7 @@ void ablate_run(const pk::PrefillMoeArgs& a, int m, int reps, const char* tag) {
   const dim3 grid(max_tiles, pk::MOE_INTER / NT);
   const double ms = time_ms(
       [&] {
-        ablate_gate_kernel<MT, KT, ABL, PFD, MMA, NT, WIDE><<<grid, pf::kThreads, 0, 0>>>(
+        ablate_gate_kernel<MT, KT, ABL, PFD, MMA, NT, WIDE, CP, FP4><<<grid, pf::kThreads, 0, 0>>>(
             a.layers, a.plan.tiles, a.plan.tile_count, a.plan.slot_pair, a.x, a.scratch_gate);
       },
       reps);
@@ -862,8 +864,8 @@ void prod_moe(int reps) {
               " %.3f ms for all 256 (%.0f GB/s)\n",
               block_bytes / 1e6, ms_d, double(kE) * block_bytes / (ms_d / 1e3) / 1e9);
   std::printf("     M  pairs uniq |  moe ms   tok/s  TFLOP/s  GB/s  flr | gemv/pair ms  chunk ms\n");
-  for (int m : {8, 64, 128, 512}) {
-    if (g_sanitize && m != 64 && m != 128 && m != 512) continue;
+  for (int m : {8, 64, 128, 256, 512}) {
+    if (g_sanitize && m != 64 && m != 256 && m != 512) continue;
     const int pairs = m * 8;
     pk::PrefillMoeArgs a;
     a.layers = table;
@@ -923,9 +925,9 @@ void prod_moe(int reps) {
   // The two arithmetic forms of the grouped tile side by side. Ffma is the shipped default; MmaF16 runs a
   // 16-slot token tile (the mma fragment is 16 rows) and stages fp16, which is what buys the staging.
   {
-    std::printf("\n  grouped arithmetic: ffma (fp32, 1e-5) versus mma-f16 (fp16 staging, 2e-3)\n");
-    std::printf("     M |  ffma ms | mma ms | ratio\n");
-    for (int m : {8, 64, 128, 512}) {
+    std::printf("\n  grouped arithmetic: ffma (fp32, 1e-5) versus mma-f16 (fp16 staging, 2e-3) versus native fp4\n");
+    std::printf("     M |  ffma ms | mma ms |  fp4 ms | ratio\n");
+    for (int m : {8, 64, 128, 256, 512}) {
       pk::PrefillMoeArgs a;
       a.layers = table;
       a.x = x;
@@ -941,12 +943,14 @@ void prod_moe(int reps) {
       const double f = time_ms([&] { CHECK(pk::prefill_moe_apply(a, 0)); }, reps);
       a.gemm = pk::PrefillGemm::MmaF16;
       const double mm = time_ms([&] { CHECK(pk::prefill_moe_apply(a, 0)); }, reps);
-      std::printf("%6d | %8.3f | %6.3f | %.2fx\n", m, f, mm, f / mm);
+      a.gemm = pk::PrefillGemm::Fp4Mma;
+      const double p4 = time_ms([&] { CHECK(pk::prefill_moe_apply(a, 0)); }, reps);
+      std::printf("%6d | %8.3f | %6.3f | %6.3f | %.2fx\n", m, f, mm, p4, f / mm);
     }
   }
 
   if (std::getenv("BENCH_ABLATE")) {
-    for (int m : {128, 512}) {
+    for (int m : {128, 256, 512}) {
       pk::PrefillMoeArgs a;
       a.layers = table;
       a.x = x;
@@ -988,6 +992,32 @@ void prod_moe(int reps) {
       if (m >= 64) ablate_run<16, 64, 0, false, true>(a, m, reps, "M1 mma-f16 mt16 kt64");
       if (m >= 64) ablate_run<16, 128, 0, false, true>(a, m, reps, "M2 mma-f16 mt16 kt128");
       if (m >= 64) ablate_run<16, 256, 0, false, true>(a, m, reps, "M3 mma-f16 mt16 kt256");
+      if (m >= 64) ablate_run<16, 128, 0, 0, true, pk::prefill::kNT, false, 2>(a, m, reps, "M4 mma-f16 mt16 kt128 cp2");
+      ablate_run<16, 128, 0, 0, true, pk::prefill::kNT, false, 0, true>(a, m, reps, "F1 fp4 mt16 kt128");
+      ablate_run<16, 256, 0, 0, true, pk::prefill::kNT, false, 0, true>(a, m, reps, "F2 fp4 mt16 kt256");
+      ablate_run<32, 256, 0, 0, true, pk::prefill::kNT, false, 0, true>(a, m, reps, "F3 fp4 mt32 kt256");
+      ablate_run<16, 256, 0, 0, true, pk::prefill::kNT, false, 2, true>(a, m, reps, "F4 fp4 mt16 kt256 cp2");
+      ablate_run<16, 256, 0, 0, true, pk::prefill::kNT, false, 4, true>(a, m, reps, "F5 fp4 mt16 kt256 cp4");
+      ablate_run<16, 256, 0, 0, true, pk::prefill::kNT, false, 3, true>(a, m, reps, "F6 fp4 mt16 kt256 cp3");
+      ablate_run<16, 512, 0, 0, true, pk::prefill::kNT, false, 2, true>(a, m, reps, "F7 fp4 mt16 kt512 cp2");
+      ablate_run<16, 512, 0, 0, true, pk::prefill::kNT, false, 3, true>(a, m, reps, "F8 fp4 mt16 kt512 cp3");
+      if (m >= 64) ablate_run<16, 128, 0, 0, true, pk::prefill::kNT, false, 3>(a, m, reps, "M5 mma-f16 mt16 kt128 cp3");
+      if (m >= 64) ablate_run<16, 128, 0, 0, true, pk::prefill::kNT, false, 5>(a, m, reps, "M6 mma-f16 mt16 kt128 cp5");
+      ablate_run<8, 64, 0, 0, false>(a, m, reps, "V8 FFMA mt8 kt64 f16 tile (sync)");
+      ablate_run<8, 128, 0, 0, false>(a, m, reps, "V9 FFMA mt8 kt128 f16 tile (sync)");
+      ablate_run<8, 128, 0, 0, false, pk::prefill::kNT, false, 2>(a, m, reps, "V10 FFMA mt8 kt128 cp2");
+      ablate_run<8, 128, 0, 0, false, pk::prefill::kNT, false, 3>(a, m, reps, "V11 FFMA mt8 kt128 cp3");
+      ablate_run<8, 128, 0, 0, false, pk::prefill::kNT, false, 4>(a, m, reps, "V12 FFMA mt8 kt128 cp4");
+      if (m >= 64) ablate_run<16, 128, 0, 0, false, pk::prefill::kNT, false, 4>(a, m, reps, "V13 FFMA mt16 kt128 cp4");
+      if (m >= 128) ablate_run<32, 128, 0, 0, false, pk::prefill::kNT, false, 2>(a, m, reps, "V14 FFMA mt32 kt128 cp2");
+      if (m >= 128) ablate_run<16, 64, 0, 0, false, pk::prefill::kNT, false, 2>(a, m, reps, "V16 FFMA mt16 kt64 cp2");
+      if (m >= 128) ablate_run<16, 128, 0, 0, false, pk::prefill::kNT, false, 2>(a, m, reps, "V17 FFMA mt16 kt128 cp2");
+      if (m >= 128) ablate_run<16, 64, 0, 0, false, pk::prefill::kNT, false, 4>(a, m, reps, "V18 FFMA mt16 kt64 cp4");
+      ablate_run<8, 64, 0, 0, false, pk::prefill::kNT, false, 4>(a, m, reps, "V15 FFMA mt8 kt64 cp4");
+      ablate_run<8, 128, pk::prefill::kAblNoCompute, 0, false, pk::prefill::kNT, false, 4>(
+          a, m, reps, "A6 mt8 kt128 cp4 stage+decode only");
+      ablate_run<8, 128, pk::prefill::kAblRawWeight | pk::prefill::kAblNoCompute, 0, false, pk::prefill::kNT, false,
+                 4>(a, m, reps, "A7 mt8 kt128 cp4 stage only");
     }
   }
   CHECK(cudaFree(w));
