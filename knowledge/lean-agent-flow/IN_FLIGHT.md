@@ -21,4 +21,10 @@ TO: prefill-p3 — CUDA_MODULE_LOADING must be EAGER (setenv at main entry) in a
     Body: lessons_learned/20261128_lazy-module-load-behind-spin-round.md
 ```
 
-
+```
+## agent: dma-exchange   since: 2026-11-28T01:56Z
+writing: native/src/arch/qwen35moe/model/collective.{h,cu}  native/tests/kernels/bench_exchange.cu
+next:    a DMA-staged ring path (device buffer -> cudaMemcpyAsync D2H -> pinned ring -> H2D -> add) chosen per
+         payload size, threshold from an 8 KB..1 MB sweep; then prefill tok/s under tp on supra.
+         No decoder change expected: every call site already passes its payload width.
+```
