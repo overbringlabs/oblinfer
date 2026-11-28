@@ -21,6 +21,25 @@ prefills, layer split — see §1).
 - **Their 79-82 is real-context; our depth rows are fake-fill** (uniform-softmax filler drags α
   0.82→0.58). Part of the "gap" at depth is a measurement regime, not the engine. Phase 5 settles it.
 
+## 1b. FALSIFICATION PASS (2026-11-29, scout A, commit a8c0050) — §1's lever #1 was WRONG
+
+NVFP4's 410 GB/s is not "46% of peak": fp4 carries 0.5625 B/val vs fp8's 1.0, so per ELEMENT the
+shared kernel runs 729 G-val/s against fp8's 766 — 95%. Comparing GB/s ACROSS encodings was a units
+error stacked on the earlier aggregate error. The decode-ALU hypothesis is dead (LUTs measured
+SLOWER: __constant__ replays per lane-index; V4 __ldg +5-13% span-rows only, kept bit-exact).
+What the corrected lens shows: per weight byte the kernel streams ~7 bytes of fp32 x re-reads
+(20 KB x per 2.9 KB row) — the real GEMV lever is x staging / multi-row warps (new brief; MUST be
+ncu-measured before any ms claim). Revised lever order:
+
+| # | lever | est. spec tok/s @1k | status |
+|---|---|---|---|
+| 1 | draft hygiene (dead chain out, −2.2 ms) | 64.9 -> ~68 | LANDED a8c0050, GPU gate pending |
+| 2 | fp8 MTP planes (draft bytes /2) | ~71 | LANDED gated, alpha check pending |
+| 3 | shared-row batch attention (n=4: 2->1 KV passes) | +~10-15 at depth | NOT STARTED — now the top real lever |
+| 4 | x-staged/multi-row GEMV (true form of old #1) | unknown-until-measured | needs ncu on supra |
+| 5 | bf16 exchange wire (owner call) | +5-6 | T-20261128-02 |
+| 6 | Phase 5 real prefill | unlocks honest depth α | last unstarted phase |
+
 ## 2. Why we are behind on spec, term by term (1k context)
 
 | term | ours (ms/round) | theirs (ms/round, derived) | verdict |
