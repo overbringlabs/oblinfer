@@ -20,6 +20,7 @@
 
 #include "arch/qwen35moe/kernels/attn/decode_attn.h"
 #include "arch/qwen35moe/kernels/attn/kv_bands.h"
+#include "arch/qwen35moe/kernels/attn/prefill_flash.h"
 
 #include "arch/qwen35moe/kernels/batch/batch_attn.h"
 #include "arch/qwen35moe/kernels/batch/batch_gemv.h"
@@ -432,10 +433,22 @@ class Decoder {
   void chunk_linear_layer(int l, int n);
   void chunk_full_layer(int l, int pos, int n);
   void chunk_moe(int l, int n);
-  // The mixer of one full-attention layer over n rows, in BATCH_MAX-row sub-blocks in position order.
+  // The mixer of one full-attention layer over n rows: the chunk kernel above when the card addresses the cache
+  // whole and the chunk reaches a query tile, the BATCH_MAX-row sub-blocks below that and for a position band.
   void chunk_attention(int slot, int pos, int n, const float* q, const float* k, const float* v, float* out,
                        kernels::BatchSplitState* partial);
-  // The GDN scan over n rows, in BATCH_MAX-row sub-blocks in position order.
+  // The chunk-width mixer (kernels/attn/prefill_flash): store the chunk's rows, attend the whole chunk in one
+  // pass, merge its key splits. `band` is a cache the card addresses whole — both KV heads for an ep cache, one
+  // KV head for a tp card — and `partial` that card's split states.
+  void chunk_attention_flash(const Mixer& m, int pos, int n, const KvBand& band, int kv_heads, int kv_head_base,
+                             int head_begin, int head_count, kernels::PrefillSplitState* partial,
+                             cudaStream_t stream);
+  // The mixer when the KV plan is a head split and there is no peer chunk state (ep at a capacity that engages
+  // the bands): the chunk's q / new K/V cross through pinned memory and the peer's half of the output comes back,
+  // the verify block's exchange at chunk width.
+  void chunk_attention_head_split(int pos, int n, const Mixer& m, const KvBands& bands);
+  int chunk_attn_splits(int head_count, int n) const;
+  // The GDN scan over n rows: one chunk-width launch, or the BATCH_MAX-row sub-blocks when pinned off.
   void chunk_gdn_steps(int l, int n, float* state, const float* q, const float* k, const float* v,
                        const float* beta, const float* g, float* out, cudaStream_t st);
   void tp_chunk_trunk(const int* ids, int n, int pos);
@@ -761,6 +774,17 @@ class Decoder {
   int chunk_last_rows_ = 0;   // rows of the last ingested block, and whether it was a chunk or the verify block
   bool chunk_last_ = false;
   bool chunk_mma_ = false;  // QWEN35MOE_PREFILL_MMA=1: the fp16 tensor-core form instead of the fp32 one
+  // The serial stages at chunk width. QWEN35MOE_PREFILL_ATTN=0 and QWEN35MOE_GDN_CHUNK=0 pin the BATCH_MAX-row
+  // loop for either, which is the A/B against the sub-block path; QWEN35MOE_PREFILL_ATTN_TILE (32|64) and
+  // QWEN35MOE_PREFILL_ATTN_SPLITS (1..kChunkAttnSplits) pin the mixer's shape for a sweep.
+  bool chunk_attn_flash_ = true;
+  bool chunk_gdn_scan_ = true;
+  int chunk_attn_tile_ = kernels::PREFILL_TILE_Q;
+  int chunk_attn_splits_ = 0;  // 0 takes the rule in chunk_attn_splits
+  // PrefillSplitState per (query head, chunk row, split): the chunked mixer's only scratch beyond the batch
+  // block's. One per span, sized for the widest head range a span runs.
+  static constexpr int kChunkAttnSplits = 4;
+  kernels::PrefillSplitState* chunk_partial_[2] = {nullptr, nullptr};
   // QWEN35MOE_CHUNK_PROF=1: one event per stage transition of a chunk, printed per chunk as ms. Measurement only.
   bool prof_on_ = false;
   std::vector<cudaEvent_t> prof_ev_;

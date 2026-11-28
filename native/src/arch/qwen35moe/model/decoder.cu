@@ -1790,8 +1790,8 @@ void Decoder::ensure_batch() {
     ba_.head_states = static_cast<kernels::SplitState*>(
         alloc(std::size_t(HEADS) * kernels::kMaxSplits * sizeof(kernels::SplitState)));
     check(cudaSetDevice(dev1_), "batch band device 1");
-    const std::size_t qf = std::size_t(kernels::BATCH_MAX) * HEADS * HEAD_DIM;
-    const std::size_t kf = std::size_t(kernels::BATCH_MAX) * KV_HEADS * HEAD_DIM;
+    const std::size_t qf = std::size_t(kPrefillRows) * HEADS * HEAD_DIM;
+    const std::size_t kf = std::size_t(kPrefillRows) * KV_HEADS * HEAD_DIM;
     band1_.q = static_cast<float*>(alloc(qf * 4));
     band1_.k = static_cast<float*>(alloc(kf * 4));
     band1_.v = static_cast<float*>(alloc(kf * 4));
@@ -1804,8 +1804,9 @@ void Decoder::ensure_batch() {
         alloc(std::size_t(HEADS) * kernels::kMaxSplits * sizeof(kernels::SplitState)));
     check(cudaSetDevice(dev0_), "batch band device 0");
     // The KV-head plan hands back the peer's half of `out` (n rows of half the heads) through the pinned tail.
+    // The staging is chunk-wide: the prefill mixer runs the same exchange over kPrefillRows rows.
     const std::size_t pinned = (qf + 2 * kf) * 4 + std::size_t(HEADS) * sizeof(kernels::BatchSplitState) +
-                               std::size_t(kernels::BATCH_MAX) * HEADS * HEAD_DIM * 4 / 2;
+                               std::size_t(kPrefillRows) * (HEADS / 2) * HEAD_DIM * 4;
     check(cudaHostAlloc(reinterpret_cast<void**>(&band1_.pinned), pinned, cudaHostAllocDefault),
           "batch band host alloc");
     check(cudaEventCreateWithFlags(&band1_.q_ready, cudaEventDisableTiming), "batch band event q");
@@ -2725,6 +2726,28 @@ void Decoder::prof_flush() {
 void Decoder::ensure_chunk() {
   if (chunk_ready_) return;
   chunk_mma_ = std::getenv("QWEN35MOE_PREFILL_MMA") != nullptr;
+  // Both serial stages have a sub-block fallback, and these knobs pin it: the A/B the chunk-width kernels are
+  // measured against. The mixer's tile and split pins exist for the sweep the rule came from.
+  chunk_attn_flash_ = true;
+  if (const char* v = std::getenv("QWEN35MOE_PREFILL_ATTN")) chunk_attn_flash_ = std::atoi(v) != 0;
+  chunk_gdn_scan_ = true;
+  if (const char* v = std::getenv("QWEN35MOE_GDN_CHUNK")) chunk_gdn_scan_ = std::atoi(v) != 0;
+  chunk_attn_tile_ = kernels::PREFILL_TILE_Q;
+  if (const char* v = std::getenv("QWEN35MOE_PREFILL_ATTN_TILE")) {
+    const int tile = std::atoi(v);
+    if (tile != kernels::PREFILL_TILE_Q && tile != kernels::PREFILL_TILE_Q_WIDE) {
+      throw std::runtime_error("QWEN35MOE_PREFILL_ATTN_TILE must be 32 or 64, got " + std::string(v));
+    }
+    chunk_attn_tile_ = tile;
+  }
+  chunk_attn_splits_ = 0;
+  if (const char* v = std::getenv("QWEN35MOE_PREFILL_ATTN_SPLITS")) {
+    chunk_attn_splits_ = std::atoi(v);
+    if (chunk_attn_splits_ < 1 || chunk_attn_splits_ > kChunkAttnSplits) {
+      throw std::runtime_error("QWEN35MOE_PREFILL_ATTN_SPLITS must be 1.." + std::to_string(kChunkAttnSplits) +
+                               ", got " + std::string(v));
+    }
+  }
   prof_on_ = std::getenv("QWEN35MOE_CHUNK_PROF") != nullptr && !tp_;
   if (std::getenv("QWEN35MOE_CHUNK_PROF") && tp_) {
     std::fprintf(stderr, "[chunk] profile: one card's stream only, so the tp chunk is not instrumented\n");
@@ -2775,6 +2798,11 @@ void Decoder::ensure_chunk() {
     c.weights = allocate(attn::ROUTER_TOP_K);
     c.ids = static_cast<int*>(alloc(std::size_t(rows) * attn::ROUTER_TOP_K * 4));
     c.dev_ids = static_cast<int*>(alloc(std::size_t(rows) * 4));
+    // The chunk mixer's split states: a span runs at most its own half of the query heads under a KV-head
+    // cache plan, all of them otherwise.
+    const int attn_heads = tp_head_split_ ? HEADS / 2 : HEADS;
+    chunk_partial_[d] = static_cast<kernels::PrefillSplitState*>(
+        alloc(std::size_t(rows) * attn_heads * kChunkAttnSplits * sizeof(kernels::PrefillSplitState)));
     if (tp_) {
       chunk_stage_[d] = allocate(kChunkMoeWidth);
       chunk_mid_[d] = allocate(2 * HIDDEN);
@@ -2782,6 +2810,14 @@ void Decoder::ensure_chunk() {
   }
 
   if (!tp_) {
+    // The ep KV-head band plan runs the peer's half of the chunk mixer on card 1, which has no chunk state: only
+    // that half's split states live there.
+    if (kv_bands_on_ && kv_bands_[0].count == 2 && kv_bands_[0].by_head) {
+      check(cudaSetDevice(dev1_), "chunk peer partial");
+      chunk_partial_[1] = static_cast<kernels::PrefillSplitState*>(
+          alloc(std::size_t(rows) * (HEADS / 2) * kChunkAttnSplits * sizeof(kernels::PrefillSplitState)));
+      check(cudaSetDevice(dev0_), "chunk device 0");
+    }
     // The grouped expert path: one plan and one set of pair-major scratch per card, and the chunk hop.
     for (int card = 0; card < 2; ++card) {
       if (card == 1 && dev1_ == dev0_) continue;
@@ -2864,7 +2900,24 @@ void Decoder::chunk_gemm(int card, const ChunkDense& m, const float* x, int x_st
 void Decoder::chunk_gdn_steps(int l, int n, float* state, const float* q, const float* k, const float* v,
                               const float* beta, const float* g, float* out, cudaStream_t st) {
   (void)l;
-  // The scan is serial in position: BATCH_MAX rows per launch, in order, each starting where the last ended.
+  // The recurrence is serial in position, so the chunk form is one launch that walks the chunk's rows in
+  // registers: the state is read and written once per layer instead of once per BATCH_MAX-row sub-block.
+  if (chunk_gdn_scan_ && n <= kernels::GDN_CHUNK_MAX) {
+    kernels::GdnStepsArgs step;
+    step.q = q;
+    step.k = k;
+    step.v = v;
+    step.beta = beta;
+    step.g = g;
+    step.state = state;
+    step.out = out;
+    step.v_heads = LIN_VALUE_HEADS;
+    step.n = n;
+    check(kernels::gdn_recurrent_chunk(step, st), "chunk gdn scan");
+    return;
+  }
+  // QWEN35MOE_GDN_CHUNK=0: the sub-block form, BATCH_MAX rows per launch, in order, each starting where the last
+  // ended. Same per-position arithmetic, so the two forms agree bitwise.
   for (int t = 0; t < n; t += kernels::BATCH_MAX) {
     const int rows = std::min<int>(kernels::BATCH_MAX, n - t);
     kernels::GdnStepsArgs step;
@@ -2881,19 +2934,126 @@ void Decoder::chunk_gdn_steps(int l, int n, float* state, const float* q, const 
   }
 }
 
+int Decoder::chunk_attn_splits(int head_count, int n) const {
+  if (chunk_attn_splits_ > 0) return chunk_attn_splits_;
+  // One wave of blocks, as the batch column rule counts: a (head, tile, split) block is 256 threads, and a
+  // chunk under a tile is on the sub-block path anyway. Split-K leaves the key traffic unchanged (the splits
+  // partition the column) and only adds the state write and the merge, so it is worth exactly the blocks it
+  // fills.
+  const int tiles = (n + chunk_attn_tile_ - 1) / chunk_attn_tile_;
+  const int blocks = head_count * tiles;
+  if (blocks >= sm_count_) return 1;
+  return std::min(kChunkAttnSplits, (sm_count_ + blocks - 1) / blocks);
+}
+
+void Decoder::chunk_attention_flash(const Mixer& m, int pos, int n, const KvBand& band, int kv_heads,
+                                    int kv_head_base, int head_begin, int head_count,
+                                    kernels::PrefillSplitState* partial, cudaStream_t stream) {
+  kernels::PrefillAttnArgs a;
+  a.q = m.q;
+  a.k_new = m.k;
+  a.v_new = m.v;
+  a.k_cache = band.k;
+  a.v_cache = band.v;
+  a.kv_type_k = kv_type_k_;
+  a.kv_type_v = kv_type_v_;
+  a.out = m.out;
+  a.pos0 = pos;
+  a.n = n;
+  a.max_pos = max_pos_;
+  a.pos_begin = band.pos_begin;
+  a.cache_rows = band.pos_end - band.pos_begin;
+  a.kv_heads = kv_heads;
+  a.kv_head_base = kv_head_base;
+  a.head_begin = head_begin;
+  a.head_count = head_count;
+  a.tile_q = chunk_attn_tile_;
+  a.splits = chunk_attn_splits(head_count, n);
+  a.partial = a.splits > 1 ? partial : nullptr;
+  check(kernels::prefill_attention(a, stream), "chunk attention");
+}
+
+void Decoder::chunk_attention_head_split(int pos, int n, const Mixer& m, const KvBands& bands) {
+  // Card 1 has no chunk state (ep keeps every activation on card 0), so the chunk's queries and new KV rows
+  // cross in pinned memory and only the peer's half of the mixer output comes back — the verify block's
+  // exchange, at chunk width.
+  const int half_heads = HEADS / 2;
+  const std::size_t q_row = std::size_t(HEADS) * HEAD_DIM * 4;
+  const std::size_t kv_row = std::size_t(KV_HEADS) * HEAD_DIM * 4;
+  const std::size_t half_bytes = std::size_t(half_heads) * HEAD_DIM * 4;
+  float* pinned_q = band1_.pinned;
+  float* pinned_k = pinned_q + std::size_t(n) * HEADS * HEAD_DIM;
+  float* pinned_v = pinned_k + std::size_t(n) * KV_HEADS * HEAD_DIM;
+  auto* pinned_base = reinterpret_cast<std::uint8_t*>(band1_.pinned);
+  float* pinned_out = reinterpret_cast<float*>(
+      pinned_base + std::size_t(n) * (HEADS + 2 * KV_HEADS) * HEAD_DIM * 4 +
+      std::size_t(HEADS) * sizeof(kernels::BatchSplitState));
+
+  if (band1_.q_pending) check(cudaStreamWaitEvent(s_, band1_.q_consumed, 0), "chunk head q free");
+  check(cudaMemcpyAsync(pinned_q, m.q, std::size_t(n) * q_row, cudaMemcpyDeviceToHost, s_), "chunk head q out");
+  check(cudaMemcpyAsync(pinned_k, m.k, std::size_t(n) * kv_row, cudaMemcpyDeviceToHost, s_), "chunk head k out");
+  check(cudaMemcpyAsync(pinned_v, m.v, std::size_t(n) * kv_row, cudaMemcpyDeviceToHost, s_), "chunk head v out");
+  check(cudaEventRecord(band1_.q_ready, s_), "chunk head q ready");
+  band1_.q_pending = true;
+
+  check(cudaSetDevice(dev1_), "chunk head device 1");
+  check(cudaStreamWaitEvent(s1_, band1_.q_ready, 0), "chunk head wait q");
+  if (band1_.states_pending) check(cudaStreamWaitEvent(s1_, band1_.states_consumed, 0), "chunk head out free");
+  check(cudaMemcpyAsync(band1_.q, pinned_q, std::size_t(n) * q_row, cudaMemcpyHostToDevice, s1_),
+        "chunk head q in");
+  check(cudaMemcpyAsync(band1_.k, pinned_k, std::size_t(n) * kv_row, cudaMemcpyHostToDevice, s1_),
+        "chunk head k in");
+  check(cudaMemcpyAsync(band1_.v, pinned_v, std::size_t(n) * kv_row, cudaMemcpyHostToDevice, s1_),
+        "chunk head v in");
+  check(cudaEventRecord(band1_.q_consumed, s1_), "chunk head q consumed");
+  band1_.q_pending = false;
+
+  const Mixer peer{band1_.q, band1_.k, band1_.v, band1_.out, nullptr};
+  chunk_attention_flash(peer, pos, n, bands.bands[1], 1, 1, half_heads, half_heads, chunk_partial_[1], s1_);
+  check(cudaMemcpy2DAsync(pinned_out, half_bytes, band1_.out + std::size_t(half_heads) * HEAD_DIM, q_row,
+                          half_bytes, std::size_t(n), cudaMemcpyDeviceToHost, s1_),
+        "chunk head out back");
+  check(cudaEventRecord(band1_.states_ready, s1_), "chunk head out ready");
+  band1_.states_pending = true;
+
+  check(cudaSetDevice(dev0_), "chunk head device 0");
+  chunk_attention_flash(m, pos, n, bands.bands[0], 1, 0, 0, half_heads, chunk_partial_[0], s_);
+  check(cudaStreamWaitEvent(s_, band1_.states_ready, 0), "chunk head wait out");
+  check(cudaMemcpy2DAsync(m.out + std::size_t(half_heads) * HEAD_DIM, q_row, pinned_out, half_bytes, half_bytes,
+                          std::size_t(n), cudaMemcpyHostToDevice, s_),
+        "chunk head out in");
+  check(cudaEventRecord(band1_.states_consumed, s_), "chunk head out consumed");
+  band1_.states_pending = false;
+}
+
 void Decoder::chunk_attention(int slot, int pos, int n, const float* q, const float* k, const float* v, float* out,
                               kernels::BatchSplitState* partial) {
   const KvBands& bands = kv_bands_[slot];
+  const Mixer m{q, k, v, out, partial};
+  // The chunk-width mixer addresses one card's whole cache: both KV heads when the plan collapsed to one band
+  // (ep at a capacity below the band break-even), which is what ep's chunk runs. A KV-head plan has one head per
+  // card and is driven per card by tp_chunk_full_layer; a two-card position band keeps the sub-block loop below.
+  if (chunk_attn_flash_ && n >= kernels::PREFILL_TILE_Q) {
+    if (bands.count == 1) {
+      chunk_attention_flash(m, pos, n, bands.bands[0], kernels::ATTN_KV_HEADS, 0, 0, HEADS, chunk_partial_[0],
+                            s_);
+      return;
+    }
+    if (bands.by_head) {
+      chunk_attention_head_split(pos, n, m, bands);
+      return;
+    }
+  }
   // Causal order inside the chunk: sub-block t is stored and attended before sub-block t + 1 queries, so row 8
   // sees rows 0..7 of the same chunk.
   for (int t = 0; t < n; t += kernels::BATCH_MAX) {
     const int rows = std::min<int>(kernels::BATCH_MAX, n - t);
-    const Mixer m{q + std::size_t(t) * Q_DIM, k + std::size_t(t) * KV_DIM, v + std::size_t(t) * KV_DIM,
+    const Mixer b{q + std::size_t(t) * Q_DIM, k + std::size_t(t) * KV_DIM, v + std::size_t(t) * KV_DIM,
                   out + std::size_t(t) * Q_DIM, partial};
     if (bands.count == 2) {
-      batch_attention_bands(slot, pos + t, rows, m);
+      batch_attention_bands(slot, pos + t, rows, b);
     } else {
-      batch_attention_local(slot, pos + t, rows, m);
+      batch_attention_local(slot, pos + t, rows, b);
     }
   }
 }
@@ -3247,30 +3407,37 @@ void Decoder::tp_chunk_full_layer(int l, int pos, int n) {
       chunk_rope_kernel<<<dim3(HEADS + KV_HEADS, n), HEAD_DIM, 0, st>>>(a.q, a.k, t.q_norm[d], t.k_norm[d], pos,
                                                                       EPS);
       check(cudaGetLastError(), "tp chunk qk norm rope");
-      for (int r = 0; r < n; r += kernels::BATCH_MAX) {
-        const int rows = std::min<int>(kernels::BATCH_MAX, n - r);
-        kernels::BatchAttnArgs dec;
-        dec.q = a.q + std::size_t(r) * Q_DIM;
-        dec.k_new = a.k + std::size_t(r) * KV_DIM;
-        dec.v_new = a.v + std::size_t(r) * KV_DIM;
-        dec.k_cache = band.k;
-        dec.v_cache = band.v;
-        dec.kv_type_k = kv_type_k_;
-        dec.kv_type_v = kv_type_v_;
-        dec.out = a.attn + std::size_t(r) * Q_DIM;
-        dec.pos0 = pos + r;
-        dec.max_pos = bands.max_pos;
-        dec.pos_begin = band.pos_begin;
-        dec.cache_rows = band.pos_end - band.pos_begin;
-        dec.kv_heads = 1;
-        dec.kv_head_base = d;
-        dec.head_begin = d * per_card;
-        dec.head_count = per_card;
-        dec.partial = tb_[d].partial;
-        dec.splits = splits_at(pos + n - 1);
-        dec.n = rows;
-        check(kernels::batch_attention_split(dec, st), "tp chunk head split");
-        check(kernels::batch_attention_combine(dec, st), "tp chunk head combine");
+      if (chunk_attn_flash_ && n >= kernels::PREFILL_TILE_Q) {
+        // One KV head over the whole position range on this card, the eight query heads that group onto it: the
+        // whole chunk in one pass, nothing crosses the link.
+        const Mixer m{a.q, a.k, a.v, a.attn, nullptr};
+        chunk_attention_flash(m, pos, n, band, 1, d, d * per_card, per_card, chunk_partial_[d], st);
+      } else {
+        for (int r = 0; r < n; r += kernels::BATCH_MAX) {
+          const int rows = std::min<int>(kernels::BATCH_MAX, n - r);
+          kernels::BatchAttnArgs dec;
+          dec.q = a.q + std::size_t(r) * Q_DIM;
+          dec.k_new = a.k + std::size_t(r) * KV_DIM;
+          dec.v_new = a.v + std::size_t(r) * KV_DIM;
+          dec.k_cache = band.k;
+          dec.v_cache = band.v;
+          dec.kv_type_k = kv_type_k_;
+          dec.kv_type_v = kv_type_v_;
+          dec.out = a.attn + std::size_t(r) * Q_DIM;
+          dec.pos0 = pos + r;
+          dec.max_pos = bands.max_pos;
+          dec.pos_begin = band.pos_begin;
+          dec.cache_rows = band.pos_end - band.pos_begin;
+          dec.kv_heads = 1;
+          dec.kv_head_base = d;
+          dec.head_begin = d * per_card;
+          dec.head_count = per_card;
+          dec.partial = tb_[d].partial;
+          dec.splits = splits_at(pos + n - 1);
+          dec.n = rows;
+          check(kernels::batch_attention_split(dec, st), "tp chunk head split");
+          check(kernels::batch_attention_combine(dec, st), "tp chunk head combine");
+        }
       }
       tp_output_gate_rows_kernel<<<dim3((per_card * HEAD_DIM + 255) / 256, n), 256, 0, st>>>(
           a.attn, a.gate, per_card * HEAD_DIM, Q_DIM, d * per_card * HEAD_DIM);
@@ -3289,29 +3456,35 @@ void Decoder::tp_chunk_full_layer(int l, int pos, int n) {
     check(attn::split_q_gate(split, s_), "tp chunk split q gate");
     chunk_rope_kernel<<<dim3(HEADS + KV_HEADS, n), HEAD_DIM, 0, s_>>>(a.q, a.k, t.q_norm[0], t.k_norm[0], pos, EPS);
     check(cudaGetLastError(), "tp chunk qk norm rope");
-    for (int r = 0; r < n; r += kernels::BATCH_MAX) {
-      const int rows = std::min<int>(kernels::BATCH_MAX, n - r);
-      kernels::BatchAttnArgs dec;
-      dec.q = a.q + std::size_t(r) * Q_DIM;
-      dec.k_new = a.k + std::size_t(r) * KV_DIM;
-      dec.v_new = a.v + std::size_t(r) * KV_DIM;
-      dec.k_cache = band.k;
-      dec.v_cache = band.v;
-      dec.kv_type_k = kv_type_k_;
-      dec.kv_type_v = kv_type_v_;
-      dec.out = a.attn + std::size_t(r) * Q_DIM;
-      dec.pos0 = pos + r;
-      dec.max_pos = bands.max_pos;
-      dec.pos_begin = band.pos_begin;
-      dec.cache_rows = band.pos_end - band.pos_begin;
-      dec.kv_heads = KV_HEADS;
-      dec.kv_head_base = 0;
-      dec.head_begin = 0;
-      dec.head_count = HEADS;
-      dec.partial = tb_[0].partial;
-      dec.splits = splits_at(pos + n - 1);
-      dec.n = rows;
-      check(kernels::batch_attention(dec, s_), "tp chunk attention");
+    if (chunk_attn_flash_ && n >= kernels::PREFILL_TILE_Q) {
+      // The cache stayed whole on card 0, so both KV heads are here and the mixer writes every query head.
+      const Mixer m{a.q, a.k, a.v, a.attn, nullptr};
+      chunk_attention_flash(m, pos, n, band, KV_HEADS, 0, 0, HEADS, chunk_partial_[0], s_);
+    } else {
+      for (int r = 0; r < n; r += kernels::BATCH_MAX) {
+        const int rows = std::min<int>(kernels::BATCH_MAX, n - r);
+        kernels::BatchAttnArgs dec;
+        dec.q = a.q + std::size_t(r) * Q_DIM;
+        dec.k_new = a.k + std::size_t(r) * KV_DIM;
+        dec.v_new = a.v + std::size_t(r) * KV_DIM;
+        dec.k_cache = band.k;
+        dec.v_cache = band.v;
+        dec.kv_type_k = kv_type_k_;
+        dec.kv_type_v = kv_type_v_;
+        dec.out = a.attn + std::size_t(r) * Q_DIM;
+        dec.pos0 = pos + r;
+        dec.max_pos = bands.max_pos;
+        dec.pos_begin = band.pos_begin;
+        dec.cache_rows = band.pos_end - band.pos_begin;
+        dec.kv_heads = KV_HEADS;
+        dec.kv_head_base = 0;
+        dec.head_begin = 0;
+        dec.head_count = HEADS;
+        dec.partial = tb_[0].partial;
+        dec.splits = splits_at(pos + n - 1);
+        dec.n = rows;
+        check(kernels::batch_attention(dec, s_), "tp chunk attention");
+      }
     }
     attn::OutputGateArgs gate;
     gate.x = a.attn;

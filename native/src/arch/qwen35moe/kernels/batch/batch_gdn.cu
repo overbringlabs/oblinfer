@@ -142,6 +142,91 @@ __global__ __launch_bounds__(kThreads) void gdn_steps_kernel(const GdnStepsArgs 
   for (int j = 0; j < kRowsPerThread; ++j) s_head[std::size_t(i0 + j) * kV] = sreg[j];
 }
 
+// The chunk form of the same block: the mapping is transposed so a four-lane segment of a warp owns one value
+// dim, its lanes holding the 128 key dims between them. Both reductions of a position are then three shuffles
+// inside the segment, and the block has no barrier at all — 7 __syncthreads a position became none, which is
+// what a serial position costs when every barrier is a full-block rendezvous. The sums are the BATCH_MAX
+// kernel's, in its order (each lane sums 32 consecutive dims; the four partials are added 0, 1, 2, 3), and the
+// normalised q/k products are rounded the same way, so the state and the output stay bitwise what the BATCH_MAX
+// launches produce.
+template <int V_HEADS>
+__global__ __launch_bounds__(kThreads) void gdn_chunk_kernel(const GdnStepsArgs args) {
+  static_assert(V_HEADS % kKHeadDim == 0, "key heads must divide value heads");
+  constexpr int GROUP = V_HEADS / kKHeadDim;
+  const int h = blockIdx.x;
+  const int kh = h / GROUP;
+  const int cg = threadIdx.x >> 2;  // value dim of this segment; eight segments per warp
+  const int rc = threadIdx.x & 3;   // the 32 key dims this lane holds: a quarter of the segment's 128
+  const int d = blockIdx.y * kColGroup + cg;
+  const int i0 = rc * kRowsPerThread;
+
+  float* s_head = args.state + std::size_t(h) * kK * kV + d;
+  float sreg[kRowsPerThread];
+#pragma unroll
+  for (int j = 0; j < kRowsPerThread; ++j) sreg[j] = s_head[std::size_t(i0 + j) * kV];
+
+  for (int p = 0; p < args.n; ++p) {
+    const float* qp = args.q + std::size_t(p) * kKHeadDim * kK + kh * kK;
+    const float* kp = args.k + std::size_t(p) * kKHeadDim * kK + kh * kK;
+    float sq = 0.0f, sk = 0.0f;
+#pragma unroll
+    for (int j = 0; j < kRowsPerThread; ++j) {
+      const float qv = qp[i0 + j], kv = kp[i0 + j];
+      sq += qv * qv;
+      sk += kv * kv;
+    }
+    // The four 32-dim partials, added in row-chunk order: the BATCH_MAX kernel's thread 0 walk of w_sum.
+    float aq = __shfl_sync(0xffffffffu, sq, 0, 4);
+    aq += __shfl_sync(0xffffffffu, sq, 1, 4);
+    aq += __shfl_sync(0xffffffffu, sq, 2, 4);
+    aq += __shfl_sync(0xffffffffu, sq, 3, 4);
+    float ak = __shfl_sync(0xffffffffu, sk, 0, 4);
+    ak += __shfl_sync(0xffffffffu, sk, 1, 4);
+    ak += __shfl_sync(0xffffffffu, sk, 2, 4);
+    ak += __shfl_sync(0xffffffffu, sk, 3, 4);
+    const float qsc = rsqrtf(aq + 1e-6f) * kQScale;
+    const float ksc = rsqrtf(ak + 1e-6f);
+    const float dec = expf(args.g[std::size_t(p) * args.v_heads + h]);
+    const float beta = args.beta[std::size_t(p) * args.v_heads + h];
+
+    float khat[kRowsPerThread];
+#pragma unroll
+    for (int j = 0; j < kRowsPerThread; ++j) khat[j] = kp[i0 + j] * ksc;
+
+    float kv = 0.0f;
+#pragma unroll
+    for (int j = 0; j < kRowsPerThread; ++j) {
+      const float s = sreg[j] * dec;
+      sreg[j] = s;
+      kv += s * khat[j];
+    }
+    float total = __shfl_sync(0xffffffffu, kv, 0, 4);
+    total += __shfl_sync(0xffffffffu, kv, 1, 4);
+    total += __shfl_sync(0xffffffffu, kv, 2, 4);
+    total += __shfl_sync(0xffffffffu, kv, 3, 4);
+    const float v = args.v[(std::size_t(p) * args.v_heads + h) * kV + d];
+    const float delta = (v - total) * beta;
+
+    float o = 0.0f;
+#pragma unroll
+    for (int j = 0; j < kRowsPerThread; ++j) {
+      const float s = sreg[j] + khat[j] * delta;
+      sreg[j] = s;
+      const float qh = qp[i0 + j] * qsc;
+      o = fmaf(s, qh, o);
+    }
+    float sum = __shfl_sync(0xffffffffu, o, 0, 4);
+    sum += __shfl_sync(0xffffffffu, o, 1, 4);
+    sum += __shfl_sync(0xffffffffu, o, 2, 4);
+    sum += __shfl_sync(0xffffffffu, o, 3, 4);
+    // One write per value dim: the segment's low lane, exactly where the BATCH_MAX kernel's rc == 0 wrote it.
+    if (rc == 0) args.out[(std::size_t(p) * args.v_heads + h) * kV + d] = sum;
+  }
+
+#pragma unroll
+  for (int j = 0; j < kRowsPerThread; ++j) s_head[std::size_t(i0 + j) * kV] = sreg[j];
+}
+
 // ---- the per-position passes around the recurrence ---- verbatim from kernels/gdn/{conv,gates}.cu, one
 // position at a time inside the block, so row t of the batched call is the single-token kernel's output.
 
@@ -242,6 +327,17 @@ cudaError_t gdn_recurrent_steps(const GdnStepsArgs& args, cudaStream_t stream) {
   if (args.v_heads != 32) return cudaErrorInvalidValue;  // this pack's linear_value_num_heads
   const dim3 grid(args.v_heads, kColGroups);
   gdn_steps_kernel<32><<<grid, kThreads, 0, stream>>>(args);
+  return cudaGetLastError();
+}
+
+cudaError_t gdn_recurrent_chunk(const GdnStepsArgs& args, cudaStream_t stream) {
+  if (!args.q || !args.k || !args.v || !args.beta || !args.g || !args.state || !args.out) {
+    return cudaErrorInvalidValue;
+  }
+  if (args.n < 1 || args.n > GDN_CHUNK_MAX) return cudaErrorInvalidValue;
+  if (args.v_heads != 32) return cudaErrorInvalidValue;  // this pack's linear_value_num_heads
+  const dim3 grid(args.v_heads, kColGroups);
+  gdn_chunk_kernel<32><<<grid, kThreads, 0, stream>>>(args);
   return cudaGetLastError();
 }
 

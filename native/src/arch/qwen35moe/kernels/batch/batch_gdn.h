@@ -39,6 +39,15 @@ struct GdnStepsArgs {
 // synchronises nothing.
 cudaError_t gdn_recurrent_steps(const GdnStepsArgs& args, cudaStream_t stream);
 
+// The chunk form of the same scan: one launch advances the state across up to GDN_CHUNK_MAX positions. The block
+// mapping is transposed so a four-lane segment of a warp owns one value dim with the key dims shared between its
+// lanes, which folds both reductions into shuffles and leaves the position loop without a barrier; the sums are
+// gdn_recurrent_steps', in its order, so the state and the output are bitwise what BATCH_MAX-row launches
+// produce. What changes is one state round trip instead of n / BATCH_MAX, and one launch instead of that many.
+// A prefill chunk (model/decoder.h) is 128 rows.
+inline constexpr int GDN_CHUNK_MAX = 512;
+cudaError_t gdn_recurrent_chunk(const GdnStepsArgs& args, cudaStream_t stream);
+
 // The three per-position passes that surround the recurrence, batched for the same reason: one launch for the
 // whole block instead of one per position. Each reproduces the single-token kernel of kernels/gdn/ exactly,
 // position by position, so a row of the batched call equals the single-row kernel's output.
