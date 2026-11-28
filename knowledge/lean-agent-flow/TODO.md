@@ -46,3 +46,5 @@ Ordered. Each row names its prerequisite; none is free to start out of order.
 | **DFlash as second draft type** | ⚪ | Accept loop landed. Block-16 drafter, 0.772 GB; measure against MTP on code before choosing. | `todo/20261126_dflash-drafter.md` |
 | **Kernel micro-wins** | ⚪ | Any of those files open for another reason. Six measured items with numbers attached. | `todo/20261126_kernel-polish.md` |
 | **Ornith on real weights** | ⚪ | Checkpoint on a local disk. Index verified (94,393 names, 0 rejected); loading and the llama.cpp anchor are not. | `todo/20261126_ornith-real-weights.md` |
+| **bf16 exchange wire (qwen38)** | 🟡 | Owner parity-vs-speed call; unpark after Phase 4 + the staged-ring port, if the 4.3 ms term still hurts. | `todo/20261128_bf16-wire-decision.md` |
+| **Host sync at verify width (qwen38)** | ⚪ | Measure when the n=4 verify step exists; graphs alone proved the n=1 step ~99% GPU-busy. | `todo/20261128_graph-undershoot-host-sync.md` |

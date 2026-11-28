@@ -9,9 +9,11 @@ This file is a whiteboard, not a ledger.
 ## agent: qwen38-handoff   since: 2026-11-28T11:45Z
 writing: native/src/arch/qwen38/**  native/tests/model/** (qwen38 files)
          native/src/arch/qwen38/CMakeLists.txt  knowledge ledgers (this step's rows)
-next:    Phase 3 close-out: nsys node-level table of the graphed step (/tmp/qwen38_p3c.sh, ONE gpu-run.sh
-         row, ~8 min card time, queued behind the ob-z14 FP4 sweep; per-run lock per C-20261128-02).
-         Then Phase 4 MTP (mtp.{h,cu} variant switch + accept loop + GDN checkpoint rollback).
+next:    Phase 4 MTP (mtp.{h,cu} variant switch + accept loop + GDN checkpoint rollback) on the graphed
+         step; measurements per-run through gpu-run.sh only (C-20261128-02).
+released: nsys node table landed and written to plan §7 (weights ~920 GB/s ≈ peak — GEMVs are not the
+          gap; exchange 4.3 ms byte-bound; Phase-4 projection ~100 tok/s at n=4). TODO rows for the
+          staged-ring port + bf16-wire owner call. p3c done, lock clear of me.
 released: graph decode step committed b096ed6 — ids gate green twice (eager refactor = Phase-1 record,
           graph = eager, fresh decoder rebuild reproduces), ledger step 2b78951; Phase-3 table+A/B
           corrections in this commit; nsys p3b killed, queue released
