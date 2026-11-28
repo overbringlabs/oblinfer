@@ -6,6 +6,9 @@
 // Vision tensors are filtered before placement: the text path never reads them (classified and skipped,
 // the same deliberate skip the classifier records). The MTP block is placed — it costs ~0.37 GB a span on
 // this checkpoint family and Phase 4 needs it in the arena — but Phase 1's decoder does not step it.
+// With QWEN38_MTP_FP8=1 the block's eight big BF16 matrices are stored e4m3 instead: one per-tensor
+// amax/448 scale, the packed plane in the first half of the BF16-sized slot (model/mtp_fp8.h holds the
+// codec; decoder.cu switches the drafter's GEMVs to fp8_gemv).
 //
 // The 0-D F32 scale artifacts (per-tensor weight_scale, weight_scale_2, input_scale) are read to host
 // into TextArena::scalars: a kernel takes them by value, never a pointer. The step table resolves

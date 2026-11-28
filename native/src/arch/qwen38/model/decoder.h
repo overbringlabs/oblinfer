@@ -182,6 +182,10 @@ class Decoder {
   void body(int token, int pos);
   void round(int d, float* block, int n);
   void gemv(int d, const TpMatmul& m, const float* x, float* y, int rows);
+  // The MTP block's GEMV: BF16 normally, the converted e4m3 plane when QWEN38_MTP_FP8=1 stored it
+  // (uploader.cpp). `local_input` leaves the input base alone for the fc, whose per-span half is the
+  // whole input — it is already this span's share, so no span_begin offset applies.
+  void mtp_gemv(int d, const TpMatmul& m, const float* x, float* y, int rows, bool local_input = false);
 
   // The per-card phase units both drivers share: the eager layer functions run each phase for d=0
   // then d=1 (the Phase-1/2/3 sequence, unchanged), and the capture pass runs the same units for one
@@ -284,6 +288,7 @@ class Decoder {
   kernels::KvType kv_type_v_ = kernels::KvType::Bf16;
   bool step_trace_ = false;  // QWEN38_STEP_TRACE=1: per-layer progress and a per-layer drain
   bool nocoll_ = false;      // QWEN38_NOCOLL=1: rounds become no-ops (wrong math, isolates faults)
+  bool mtp_fp8_ = false;     // QWEN38_MTP_FP8=1: the MTP matrices were stored e4m3 by the uploader
 
   // Flash decode columns: one wave of split blocks per card. Each column of this pack's 12-head range
   // costs 3 blocks (HPAIR=4 pairing), so the column count is SMs/3 — fixed for the whole context, which

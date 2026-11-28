@@ -101,8 +101,8 @@ bool Decoder::build_matmul(const std::vector<TensorSlot>& slots, const std::stri
   for (int d = 0; d < 2; ++d) {
     out->w[d] = static_cast<const std::uint8_t*>(arena_->spans[d].device) + w->span_offset[d];
   }
-  // The MTP block is unquantised: a BF16 plane carries no scale and nvfp4() stays false (s[] null),
-  // which is exactly what the drafter's dense::gemv_bf16 path expects.
+  // A BF16 plane carries no scale (MTP default) and nvfp4() stays false (s[] null); the converted
+  // MTP case (QWEN38_MTP_FP8=1) falls through to the per-tensor FP8 scalar the uploader wrote.
   if (is_bf16) {
     out->scale = 1.0f;
     return true;
@@ -121,7 +121,10 @@ bool Decoder::build_matmul(const std::vector<TensorSlot>& slots, const std::stri
     }
     out->scale = it->second;
   } else {
-    const auto it = arena_->scalars.find(base + ".weight_scale");
+    // Keyed by the weight's source name: for the trunk that is the label base, and for a converted
+    // MTP plane it is the checkpoint name (mtp.layers.*) the uploader wrote the scale under.
+    const std::string stem = w->source.substr(0, w->source.rfind('.'));
+    const auto it = arena_->scalars.find(stem + ".weight_scale");
     if (it == arena_->scalars.end()) {
       if (error) *error = base + ": weight without its FP8 scale";
       return false;
@@ -163,6 +166,11 @@ bool Decoder::init(const TextArena& arena, int max_pos, std::string* error) {
   try {
     step_trace_ = std::getenv("QWEN38_STEP_TRACE") != nullptr;
     nocoll_ = std::getenv("QWEN38_NOCOLL") != nullptr;
+    // Optional FP8 storage of the MTP block: uploader.cpp re-encoded the eight big matrices at load,
+    // so the drafter GEMVs e4m3 planes. Read before the layer tables because the MTP block's
+    // build_matmul resolves its per-tensor scale from the scalar table.
+    const char* mtp_fp8 = std::getenv("QWEN38_MTP_FP8");
+    mtp_fp8_ = mtp_fp8 != nullptr && std::string(mtp_fp8) == "1";
     // KV side types, the anchor's house convention: the serving profile runs q8_0 K / q4_0 V, and
     // greedy ids only match a reference run when both sides carry the same cache rounding.
     auto kv_from_env = [](const char* v, kernels::KvType fallback) {
@@ -234,7 +242,7 @@ bool Decoder::init(const TextArena& arena, int max_pos, std::string* error) {
       const LayerPlan& lp = arena.plan.layers[std::size_t(l)];
       if (lp.layer != l) throw StepError("plan: layer order changed");
       TpLayer& t = layers_[l];
-      const bool bf16 = (l == S::LAYERS);  // the MTP block is unquantised
+      const bool bf16 = (l == S::LAYERS) && !mtp_fp8_;  // MTP: BF16 unless the uploader converted it
       const std::string p = "model.language_model.layers." + std::to_string(l) + ".";
       // The MTP block is a full-attention layer outside the trunk's 3/1 cycle; lookup is by
       // Projection, so the name prefix is only the error label.
@@ -313,7 +321,8 @@ bool Decoder::init(const TextArena& arena, int max_pos, std::string* error) {
     // MTP glue (fc, the two pre-norms, the drafter norm): resolved from the MTP block's plan entry.
     {
       const LayerPlan& mp = arena.plan.layers[std::size_t(S::LAYERS)];
-      if (!build_matmul(mp.slots, "mtp.fc", Projection::MtpFc, S::HIDDEN, 2 * S::HIDDEN, &mtp_.fc, error, true))
+      if (!build_matmul(mp.slots, "mtp.fc", Projection::MtpFc, S::HIDDEN, 2 * S::HIDDEN, &mtp_.fc, error,
+                        !mtp_fp8_))
         return false;
       for (int d = 0; d < 2; ++d) {
         mtp_.norm[d] = f32_on(mp.slots, "mtp.norm", Projection::MtpNorm, true, d, error);
@@ -438,6 +447,24 @@ void Decoder::gemv(int d, const TpMatmul& m, const float* x, float* y, int rows)
   g.rows = rows;
   g.cols = m.span_cols;
   check(quant::fp8_gemv(g, st), "fp8 gemv");
+}
+
+void Decoder::mtp_gemv(int d, const TpMatmul& m, const float* x, float* y, int rows, bool local_input) {
+  const cudaStream_t st = stream(d);
+  const float* xs = local_input ? x : x + m.span_begin[d];
+  if (mtp_fp8_) {
+    quant::Fp8GemvArgs g;
+    g.w = m.w[d];
+    g.scale = m.scale;
+    g.x = xs;
+    g.y = y;
+    g.rows = rows;
+    g.cols = m.span_cols;
+    check(quant::fp8_gemv(g, st), "mtp fp8 gemv");
+    return;
+  }
+  check(dense::gemv_bf16(reinterpret_cast<const __nv_bfloat16*>(m.w[d]), xs, y, rows, m.span_cols, st),
+        "mtp bf16 gemv");
 }
 
 // One exchange round on card d's stream: publish the partial, add the peer's into the same block.

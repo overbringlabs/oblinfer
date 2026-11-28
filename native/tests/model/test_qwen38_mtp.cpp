@@ -247,7 +247,7 @@ int main(int argc, char** argv) {
   }
 
   // ---- Phase 4-C gate: the full speculative loop, end to end. Prompt via step(), then rounds of
-  // [chain-draft window, checkpoint, batched verify, longest-prefix commit, self-fed re-drafts].
+  // [self-fed candidate drafts, checkpoint, batched verify, longest-prefix commit].
   // Gate: the committed token stream equals the greedy run's exactly, ids in order, until the same
   // count. Speed is reported, not gated — that's the optimization pass (staged ring, k tuning).
   {
@@ -304,10 +304,12 @@ int main(int argc, char** argv) {
     int d1n = 0, d1hit = 0, prev_a = 0;
     const auto t2 = std::chrono::steady_clock::now();
     while (std::size_t(spec.size()) < std::size_t(gen)) {
-      dr.snapshot_rows(p, k);  // drafter-plane rollback base (re-drafts + chain write rows p..p+k-1)
+      // Drafter-plane rollback base: the self-fed drafts below write drafter rows p..p+w-2, so this
+      // snapshot (k rows) must precede the first of them.
+      dr.snapshot_rows(p, k);
       // Candidates: the committed token t at position p, then (k-1) self-fed drafts. Positions run
       // p, p+1, ... for the consumed tokens (t, c1, c2...): c_j is produced at row position p+j-1,
-      // reading the pair (candidate, hidden-after-its-predecessor) the chain's own h' buffer feeds.
+      // reading the pair (candidate, hidden-after-its-predecessor) that draft's own h' buffer feeds.
       std::vector<int> W = {t};
       std::vector<const float*> hid = h;
       for (int j = 1; j < k && std::size_t(spec.size()) + std::size_t(j) < std::size_t(gen) + 1; ++j) {
@@ -325,12 +327,10 @@ int main(int argc, char** argv) {
         ++d1n;
         d1hit += (W[1] == fed[std::size_t(p - P0 + 1)]);
       }
-      // Chain over the window for the model-independent proposals, then verify with a checkpoint.
-      std::vector<int> props(std::size_t(w), -1);
-      if (!dr.draft_chain(W.data(), h.data(), w, p, props.data(), &error)) {
-        std::printf("FAIL spec chain: %s\n", error.c_str());
-        return 1;
-      }
+      // The window is complete: W[j>0] came from the self-fed draft at row p+j-1, and the accept
+      // logic below reads only W and the trunk verify. A full-window draft over W would recompute
+      // those rows for proposals nothing reads (one head pass + w MTP rows); it was also the only
+      // writer of drafter KV row p+w-1, so that row now stays at the init zeros.
       // k=6 rounds can reject at depths past the snapshot window (a >= kSnapWin); only those need
       // the pre-verify checkpoint. k <= 5 never leaves the window.
       const bool ckpt_needed = w > 5;

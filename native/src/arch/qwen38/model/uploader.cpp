@@ -4,11 +4,14 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <vector>
 
+#include "arch/qwen38/model/mtp_fp8.h"
 #include "arch/qwen38/model/tensor_names.h"
 #include "core/safetensors.h"
 
@@ -28,6 +31,14 @@ bool fail(std::string* error, const std::string& what) {
 
 bool upload_text_model(const std::filesystem::path& snapshot_dir, TextArena* out, std::string* error) {
   const auto started = std::chrono::steady_clock::now();
+
+  // Optional FP8 storage of the MTP block: the eight big BF16 matrices are re-encoded e4m3 on the way
+  // in so the drafter reads half the bytes. Off unless asked; the decoder reads the same variable and
+  // switches its MTP GEMVs to fp8_gemv. The block's norms stay BF16.
+  const bool mtp_fp8 = [] {
+    const char* v = std::getenv("QWEN38_MTP_FP8");
+    return v != nullptr && std::string(v) == "1";
+  }();
 
   std::unique_ptr<SafetensorsModel> model;
   try {
@@ -79,6 +90,8 @@ bool upload_text_model(const std::filesystem::path& snapshot_dir, TextArena* out
   cudaStream_t streams[2] = {nullptr, nullptr};
   void* stage = nullptr;
   std::uint64_t stage_bytes = 0;
+  void* fp8_stage = nullptr;  // e4m3 codes of one gather run, both spans' halves
+  std::uint64_t fp8_stage_bytes = 0;
   std::uint64_t placed_bytes = 0;
   std::uint64_t read_bytes = 0;
   int tensors = 0;
@@ -144,6 +157,94 @@ bool upload_text_model(const std::filesystem::path& snapshot_dir, TextArena* out
       if (!ensure_gather_buffers()) return false;
     }
     const std::uint64_t per_run = std::max<std::uint64_t>(1, stage_bytes / row_bytes);
+    if (mtp_fp8 && slot.parsed.mtp && slot.parsed.role == Role::Dense &&
+        slot.parsed.artifact == Artifact::Weight) {
+      // The per-tensor scale is amax / 448 over the WHOLE matrix (both spans share it), so it needs a
+      // pass before the converting one. The packed fp8 plane occupies the first half of the BF16-sized
+      // slot and the rest is zeroed. Technical debt: the arena keeps the BF16 footprint (half of every
+      // span's plane unused) because shrinking the slot changes both spans' totals and the 256-byte
+      // alignment of every following plane — a placement change, not an uploader one.
+      const std::uint64_t span_cols = width / 2;  // BF16 values per span, = fp8 bytes per span row
+      const std::uint64_t conv_bytes = per_run * span_cols * 2;
+      if (fp8_stage == nullptr || fp8_stage_bytes < conv_bytes) {
+        if (fp8_stage != nullptr) cudaFreeHost(fp8_stage);
+        fp8_stage_bytes = conv_bytes;
+        if (cudaHostAlloc(&fp8_stage, std::size_t(fp8_stage_bytes), cudaHostAllocDefault) != cudaSuccess) {
+          fp8_stage = nullptr;
+          return fail(error, "pinned fp8 staging of " + std::to_string(fp8_stage_bytes >> 20) + " MiB failed");
+        }
+      }
+      const std::uint64_t values_per_row = row_bytes / 2;
+      float amax = 0.0f;
+      for (std::uint64_t row = 0; row < rows; row += per_run) {
+        const std::uint64_t n = std::min(per_run, rows - row);
+        ref.file->read_range(ref->offset + row * row_bytes, n * row_bytes, stage);
+        const std::byte* p = static_cast<const std::byte*>(stage);
+        for (std::uint64_t i = 0; i < n * values_per_row; ++i) {
+          std::uint16_t bits;
+          std::memcpy(&bits, p + 2 * i, 2);
+          amax = std::max(amax, std::fabs(bf16_bits_to_float(bits)));
+        }
+      }
+      const float scale = amax > 0.0f ? amax / 448.0f : 1.0f;
+      double max_dev = 0.0;
+      for (std::uint64_t row = 0; row < rows; row += per_run) {
+        const std::uint64_t n = std::min(per_run, rows - row);
+        ref.file->read_range(ref->offset + row * row_bytes, n * row_bytes, stage);
+        std::uint8_t* codes = static_cast<std::uint8_t*>(fp8_stage);
+        for (int d = 0; d < 2; ++d) {
+          const std::byte* half = static_cast<const std::byte*>(stage) + d * width;
+          std::uint8_t* out = codes + std::size_t(d) * n * span_cols;
+          for (std::uint64_t r = 0; r < n; ++r) {
+            const std::byte* src_row = half + r * row_bytes;
+            for (std::uint64_t c = 0; c < span_cols; ++c) {
+              std::uint16_t bits;
+              std::memcpy(&bits, src_row + 2 * c, 2);
+              const float w = bf16_bits_to_float(bits);
+              const std::uint8_t code = float_to_e4m3_code(w / scale);
+              out[r * span_cols + c] = code;
+              max_dev = std::max(max_dev, double(std::fabs(e4m3_code_to_float(code) * scale - w)));
+            }
+          }
+        }
+        for (int d = 0; d < 2; ++d) {
+          if (cudaSetDevice(d) != cudaSuccess) return fail(error, "cudaSetDevice failed");
+          const cudaError_t status =
+              cudaMemcpyAsync(base(d) + slot.span_offset[d] + row * span_cols,
+                              codes + std::size_t(d) * n * span_cols, std::size_t(n * span_cols),
+                              cudaMemcpyHostToDevice, streams[d]);
+          if (status != cudaSuccess) {
+            return fail(error, "mtp fp8 upload of " + slot.source + ": " + cudaGetErrorString(status));
+          }
+        }
+        for (int d = 0; d < 2; ++d) {
+          if (cudaSetDevice(d) != cudaSuccess) return fail(error, "cudaSetDevice failed");
+          if (cudaStreamSynchronize(streams[d]) != cudaSuccess) return fail(error, "mtp fp8 sync failed");
+        }
+        read_bytes += n * row_bytes;
+      }
+      const std::uint64_t packed = rows * span_cols;
+      for (int d = 0; d < 2; ++d) {
+        if (slot.bytes_span[d] <= packed) continue;
+        if (cudaSetDevice(d) != cudaSuccess) return fail(error, "cudaSetDevice failed");
+        if (cudaMemsetAsync(base(d) + slot.span_offset[d] + packed, 0, slot.bytes_span[d] - packed,
+                            streams[d]) != cudaSuccess) {
+          return fail(error, "mtp fp8 plane tail clear failed");
+        }
+      }
+      for (int d = 0; d < 2; ++d) {
+        if (cudaSetDevice(d) != cudaSuccess) return fail(error, "cudaSetDevice failed");
+        if (cudaStreamSynchronize(streams[d]) != cudaSuccess) return fail(error, "mtp fp8 tail sync failed");
+      }
+      // The decoder's fp8 branch reads this scalar with the same source-derived key the trunk scales use.
+      const std::string stem = slot.source.substr(0, slot.source.rfind('.'));
+      arena.scalars[stem + ".weight_scale"] = scale;
+      std::fprintf(stderr, "INFO mtp-fp8: %s relmaxdev=%.6g scale=%.6g\n", slot.source.c_str(),
+                   amax > 0.0f ? max_dev / double(amax) : 0.0, double(scale));
+      std::fflush(stderr);
+      placed_bytes += slot.bytes_span[0] + slot.bytes_span[1];
+      return true;
+    }
     (void)cudaGetLastError();  // clear any sticky status so the copy reports its own failure
     for (std::uint64_t row = 0; row < rows; row += per_run) {
       const std::uint64_t n = std::min(per_run, rows - row);
@@ -201,6 +302,7 @@ bool upload_text_model(const std::filesystem::path& snapshot_dir, TextArena* out
     }
   }
   if (stage != nullptr) cudaFreeHost(stage);
+  if (fp8_stage != nullptr) cudaFreeHost(fp8_stage);
   cudaSetDevice(arena.spans[0].cuda_device);
 
   arena.tensors = tensors;

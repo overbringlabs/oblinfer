@@ -27,18 +27,6 @@ void* alloc_on(int dev, std::size_t bytes) {
   return p;
 }
 
-// One span's half of the fc: the plane is [HIDDEN, span_cols] contiguous and the input is exactly
-// this span's half of the conceptual concat (embedding rows on span 0, hidden rows on span 1), so no
-// column offset enters the call — unlike the trunk matmul gemv(), which reads through span_begin.
-// Implemented as a macro-free file-local template because Decoder::TpMatmul is a private nested type:
-// the friend member below passes the plane pointers in directly.
-namespace {
-inline void fc_gemv_planes(const std::uint8_t* w, int cols, const float* x, float* y, cudaStream_t st) {
-  check(dense::gemv_bf16(reinterpret_cast<const __nv_bfloat16*>(w), x, y, S::HIDDEN, cols, st),
-        "mtp fc half");
-}
-}  // namespace
-
 }  // namespace
 
 MtpDrafter::~MtpDrafter() { release(); }
@@ -127,14 +115,15 @@ void MtpDrafter::enter_card(int d, int token, const float* const* hidden0, int i
   const cudaStream_t st = dec.stream(d);
   const float* hidden_in = i == 0 ? hidden0[d] : sp.hrows + std::size_t(i - 1) * S::HIDDEN;
   // Span 0 owns the fc's embedding columns, span 1 the hidden columns — each half multiplies its
-  // own pre-normed input and the round sums the pair into the residual stream.
+  // own pre-normed input and the round sums the pair into the residual stream, so the fc takes the
+  // local half as its input base instead of the trunk matmul's span_begin offset.
   if (d == 0) {
     check(dense::embedding_row(dec.embed_[d], token, a.qkv2, S::HIDDEN, st), "mtp embed");
     check(dense::rms_norm(a.qkv2, dec.mtp_.pre_fc_embedding[d], a.h, S::HIDDEN, EPS, st), "mtp pre-norm e");
-    fc_gemv_planes(dec.mtp_.fc.w[0], dec.mtp_.fc.span_cols, a.h, a.x, st);
+    dec.mtp_gemv(d, dec.mtp_.fc, a.h, a.x, S::HIDDEN, true);
   } else {
     check(dense::rms_norm(hidden_in, dec.mtp_.pre_fc_hidden[d], a.h2, S::HIDDEN, EPS, st), "mtp pre-norm h");
-    fc_gemv_planes(dec.mtp_.fc.w[1], dec.mtp_.fc.span_cols, a.h2, a.x, st);
+    dec.mtp_gemv(d, dec.mtp_.fc, a.h2, a.x, S::HIDDEN, true);
   }
 }
 
@@ -145,12 +134,9 @@ void MtpDrafter::qkv_card(int d, int i) {
   const Decoder::TpLayer& t = dec.layers_[S::LAYERS];
   const cudaStream_t st = dec.stream(d);
   check(dense::rms_norm(a.x, t.input_norm[d], a.h, S::HIDDEN, EPS, st), "mtp input norm");
-  check(dense::gemv_bf16(reinterpret_cast<const __nv_bfloat16*>(t.q_proj.w[d]), a.h + t.q_proj.span_begin[d],
-                         a.qgate, Q_PROJ_ROWS, t.q_proj.span_cols, st), "mtp q_proj");
-  check(dense::gemv_bf16(reinterpret_cast<const __nv_bfloat16*>(t.k_proj.w[d]), a.h + t.k_proj.span_begin[d],
-                         a.qgate + Q_PROJ_ROWS, S::KV_DIM, t.k_proj.span_cols, st), "mtp k_proj");
-  check(dense::gemv_bf16(reinterpret_cast<const __nv_bfloat16*>(t.v_proj.w[d]), a.h + t.v_proj.span_begin[d],
-                         a.qgate + Q_PROJ_ROWS + S::KV_DIM, S::KV_DIM, t.v_proj.span_cols, st), "mtp v_proj");
+  dec.mtp_gemv(d, t.q_proj, a.h, a.qgate, Q_PROJ_ROWS);
+  dec.mtp_gemv(d, t.k_proj, a.h, a.qgate + Q_PROJ_ROWS, S::KV_DIM);
+  dec.mtp_gemv(d, t.v_proj, a.h, a.qgate + Q_PROJ_ROWS + S::KV_DIM, S::KV_DIM);
   (void)i;
 }
 
@@ -210,9 +196,7 @@ void MtpDrafter::mixer_card(int d, int i, int pos) {
   gate.count = (S::HEADS / 2) * HEAD_DIM;
   check(attn::output_gate(gate, st), "mtp output gate");
 
-  check(dense::gemv_bf16(reinterpret_cast<const __nv_bfloat16*>(t.o_proj.w[d]),
-                         a.attn + t.o_proj.span_begin[d], a.y, S::HIDDEN, t.o_proj.span_cols, st),
-        "mtp o_proj");
+  dec.mtp_gemv(d, t.o_proj, a.attn, a.y, S::HIDDEN);
 }
 
 void MtpDrafter::post_card(int d, int i) {
@@ -224,10 +208,8 @@ void MtpDrafter::post_card(int d, int i) {
   const cudaStream_t st = dec.stream(d);
   check(attn::axpy(a.x, a.y, 1.0f, S::HIDDEN, st), "mtp attention residual");
   check(dense::rms_norm(a.x, t.post_norm[d], a.h2, S::HIDDEN, EPS, st), "mtp post norm");
-  check(dense::gemv_bf16(reinterpret_cast<const __nv_bfloat16*>(t.gate.w[d]), a.h2 + t.gate.span_begin[d],
-                         a.gateup, S::INTERMEDIATE, t.gate.span_cols, st), "mtp gate");
-  check(dense::gemv_bf16(reinterpret_cast<const __nv_bfloat16*>(t.up.w[d]), a.h2 + t.up.span_begin[d],
-                         a.gateup + S::INTERMEDIATE, S::INTERMEDIATE, t.up.span_cols, st), "mtp up");
+  dec.mtp_gemv(d, t.gate, a.h2, a.gateup, S::INTERMEDIATE);
+  dec.mtp_gemv(d, t.up, a.h2, a.gateup + S::INTERMEDIATE, S::INTERMEDIATE);
 }
 
 void MtpDrafter::down_card(int d, int i) {
@@ -238,8 +220,7 @@ void MtpDrafter::down_card(int d, int i) {
   const Decoder::TpLayer& t = dec.layers_[S::LAYERS];
   const cudaStream_t st = dec.stream(d);
   check(attn::silu_mul(a.inter, a.gateup, a.gateup + S::INTERMEDIATE, S::INTERMEDIATE, st), "mtp silu");
-  check(dense::gemv_bf16(reinterpret_cast<const __nv_bfloat16*>(t.down.w[d]), a.inter + t.down.span_begin[d],
-                         a.y, S::HIDDEN, t.down.span_cols, st), "mtp down");
+  dec.mtp_gemv(d, t.down, a.inter, a.y, S::HIDDEN);
 }
 
 void MtpDrafter::close_card(int d, int i) {

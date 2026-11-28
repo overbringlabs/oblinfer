@@ -157,3 +157,10 @@ endif()
 # kernels the Phase 2 oracle already pinned. One sm_120 card, no snapshot.
 ingine_add_test(NAME kernels_qwen38_batch_gdn SOURCES test_qwen38_batch_gdn.cpp
                 LIBS qwen38_batch ingine_kernels_quant ingine_kernels_gdn CUDA::cudart GPU TIMEOUT 300)
+
+# Phase 4 tail: the qwen38 NVFP4 decode GEMV variants against the shared quant GEMV. V2 (constant-LUT
+# decode) and V4 (same decode, read-only tables) must be bitwise-equal row for row, V3 may differ by
+# rounding only; the same run prints the GB/s table against the shared nvfp4 kernel and the shared fp8
+# kernel, once over matched weight bytes and once over matched columns.
+ingine_add_test(NAME kernels_qwen38_nvfp4_gemv2 SOURCES test_qwen38_nvfp4_gemv2.cpp
+                LIBS qwen38_nvfp4_gemv2 ingine_kernels_quant CUDA::cudart GPU TIMEOUT 300)

@@ -152,3 +152,9 @@ ingine_add_test(NAME model_qwen38_mtp SOURCES test_qwen38_mtp.cpp
   LIBS qwen38_decoder qwen38_batch qwen38_uploader qwen38_collective qwen38_attn qwen38_placement qwen38_names
        ingine_core ingine_kernels_gdn ingine_kernels_quant ingine_kernels_dense_ops CUDA::cudart
   GPU MODEL TIMEOUT 3600)
+
+# Optional FP8 storage of the qwen38 MTP block (QWEN38_MTP_FP8=1): the e4m3 codec against an independent
+# nearest-code reference, and the conversion-quality report (relmaxdev + |delta| histogram) for the block's
+# eight big matrices at init-like weight scales. Host only: no GPU, no model files.
+ingine_add_test(NAME model_qwen38_mtp_fp8_quality SOURCES test_qwen38_mtp_fp8_quality.cpp
+                LIBS qwen38_data TIMEOUT 120)

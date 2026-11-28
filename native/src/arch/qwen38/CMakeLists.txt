@@ -72,3 +72,13 @@ target_include_directories(qwen38_decoder PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(qwen38_decoder PUBLIC qwen38_uploader qwen38_collective qwen38_attn qwen38_batch
   ingine_kernels_gdn ingine_kernels_quant ingine_kernels_dense_ops
   PRIVATE qwen38_data CUDA::cudart)
+
+# NVFP4 decode GEMV variants beside the shared quant unit: the constant-LUT decode (V2), the same decode
+# with read-only tables (V4), and the block-per-lane restructure (V3). Every variant carries the shared
+# kernel's decoded values, so both TUs must build with the same --fmad setting (the default) or the
+# bitwise test splits on the last bit. Not linked into the decoder yet; the kernels_qwen38_nvfp4_gemv2
+# test measures them against the shared nvfp4 and fp8 kernels.
+add_library(qwen38_nvfp4_gemv2 OBJECT kernels/quant/nvfp4_gemv2.cu)
+ingine_cuda_target(qwen38_nvfp4_gemv2)
+target_include_directories(qwen38_nvfp4_gemv2 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(qwen38_nvfp4_gemv2 PRIVATE qwen38_data CUDA::cudart)
