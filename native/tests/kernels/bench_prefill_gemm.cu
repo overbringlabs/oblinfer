@@ -32,6 +32,7 @@
 #include "arch/qwen35moe/kernels/batch/batch_moe.h"
 #include "arch/qwen35moe/kernels/prefill/prefill_gemm.h"
 #include "arch/qwen35moe/kernels/prefill/prefill_moe.h"
+#include "arch/qwen35moe/kernels/prefill/prefill_tile.cuh"
 #include "kernels/dense/dense_ops.h"
 #include "kernels/quant/gemv.h"
 
@@ -680,7 +681,7 @@ void prod_dense(const char* name, pk::PrefillWeight type, int n, int k, int reps
               type_name(type), n, k, wbytes / 1e6, ms_d, gbs_d);
   std::printf("     M |  gemv/tok ms |  ffma ms   tok/s  TFLOP/s   GB/s  flr |   mma ms   tok/s  TFLOP/s  flr\n");
   for (int m : {8, 64, 128, 512}) {
-    if (g_sanitize && m != 64 && m != 512) continue;
+    if (g_sanitize && m != 64 && m != 128 && m != 512) continue;
     pk::PrefillGemmArgs a;
     a.w = w;
     a.scales = s;
@@ -730,6 +731,58 @@ void prod_dense(const char* name, pk::PrefillWeight type, int n, int k, int reps
   CHECK(cudaFree(x));
   CHECK(cudaFree(y));
   CHECK(cudaFree(ref));
+}
+
+// ---- ablation of the grouped tile -------------------------------------------------------------------------
+//
+// The same block body the grouped expert kernel runs, instantiated with the ablation switches of
+// prefill_tile.cuh. It is launched over one projection's worst-case tile grid, with the plan the production
+// path built, so a variant differs from production only in the term under test.
+
+template <int MT, int KT, int ABL, int PFD, bool MMA, int NT = pk::prefill::kNT, bool WIDE = false>
+__global__ __launch_bounds__(pk::prefill::kThreads) void ablate_gate_kernel(
+    const pk::BatchExpertBlock* __restrict__ layers, const int4* __restrict__ tiles,
+    const int* __restrict__ tile_count, const int* __restrict__ slot_pair, const float* __restrict__ x,
+    float* __restrict__ y) {
+  namespace pf = pk::prefill;
+  INGINE_BATCH_E2M1_TABLE(s_lut, pf::kThreads);
+  if (blockIdx.x >= *tile_count) return;
+  const int4 td = tiles[blockIdx.x];
+  const int n0 = blockIdx.y * NT;
+  constexpr int kRows = pk::MOE_INTER, kCols = pk::MOE_HIDDEN;
+  const int nrows_tile = min(NT, kRows - n0);
+  const pk::BatchExpertBlock& L = layers[td.x];
+  if (L.stride_bytes == 0) {
+    for (int i = threadIdx.x; i < td.z * nrows_tile; i += pf::kThreads) {
+      const int j = i / nrows_tile;
+      const int r = i - j * nrows_tile;
+      y[std::size_t(slot_pair[td.y + j]) * kRows + n0 + r] = 0.0f;
+    }
+    return;
+  }
+  const std::uint8_t* we = L.w_base + std::size_t(td.x) * std::size_t(L.stride_bytes) + L.gate_w;
+  const std::uint8_t* se = L.s_base + std::size_t(td.x) * std::size_t(L.scale_stride_bytes) + L.gate_s;
+  const pf::MoeRows rows{x, y, slot_pair, nullptr, kCols, kRows, td.y, td.z, pk::MOE_TOP_K};
+  __shared__ __align__(16) char smem[pf::smem_bytes<MT, MMA, KT, NT>()];
+  pf::tile_gemm<pf::kTypeNvfp4, MT, MMA, pf::MoeRows, KT, ABL, PFD, NT, WIDE>(smem, we, se, L.gate_scale2, kRows,
+                                                                               kCols, n0, rows, lut);
+}
+
+template <int MT, int KT, int ABL, int PFD, bool MMA, int NT = pk::prefill::kNT, bool WIDE = false>
+void ablate_run(const pk::PrefillMoeArgs& a, int m, int reps, const char* tag) {
+  namespace pf = pk::prefill;
+  // The plan's tile list was built at the production row tile; size the grid for the narrowest one so no tile
+  // is skipped whatever MT the variant uses.
+  const int max_tiles = (m * 8) / 8 + pk::PREFILL_EXPERTS;
+  const dim3 grid(max_tiles, pk::MOE_INTER / NT);
+  const double ms = time_ms(
+      [&] {
+        ablate_gate_kernel<MT, KT, ABL, PFD, MMA, NT, WIDE><<<grid, pf::kThreads, 0, 0>>>(
+            a.layers, a.plan.tiles, a.plan.tile_count, a.plan.slot_pair, a.x, a.scratch_gate);
+      },
+      reps);
+  // The gate projection reads 256 experts x 512 x 2048 fp4 = 134 MB (the same at every token width).
+  std::printf("  %-34s %8.3f ms   %5.0f GB/s\n", tag, ms, 134.2e6 / (ms / 1e3) / 1e9);
 }
 
 // The routed block of one layer, exactly the checkpoint's shape: gate [512,2048] + up [512,2048] + down
@@ -810,7 +863,7 @@ void prod_moe(int reps) {
               block_bytes / 1e6, ms_d, double(kE) * block_bytes / (ms_d / 1e3) / 1e9);
   std::printf("     M  pairs uniq |  moe ms   tok/s  TFLOP/s  GB/s  flr | gemv/pair ms  chunk ms\n");
   for (int m : {8, 64, 128, 512}) {
-    if (g_sanitize && m != 64 && m != 512) continue;
+    if (g_sanitize && m != 64 && m != 128 && m != 512) continue;
     const int pairs = m * 8;
     pk::PrefillMoeArgs a;
     a.layers = table;
@@ -824,9 +877,12 @@ void prod_moe(int reps) {
     a.plan = plan;
     a.m = m;
     if (g_sanitize) {
+      a.gemm = pk::PrefillGemm::Ffma;
+      CHECK(pk::prefill_moe_apply(a, 0));
+      a.gemm = pk::PrefillGemm::MmaF16;
       CHECK(pk::prefill_moe_apply(a, 0));
       CHECK(cudaDeviceSynchronize());
-      std::printf("%6d %6d | launched plan + gate + up + silu + down + reduce\n", m, pairs);
+      std::printf("%6d %6d | launched plan + gate + up + silu + down + reduce, ffma and mma\n", m, pairs);
       continue;
     }
     const double ms_moe = time_ms([&] { CHECK(pk::prefill_moe_apply(a, 0)); }, reps);
@@ -862,6 +918,77 @@ void prod_moe(int reps) {
     std::printf("%6d %6d %4d | %8.3f %7.1f %6.1f %5.0f %4.0f%% | %12.4f %9.2f\n", m, pairs, uniq,
                 ms_moe, m / (ms_moe / 1e3), mma_flops / (ms_moe / 1e3) / 1e12,
                 bytes / (ms_moe / 1e3) / 1e9, 100.0 * ms_floor / ms_moe, ms_gemv / pairs, ms_gemv);
+  }
+
+  // The two arithmetic forms of the grouped tile side by side. Ffma is the shipped default; MmaF16 runs a
+  // 16-slot token tile (the mma fragment is 16 rows) and stages fp16, which is what buys the staging.
+  {
+    std::printf("\n  grouped arithmetic: ffma (fp32, 1e-5) versus mma-f16 (fp16 staging, 2e-3)\n");
+    std::printf("     M |  ffma ms | mma ms | ratio\n");
+    for (int m : {8, 64, 128, 512}) {
+      pk::PrefillMoeArgs a;
+      a.layers = table;
+      a.x = x;
+      a.ids = ids;
+      a.weights = wts;
+      a.y = y;
+      a.scratch_gate = sg;
+      a.scratch_up = su;
+      a.scratch_down = sd;
+      a.plan = plan;
+      a.m = m;
+      a.gemm = pk::PrefillGemm::Ffma;
+      const double f = time_ms([&] { CHECK(pk::prefill_moe_apply(a, 0)); }, reps);
+      a.gemm = pk::PrefillGemm::MmaF16;
+      const double mm = time_ms([&] { CHECK(pk::prefill_moe_apply(a, 0)); }, reps);
+      std::printf("%6d | %8.3f | %6.3f | %.2fx\n", m, f, mm, f / mm);
+    }
+  }
+
+  if (std::getenv("BENCH_ABLATE")) {
+    for (int m : {128, 512}) {
+      pk::PrefillMoeArgs a;
+      a.layers = table;
+      a.x = x;
+      a.ids = ids;
+      a.weights = wts;
+      a.y = y;
+      a.scratch_gate = sg;
+      a.scratch_up = su;
+      a.scratch_down = sd;
+      a.plan = plan;
+      a.m = m;
+      CHECK(pk::prefill_moe_apply(a, 0));  // rebuilds the plan's tile list for this width
+      CHECK(cudaDeviceSynchronize());
+      int tiles = 0;
+      CHECK(cudaMemcpy(&tiles, plan.tile_count, 4, cudaMemcpyDeviceToHost));
+      std::printf("\nablate gate  M=%d  tile_rows %d  tiles %d  rows/expert %.1f\n", m,
+                  pk::prefill_moe_tile_rows(m), tiles, double(m) * 8.0 / pk::PREFILL_EXPERTS);
+      ablate_run<8, 64, 0, false, false>(a, m, reps, "V0 FFMA mt8 kt64 (production)");
+      if (m >= 64) ablate_run<16, 64, 0, false, false>(a, m, reps, "V1 FFMA mt16 kt64");
+      if (m >= 128) ablate_run<32, 64, 0, false, false>(a, m, reps, "V2 FFMA mt32 kt64");
+      ablate_run<8, 128, 0, false, false>(a, m, reps, "V3 FFMA mt8 kt128");
+      ablate_run<8, 256, 0, false, false>(a, m, reps, "V4 FFMA mt8 kt256");
+      ablate_run<8, 64, 0, 1, false>(a, m, reps, "V5 FFMA mt8 kt64 pf1");
+      ablate_run<8, 128, 0, 1, false>(a, m, reps, "V6 FFMA mt8 kt128 pf1");
+      if (m >= 512) ablate_run<16, 64, 0, 1, false>(a, m, reps, "V7 FFMA mt16 kt64 pf1");
+      ablate_run<8, 64, pk::prefill::kAblNoWeight, false, false>(a, m, reps, "A1 no weight stage");
+      ablate_run<8, 64, pk::prefill::kAblNoAct, false, false>(a, m, reps, "A2 no activation stage");
+      ablate_run<8, 64, pk::prefill::kAblNoCompute, false, false>(a, m, reps, "A3 no compute");
+      ablate_run<8, 64, pk::prefill::kAblNoWeight | pk::prefill::kAblNoAct, false, false>(a, m, reps,
+                                                                                          "A4 compute only");
+      ablate_run<8, 64, pk::prefill::kAblNoCompute | pk::prefill::kAblRawWeight, false, false>(
+          a, m, reps, "A5 stage words, no dequant, no compute");
+      if (m == 128) ablate_run<8, 32, 0, false, false, 256, true>(a, m, reps, "W1 wide mt8 kt32 nt256");
+      if (m == 512) ablate_run<16, 32, 0, false, false, 256, true>(a, m, reps, "W1 wide mt16 kt32 nt256");
+      if (m == 128) ablate_run<8, 32, 0, false, false, 128, true>(a, m, reps, "W2 wide mt8 kt32 nt128");
+      if (m == 512) ablate_run<16, 32, 0, false, false, 128, true>(a, m, reps, "W2 wide mt16 kt32 nt128");
+      if (m == 128) ablate_run<8, 32, 0, 1, false, 256, true>(a, m, reps, "W3 wide mt8 kt32 nt256 pipe");
+      if (m == 512) ablate_run<16, 32, 0, 1, false, 256, true>(a, m, reps, "W3 wide mt16 kt32 nt256 pipe");
+      if (m >= 64) ablate_run<16, 64, 0, false, true>(a, m, reps, "M1 mma-f16 mt16 kt64");
+      if (m >= 64) ablate_run<16, 128, 0, false, true>(a, m, reps, "M2 mma-f16 mt16 kt128");
+      if (m >= 64) ablate_run<16, 256, 0, false, true>(a, m, reps, "M3 mma-f16 mt16 kt256");
+    }
   }
   CHECK(cudaFree(w));
   CHECK(cudaFree(s));

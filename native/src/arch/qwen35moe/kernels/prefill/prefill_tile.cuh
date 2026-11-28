@@ -56,9 +56,32 @@ template <int MT> struct Geom {
   static constexpr int kRowsPerLane = 8 / kLanesPerToken;
 };
 
-template <int MT, bool MMA> constexpr int smem_bytes() {
-  return MMA ? kNT * (kPitchH / 2) * 4 + MT * kPitchH * 2 : kNT * kPitch * 4 + MT * kPitch * 4;
+// Wide mapping of the grouped tiles: a warp owns RPW output rows instead of eight, so a lane holds two rows and
+// MT / (32 / (RPW / 2)) tokens. At MT = 8 and RPW = 32 that is eight accumulators per lane and one shared load
+// per four multiples, against two accumulators and one per 2.7 for the eight-row warp; the token count of a
+// narrow expert tile cannot be raised, so the row count is the only lever the FFMA inner loop has.
+template <int MT, int RPW> struct GeomWide {
+  static constexpr int kRowsPerLane = 2;
+  static constexpr int kRowGroups = RPW / kRowsPerLane;
+  static constexpr int kTokenGroups = 32 / kRowGroups;
+  static constexpr int kTokensPerLane = MT / kTokenGroups;
+  static_assert(kRowGroups * kTokenGroups == 32, "lane geometry");
+  static_assert(kTokenGroups * kTokensPerLane == MT, "token tile");
+};
+
+template <int MT, bool MMA, int KT = kKT, int NT = kNT> constexpr int smem_bytes() {
+  constexpr int pitch = KT + 4, pitch_h = KT + 8;
+  return MMA ? NT * (pitch_h / 2) * 4 + MT * pitch_h * 2 : NT * pitch * 4 + MT * pitch * 4;
 }
+
+// Ablation switches, all off in production. They make one stage of the block body cheap so the bench can
+// attribute the launch time to a term; a wrong result is expected when one is set.
+enum : int {
+  kAblNoWeight = 1,    // skip the weight staging (the compute then reads stale shared memory)
+  kAblNoAct = 2,       // skip the activation staging
+  kAblNoCompute = 4,   // stage both tiles, run no inner product
+  kAblRawWeight = 8,   // stage the weight words as floats without decoding them (same loads and stores)
+};
 
 // ---- row maps ---------------------------------------------------------------------------------------------
 
@@ -194,6 +217,62 @@ __device__ __forceinline__ void w16_f16(const std::uint8_t* wr, const std::uint8
   }
 }
 
+// The compressed bytes of one 16-column weight group, held in registers so the loads of the next K tile can be
+// in flight while the current one computes. One word per four columns (FP8), per eight columns (NVFP4) or per
+// two columns (BF16); the block scale of the group rides beside them.
+template <int WT> struct Raw16 {
+  static constexpr int kWords = WT == kTypeFp8 ? 4 : (WT == kTypeNvfp4 ? 2 : 8);
+  std::uint32_t w[kWords];
+  std::uint8_t s;
+};
+
+template <int WT>
+__device__ __forceinline__ void raw16_load(const std::uint8_t* wr, const std::uint8_t* sr, int col, Raw16<WT>* r) {
+  if constexpr (WT == kTypeBf16) {
+#pragma unroll
+    for (int q = 0; q < 8; ++q) r->w[q] = ld32(wr + 2 * col + 4 * q);
+  } else {
+#pragma unroll
+    for (int q = 0; q < Raw16<WT>::kWords; ++q) r->w[q] = ld32(wr + (WT == kTypeFp8 ? col : col / 2) + 4 * q);
+  }
+  r->s = sr ? sr[col / 16] : 0;
+}
+
+template <int WT>
+__device__ __forceinline__ void raw16_store(const Raw16<WT>& r, float* dst, const std::uint32_t* lut) {
+  if constexpr (WT == kTypeFp8) {
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+      const float2 lo = bd::e4m3x2_decode(std::uint16_t(r.w[q] & 0xffffu));
+      const float2 hi = bd::e4m3x2_decode(std::uint16_t(r.w[q] >> 16));
+      dst[4 * q] = lo.x;
+      dst[4 * q + 1] = lo.y;
+      dst[4 * q + 2] = hi.x;
+      dst[4 * q + 3] = hi.y;
+    }
+  } else if constexpr (WT == kTypeNvfp4) {
+    const float block = bd::e4m3_decode(r.s);  // 16 columns never straddle a block
+#pragma unroll
+    for (int q = 0; q < 2; ++q) {
+      std::uint32_t dec[4];
+      bd::deq4w(r.w[q], lut, dec);
+#pragma unroll
+      for (int b = 0; b < 4; ++b) {
+        const float2 v = bd::halves(dec[b]);
+        dst[8 * q + 2 * b] = v.x * block;
+        dst[8 * q + 2 * b + 1] = v.y * block;
+      }
+    }
+  } else {
+#pragma unroll
+    for (int q = 0; q < 8; ++q) {
+      const float2 v = bd::bfloats(r.w[q]);
+      dst[2 * q] = v.x;
+      dst[2 * q + 1] = v.y;
+    }
+  }
+}
+
 // 16 floats of an activation row, or zeros for a row the tile does not have.
 __device__ __forceinline__ void x16_f32(const float* src, float* dst) {
   if (src) {
@@ -223,70 +302,183 @@ __device__ __forceinline__ void x16_f16(const float* src, std::uint32_t* dst) {
 
 // ---- the block --------------------------------------------------------------------------------------------
 
-// One 64-row x MT-token block over the full K range. `w`/`s` point at the tile's first weight row (the caller
+// One NT-row x MT-token block over the full K range. `w`/`s` point at the tile's first weight row (the caller
 // has already applied the expert base and the projection offset), `n0` is the tile's first output row within
 // the projection.
-template <int WT, int MT, bool MMA, typename Rows>
+//
+// KT is the K columns staged per pass (64 in production; the ablation bench varies it). PFD = 1 prefetches the
+// next K tile's compressed weight words into registers before the current inner product and decodes them after
+// it, so their global latency sits behind arithmetic; the staging is memory-level-parallelism bound, not
+// bandwidth or decode bound, at the eight bytes per thread one tile gives. ABL disables one stage for the
+// ablation bench. WIDE selects the wide warp mapping (GeomWide) instead of the eight-row warp (Geom).
+template <int WT, int MT, bool MMA, typename Rows, int KT = kKT, int ABL = 0, int PFD = 0, int NT = kNT,
+          bool WIDE = false>
 __device__ __forceinline__ void tile_gemm(char* smem, const std::uint8_t* w, const std::uint8_t* s, float scale,
                                           int n_rows, int k, int n0, const Rows& rows,
                                           const std::uint32_t* lut) {
-  const int nrows_tile = min(kNT, n_rows - n0);
+  constexpr int kPitchT = KT + 4;
+  constexpr int kPitchHT = KT + 8;
+  constexpr int kGroups = KT / 16;
+  constexpr int kWPerThread = (NT * kGroups + kThreads - 1) / kThreads;
+  constexpr int kXPerThread = (MT * kGroups + kThreads - 1) / kThreads;
+  constexpr int kRowsPerWarp = NT / (kThreads / 32);
+  const int nrows_tile = min(NT, n_rows - n0);
   const int lane = threadIdx.x & 31;
   const int warp = threadIdx.x >> 5;
-  // Every thread stages one 16-column group of one weight row and of one activation row.
-  const int gr = threadIdx.x >> 2;
-  const int gc = (threadIdx.x & 3) * 16;
   const int wrow_bytes = weight_row_bytes(WT, k);
   const int srow_bytes = k / 16;
 
   if constexpr (!MMA) {
-    constexpr int kTPL = Geom<MT>::kTokensPerLane;
-    constexpr int kRPL = Geom<MT>::kRowsPerLane;
+    constexpr int kRPL = WIDE ? GeomWide<MT, kRowsPerWarp>::kRowsPerLane : Geom<MT>::kRowsPerLane;
+    constexpr int kTPL = WIDE ? GeomWide<MT, kRowsPerWarp>::kTokensPerLane : Geom<MT>::kTokensPerLane;
     float* const ws = reinterpret_cast<float*>(smem);
-    float* const xs = ws + kNT * kPitch;
-    const int t0 = lane / Geom<MT>::kLanesPerToken;
-    const int r0 = warp * 8 + (lane % Geom<MT>::kLanesPerToken) * kRPL;
+    float* const xs = ws + NT * kPitchT;
+    // Legacy: lanes split tokens, the warp owns eight rows and a lane kRPL of them. Wide: lanes split into row
+    // groups and token groups, so the warp owns kRowsPerWarp rows and a lane kRPL rows by kTPL tokens.
+    constexpr int kRowGroups = WIDE ? GeomWide<MT, kRowsPerWarp>::kRowGroups : Geom<MT>::kLanesPerToken;
+    const int row_group = WIDE ? (lane % kRowGroups) : (lane % Geom<MT>::kLanesPerToken);
+    const int tok_group = WIDE ? (lane / kRowGroups) : (lane / Geom<MT>::kLanesPerToken);
+    const int r0 = warp * kRowsPerWarp + row_group * kRPL;
+    // Wide: adjacent tokens from t0. Legacy: t0 is the lane's token and the warp's other token is 32 above
+    // it, which is why kTokStep is 32 below.
+    const int t0 = WIDE ? (tok_group * kTPL) : tok_group;
     float acc[kRPL][kTPL];
 #pragma unroll
     for (int r = 0; r < kRPL; ++r)
 #pragma unroll
       for (int j = 0; j < kTPL; ++j) acc[r][j] = 0.0f;
 
-    for (int k0 = 0; k0 < k; k0 += kKT) {
-      if (gr < nrows_tile) {
-        const std::uint8_t* srow = s ? s + std::size_t(n0 + gr) * srow_bytes : nullptr;
-        w16_f32<WT>(w + std::size_t(n0 + gr) * wrow_bytes, srow, k0 + gc, ws + gr * kPitch + gc, lut);
-      } else {
-#pragma unroll
-        for (int q = 0; q < 16; ++q) ws[gr * kPitch + gc + q] = 0.0f;
-      }
-      if (gr < MT) {
-        const float* src = rows.in(gr);
-        x16_f32(src ? src + k0 + gc : nullptr, xs + gr * kPitch + gc);
-      }
-      __syncthreads();
+    // Compression state of this thread's staging tasks, held between the load and the store. PFD slots form
+    // the prefetch ring; slot 0 is the only one when the pipeline is off.
+    Raw16<WT> wraw[PFD > 0 ? PFD : 1][kWPerThread];
+    float xraw[kXPerThread][16];
 
-      for (int c = 0; c < kKT; c += 4) {
-        float4 av[kTPL];
+    auto wload = [&](int k0, int slot) {
+      if constexpr (!(ABL & kAblNoWeight)) {
 #pragma unroll
-        for (int j = 0; j < kTPL; ++j)
-          av[j] = *reinterpret_cast<const float4*>(xs + (t0 + 32 * j) * kPitch + c);
-#pragma unroll
-        for (int r = 0; r < kRPL; ++r) {
-          const float4 wv = *reinterpret_cast<const float4*>(ws + (r0 + r) * kPitch + c);
-#pragma unroll
-          for (int j = 0; j < kTPL; ++j)
-            acc[r][j] += wv.x * av[j].x + wv.y * av[j].y + wv.z * av[j].z + wv.w * av[j].w;
+        for (int i = 0; i < kWPerThread; ++i) {
+          const int task = int(threadIdx.x) + i * kThreads;
+          const int gr = task / kGroups, gc = (task % kGroups) * 16;
+          if (gr < nrows_tile) {
+            const std::uint8_t* srow = s ? s + std::size_t(n0 + gr) * srow_bytes : nullptr;
+            raw16_load<WT>(w + std::size_t(n0 + gr) * wrow_bytes, srow, k0 + gc, &wraw[slot][i]);
+          }
         }
       }
+    };
+    auto wstore = [&](int slot) {
+      if constexpr (!(ABL & kAblNoWeight)) {
+#pragma unroll
+        for (int i = 0; i < kWPerThread; ++i) {
+          const int task = int(threadIdx.x) + i * kThreads;
+          const int gr = task / kGroups, gc = (task % kGroups) * 16;
+          if (gr < nrows_tile) {
+            if constexpr (ABL & kAblRawWeight) {
+#pragma unroll
+              for (int q = 0; q < 16; ++q)
+                ws[gr * kPitchT + gc + q] = __uint_as_float(wraw[slot][i].w[q % Raw16<WT>::kWords]);
+            } else {
+              raw16_store<WT>(wraw[slot][i], ws + gr * kPitchT + gc, lut);
+            }
+          } else {
+#pragma unroll
+            for (int q = 0; q < 16; ++q) ws[gr * kPitchT + gc + q] = 0.0f;
+          }
+        }
+      }
+    };
+    auto xload = [&](int k0) {
+      if constexpr (!(ABL & kAblNoAct)) {
+#pragma unroll
+        for (int i = 0; i < kXPerThread; ++i) {
+          const int task = int(threadIdx.x) + i * kThreads;
+          if (task < MT * kGroups) {
+            const int gr = task / kGroups, gc = (task % kGroups) * 16;
+            const float* src = rows.in(gr);
+            x16_f32(src ? src + k0 + gc : nullptr, xraw[i]);
+          }
+        }
+      }
+    };
+    auto xstore = [&]() {
+      if constexpr (!(ABL & kAblNoAct)) {
+#pragma unroll
+        for (int i = 0; i < kXPerThread; ++i) {
+          const int task = int(threadIdx.x) + i * kThreads;
+          if (task < MT * kGroups) {
+            const int gr = task / kGroups, gc = (task % kGroups) * 16;
+#pragma unroll
+            for (int q = 0; q < 16; ++q) xs[gr * kPitchT + gc + q] = xraw[i][q];
+          }
+        }
+      }
+    };
+    // A lane's j-th token is t0 + tokstep*j: adjacent for the wide mapping, 32 apart for the legacy one.
+    constexpr int kTokStep = WIDE ? 1 : 32;
+    auto compute = [&]() {
+      if constexpr (!(ABL & kAblNoCompute)) {
+        for (int c = 0; c < KT; c += 4) {
+          float4 av[kTPL];
+#pragma unroll
+          for (int j = 0; j < kTPL; ++j)
+            av[j] = *reinterpret_cast<const float4*>(xs + (t0 + kTokStep * j) * kPitchT + c);
+#pragma unroll
+          for (int r = 0; r < kRPL; ++r) {
+            const float4 wv = *reinterpret_cast<const float4*>(ws + (r0 + r) * kPitchT + c);
+#pragma unroll
+            for (int j = 0; j < kTPL; ++j)
+              acc[r][j] += wv.x * av[j].x + wv.y * av[j].y + wv.z * av[j].z + wv.w * av[j].w;
+          }
+        }
+      } else {
+        // Keep both staged tiles live so the ablation measures the staging it asked for.
+        acc[0][0] += ws[int(threadIdx.x)] + xs[int(threadIdx.x)];
+      }
+    };
+
+    if constexpr (PFD == 0) {
+      for (int k0 = 0; k0 < k; k0 += KT) {
+        wload(k0, 0);
+        xload(k0);
+        wstore(0);
+        xstore();
+        __syncthreads();
+        compute();
+        __syncthreads();
+      }
+    } else {
+      // One tile of words in flight: the next tile's global loads issue before the inner product and are
+      // decoded after it, so their latency sits behind arithmetic. A deeper ring needs a compile-time slot per
+      // stage and measured slower than this single slot (the runtime index spills the words to local memory).
+      static_assert(PFD == 1, "one-tile prefetch");
+      const int ntiles = (k + KT - 1) / KT;
+      wload(0, 0);
+      xload(0);
+      wstore(0);
+      xstore();
       __syncthreads();
+      for (int i = 0; i < ntiles; ++i) {
+        const bool more = i + 1 < ntiles;
+        if (more) {
+          wload((i + 1) * KT, 0);
+          xload((i + 1) * KT);
+        }
+        compute();
+        __syncthreads();
+        if (more) {
+          wstore(0);
+          xstore();
+          __syncthreads();
+        }
+      }
     }
 
 #pragma unroll
     for (int j = 0; j < kTPL; ++j) {
-      float* const yo = rows.out(t0 + 32 * j);
+      const int token = t0 + kTokStep * j;
+      float* const yo = rows.out(token);
       if (!yo) continue;
-      const float wgt = rows.weight(t0 + 32 * j) * scale;
+      const float wgt = rows.weight(token) * scale;
       const int nend = min(kRPL, nrows_tile - r0);
       for (int r = 0; r < nend; ++r) yo[n0 + r0 + r] = acc[r][j] * wgt;
     }
@@ -294,46 +486,50 @@ __device__ __forceinline__ void tile_gemm(char* smem, const std::uint8_t* w, con
     // mma.sync.m16n8k16: m is the token, n the output row. A warp keeps the eight rows of its slice and walks
     // the tile's tokens in 16-row fragments; B is shared by every fragment of a k step.
     constexpr int kSlices = MT / 16;
+    static_assert(NT == kNT, "the mma path is the 64-row tile");
     std::uint32_t* const wsh = reinterpret_cast<std::uint32_t*>(smem);
-    __half* const xsh = reinterpret_cast<__half*>(smem + kNT * (kPitchH / 2) * 4);
+    __half* const xsh = reinterpret_cast<__half*>(smem + NT * (kPitchHT / 2) * 4);
     const int g = lane >> 2, t = lane & 3;
-    const int row_base = warp * 8;
+    const int row_base = warp * (NT / (kThreads / 32));
     float d[kSlices][4];
 #pragma unroll
     for (int sl = 0; sl < kSlices; ++sl)
 #pragma unroll
       for (int q = 0; q < 4; ++q) d[sl][q] = 0.0f;
 
-    for (int k0 = 0; k0 < k; k0 += kKT) {
-      if (gr < nrows_tile) {
-        const std::uint8_t* srow = s ? s + std::size_t(n0 + gr) * srow_bytes : nullptr;
-        w16_f16<WT>(w + std::size_t(n0 + gr) * wrow_bytes, srow, k0 + gc,
-                    wsh + gr * (kPitchH / 2) + gc / 2, lut);
-      } else {
+    for (int k0 = 0; k0 < k; k0 += KT) {
+      for (int task = threadIdx.x; task < NT * kGroups; task += kThreads) {
+        const int gr = task / kGroups, gc = (task % kGroups) * 16;
+        if (gr < nrows_tile) {
+          const std::uint8_t* srow = s ? s + std::size_t(n0 + gr) * srow_bytes : nullptr;
+          w16_f16<WT>(w + std::size_t(n0 + gr) * wrow_bytes, srow, k0 + gc,
+                      wsh + gr * (kPitchHT / 2) + gc / 2, lut);
+        } else {
 #pragma unroll
-        for (int q = 0; q < 8; ++q) wsh[gr * (kPitchH / 2) + gc / 2 + q] = 0u;
+          for (int q = 0; q < 8; ++q) wsh[gr * (kPitchHT / 2) + gc / 2 + q] = 0u;
+        }
       }
-      if (gr < MT) {
+      for (int task = threadIdx.x; task < MT * kGroups; task += kThreads) {
+        const int gr = task / kGroups, gc = (task % kGroups) * 16;
         const float* src = rows.in(gr);
-        x16_f16(src ? src + k0 + gc : nullptr,
-                reinterpret_cast<std::uint32_t*>(xsh + gr * kPitchH + gc));
+        x16_f16(src ? src + k0 + gc : nullptr, reinterpret_cast<std::uint32_t*>(xsh + gr * kPitchHT + gc));
       }
       __syncthreads();
 
-      for (int kk = 0; kk < kKT; kk += 16) {
-        const std::uint32_t b0 = wsh[(row_base + g) * (kPitchH / 2) + (kk + 2 * t) / 2];
-        const std::uint32_t b1 = wsh[(row_base + g) * (kPitchH / 2) + (kk + 8 + 2 * t) / 2];
+      for (int kk = 0; kk < KT; kk += 16) {
+        const std::uint32_t b0 = wsh[(row_base + g) * (kPitchHT / 2) + (kk + 2 * t) / 2];
+        const std::uint32_t b1 = wsh[(row_base + g) * (kPitchHT / 2) + (kk + 8 + 2 * t) / 2];
 #pragma unroll
         for (int sl = 0; sl < kSlices; ++sl) {
           const int m0s = sl * 16;
           const std::uint32_t a0 =
-              *reinterpret_cast<const std::uint32_t*>(xsh + (m0s + g) * kPitchH + kk + 2 * t);
+              *reinterpret_cast<const std::uint32_t*>(xsh + (m0s + g) * kPitchHT + kk + 2 * t);
           const std::uint32_t a1 =
-              *reinterpret_cast<const std::uint32_t*>(xsh + (m0s + g + 8) * kPitchH + kk + 2 * t);
+              *reinterpret_cast<const std::uint32_t*>(xsh + (m0s + g + 8) * kPitchHT + kk + 2 * t);
           const std::uint32_t a2 =
-              *reinterpret_cast<const std::uint32_t*>(xsh + (m0s + g) * kPitchH + kk + 8 + 2 * t);
+              *reinterpret_cast<const std::uint32_t*>(xsh + (m0s + g) * kPitchHT + kk + 8 + 2 * t);
           const std::uint32_t a3 =
-              *reinterpret_cast<const std::uint32_t*>(xsh + (m0s + g + 8) * kPitchH + kk + 8 + 2 * t);
+              *reinterpret_cast<const std::uint32_t*>(xsh + (m0s + g + 8) * kPitchHT + kk + 8 + 2 * t);
           asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, "
               "{%8, %9}, {%0, %1, %2, %3};"
               : "+f"(d[sl][0]), "+f"(d[sl][1]), "+f"(d[sl][2]), "+f"(d[sl][3])

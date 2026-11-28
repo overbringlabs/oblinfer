@@ -73,6 +73,10 @@ struct PrefillMoeArgs {
   PrefillMoePlan plan;
   int m = 0;
   int tile_rows = 0;  // 0 picks from `m` (prefill_moe_tile_rows); 8, 16 and 32 are the instantiations
+  // Arithmetic of the grouped tile. Ffma is the fp32 accumulate path and is what the parity test holds to 1e-5;
+  // MmaF16 stages the weights and activations as fp16 and runs mma.sync.m16n8k16 (fp32 accumulate), which is
+  // lossy: the test bounds it at 2e-3 of the output scale. MmaF16 runs a 16-slot token tile at minimum.
+  PrefillGemm gemm = PrefillGemm::Ffma;
 };
 
 // Six launches: plan, gate, up, silu, down, reduce. Gate and up are separate launches because each writes its

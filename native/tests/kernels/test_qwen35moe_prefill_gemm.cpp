@@ -620,6 +620,23 @@ int main() {
         char line[256];
         std::snprintf(line, sizeof(line), "card %d M=%3d pairs %4d rel %.2e scale %.3g", card, m, pairs, rel, scale);
         check(rel <= 1e-5, std::string("grouped ") + line + " (bound 1e-5)");
+
+        // The mma-f16 form over the same real router output: fp16-staged weights and activations, fp32
+        // accumulate. Its error is fp16 rounding, held to 2e-3 of the same scale; the fp32 path above keeps
+        // the 1e-5 contract.
+        args.gemm = bk::PrefillGemm::MmaF16;
+        CUDA_OK(bk::prefill_moe_apply(args, nullptr));
+        CUDA_OK(cudaDeviceSynchronize());
+        std::vector<float> y_mma(std::size_t(m) * qwen::HIDDEN);
+        CUDA_OK(cudaMemcpy(y_mma.data(), yd, y_mma.size() * 4, cudaMemcpyDeviceToHost));
+        double worst_m = 0.0;
+        for (std::size_t i = 0; i < y_ref.size(); ++i)
+          worst_m = std::max(worst_m, std::fabs(double(y_mma[i]) - double(y_ref[i])));
+        const double rel_m = worst_m / (scale > 0 ? scale : 1.0);
+        std::snprintf(line, sizeof(line), "card %d M=%3d pairs %4d rel %.2e scale %.3g", card, m, pairs, rel_m,
+                      scale);
+        check(rel_m <= 2e-3, std::string("grouped mma-f16 ") + line + " (bound 2e-3)");
+        args.gemm = bk::PrefillGemm::Ffma;
         CUDA_OK(cudaSetDevice(dev));
       }
       CUDA_OK(cudaFree(xd));
