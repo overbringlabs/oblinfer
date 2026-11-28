@@ -16,6 +16,11 @@ get here".
 
 ## Last completed
 
+- 2026-11-28: `qwen38` Phase 1 load + decode on supra green. TP uploader fills two 11,251 MiB arenas (1,861 text
+  tensors, all planes byte-checked vs the files, 802 scales host-side); `test_qwen38_load` greedy-decodes 16 ids
+  `1662 1822 271 464 318 198 197 21198 1 198 197 33338 1 198 197 57642` = `package main\n\nimport (\n\t"fmt"\n\t"os"\n\t"strconv`
+  — coherent Go for the anchor prompt — and a fresh decoder reproduces them (second-run gate). Commits ce076e8→ec22e8e.
+  Open: the llama.cpp external anchor needs a llama-swap window.
 - 2026-11-27: `qwen38` dense 27B handoff (plan 20261127_qwen38-27b-handoff), Phase 0 host-only: the name
   classifier takes all three NVFP4 exports — 2194/2194 (NV-3.6, DaisyRose) and 2304/2304 (QAD), 0 rejected,
   MTP variant detected (native, native, grafted) — and the two-span tensor-parallel placement is equal to the
