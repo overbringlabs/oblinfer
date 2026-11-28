@@ -2,7 +2,7 @@
 
 Ingine: C++/CUDA OpenAI-compatible server for Inkling-2-Mini (`native/`). Single `DeviceContext`, kernels built for `sm_120a`. Serving profile in `runtime-manifest.json` (262144 ctx, dense-fp8, kv-fp8, spec).
 
-This checkout's live goal is running that engine on **supra**: RTX 5070 Ti 16 GB + RTX 5060 Ti 16 GB (16303+16311 MiB, CC 12.0), PCIe 5.0 x8/x8, no P2P, 16 GB host RAM. A second 5070 Ti is expected; still 16+16. **No single-GPU load** — weights exceed one card, host RAM cannot take the spill. Keep native NVFP4/MXFP8. DSpark is on; 100–120 tok/s at 256k is user-visible tokens. Implement EP then KV-head split after Isaak says go.
+This checkout's live goal is running that engine on **supra**: 2× RTX 5070 Ti 16 GB (equal 70-SM cards, CC 12.0), PCIe 5.0 x8/x8, no P2P, 16 GB host RAM (confirmed 2026-11-28; C-20261128-01). **No single-GPU load** — weights exceed one card, host RAM cannot take the spill. Keep native NVFP4/MXFP8. DSpark is on; 100–120 tok/s at 256k is user-visible tokens. Implement EP then KV-head split after Isaak says go.
 
 ## Knowledge map (lean-agent-flow)
 
