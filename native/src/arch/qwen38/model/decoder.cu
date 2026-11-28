@@ -171,7 +171,8 @@ bool Decoder::init(const TextArena& arena, int max_pos, std::string* error) {
       const TensorSlot* e = find_slot(model, Projection::EmbedTokens, Artifact::Weight);
       const TensorSlot* f = find_slot(model, Projection::FinalNorm, Artifact::Weight);
       if (!e || !f) throw StepError("model area: embedding or final norm missing");
-      embed_[d] = static_cast<const __nv_bfloat16*>(arena.spans[d].device) + e->span_offset[d];
+      embed_[d] = reinterpret_cast<const __nv_bfloat16*>(
+          static_cast<const std::byte*>(arena.spans[d].device) + e->span_offset[d]);
     }
     final_norm_[0] = f32_on(model, "model.language_model.norm", Projection::FinalNorm, true, 0, error);
     final_norm_[1] = f32_on(model, "model.language_model.norm", Projection::FinalNorm, true, 1, error);
@@ -224,8 +225,12 @@ bool Decoder::init(const TextArena& arena, int max_pos, std::string* error) {
           const TensorSlot* ia = find_slot(lp.slots, Projection::InA, Artifact::Weight);
           const TensorSlot* ib = find_slot(lp.slots, Projection::InB, Artifact::Weight);
           if (!ia || !ib) throw StepError("GDN gates missing at layer " + std::to_string(l));
-          t.in_a[d] = static_cast<const __nv_bfloat16*>(arena.spans[d].device) + ia->span_offset[d];
-          t.in_b[d] = static_cast<const __nv_bfloat16*>(arena.spans[d].device) + ib->span_offset[d];
+          // Byte-pointer arithmetic first: span_offset is BYTES, and pointer addition on a typed
+          // pointer scales by the element size.
+          t.in_a[d] = reinterpret_cast<const __nv_bfloat16*>(
+              static_cast<const std::byte*>(arena.spans[d].device) + ia->span_offset[d]);
+          t.in_b[d] = reinterpret_cast<const __nv_bfloat16*>(
+              static_cast<const std::byte*>(arena.spans[d].device) + ib->span_offset[d]);
         }
         t.conv_w[0] = f32_on(lp.slots, p + "linear_attn.conv1d", Projection::Conv1d, false, 0, error);
         t.conv_w[1] = f32_on(lp.slots, p + "linear_attn.conv1d", Projection::Conv1d, false, 1, error);
@@ -249,6 +254,21 @@ bool Decoder::init(const TextArena& arena, int max_pos, std::string* error) {
       t.post_norm[0] = f32_on(lp.slots, p + "post_attention_layernorm", Projection::NormOut, true, 0, error);
       t.post_norm[1] = f32_on(lp.slots, p + "post_attention_layernorm", Projection::NormOut, true, 1, error);
       if (!t.input_norm[0] || !t.input_norm[1] || !t.post_norm[0] || !t.post_norm[1]) return false;
+      if (step_trace_ && l == 0) {
+        const TensorSlot* ia = find_slot(lp.slots, Projection::InA, Artifact::Weight);
+        const TensorSlot* ib = find_slot(lp.slots, Projection::InB, Artifact::Weight);
+        std::printf("[ptr] arena %p/%p size %llu | InA off %llu/%llu bytes_span %llu | InB off %llu/%llu | "
+                    "plane %p %p\n",
+                    arena.spans[0].device, arena.spans[1].device,
+                    static_cast<unsigned long long>(arena.spans[0].bytes),
+                    static_cast<unsigned long long>(ia ? ia->span_offset[0] : 0),
+                    static_cast<unsigned long long>(ia ? ia->span_offset[1] : 0),
+                    static_cast<unsigned long long>(ia ? ia->bytes_span[0] : 0),
+                    static_cast<unsigned long long>(ib ? ib->span_offset[0] : 0),
+                    static_cast<unsigned long long>(ib ? ib->span_offset[1] : 0),
+                    static_cast<const void*>(t.in_a[0]), static_cast<const void*>(t.in_b[0]));
+        std::fflush(stdout);
+      }
     }
     // The MTP block (plan layer LAYERS) is placed in the arena and tabled by the Phase 4 module.
 
