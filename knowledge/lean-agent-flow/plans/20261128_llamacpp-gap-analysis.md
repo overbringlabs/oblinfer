@@ -82,3 +82,30 @@ clearly ahead rather than level.
   nothing new is discovered.
 - The whole tree is committed and green at `fa0f120`. If this is parked, nothing is lost, and this document plus the
   TODO ledger is the resume state.
+
+## 6. Where the opportunities actually are, sized
+
+Two facts from their source settle the ranking:
+
+1. **Their NVFP4 prefill is native block-scaled FP4 mma.** `mmq.cu:127` gates `can_use_q4 = (type == NVFP4 ||
+   MXFP4) && blackwell_mma_available(cc)`, and `mma.cuh:1295` is the *same* instruction we proved runs at 790
+   TFLOP/s on sm_120a. So their 6,288 tok/s prefill is tensor cores on FP4 weights; ours is FFMA at 6.7 TFLOP/s.
+2. **Both engines are compute-bound in prefill, not bandwidth-bound.** Theirs: 6,288 tok/s x 6 GFLOP a token = 37.7
+   TFLOP/s. Ours: 1,115 x 6 = 6.7 TFLOP/s. The ratio 5.6x *is* the tensor-core gap, and no amount of chunk tuning
+   moves it.
+
+| # | opportunity | evidence | expected | cost |
+|---|---|---|---|---|
+| 1 | **turn on mma-f16 in the prefill driver, chunk 256** | measured 2.11x on the grouped block, 2.28x on the dense tile; the field exists (`PrefillMoeArgs::gemm`) | prefill 1,115 -> **2,500-3,000** | one flag, one chunk constant |
+| 2 | **native FP4 mma on the weight side** | their kernel uses it; our probe sustains 790 TFLOP/s; our fp16 ceiling is 427 GB/s of a 950 floor | prefill -> **4,000-5,000**, i.e. parity with their 6,288 | quantiser + A-fragment scale layout |
+| 3 | **verify step at <=1.3x** | their n=2 verify is ~1.1x (one graph, weights once, device dedup); ours is 1.68x ep / 2.2x tp | decode **250-290** at 32k with alpha 0.85 | accept loop + dedup over split planes + attention over n |
+| 4 | attention at depth with MMA + PDL | ours 2.95 ms at 258k; their 172 tok/s at 192k implies ~1.8 ms | 258k 118.7 -> ~150 | kernel work |
+| 5 | adaptive draft count | our alpha rises 0.758 -> 0.900 by the eighth draft; **their own config caps n at 2** | +25% on top of 3 at code-like acceptance | small |
+
+**Their own slack, quantified**: even with FP4 mma they reach 37.7 TFLOP/s where the instruction sustains 790
+TFLOP/s of opcode rate on this part — the same 2x headroom our FP4 path would target. They also lose at short
+prompts (241 tok/s at 17 tokens) and they cap drafts at 2.
+
+**Where the time should go, in order**: 1 (cheap, 2.5x prefill), 3 (the decode bar), 2 (parity-to-ahead on prefill),
+then 4 and 5. Opportunity 1 is measured, built, and switched off — that is the one to take first, and it needs only
+the driver, which the running agent holds.
