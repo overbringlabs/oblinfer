@@ -59,6 +59,18 @@ class Decoder {
   // prepare_batch_graph. It needs one KV cache per full-attention layer, so a two-card band plan stays eager
   // (bands_split() says which case a run is in).
   bool step_batch(const int* ids, int n, int pos, int* next_tokens, std::string* error);
+
+  // ---- prefill width: the same block ingested for its rows, head only where asked ----
+  //
+  // step_batch samples: one head over every row, an argmax over every row and a readback of every row's id.
+  // A prefill ingests rows, so this runs the same block — the same KV rows and the same recurrent state for
+  // all n positions — and runs the head only for the `head_count` rows named in `head_rows` (row indices
+  // inside the block), reading those rows' logits back into `logits` in the order given, VOCAB floats each.
+  // With head_count = 0 the head is skipped and nothing is read back: a prompt chunk that is not the last one
+  // costs no 993 KB logits readback and no argmax. n is 1..BATCH_MAX and the block always takes the batched
+  // path (the whole point); no graph is replayed.
+  bool step_batch_ingest(const int* ids, int n, int pos, const int* head_rows, int head_count, float* logits,
+                         std::string* error);
   // Logits of position t of the last step_batch (VOCAB values), or null when they were not kept: the block
   // reads back one argmax per position, and the full logits only under QWEN35MOE_BATCH_LOGITS=1.
   const float* batch_logits(int t) const;
@@ -76,6 +88,38 @@ class Decoder {
   // Host copy of the trunk residual the last step() left (HIDDEN floats), for comparing a batch pass against
   // the sequential path. A measurement path: it forces a device-to-host copy.
   bool read_residual(std::vector<float>* out, std::string* error);
+
+  // ---- measurement: what an ingestion path left, so two of them can be compared instead of guessed at ----
+  //
+  // A prefill can be ingested a token at a time or in blocks, and the two order their fp32 sums differently.
+  // These calls expose the state itself — the trunk residual, the linear-attention state and the KV cache rows —
+  // because a logits difference says that something diverged, not what. All four force device-to-host copies;
+  // no serving path may call them.
+  //
+  // Zeroes the GDN recurrent and conv state (what init leaves), on every span in use.
+  bool reset_linear_state(std::string* error);
+  // One span's linear-attention state, flat: the GDN recurrent array [NUM_LINEAR_LAYERS, heads, key, value] then
+  // the conv history [NUM_LINEAR_LAYERS, CONV_K - 1, LIN_CONV_DIM]. Span 1 exists only under tensor parallel.
+  bool read_linear_state(int span, std::vector<float>* out, std::string* error);
+  // Trunk residual of row `row` of the last batch block (HIDDEN floats, before the final norm).
+  bool read_batch_residual(int row, std::vector<float>* out, std::string* error);
+  // The first `rows` cache rows of full-attention layer `slot`, band `band`: per row, the key side's values then
+  // its quantization scales, and the same for the value side. `*_row_bytes` is one row of that side.
+  bool read_kv_rows(int slot, int band, int rows, std::vector<std::uint8_t>* key, std::vector<std::uint8_t>* val,
+                    std::size_t* key_row_bytes, std::size_t* val_row_bytes, std::string* error);
+  // Routing recorded under QWEN35MOE_ROUTE_LOG: records of (layer, position, then ROUTER_TOP_K expert ids), one
+  // per routed position, in the order the layers ran. The token path appends one position per layer, a batch
+  // block n, so two ingestion paths over the same prompt produce the same records in a different order.
+  static constexpr int kRouteRecord = 2 + kernels::ROUTER_TOP_K;
+  const std::vector<int>& route_log() const { return route_log_; }
+  // Two floats per routing record: the lowest score of the chosen eight and the highest score outside them. A
+  // difference between two paths whose routing differs is a tie when that pair of scores is as close as the two
+  // paths' router logits are.
+  const std::vector<float>& route_gap_log() const { return route_gap_log_; }
+  void clear_route_log() {
+    route_log_.clear();
+    route_gap_log_.clear();
+  }
 
   // Host copy of the last step's logits.
   const std::vector<float>& logits() const { return logits_host_; }
@@ -284,6 +328,8 @@ class Decoder {
   void ensure_tp_batch();
   // The output-axis layout keeps its planes whole per span and is not batched: n single-token steps.
   void tp_batch_serial(const int* ids, int n, int pos, int* next_tokens);
+  // The block without its head: the layer loop and the final norm card 0's head reads.
+  void tp_batch_trunk(const int* ids, int n, int pos);
   void tp_batch_body(const int* ids, int n, int pos, int* next_tokens);
   void tp_batch_linear_layer(int l, int n);
   void tp_batch_full_layer(int l, int pos, int n);
@@ -315,6 +361,13 @@ class Decoder {
   void ensure_gdn_checkpoint();
   // `captured` marks the graph form: the id block is already in device memory (a replay stages it) and nothing
   // in here may read an activation back to the host.
+  void batch_trunk(const int* ids, int n, int pos, bool captured);
+  // The head for the rows named, from the last trunk's final-normed activations. One row at a time: a prefill
+  // asks for the last prompt row, not for a block.
+  void batch_head_rows(const int* rows, int count);
+  // Appends one routing record per row of `ids_dev` when QWEN35MOE_ROUTE_LOG is set. Never called inside a
+  // capture: it copies to the host.
+  void log_route(int l, int pos0, int rows, const int* ids_dev, const float* logits_dev);
   void batch_body(const int* ids, int n, int pos, bool captured);
   void batch_linear_layer(int l, int n);
   void batch_full_layer(int l, int pos, int n);
@@ -563,6 +616,9 @@ class Decoder {
   bool batch_logits_kept_ = false;      // QWEN35MOE_BATCH_LOGITS=1: read the block's logits back
   std::vector<float> batch_logits_host_;    // [n, VOCAB] when kept
   std::vector<float> batch_residual_host_;  // [n, HIDDEN] when kept
+  std::vector<int> route_log_;              // QWEN35MOE_ROUTE_LOG: see kRouteRecord
+  std::vector<float> route_gap_log_;        // and the 8th/9th score per record
+  bool route_log_on_ = false;
 
   float* gdn_ckpt_ = nullptr;   // [NUM_LINEAR_LAYERS, heads, key, value] FP32
   float* conv_ckpt_ = nullptr;  // [NUM_LINEAR_LAYERS, CONV_K - 1, LIN_CONV_DIM]

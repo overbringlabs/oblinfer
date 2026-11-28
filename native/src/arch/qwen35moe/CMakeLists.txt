@@ -47,7 +47,8 @@ target_link_libraries(qwen35moe_uploader PUBLIC ingine_core PRIVATE qwen35moe_da
 # compiled into this target as well as into qwen35moe_collective: the decoder's consumers list their objects
 # explicitly (OBJECT libraries do not propagate them), and the tensor-parallel step in model/decoder.cu calls
 # it. No binary links both objects, so the double compile costs nothing but build time.
-add_library(qwen35moe_decoder OBJECT model/decoder.cu model/decode_graph.cu model/collective.cu)
+# model/prefill.cu is the prompt driver on top of the batch block: chunks of BATCH_MAX rows per weight pass.
+add_library(qwen35moe_decoder OBJECT model/decoder.cu model/decode_graph.cu model/collective.cu model/prefill.cu)
 ingine_cuda_target(qwen35moe_decoder)
 target_include_directories(qwen35moe_decoder PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(qwen35moe_decoder PUBLIC qwen35moe_uploader qwen35moe_moe qwen35moe_attn qwen35moe_batch

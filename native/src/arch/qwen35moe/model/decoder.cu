@@ -656,6 +656,7 @@ bool Decoder::init(const TextArena& arena, int max_pos, std::string* error) {
       if (!placed_.count(p.name)) placed_[p.name] = &p;
     }
     tp_ = arena.mode != PlacementMode::ExpertParallel;
+    route_log_on_ = std::getenv("QWEN35MOE_ROUTE_LOG") != nullptr;
 
     // Every 4-byte F32 tensor ending in a scale name is a per-tensor scalar.
     for (const PlacedTensor& p : arena.placed) {
@@ -1335,6 +1336,7 @@ void Decoder::moe(int l) {
   router.logits = router_logits_;
   check(cudaSetDevice(dev0_), "set device 0");
   check(attn::route(router, s_), "router");
+  log_route(l, last_pos_, 1, ids_dev_, router_logits_);
 
   exch_ = l & 1;
   Exchange* slot = pinned_ + exch_;
@@ -1484,6 +1486,7 @@ void Decoder::ensure_batch() {
   ba_.partial = static_cast<kernels::BatchSplitState*>(
       alloc(std::size_t(HEADS) * kernels::kMaxSplits * sizeof(kernels::BatchSplitState)));
   batch_logits_kept_ = std::getenv("QWEN35MOE_BATCH_LOGITS") != nullptr;
+  route_log_on_ = std::getenv("QWEN35MOE_ROUTE_LOG") != nullptr;
   if (batch_logits_kept_) {
     batch_logits_host_.resize(std::size_t(n) * VOCAB);
     batch_residual_host_.resize(std::size_t(n) * HIDDEN);
@@ -1666,6 +1669,157 @@ const float* Decoder::batch_residual(int t) const {
   if (!batch_logits_kept_ || batch_residual_host_.empty()) return nullptr;
   if (t < 0 || std::size_t(t + 1) * HIDDEN > batch_residual_host_.size()) return nullptr;
   return batch_residual_host_.data() + std::size_t(t) * HIDDEN;
+}
+
+// ------------------------------------------------------------------ measurement: what a prefill left behind
+//
+// A prefill can be ingested per token or in blocks; the two paths order their fp32 sums differently, so they
+// never agree bit for bit. What these four calls make possible is comparing the state each path leaves — the
+// trunk residual, the linear-attention state and the KV cache rows — instead of guessing from the logits.
+
+void Decoder::log_route(int l, int pos0, int rows, const int* ids_dev, const float* logits_dev) {
+  if (!route_log_on_ || !ids_dev || !logits_dev || cap_ || rows < 1) return;
+  std::vector<int> host(std::size_t(rows) * kernels::ROUTER_TOP_K, -1);
+  std::vector<float> logits(std::size_t(rows) * attn::ROUTER_EXPERTS, 0.0f);
+  if (cudaMemcpy(host.data(), ids_dev, host.size() * sizeof(int), cudaMemcpyDeviceToHost) != cudaSuccess) return;
+  if (cudaMemcpy(logits.data(), logits_dev, logits.size() * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
+    return;
+  }
+  for (int t = 0; t < rows; ++t) {
+    route_log_.push_back(l);
+    route_log_.push_back(pos0 + t);
+    float lowest_chosen = INFINITY;
+    for (int k = 0; k < kernels::ROUTER_TOP_K; ++k) {
+      const int id = host[std::size_t(t) * kernels::ROUTER_TOP_K + k];
+      route_log_.push_back(id);
+      const float score = logits[std::size_t(t) * attn::ROUTER_EXPERTS + id];
+      lowest_chosen = std::min(lowest_chosen, score);
+    }
+    float best_other = -INFINITY;
+    for (int e = 0; e < attn::ROUTER_EXPERTS; ++e) {
+      bool chosen = false;
+      for (int k = 0; k < kernels::ROUTER_TOP_K; ++k) {
+        chosen = chosen || host[std::size_t(t) * kernels::ROUTER_TOP_K + k] == e;
+      }
+      if (!chosen) best_other = std::max(best_other, logits[std::size_t(t) * attn::ROUTER_EXPERTS + e]);
+    }
+    route_gap_log_.push_back(lowest_chosen);
+    route_gap_log_.push_back(best_other);
+  }
+}
+
+bool Decoder::reset_linear_state(std::string* error) {
+  try {
+    const std::size_t state = std::size_t(NUM_LINEAR_LAYERS) * LIN_VALUE_HEADS * LIN_KEY_DIM * LIN_VALUE_DIM * 4;
+    const std::size_t conv = std::size_t(NUM_LINEAR_LAYERS) * (CONV_K - 1) * LIN_CONV_DIM * 4;
+    for (int d = 0; d < (tp_ ? 2 : 1); ++d) {
+      check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "reset device");
+      check(cudaMemset(acts_[d].gdn_state, 0, state), "reset gdn");
+      check(cudaMemset(acts_[d].conv_state, 0, conv), "reset conv");
+    }
+    check(cudaSetDevice(dev0_), "reset device");
+    return true;
+  } catch (const std::exception& e) {
+    if (error) *error = e.what();
+    return false;
+  }
+}
+
+bool Decoder::read_linear_state(int span, std::vector<float>* out, std::string* error) {
+  try {
+    if (!out) throw std::runtime_error("read_linear_state: null output");
+    if (span < 0 || span > (tp_ ? 1 : 0)) throw std::runtime_error("read_linear_state: no such span");
+    const std::size_t state = std::size_t(NUM_LINEAR_LAYERS) * LIN_VALUE_HEADS * LIN_KEY_DIM * LIN_VALUE_DIM;
+    const std::size_t conv = std::size_t(NUM_LINEAR_LAYERS) * (CONV_K - 1) * LIN_CONV_DIM;
+    out->assign(state + conv, 0.0f);
+    check(cudaSetDevice(span == 0 ? dev0_ : dev1_), "read state device");
+    check(cudaMemcpy(out->data(), acts_[span].gdn_state, state * 4, cudaMemcpyDeviceToHost), "read gdn state");
+    check(cudaMemcpy(out->data() + state, acts_[span].conv_state, conv * 4, cudaMemcpyDeviceToHost),
+          "read conv history");
+    check(cudaSetDevice(dev0_), "read state device");
+    return true;
+  } catch (const std::exception& e) {
+    if (error) *error = e.what();
+    return false;
+  }
+}
+
+bool Decoder::read_batch_residual(int row, std::vector<float>* out, std::string* error) {
+  try {
+    if (!out) throw std::runtime_error("read_batch_residual: null output");
+    if (row < 0 || row >= kernels::BATCH_MAX) throw std::runtime_error("read_batch_residual: row outside a block");
+    const float* x = tp_ ? tb_[0].x : ba_.x;
+    if (!x) throw std::runtime_error("read_batch_residual: no batch block has run");
+    out->assign(HIDDEN, 0.0f);
+    check(cudaSetDevice(dev0_), "read residual device");
+    check(cudaMemcpy(out->data(), x + std::size_t(row) * HIDDEN, std::size_t(HIDDEN) * 4, cudaMemcpyDeviceToHost),
+          "read batch residual");
+    return true;
+  } catch (const std::exception& e) {
+    if (error) *error = e.what();
+    return false;
+  }
+}
+
+bool Decoder::read_kv_rows(int slot, int band, int rows, std::vector<std::uint8_t>* key,
+                           std::vector<std::uint8_t>* val, std::size_t* key_row_bytes, std::size_t* val_row_bytes,
+                           std::string* error) {
+  try {
+    if (!key || !val || !key_row_bytes || !val_row_bytes) throw std::runtime_error("read_kv_rows: null output");
+    if (slot < 0 || slot >= NUM_FULL_LAYERS) throw std::runtime_error("read_kv_rows: no such layer");
+    const KvBands& bands = kv_bands_[slot];
+    if (band < 0 || band >= bands.count) throw std::runtime_error("read_kv_rows: no such band");
+    const KvBand& b = bands.bands[band];
+    const int capacity = b.pos_end - b.pos_begin;
+    if (rows < 1 || rows > capacity) throw std::runtime_error("read_kv_rows: row count outside the band");
+    const int blocks = HEAD_DIM / 32;  // quantisation blocks per head
+    // Value bytes and scale bytes of one row of one side, in the cache's own layout. A side is [values, scales];
+    // row r's scales sit at row r of the array that follows the values.
+    const auto side = [&](kernels::KvType type, std::size_t* v_bytes, std::size_t* s_bytes) {
+      const std::size_t heads = std::size_t(bands.kv_heads);
+      switch (type) {
+        case kernels::KvType::Bf16:
+          *v_bytes = heads * HEAD_DIM * 2;
+          *s_bytes = 0;
+          break;
+        case kernels::KvType::Q8_0:
+          *v_bytes = heads * HEAD_DIM;
+          *s_bytes = heads * std::size_t(blocks) * 2;
+          break;
+        default:  // q4_0: half a byte per value plus the same scale block
+          *v_bytes = heads * HEAD_DIM / 2;
+          *s_bytes = heads * std::size_t(blocks) * 2;
+          break;
+      }
+    };
+    check(cudaSetDevice(b.device), "read kv device");
+    const auto dump = [&](void* base, kernels::KvType type, std::vector<std::uint8_t>* out,
+                          std::size_t* row_bytes) {
+      std::size_t v = 0, s = 0;
+      side(type, &v, &s);
+      const std::size_t values = std::size_t(capacity) * v;
+      std::vector<std::uint8_t> value_bytes(values), scale_bytes(std::size_t(capacity) * s);
+      const auto* p = static_cast<const std::uint8_t*>(base);
+      check(cudaMemcpy(value_bytes.data(), p, values, cudaMemcpyDeviceToHost), "read kv values");
+      if (s > 0) check(cudaMemcpy(scale_bytes.data(), p + values, scale_bytes.size(), cudaMemcpyDeviceToHost),
+                       "read kv scales");
+      out->resize(std::size_t(rows) * (v + s));
+      for (int r = 0; r < rows; ++r) {
+        std::memcpy(out->data() + std::size_t(r) * (v + s), value_bytes.data() + std::size_t(r) * v, v);
+        if (s > 0) {
+          std::memcpy(out->data() + std::size_t(r) * (v + s) + v, scale_bytes.data() + std::size_t(r) * s, s);
+        }
+      }
+      *row_bytes = v + s;
+    };
+    dump(b.k, kv_type_k_, key, key_row_bytes);
+    dump(b.v, kv_type_v_, val, val_row_bytes);
+    check(cudaSetDevice(dev0_), "read kv device");
+    return true;
+  } catch (const std::exception& e) {
+    if (error) *error = e.what();
+    return false;
+  }
 }
 
 void Decoder::batch_linear_layer(int l, int n) {
@@ -2079,6 +2233,7 @@ void Decoder::batch_moe(int l, int n, bool captured) {
   router.n = n;
   check(cudaSetDevice(dev0_), "set device 0");
   check(kernels::route_rows(router, s_), "batch router");
+  log_route(l, last_pos_ - n + 1, n, ba_.ids, ba_.router_logits);
 
   const bool hop = dev1_ != dev0_;
   bexch_ = l & 1;
@@ -2174,7 +2329,9 @@ void Decoder::batch_moe(int l, int n, bool captured) {
         "batch shared gate");
 }
 
-void Decoder::batch_body(const int* ids, int n, int pos, bool captured) {
+// The block's trunk: the embedding rows, the forty layers and the final norm. The head is separate, because a
+// prefill pays it once for the whole prompt instead of once per block (step_batch_ingest).
+void Decoder::batch_trunk(const int* ids, int n, int pos, bool captured) {
   const __nv_bfloat16* embed =
       static_cast<const __nv_bfloat16*>(ptr("model.language_model.embed_tokens.weight"));
   // A capture cannot carry the ids as a host pointer: the embedding kernel reads them out of ba_.dev_ids, which
@@ -2232,11 +2389,100 @@ void Decoder::batch_body(const int* ids, int n, int pos, bool captured) {
 
   check(kernels::rms_norm_rows(ba_.x, f32("model.language_model.norm.weight", true), ba_.h, n, HIDDEN, EPS, s_),
         "batch final norm");
+}
+
+void Decoder::batch_body(const int* ids, int n, int pos, bool captured) {
+  batch_trunk(ids, n, pos, captured);
   check(kernels::nvfp4_gemv_batch({static_cast<const std::uint8_t*>(ptr("lm_head.weight")),
                                    static_cast<const std::uint8_t*>(ptr("lm_head.weight_scale")),
                                    scalar("lm_head.weight_scale_2", 1.0f), ba_.h, ba_.logits, VOCAB, HIDDEN, n},
                                   s_),
         "batch lm_head");
+}
+
+void Decoder::batch_head_rows(const int* rows, int count) {
+  // The last trunk left the final-normed rows in ba_.h (ep) or tb_[0].h (tp); under tp the head is replicated and
+  // only card 0 runs it, exactly as step_batch's head does.
+  const float* x = tp_ ? tb_[0].h : ba_.h;
+  float* y = tp_ ? tp_batch_logits_ : ba_.logits;
+  const std::uint8_t* w = tp_ ? tp_lm_head_.w[0] : static_cast<const std::uint8_t*>(ptr("lm_head.weight"));
+  const std::uint8_t* s = tp_ ? tp_lm_head_.s[0] : static_cast<const std::uint8_t*>(ptr("lm_head.weight_scale"));
+  const float scale = tp_ ? tp_lm_head_.scale : scalar("lm_head.weight_scale_2", 1.0f);
+  if (tp_) check(cudaSetDevice(dev0_), "head row device");
+  for (int j = 0; j < count; ++j) {
+    kernels::Nvfp4GemvBatchArgs a;
+    a.w = w;
+    a.scales = s;
+    a.scale = scale;
+    a.x = x + std::size_t(rows[j]) * HIDDEN;
+    a.y = y + std::size_t(rows[j]) * VOCAB;
+    a.rows = VOCAB;
+    a.cols = HIDDEN;
+    a.n = 1;
+    a.x_stride = HIDDEN;
+    a.y_stride = VOCAB;
+    check(kernels::nvfp4_gemv_batch(a, s_), "head row");
+  }
+}
+
+bool Decoder::step_batch_ingest(const int* ids, int n, int pos, const int* head_rows, int head_count, float* logits,
+                                std::string* error) {
+  try {
+    if (!ids) throw std::runtime_error("step_batch_ingest: null ids");
+    if (n < 1 || n > kernels::BATCH_MAX)
+      throw std::runtime_error("step_batch_ingest: n must be 1.." + std::to_string(kernels::BATCH_MAX));
+    if (head_count < 0 || (head_count > 0 && (!head_rows || !logits)))
+      throw std::runtime_error("step_batch_ingest: head_count without rows or logits");
+    for (int j = 0; j < head_count; ++j) {
+      if (head_rows[j] < 0 || head_rows[j] >= n)
+        throw std::runtime_error("step_batch_ingest: head row " + std::to_string(head_rows[j]) + " outside the block");
+    }
+    if (pos < 0 || pos + n > max_pos_) {
+      throw std::runtime_error("step_batch_ingest: positions " + std::to_string(pos) + ".." +
+                               std::to_string(pos + n - 1) + " leave the cache");
+    }
+    check(cudaSetDevice(dev0_), "set device 0");
+    last_pos_ = pos + n - 1;
+    if (tp_ && tp_output_) {
+      // The output-axis layout is not batched at all (tp_batch_serial), so this is the per-token path with the
+      // per-token head it exists to avoid. Correct, and said once.
+      if (!tp_batch_serial_reported_) {
+        std::fprintf(stderr, "[qwen35moe] prefill: the output-axis layout ingests one token at a time\n");
+        std::fflush(stderr);
+        tp_batch_serial_reported_ = true;
+      }
+      for (int t = 0; t < n; ++t) {
+        int next = 0;
+        if (!step(ids[t], pos + t, &next, error)) return false;
+        for (int j = 0; j < head_count; ++j) {
+          if (head_rows[j] == t) {
+            std::memcpy(logits + std::size_t(j) * VOCAB, logits_host_.data(), std::size_t(VOCAB) * 4);
+          }
+        }
+      }
+      return true;
+    }
+    s_ = nullptr;
+    cap_ = nullptr;
+    if (tp_) {
+      ensure_tp_batch();
+      tp_batch_trunk(ids, n, pos);
+    } else {
+      ensure_batch();
+      batch_trunk(ids, n, pos, false);
+    }
+    if (head_count == 0) return true;
+    batch_head_rows(head_rows, head_count);
+    const float* row_logits = tp_ ? tp_batch_logits_ : ba_.logits;
+    for (int j = 0; j < head_count; ++j) {
+      read_back(logits + std::size_t(j) * VOCAB, row_logits + std::size_t(head_rows[j]) * VOCAB,
+                std::size_t(VOCAB) * 4);
+    }
+    return true;
+  } catch (const std::exception& e) {
+    if (error) *error = e.what();
+    return false;
+  }
 }
 
 bool Decoder::step_batch(const int* ids, int n, int pos, int* next_tokens, std::string* error) {
@@ -3459,6 +3705,7 @@ void Decoder::tp_moe(int l) {
     router.weights = a.weights;
     router.logits = a.router_logits;
     check(attn::route(router, st), "tp router");
+    if (d == 0) log_route(l, last_pos_, 1, a.ids, a.router_logits);
 
     float* stage = tp_stage_[d][kTpAttention];
     const TpExpertBlock& b = t.experts[d];
@@ -4026,6 +4273,7 @@ void Decoder::tp_batch_moe(int l, int n) {
     router.logits = a.router_logits;
     router.n = n;
     check(kernels::route_rows(router, st), "tp batch router");
+    if (d == 0) log_route(l, last_pos_ - n + 1, n, a.ids, a.router_logits);
 
     SplitRowsArgs ea;
     ea.w_base = b.base;
@@ -4100,7 +4348,9 @@ void Decoder::tp_batch_moe(int l, int n) {
   }
 }
 
-void Decoder::tp_batch_body(const int* ids, int n, int pos, int* next_tokens) {
+// The tensor-parallel block without its head: the same layer loop over n rows and the final norm on card 0,
+// which is where the head reads it.
+void Decoder::tp_batch_trunk(const int* ids, int n, int pos) {
   for (int d = 0; d < 2; ++d) {
     check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "tp batch device");
     const cudaStream_t st = d == 0 ? s_ : s1_;
@@ -4155,6 +4405,10 @@ void Decoder::tp_batch_body(const int* ids, int n, int pos, int* next_tokens) {
 
   check(cudaSetDevice(dev0_), "tp batch device");
   check(kernels::rms_norm_rows(tb_[0].x, tp_final_norm_[0], tb_[0].h, n, HIDDEN, EPS, s_), "tp batch final norm");
+}
+
+void Decoder::tp_batch_body(const int* ids, int n, int pos, int* next_tokens) {
+  tp_batch_trunk(ids, n, pos);
   // The head is replicated and 286 MB a token, so one card runs the block's n rows and the other stays out of
   // its bandwidth.
   kernels::Nvfp4GemvBatchArgs head;
