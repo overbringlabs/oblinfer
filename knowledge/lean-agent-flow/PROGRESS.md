@@ -16,6 +16,11 @@ get here".
 
 ## Last completed
 
+- 2026-11-28: `qwen38` Phase 1+2 green. Phase 1 (owner-closed at text-level parity): TP loader places 1,861 tensors
+  into two 11,251 MiB arenas, planes byte-checked, decode deterministic, llama.cpp 16/16 byte-identical at matched
+  cache types (`func main()…`). Phase 2: `kernels_qwen38_attn` 16/16 PASS at the 24/4 geometry incl. bitwise
+  head-plane rejoin (bb3e2f2); `model_qwen38_layers_double` fp64 per-stage sweep on real weights all ~1e-6 for
+  layers 0/1/3 (5ad6af5). Next: Phase 3 tensor-parallel performance (tok/s depth table vs llama.cpp 80).
 - 2026-11-28: `qwen38` Phase 1 load + decode on supra green. TP uploader fills two 11,251 MiB arenas (1,861 text
   tensors, all planes byte-checked vs the files, 802 scales host-side); `test_qwen38_load` greedy-decodes 16 ids
   `1662 1822 271 464 318 198 197 21198 1 198 197 33338 1 198 197 57642` = `package main\n\nimport (\n\t"fmt"\n\t"os"\n\t"strconv`
