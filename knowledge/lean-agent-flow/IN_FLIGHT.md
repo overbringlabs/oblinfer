@@ -16,10 +16,13 @@ release: when the step's numbers are in; lock is per-run (/tmp/gpu-run.sh <one b
 ## agent: qwen38-handoff   since: 2026-11-28T11:45Z
 writing: native/src/arch/qwen38/** (model/mtp.{h,cu}, decoder.{h,cu} accessors)
          native/tests/model/test_qwen38_mtp.cpp  native/tests/model/CMakeLists.txt (append-only)
-next:    4-D now: per-row GDN/conv state snapshots in the staged scan (kills the replay tax, ~65
-         tok/s projected), then staged-ring port. GPU: free, single gpu-run.sh rows, no zombie tails.
-released: spec loop 46.70 tok/s ids-exact (spec7); speed wall resolved (trunk-rooted seeds);
-          drafter rollback in; zombie tails killed off supra; ledger a1df130.
+next:    Phase 5 (prefill/ingest path) is the only unstarted plan phase — it also unlocks HONEST depth
+         numbers (fake-fill drags alpha 0.82->0.58). Two named speed items inside Phase 4's tail:
+         batched-attention shared-row load at verify width (~15 ms at 258k), and the parked owner
+         call on bf16 exchange wire (T-20261128-02).
+released: full depth ladder done (1k 64.86 / 128k 36.98 / 258k 28.24 / 258k-k5 20.22, ALL ids-exact);
+          memory fixes committed a2186f3; Phase 4 closed as a phase in the plan; no watchers, no
+          procs of mine on supra.
 released: nsys node table landed and written to plan §7 (weights ~920 GB/s ≈ peak — GEMVs are not the
           gap; exchange 4.3 ms byte-bound; Phase-4 projection ~100 tok/s at n=4). TODO rows for the
           staged-ring port + bf16-wire owner call. p3c done, lock clear of me.
