@@ -24,6 +24,7 @@
 #include "arch/qwen35moe/kernels/mtp/mtp_attn.h"
 #include "arch/qwen35moe/model/decoder.h"
 #include "arch/qwen35moe/model/mtp.h"
+#include "arch/qwen35moe/model/prefill.h"
 #include "arch/qwen35moe/model/uploader.h"
 
 #include <cuda_runtime.h>
@@ -456,9 +457,305 @@ void print_row(const std::string& label, int ctx, int gen, const Tally& t) {
   std::printf("\n");
 }
 
+// ------------------------------------------------------------------------- the accept loop (QWEN35MOE_MTP_ACCEPT_MODE=spec)
+
+int argmax_host(const std::vector<float>& logits) {
+  int best = 0;
+  for (int v = 1; v < qwen::VOCAB; ++v) {
+    if (logits[std::size_t(v)] > logits[std::size_t(best)]) best = v;
+  }
+  return best;
+}
+
+// The depth bench's rotation, so a spec depth means the same prompt as the bench's depth.
+std::vector<int> spec_prompt(int length) {
+  const std::vector<int> base = {760, 6511, 314, 9338, 369, 11, 264, 3177, 34756, 364,
+                                 1141, 8807, 3712, 11, 7431, 11, 321, 25438, 57902, 13};
+  std::vector<int> ids;
+  ids.reserve(std::size_t(length));
+  for (int i = 0; i < length; ++i) ids.push_back(base[std::size_t(i) % base.size()]);
+  return ids;
+}
+
+qwen::MtpTrunkHead trunk_head_of(const qwen::TextArena& arena) {
+  qwen::MtpTrunkHead head;
+  head.embed_tokens =
+      static_cast<const __nv_bfloat16*>(arena_tensor(arena, "model.language_model.embed_tokens.weight"));
+  head.head_w = static_cast<const std::uint8_t*>(arena_tensor(arena, "lm_head.weight"));
+  head.head_scales = static_cast<const std::uint8_t*>(arena_tensor(arena, "lm_head.weight_scale"));
+  head.head_scale = arena_scalar(arena, "lm_head.weight_scale_2");
+  return head;
+}
+
+// Ingests `prompt` through the chunked prefill block and fills the drafter's cache row by row from the residuals
+// the chunk left. A draft at position q attends over rows 0..q-1, so a run that starts mid-context needs those
+// rows: row q is (token q, trunk residual q-1), which is exactly what a chain writes, so only the head is skipped
+// here. The first dispatch of the loop is a plain step, so the prefill's first generated token is all it needs.
+bool ingest_with_drafter(qwen::Decoder& decoder, qwen::MtpDrafter& drafter, const std::vector<int>& prompt,
+                         std::vector<float>* last_logits, const float** last_hidden, double* fill_ms,
+                         std::string* error) {
+  const int depth = int(prompt.size());
+  float* prev = nullptr;
+  INGINE_TEST_CUDA(cudaSetDevice(0));
+  INGINE_TEST_CUDA(cudaMalloc(reinterpret_cast<void**>(&prev), std::size_t(HIDDEN) * 4));
+  const auto t0 = std::chrono::steady_clock::now();
+  for (int start = 0; start < depth; start += qwen::kPrefillChunk) {
+    const int rows = std::min<int>(qwen::kPrefillChunk, depth - start);
+    const bool last_chunk = start + rows >= depth;
+    const int head_row = rows - 1;
+    std::vector<float> logits(last_chunk ? qwen::VOCAB : 0);
+    if (!decoder.step_chunk_ingest(prompt.data() + start, rows, start, last_chunk ? &head_row : nullptr,
+                                   last_chunk ? 1 : 0, last_chunk ? logits.data() : nullptr, error)) {
+      cudaFree(prev);
+      return false;
+    }
+    INGINE_TEST_CUDA(cudaDeviceSynchronize());
+    const float* residuals = decoder.chunk_residual_dev(0);
+    if (!residuals) {
+      *error = "the chunk left no residual rows";
+      cudaFree(prev);
+      return false;
+    }
+    // Row `start` reads the residual before it: row 0 is the measurement's unscored seed (token 0 with its own
+    // residual), every later chunk's first row reads the previous chunk's last residual.
+    if (start == 0) {
+      if (!drafter.fill_cache(prompt.data(), residuals, 1, 0, error)) {
+        cudaFree(prev);
+        return false;
+      }
+    } else {
+      if (!drafter.fill_cache(prompt.data() + start, prev, 1, start, error)) {
+        cudaFree(prev);
+        return false;
+      }
+    }
+    if (rows > 1 && !drafter.fill_cache(prompt.data() + start + 1, residuals, rows - 1, start + 1, error)) {
+      cudaFree(prev);
+      return false;
+    }
+    INGINE_TEST_CUDA(cudaSetDevice(0));
+    INGINE_TEST_CUDA(cudaMemcpy(prev, residuals + std::size_t(rows - 1) * HIDDEN, std::size_t(HIDDEN) * 4,
+                                cudaMemcpyDeviceToDevice));
+    if (last_chunk) {
+      *last_logits = std::move(logits);
+      *last_hidden = decoder.chunk_residual_dev(rows - 1);
+    }
+  }
+  INGINE_TEST_CUDA(cudaFree(prev));
+  *fill_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  return true;
+}
+
+double wall_ms(std::chrono::steady_clock::time_point t0) {
+  return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+}
+
+// The loop's own counts: the mean period each round cost and the table it is worth.
+void print_stats(const char* label, const qwen::SpecStats& s, int tokens, double ms) {
+  std::printf("  %-18s %5.2f tok/s (%.2f ms/token, %.2f ms/round) | rounds %lld, plain %lld, tokens %lld, "
+              "drafted %lld, accepted %lld (%.2f/round), rolled back %lld (%.1f rows)\n",
+              label, tokens / (ms / 1000.0), ms / tokens, s.rounds ? ms / s.rounds : 0.0, s.rounds,
+              s.plain_steps, s.tokens, s.drafted, s.accepted, s.rounds ? double(s.accepted) / s.rounds : 0.0,
+              s.rollbacks, s.rollbacks ? double(s.replay_rows) / s.rollbacks : 0.0);
+  std::printf("  %-18s parts ms: draft %.1f, verify %.1f, checkpoint %.1f, rollback %.1f, plain %.1f, fills %.1f "
+              "(x%lld) | accepted/round ", "", s.draft_ms, s.verify_ms, s.checkpoint_ms, s.rollback_ms, s.plain_ms,
+              s.fill_ms, s.fills);
+  const long long rounds = std::max<long long>(1, s.rounds);
+  for (int m = 0; m <= qwen::kMtpChainMax; ++m) {
+    if (s.accepted_hist[std::size_t(m)]) std::printf("%d:%.0f%% ", m, 100.0 * s.accepted_hist[std::size_t(m)] / rounds);
+  }
+  std::printf("| drafts/round ");
+  for (int k = 0; k <= qwen::kMtpChainMax; ++k) {
+    if (s.requested[std::size_t(k)]) std::printf("%d:%.0f%% ", k, 100.0 * s.requested[std::size_t(k)] / rounds);
+  }
+  std::printf("\n  %-18s alpha:", "");
+  for (int i = 0; i < qwen::kMtpChainMax; ++i) {
+    std::printf(" a%d %.3f (%lld/%lld)", i + 1, s.alpha(i), s.candidate_hits[std::size_t(i)],
+                s.candidate_samples[std::size_t(i)]);
+  }
+  std::printf("\n");
+}
+
+// One depth: prefill once, run the plain decode and the loop from the same state, then the fixed-k sweep that the
+// adaptive rule's curve is read from.
+bool spec_depth_case(qwen::Decoder& decoder, qwen::MtpDrafter& drafter, const std::vector<int>& prompt, int gen,
+                     bool sweep, bool adaptive, std::string* error) {
+  const int depth = int(prompt.size());
+  std::vector<float> last_logits;
+  const float* start_hidden = nullptr;
+  double ingest_ms = 0.0;
+  if (!ingest_with_drafter(decoder, drafter, prompt, &last_logits, &start_hidden, &ingest_ms, error)) return false;
+  const int seed = argmax_host(last_logits);
+  if (!decoder.save_anchor_gdn(error)) return false;
+
+  // ---- loop off ----
+  std::vector<int> plain{seed};
+  {
+    const auto t0 = std::chrono::steady_clock::now();
+    int next = seed;
+    for (int j = 0; j + 1 < gen; ++j) {
+      if (!decoder.step(next, depth + j, &next, error)) return false;
+      plain.push_back(next);
+    }
+    const double ms = wall_ms(t0);
+    std::printf("  depth %-7d ingest %.0f ms (prefill + drafter cache) | loop off %5.2f tok/s (%.2f ms/token)\n", depth,
+                ingest_ms, gen / (ms / 1000.0), ms / gen);
+  }
+
+  // ---- loop on ----
+  if (!decoder.restore_anchor_gdn(error)) return false;
+  std::vector<int> spec;
+  qwen::SpecStats stats;
+  qwen::SpecOptions options;
+  options.adaptive = adaptive;
+  options.default_drafts = 3;
+  const char* nofill = std::getenv("QWEN35MOE_SPEC_NOFILL");
+  options.fill_rows = !nofill || !*nofill;
+  const char* rerun = std::getenv("QWEN35MOE_SPEC_RERUN");
+  options.rerun_rollback = rerun && *rerun;
+  const auto t0 = std::chrono::steady_clock::now();
+  if (!qwen::spec_generate(&decoder, &drafter, options, seed, depth, start_hidden, gen, &spec, &stats, error)) {
+    return false;
+  }
+  const double ms = wall_ms(t0);
+  print_stats("loop on", stats, gen, ms);
+  const bool same = spec == plain;
+  if (!same) {
+    int at = -1;
+    for (std::size_t i = 0; i < spec.size() && i < plain.size(); ++i) {
+      if (spec[i] != plain[i]) {
+        at = int(i);
+        break;
+      }
+    }
+    std::printf("  depth %d: FAIL the loop's tokens differ from the plain decode at token %d (%zu vs %zu)\n", depth,
+                at, spec.size(), plain.size());
+    if (at >= 0) std::printf("    spec %d, plain %d\n", spec[std::size_t(at)], plain[std::size_t(at)]);
+    return false;
+  }
+  std::printf("  depth %-7d PASS the loop's %d tokens equal the plain decode's, id for id\n", depth, gen);
+
+  if (sweep) {
+    std::printf("  fixed-k curve at %d (one round = one verify of k+1 rows; E is measured as tokens/round):\n", depth);
+    std::printf("   k   n   rounds  E(tok/round)  tok/s   ms/token | draft  verify  ckpt  rollback | alpha1..k\n");
+    for (int k = 1; k <= std::min(qwen::kMtpChainMax, qwen::kernels::BATCH_MAX - 1); ++k) {
+      if (!decoder.restore_anchor_gdn(error)) return false;
+      qwen::SpecOptions fixed;
+      fixed.adaptive = false;
+      fixed.default_drafts = k;
+      fixed.fill_rows = options.fill_rows;
+      fixed.rerun_rollback = options.rerun_rollback;
+      qwen::SpecStats s;
+      std::vector<int> got;
+      const auto s0 = std::chrono::steady_clock::now();
+      if (!qwen::spec_generate(&decoder, &drafter, fixed, seed, depth, start_hidden, gen, &got, &s, error)) {
+        return false;
+      }
+      const double sms = wall_ms(s0);
+      if (got != plain) {
+        int at = -1;
+        for (std::size_t i = 0; i < got.size() && i < plain.size(); ++i) {
+          if (got[i] != plain[i]) {
+            at = int(i);
+            break;
+          }
+        }
+        std::printf("   k=%d: FAIL ids differ from the plain decode at token %d (%zu vs %zu)\n", k, at,
+                    got.size(), plain.size());
+        if (at >= 0) std::printf("     loop %d, plain %d\n", got[std::size_t(at)], plain[std::size_t(at)]);
+        return false;
+      }
+      const double e = s.rounds ? double(s.tokens) / s.rounds : 0.0;
+      std::printf("  %2d  %2d   %6lld   %12.2f  %6.2f   %8.2f | %6.1f  %6.1f  %5.1f  %8.1f |", k, k + 1, s.rounds, e,
+                  gen / (sms / 1000.0), sms / gen, s.draft_ms / s.rounds, s.verify_ms / s.rounds,
+                  s.checkpoint_ms / s.rounds, s.rollback_ms / std::max<long long>(1, s.rollbacks));
+      for (int i = 0; i < k; ++i) std::printf(" %.3f", s.alpha(i));
+      std::printf("\n");
+    }
+  }
+  std::fflush(stdout);
+  return true;
+}
+
+bool run_spec_mode(const std::filesystem::path& dir, int gen, const std::vector<int>& depths, bool sweep,
+                   bool adaptive) {
+  const int deepest = *std::max_element(depths.begin(), depths.end());
+  const char* maxpos_env = std::getenv("QWEN35MOE_MTP_ACCEPT_MAXPOS");
+  const int max_pos = std::max(maxpos_env ? std::atoi(maxpos_env) : 0, deepest + gen + 16);
+
+  // The deep expert-parallel runs need card 0 to hold the drafter's 1.69 GB as well as its experts, so the split
+  // can be pinned here (the bench's QWEN35MOE_SPLIT); -1 keeps the uploader's free-memory choice.
+  const char* split_env = std::getenv("QWEN35MOE_SPLIT");
+  const int split = split_env ? std::atoi(split_env) : -1;
+  qwen::TextArena arena;
+  std::string error;
+  if (!qwen::upload_text_model(dir, false, split, &arena, &error)) {
+    std::printf("FAIL upload: %s\n", error.c_str());
+    return false;
+  }
+  std::printf("trunk: %.2f GB, expert split %d/%d, max_pos %d\n", double(arena.uploaded_bytes) / 1e9,
+              arena.experts_on_first, qwen::EXPERTS - arena.experts_on_first, max_pos);
+  const qwen::MtpTrunkHead head = trunk_head_of(arena);
+  if (!head.embed_tokens || !head.head_w || !head.head_scales) {
+    std::printf("FAIL the arena does not hold the embedding table and lm_head\n");
+    qwen::free_text_arena(&arena);
+    return false;
+  }
+  qwen::Decoder decoder;
+  if (!decoder.init(arena, max_pos, &error)) {
+    std::printf("FAIL decoder init: %s\n", error.c_str());
+    qwen::free_text_arena(&arena);
+    return false;
+  }
+  qwen::MtpDrafter drafter;
+  if (!drafter.init(dir, head, max_pos, qwen::kMtpKvDefault, 0, &error)) {
+    std::printf("FAIL drafter init: %s\n", error.c_str());
+    qwen::free_text_arena(&arena);
+    return false;
+  }
+  std::printf("drafter: %s cache, %.4f GB weights, %.4f GB cache at %d positions\n",
+              qwen::kernels::mtp_kv_type_name(drafter.kv_type()), double(drafter.weight_bytes()) / 1e9,
+              double(drafter.cache_bytes()) / 1e9, max_pos);
+
+  // A named prompt from the acceptance table's set, for the loop's numbers on real text: the depth rotation is a
+  // 20-token cycle, which the drafter finds far easier than prose, so its acceptance is the optimistic end.
+  const char* named = std::getenv("QWEN35MOE_SPEC_PROMPT");
+  bool ok = true;
+  if (named) {
+    std::vector<int> prompt;
+    for (const Prompt& p : make_prompts()) {
+      if (std::string(p.name) == named) prompt = p.ids;
+    }
+    if (prompt.empty()) {
+      std::printf("FAIL no prompt named %s\n", named);
+      qwen::free_text_arena(&arena);
+      return false;
+    }
+    ok = spec_depth_case(decoder, drafter, prompt, gen, sweep, adaptive, &error);
+    if (!ok) std::printf("FAIL prompt %s: %s\n", named, error.c_str());
+    qwen::free_text_arena(&arena);
+    return ok;
+  }
+  for (int depth : depths) {
+    if (depth + gen + 1 > max_pos) {
+      std::printf("depth %d skipped: needs max_pos %d, have %d\n", depth, depth + gen + 1, max_pos);
+      continue;
+    }
+    if (!spec_depth_case(decoder, drafter, spec_prompt(depth), gen, sweep, adaptive, &error)) {
+      std::printf("FAIL depth %d: %s\n", depth, error.c_str());
+      ok = false;
+      break;
+    }
+  }
+  qwen::free_text_arena(&arena);
+  return ok;
+}
+
 }  // namespace
 
 int main() {
+  // A tp round spins on a mapped flag until the peer posts; eager module loading keeps the loader off that path.
+  setenv("CUDA_MODULE_LOADING", "EAGER", 1);
   const std::string snapshot = env_or_skip("QWEN35MOE_SNAPSHOT");
   if (snapshot.empty()) return 0;
   if (!have_matching_gpu()) {
@@ -466,6 +763,33 @@ int main() {
     return 0;
   }
   const std::filesystem::path dir(snapshot);
+
+  // QWEN35MOE_MTP_ACCEPT_MODE=spec runs the accept loop instead of the teacher-forced chain table: the same
+  // prompts through the chunked prefill, then plain decode and the loop from one checkpoint, id-compared, with
+  // the fixed-k curve the adaptive rule is read from. `alpha` (the default) is the K0 measurement below.
+  const std::string mode = std::getenv("QWEN35MOE_MTP_ACCEPT_MODE") ? std::getenv("QWEN35MOE_MTP_ACCEPT_MODE")
+                                                                    : "alpha";
+  if (mode == "spec") {
+    const int gen = std::getenv("QWEN35MOE_SPEC_GEN") ? std::atoi(std::getenv("QWEN35MOE_SPEC_GEN")) : kGenerate;
+    std::vector<int> depths;
+    if (const char* list = std::getenv("QWEN35MOE_SPEC_DEPTHS")) {
+      std::string text = list;
+      std::size_t at = 0;
+      while (at < text.size()) {
+        const std::size_t comma = text.find(',', at);
+        depths.push_back(std::atoi(text.substr(at, comma == std::string::npos ? std::string::npos : comma - at).c_str()));
+        if (comma == std::string::npos) break;
+        at = comma + 1;
+      }
+    } else {
+      depths = {1024, 32768, 258048};
+    }
+    const bool sweep = std::getenv("QWEN35MOE_SPEC_SWEEP") != nullptr;
+    const bool adaptive = std::getenv("QWEN35MOE_SPEC_FIXED") == nullptr;
+    const bool ok = run_spec_mode(dir, gen, depths, sweep, adaptive);
+    std::printf("\n%s accept loop\n", ok ? "ALL PASS" : "FAIL");
+    return ok ? 0 : 1;
+  }
 
   // The trunk does not need the checkpoint's MTP tensors (the drafter reads them itself), so they stay off the
   // cards: 1.69 GB of headroom the fit does not have to make.

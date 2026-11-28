@@ -510,25 +510,25 @@ void MtpDrafter::stage_times(float stages[6]) {
   for (int k = 0; k < 6; ++k) check(cudaEventElapsedTime(&stages[k], events_[k], events_[k + 1]), "elapsed");
 }
 
-bool MtpDrafter::chain_head(int n, std::string* error) {
+bool MtpDrafter::chain_head_rows(int first, int n, std::string* error) {
   const cudaStream_t s = stream_;
   try {
     // kernels::BATCH_MAX rows per pass over the weights: a seven-draft chain is two passes, not seven.
-    for (int first = 0; first < n; first += kernels::BATCH_MAX) {
-      const int rows = std::min(kernels::BATCH_MAX, n - first);
+    for (int at = 0; at < n; at += kernels::BATCH_MAX) {
+      const int rows = std::min(kernels::BATCH_MAX, n - at);
       kernels::Nvfp4GemvBatchArgs head;
       head.w = head_w_;
       head.scales = head_scales_;
       head.scale = head_scale_;
-      head.x = chain_hidden_ + std::size_t(first) * HIDDEN;
-      head.y = chain_logits_ + std::size_t(first) * VOCAB;
+      head.x = chain_hidden_ + std::size_t(first + at) * HIDDEN;
+      head.y = chain_logits_ + std::size_t(first + at) * VOCAB;
       head.rows = VOCAB;
       head.cols = HIDDEN;
       head.n = rows;
       check(kernels::nvfp4_gemv_batch(head, s), "lm_head batch");
       for (int r = 0; r < rows; ++r) {
-        check(dense::argmax(chain_logits_ + std::size_t(first + r) * VOCAB, VOCAB, chain_ids_ + first + r, nullptr,
-                            s),
+        check(dense::argmax(chain_logits_ + std::size_t(first + at + r) * VOCAB, VOCAB,
+                            chain_ids_ + first + at + r, nullptr, s),
               "argmax row");
       }
     }
@@ -605,6 +605,121 @@ bool MtpDrafter::draft_chain(const int* tokens, const __nv_bfloat16* hidden, int
       timing->head_ms = head_ms;
       timing->forward_ms = sums[0] + sums[1] + sums[2] + sums[3] + sums[4] + sums[5];
     }
+    return true;
+  } catch (const std::exception& e) {
+    *error = e.what();
+    return false;
+  }
+}
+
+bool MtpDrafter::draft_auto(int seed, const float* hidden, int n, int pos, int* out_tokens, std::string* error,
+                            MtpChainTiming* timing) {
+  if (!weights_ || !stream_) {
+    *error = "not initialised";
+    return false;
+  }
+  if (!hidden || !out_tokens) {
+    *error = "hidden state row and token output are required";
+    return false;
+  }
+  if (n < 1 || n > kMtpChainMax) {
+    *error = "chain length " + std::to_string(n) + " outside [1, " + std::to_string(kMtpChainMax) + "]";
+    return false;
+  }
+  if (pos < 0 || std::int64_t(pos) + n > max_pos_) {
+    *error = "positions " + std::to_string(pos) + ".." + std::to_string(pos + n - 1) + " outside [0, " +
+             std::to_string(max_pos_) + ")";
+    return false;
+  }
+  if (seed < 0 || seed >= VOCAB) {
+    *error = "seed token " + std::to_string(seed) + " outside the vocabulary";
+    return false;
+  }
+  const cudaStream_t s = stream_;
+  try {
+    check(cudaSetDevice(device_), "set device");
+    float stages[6] = {};
+    for (int i = 0; i < n; ++i) {
+      if (i == 0) {
+        // The trunk's residual is FP32; a chain's first hidden row is the BF16 row draft() would take.
+        f32_row_to_bf16_kernel<<<HIDDEN / 256, 256, 0, s>>>(hidden, chain_bf16_, HIDDEN);
+        check(cudaGetLastError(), "trunk hidden row to bf16");
+      }
+      const int token = i == 0 ? seed : out_tokens[i - 1];
+      if (token < 0 || token >= VOCAB) {
+        *error = "draft " + std::to_string(i) + " produced " + std::to_string(token) + ", outside the vocabulary";
+        return false;
+      }
+      if (!forward(token, chain_bf16_, pos + i, chain_hidden_ + std::size_t(i) * HIDDEN, timing != nullptr,
+                   error)) {
+        return false;
+      }
+      if (timing) {
+        check(cudaStreamSynchronize(s), "draft stage sync");
+        float one[6] = {};
+        stage_times(one);
+        for (int k = 0; k < 6; ++k) stages[k] += one[k];
+      }
+      // The next forward embeds this draft's token, so its head cannot be deferred into a batched pass.
+      if (!chain_head_rows(i, 1, error)) return false;
+      check(cudaMemcpyAsync(out_tokens + i, chain_ids_ + i, sizeof(int), cudaMemcpyDeviceToHost, s),
+            "draft token readback");
+      check(cudaStreamSynchronize(s), "draft token");
+      if (i + 1 < n) {
+        f32_row_to_bf16_kernel<<<HIDDEN / 256, 256, 0, s>>>(chain_hidden_ + std::size_t(i) * HIDDEN, chain_bf16_,
+                                                            HIDDEN);
+        check(cudaGetLastError(), "hidden row to bf16");
+      }
+    }
+    if (timing) {
+      timing->dense_ms = stages[0] + stages[2];
+      timing->attn_ms = stages[1];
+      timing->routed_ms = stages[3];
+      timing->shared_ms = stages[4] + stages[5];
+      timing->head_ms = 0.0f;  // one pass a draft, timed by the caller's wall clock, not by chain events
+      timing->forward_ms = timing->dense_ms + timing->attn_ms + timing->routed_ms + timing->shared_ms;
+    }
+    return true;
+  } catch (const std::exception& e) {
+    *error = e.what();
+    return false;
+  }
+}
+
+bool MtpDrafter::fill_cache(const int* tokens, const float* hidden, int n, int pos, std::string* error) {
+  if (!weights_ || !stream_) {
+    *error = "not initialised";
+    return false;
+  }
+  if (!tokens || !hidden) {
+    *error = "tokens and hidden rows are required";
+    return false;
+  }
+  if (n < 1) {
+    *error = "fill_cache: n must be positive";
+    return false;
+  }
+  if (pos < 0 || std::int64_t(pos) + n > max_pos_) {
+    *error = "fill_cache: positions " + std::to_string(pos) + ".." + std::to_string(pos + n - 1) + " outside [0, " +
+             std::to_string(max_pos_) + ")";
+    return false;
+  }
+  const cudaStream_t s = stream_;
+  try {
+    check(cudaSetDevice(device_), "set device");
+    for (int i = 0; i < n; ++i) {
+      const int token = tokens[i];
+      if (token < 0 || token >= VOCAB) {
+        *error = "fill_cache: token " + std::to_string(token) + " outside the vocabulary";
+        return false;
+      }
+      // Row pos + i is the pair (tokens[i], trunk hidden of pos + i - 1), which is what draft() at that position
+      // writes; no head and no h' chain, because a cache row does not depend on the draft it belongs to.
+      f32_row_to_bf16_kernel<<<HIDDEN / 256, 256, 0, s>>>(hidden + std::size_t(i) * HIDDEN, chain_bf16_, HIDDEN);
+      check(cudaGetLastError(), "cache fill hidden row");
+      if (!forward(token, chain_bf16_, pos + i, out_, false, error)) return false;
+    }
+    check(cudaStreamSynchronize(s), "cache fill");
     return true;
   } catch (const std::exception& e) {
     *error = e.what();

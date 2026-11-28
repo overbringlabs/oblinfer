@@ -108,6 +108,29 @@ class Decoder {
   // advances over accepted tokens.
   bool checkpoint_gdn(std::string* error);
   bool restore_gdn(std::string* error);
+  // A second checkpoint the accept loop's per-round one does not overwrite. checkpoint_gdn/restore_gdn are the
+  // loop's (one before each verify, restored on a rejection); a harness that runs several arms from the state a
+  // prompt left (plain decode, the loop, a fixed-k sweep) anchors it here and restores between arms.
+  bool save_anchor_gdn(std::string* error);
+  bool restore_anchor_gdn(std::string* error);
+  // The accept loop's rollback, and why it is not the checkpoint alone: a verify block advances the GDN
+  // recurrence over every row, but only the longest accepted prefix belongs to the sequence. Replaying that
+  // prefix through the whole trunk costs a verify step again. Instead, record each linear layer's recurrent
+  // inputs while the verify runs (three device copies a layer, ~0.3 ms) and, after restore_gdn, replay only the
+  // recurrence: the inputs are causal, so the accepted rows' are exactly the sequence's. Trunk KV needs no
+  // rollback, and neither does the drafter's cache: a rejected row sits past the position counter and is
+  // overwritten before any step reads it.
+  void record_linear_inputs(bool on) { linear_record_ = on; }
+  // Restores the checkpoint, then advances the recurrent and conv state over rows 0..rows-1 of the last
+  // recorded verify block. `rows` is the accepted prefix length (1 means only the block's first row).
+  bool replay_linear_prefix(int rows, std::string* error);
+
+  // The trunk hidden a draft reads, on card 0 and valid until the next step: the single-token step's residual
+  // row, row `t` of the last verify block, or row `t` of the last step_chunk_ingest block. A draft's `pos`
+  // needs the residual of the position before it, which is what these return.
+  const float* residual_dev() const { return x_; }
+  const float* batch_residual_dev(int t) const;
+  const float* chunk_residual_dev(int t) const;
   // Host copy of the trunk residual the last step() left (HIDDEN floats), for comparing a batch pass against
   // the sequential path. A measurement path: it forces a device-to-host copy.
   bool read_residual(std::vector<float>* out, std::string* error);
@@ -700,6 +723,21 @@ class Decoder {
   float* gdn_ckpt_ = nullptr;   // [NUM_LINEAR_LAYERS, heads, key, value] FP32
   float* conv_ckpt_ = nullptr;  // [NUM_LINEAR_LAYERS, CONV_K - 1, LIN_CONV_DIM]
   bool gdn_ckpt_ready_ = false;
+  float* gdn_anchor_[2] = {nullptr, nullptr};  // per span: the harness's state, see save_anchor_gdn
+  float* conv_anchor_[2] = {nullptr, nullptr};
+
+  // ---- the accept loop's recorded recurrent inputs ----
+  //
+  // Per span and linear layer, the conv input and the two gate projections of the last verify block, copied out
+  // before the layer's buffers are reused by the next one. Written only while `linear_record_` is armed; the
+  // replay reads them after a restore instead of re-running the trunk over the accepted prefix.
+  bool linear_record_ = false;
+  int linear_record_rows_ = 0;
+  float* lin_rec_qkv_[2] = {nullptr, nullptr};  // [NUM_LINEAR_LAYERS][BATCH_MAX][LIN_CONV_DIM]
+  float* lin_rec_a_[2] = {nullptr, nullptr};    // [NUM_LINEAR_LAYERS][BATCH_MAX][LIN_VALUE_HEADS]
+  float* lin_rec_b_[2] = {nullptr, nullptr};
+  void ensure_linear_record();
+  void record_linear_layer(int span, int slot, int n, const float* qkv, const float* a, const float* b);
 
   // ---- the verify step's graphs ----
   //

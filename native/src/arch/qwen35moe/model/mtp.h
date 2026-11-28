@@ -30,6 +30,10 @@
 // head is 72% of a draft (0.608 of 0.829 ms), so a chain stops being linear in its length.
 #pragma once
 
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <filesystem>
 #include <string>
@@ -39,6 +43,7 @@
 #include <cuda_runtime.h>
 
 #include "arch/qwen35moe/kernels/mtp/mtp_attn.h"
+#include "arch/qwen35moe/model/decoder.h"
 #include "arch/qwen35moe/model/model_data.h"
 
 namespace ingine::arch::qwen35moe {
@@ -132,6 +137,20 @@ class MtpDrafter {
   bool draft_chain(const int* tokens, const __nv_bfloat16* hidden, int n, int pos, int* out_tokens,
                    std::string* error, MtpChainTiming* timing = nullptr);
 
+  // A self-feeding chain, which is what a speculative round needs: draft 0 consumes `seed` at `pos` and draft i
+  // consumes the token draft i-1 proposed. The head of draft i must run before draft i+1's forward, because that
+  // forward embeds the token, so this is one batched-head pass a draft instead of the one pass a teacher-forced
+  // chain pays. `hidden` is the trunk residual row before `pos`, FP32 on the device (the trunk keeps its
+  // residual in FP32; the BF16 row draft() takes is converted here, as it is between drafts).
+  bool draft_auto(int seed, const float* hidden, int n, int pos, int* out_tokens, std::string* error,
+                  MtpChainTiming* timing = nullptr);
+
+  // The drafter's cache warm-up over prompt rows: one forward a row, no head and no token. Draft i of a round
+  // attends over every earlier row, so a run that starts mid-context needs rows 0..pos-1 filled with the same
+  // (token, trunk hidden) pairs a chain would have written. `hidden` is [n, HIDDEN] FP32 device rows, row i
+  // being the trunk residual of position pos + i - 1.
+  bool fill_cache(const int* tokens, const float* hidden, int n, int pos, std::string* error);
+
   // The logits row the last draft's argmax came from, on the device [VOCAB].
   const float* logits() const { return logits_; }
   // h' of the last draft, after mtp.norm, on the device [HIDDEN].
@@ -201,10 +220,11 @@ class MtpDrafter {
   // completed.
   void stage_times(float stages[6]);
 
-  // The trunk's NVFP4 head over the first n rows of chain_hidden_: one pass over the 286 MB of weights per chunk
-  // of kernels::BATCH_MAX rows, then one argmax per row (a few microseconds each, against a weight pass that is
-  // not repeated).
-  bool chain_head(int n, std::string* error);
+  // The trunk's NVFP4 head over rows `first .. first + n - 1` of chain_hidden_: one pass over the 286 MB of
+  // weights per chunk of kernels::BATCH_MAX rows, then one argmax per row (a few microseconds each, against a
+  // weight pass that is not repeated). `first` is nonzero only for draft_auto's one-row-per-draft form.
+  bool chain_head_rows(int first, int n, std::string* error);
+  bool chain_head(int n, std::string* error) { return chain_head_rows(0, n, error); }
 
   // The trunk artifacts, borrowed for the module's lifetime.
   const __nv_bfloat16* embed_tokens_ = nullptr;
@@ -262,5 +282,295 @@ class MtpDrafter {
   __nv_bfloat16* chain_bf16_ = nullptr;  // [HIDDEN]
   int* chain_ids_ = nullptr;           // [kMtpChainMax]
 };
+
+// ------------------------------------------------------------------------------------------------ accept loop
+//
+// One round is: draft k candidates from the accepted prefix, verify them in one step_batch over [seed,
+// candidates], accept the longest prefix where the trunk's own id matches, and take the trunk's next token after
+// it. `pos` advances by accepted + 1 and the trunk hidden the next draft reads is the verify row of the last
+// accepted token, which the verify computed causally and so is exact.
+//
+// The loop lives here, header-only, because it is the one place both modules meet: Decoder does not know the
+// drafter and the drafter does not know Decoder, and the two are separate object libraries. A serving caller
+// (K6) instantiates it; the harness drives it for the gates and the tables.
+//
+// Rollback: the verify advances the GDN recurrence over every rail, so a rejected rail is more state than the
+// sequence has. Decoder::replay_linear_prefix restores the checkpoint and replays the recurrence over the
+// accepted prefix from the inputs the verify recorded — the KV caches (trunk and drafter) need nothing.
+
+struct SpecOptions {
+  int max_drafts = kMtpChainMax;  // hard cap; the verify block is one row wider, so BATCH_MAX - 1 is the real cap
+  int default_drafts = 3;         // rounds before the acceptance/cost history exists, and non-adaptive runs
+  int warmup_rounds = 2;          // rounds at `default_drafts` while the cost and acceptance EMAs fill
+  bool adaptive = true;           // choose the count from the measured alpha/cost curve each round
+  bool rollback = true;           // false keeps the whole block's state: a measurement arm, ids WILL diverge
+  bool fill_rows = true;          // write the cache rows a chain cannot (the all-accepted candidate, plain tokens)
+  bool rerun_rollback = false;    // restore and re-run the accepted prefix through the trunk (the A/B arm)
+};
+
+struct SpecStats {
+  long long rounds = 0;         // verify rounds (k > 0)
+  long long plain_steps = 0;    // rounds that decoded a single token instead
+  long long tokens = 0;         // tokens emitted
+  long long drafted = 0;        // candidates proposed
+  long long accepted = 0;       // candidates whose id the trunk reproduced
+  long long rollbacks = 0;      // rounds where accepted < drafted
+  long long replay_rows = 0;    // rows the recurrent replay advanced, summed
+  long long verify_rows = 0;    // rows the verify blocks processed, summed
+  double draft_ms = 0.0;        // wall time of draft_auto, summed
+  double verify_ms = 0.0;       // wall time of step_batch, summed
+  double checkpoint_ms = 0.0;   // wall time of checkpoint_gdn, summed
+  double rollback_ms = 0.0;     // wall time of replay_linear_prefix, summed
+  double plain_ms = 0.0;        // wall time of plain single-token steps, summed
+  double fill_ms = 0.0;         // drafter cache rows the loop had to write outside a chain
+  long long fills = 0;
+  double wall_ms = 0.0;         // the whole generate call
+  std::array<long long, kMtpChainMax + 1> requested{};      // rounds by draft count asked
+  std::array<long long, kMtpChainMax + 1> accepted_hist{};  // rounds by accepted candidates
+  std::array<long long, kMtpChainMax> candidate_samples{};  // per candidate index, chains that reached it
+  std::array<long long, kMtpChainMax> candidate_hits{};
+  std::array<double, kernels::BATCH_MAX + 1> verify_ema{};  // ms per verify width, measured
+  std::array<char, kernels::BATCH_MAX + 1> verify_seen{};
+  double draft_ema = 0.0;       // ms per candidate
+  double rollback_ema = 0.0;    // ms per rollback
+  double plain_ema = 0.0;       // ms per plain token
+
+  // alpha_i, the acceptance rate of candidate i + 1, from the samples the run has.
+  double alpha(int index) const {
+    if (index < 0 || index >= kMtpChainMax || candidate_samples[std::size_t(index)] == 0) return 0.0;
+    return double(candidate_hits[std::size_t(index)]) / double(candidate_samples[std::size_t(index)]);
+  }
+};
+
+namespace spec_detail {
+
+inline void ema(double* slot, double value, double weight) {
+  *slot = *slot <= 0.0 ? value : (1.0 - weight) * *slot + weight * value;
+}
+
+// The draft count the round should use. A draft is worth carrying while the tokens it adds beat what it costs:
+// the rule maximizes E(k) / T(k) over k, with E the product of the measured acceptance rates and T the measured
+// verify, draft and (probability-weighted) rollback cost. Plain decoding is k = 0, so the loop falls back to one
+// token a step whenever no draft pays — the decision is per round, not a setting.
+//
+// An index the run has not sampled yet inherits its predecessor's rate: acceptance falls with depth, so that is
+// the optimistic side of the estimate, and the first rounds at `default_drafts` are what sample the indices.
+inline double alpha_hat(const SpecStats& s, int index) {
+  for (int i = index; i >= 0; --i) {
+    if (s.candidate_samples[std::size_t(i)] > 0) return s.alpha(i);
+  }
+  return 0.0;
+}
+
+inline int choose_drafts(const SpecStats& s, const SpecOptions& o, int kmax) {
+  if (kmax <= 0) return 0;
+  if (!o.adaptive || s.rounds < o.warmup_rounds || s.plain_ema <= 0.0) {
+    return std::min(o.default_drafts, kmax);
+  }
+  double slope = 0.45 * s.plain_ema;  // ms of one extra verify row, until a width has been measured
+  for (int n = kernels::BATCH_MAX; n >= 2; --n) {
+    if (s.verify_seen[std::size_t(n)]) {
+      slope = std::max(0.0, (s.verify_ema[std::size_t(n)] - s.plain_ema) / double(n - 1));
+      break;
+    }
+  }
+  double best_value = 1.0 / s.plain_ema;
+  int best_k = 0;
+  double run = 1.0, stay = 1.0, expected = 1.0;
+  for (int k = 1; k <= kmax; ++k) {
+    const double a = alpha_hat(s, k - 1);
+    if (a <= 0.0) break;
+    run *= a;                                   // a1..ak
+    stay *= a;                                  // probability every candidate of the round is accepted
+    expected += run;                            // E(k) = 1 + a1 + a1a2 + ... + a1..ak
+    const double reject = 1.0 - stay;
+    const double n = double(k + 1);
+    const double verify = s.verify_seen[std::size_t(k + 1)]
+                              ? s.verify_ema[std::size_t(k + 1)]
+                              : s.plain_ema + (n - 1.0) * slope;
+    const double cost = verify + k * s.draft_ema + reject * s.rollback_ema;
+    if (cost <= 0.0) break;
+    const double ratio = expected / cost;
+    if (ratio > best_value) {
+      best_value = ratio;
+      best_k = k;
+    }
+  }
+  return best_k;
+}
+
+}  // namespace spec_detail
+
+// Generates exactly `count` greedy tokens from the state the prompt left: `first_token` is the token the prompt's
+// last row produced, at position `pos`. The drafter's cache must already hold rows 0..pos-1 (fill_cache).
+// `start_hidden` is the trunk residual of position `pos - 1` (the prefill's last row): it fills the drafter's
+// cache row for the token a plain step consumes. Without it the ids stay exact but one cache row a round is left
+// stale, which costs acceptance. The first round decodes a single token whatever the rule says, because that
+// measurement is what a draft has to beat and it keeps this arm's first token identical to a plain run's.
+// Appends to `out`; `stats` is accumulated across calls when non-null.
+inline bool spec_generate(Decoder* decoder, MtpDrafter* drafter, const SpecOptions& options, int first_token,
+                          int pos, const float* start_hidden, int count, std::vector<int>* out, SpecStats* stats,
+                          std::string* error) {
+  using clock = std::chrono::steady_clock;
+  auto ms = [](clock::time_point t0) {
+    return std::chrono::duration<double, std::milli>(clock::now() - t0).count();
+  };
+  if (!decoder || !drafter || !out) {
+    if (error) *error = "spec_generate: null argument";
+    return false;
+  }
+  if (count < 1) {
+    if (error) *error = "spec_generate: count must be positive";
+    return false;
+  }
+  SpecStats local;
+  SpecStats& st = stats ? *stats : local;
+  // The rollback replays the accepted prefix from the verify's own recurrent inputs.
+  if (options.rollback) decoder->record_linear_inputs(true);
+  const auto start = clock::now();
+  const std::size_t target = out->size() + std::size_t(count);
+  out->reserve(target);
+
+  out->push_back(first_token);
+  ++st.tokens;
+  int pending = first_token;   // consumed at `pos`, already emitted
+  const float* hidden = start_hidden;  // trunk residual behind `pending`; null only without a start row
+  const int max_pos = decoder->max_pos();
+  bool first_round = true;  // one plain step first: it is the rate a draft has to beat, and the two arms start alike
+
+  while (out->size() < target) {
+    const int room = max_pos - 1 - pos;  // the verify block occupies pos..pos+k
+    const int kmax = std::min(std::min(options.max_drafts, kernels::BATCH_MAX - 1), room);
+    const int k = first_round ? 0 : (hidden ? spec_detail::choose_drafts(st, options, kmax) : 0);
+
+    if (k <= 0) {
+      // A plain step does not touch the drafter, so the cache row of the token it consumes is written here; the
+      // next round's draft attends over it.
+      if (hidden && options.fill_rows) {
+        const auto t_fill = clock::now();
+        int row_token = pending;
+        if (!drafter->fill_cache(&row_token, hidden, 1, pos, error)) return false;
+        st.fill_ms += ms(t_fill);
+        ++st.fills;
+      }
+      const auto t0 = clock::now();
+      int next = -1;
+      if (!decoder->step(pending, pos, &next, error)) return false;
+      const double dt = ms(t0);
+      st.plain_ms += dt;
+      ++st.plain_steps;
+      spec_detail::ema(&st.plain_ema, dt, 0.5);
+      out->push_back(next);
+      ++st.tokens;
+      pending = next;
+      hidden = decoder->residual_dev();
+      ++pos;
+      first_round = false;
+      continue;
+    }
+
+    // ---- draft ----
+    std::vector<int> cand(std::size_t(k), -1);
+    const auto t_draft = clock::now();
+    if (!drafter->draft_auto(pending, hidden, k, pos, cand.data(), error)) return false;
+    const double draft_ms = ms(t_draft);
+    st.draft_ms += draft_ms;
+    st.drafted += k;
+    st.requested[std::size_t(k)] += 1;
+    spec_detail::ema(&st.draft_ema, draft_ms / k, 0.4);
+
+    // ---- verify ----
+    const auto t_ckpt = clock::now();
+    if (!decoder->checkpoint_gdn(error)) return false;
+    const double ckpt_ms = ms(t_ckpt);
+    st.checkpoint_ms += ckpt_ms;
+
+    std::vector<int> ids(std::size_t(k + 1), -1);
+    ids[0] = pending;
+    for (int i = 0; i < k; ++i) ids[std::size_t(i + 1)] = cand[std::size_t(i)];
+    std::vector<int> next(std::size_t(k + 1), -1);
+    const auto t_verify = clock::now();
+    if (!decoder->step_batch(ids.data(), k + 1, pos, next.data(), error)) return false;
+    const double verify_ms = ms(t_verify);
+    st.verify_ms += verify_ms;
+    st.verify_rows += k + 1;
+
+    // The candidate statistics feed the next round's rule, so they are recorded before it runs.
+    const double seen = verify_ms + ckpt_ms;
+    st.verify_ema[std::size_t(k + 1)] = st.verify_seen[std::size_t(k + 1)]
+                                            ? 0.5 * st.verify_ema[std::size_t(k + 1)] + 0.5 * seen
+                                            : seen;
+    st.verify_seen[std::size_t(k + 1)] = 1;
+
+    int accepted = 0;
+    while (accepted < k && cand[std::size_t(accepted)] == next[std::size_t(accepted)]) ++accepted;
+    st.accepted += accepted;
+    st.accepted_hist[std::size_t(accepted)] += 1;
+    for (int i = 0; i < k; ++i) {
+      if (i > accepted) break;  // candidate i + 1 is only sampled when the earlier ones were accepted
+      ++st.candidate_samples[std::size_t(i)];
+      if (i < accepted) ++st.candidate_hits[std::size_t(i)];
+    }
+
+    // ---- emit: the accepted candidates, then the trunk's own token after them ----
+    for (int i = 0; i < accepted && out->size() < target; ++i) {
+      out->push_back(cand[std::size_t(i)]);
+      ++st.tokens;
+    }
+    if (out->size() < target) {
+      out->push_back(next[std::size_t(accepted)]);
+      ++st.tokens;
+    }
+
+    // ---- advance: the trunk residual of the last accepted row is the next draft's hidden ----
+    const float* row = decoder->batch_residual_dev(accepted);
+    if (accepted == k && row && options.fill_rows) {
+      // The last accepted candidate was never a draft *input*, so no chain wrote its cache row; the verify's
+      // residual of the position before it is what that row needs.
+      const float* before = decoder->batch_residual_dev(k - 1);
+      if (!before) {
+        if (error) *error = "spec_generate: the verify block left no residual row for the last candidate";
+        return false;
+      }
+      const auto t_fill = clock::now();
+      int row_token = cand[std::size_t(k - 1)];
+      if (!drafter->fill_cache(&row_token, before, 1, pos + k, error)) return false;
+      st.fill_ms += ms(t_fill);
+      ++st.fills;
+    }
+    if (!row) {
+      if (error) *error = "spec_generate: the verify block left no residual row";
+      return false;
+    }
+    if (accepted < k && options.rollback) {
+      const auto t_roll = clock::now();
+      if (options.rerun_rollback) {
+        // The A/B arm: restore and run the accepted prefix through the whole trunk again. The ids are the ones
+        // the verify already used, and its result is not needed (the verify's next[accepted] is causally exact),
+        // so this measures the replay against a second full pass at the accepted width.
+        std::vector<int> prefix(ids.begin(), ids.begin() + accepted + 1);
+        std::vector<int> again(prefix.size(), -1);
+        if (!decoder->restore_gdn(error)) return false;
+        if (!decoder->step_batch(prefix.data(), accepted + 1, pos, again.data(), error)) return false;
+      } else if (!decoder->replay_linear_prefix(accepted + 1, error)) {
+        return false;
+      }
+      const double roll_ms = ms(t_roll);
+      st.rollback_ms += roll_ms;
+      ++st.rollbacks;
+      st.replay_rows += accepted + 1;
+      spec_detail::ema(&st.rollback_ema, roll_ms, 0.4);
+    }
+    pending = next[std::size_t(accepted)];
+    hidden = row;
+    pos += accepted + 1;
+    first_round = false;
+    ++st.rounds;
+  }
+
+  st.wall_ms += ms(start);
+  if (options.rollback) decoder->record_linear_inputs(false);
+  return true;
+}
 
 }  // namespace ingine::arch::qwen35moe

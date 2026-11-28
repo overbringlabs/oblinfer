@@ -728,6 +728,14 @@ Decoder::~Decoder() {
                    ba_.attn, ba_.k, ba_.v, ba_.logits, ba_.router_logits, ba_.weights, gdn_ckpt_, conv_ckpt_}) {
     if (p) cudaFree(p);
   }
+  for (int d = 0; d < 2; ++d) {
+    if (!lin_rec_qkv_[d] && !lin_rec_a_[d] && !lin_rec_b_[d] && !gdn_anchor_[d]) continue;
+    cudaSetDevice(d == 0 ? dev0_ : dev1_);
+    for (float* p : {lin_rec_qkv_[d], lin_rec_a_[d], lin_rec_b_[d], gdn_anchor_[d], conv_anchor_[d]}) {
+      if (p) cudaFree(p);
+    }
+  }
+  cudaSetDevice(dev0_);
   if (ba_.partial) cudaFree(ba_.partial);
   for (int* p : {ba_.ids, ba_.argmax, ba_.dev_ids}) {
     if (p) cudaFree(p);
@@ -1852,6 +1860,14 @@ void Decoder::ensure_gdn_checkpoint() {
     acts_[1].conv_ckpt = static_cast<float*>(alloc(conv));
     check(cudaSetDevice(dev0_), "checkpoint device 0");
   }
+  // The anchor is the same pair again, per span in use, so the loop's checkpoint cannot disturb it.
+  const int spans = tp_ ? 2 : 1;
+  for (int d = 0; d < spans; ++d) {
+    check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "anchor device");
+    gdn_anchor_[d] = static_cast<float*>(alloc(state));
+    conv_anchor_[d] = static_cast<float*>(alloc(conv));
+  }
+  check(cudaSetDevice(dev0_), "checkpoint device 0");
   gdn_ckpt_ready_ = true;
 }
 
@@ -1897,6 +1913,190 @@ const float* Decoder::batch_logits(int t) const {
   if (!batch_logits_kept_ || batch_logits_host_.empty()) return nullptr;
   if (t < 0 || std::size_t(t + 1) * VOCAB > batch_logits_host_.size()) return nullptr;
   return batch_logits_host_.data() + std::size_t(t) * VOCAB;
+}
+
+bool Decoder::save_anchor_gdn(std::string* error) {
+  try {
+    ensure_gdn_checkpoint();
+    const std::size_t state = std::size_t(NUM_LINEAR_LAYERS) * LIN_VALUE_HEADS * LIN_KEY_DIM * LIN_VALUE_DIM * 4;
+    const std::size_t conv = std::size_t(NUM_LINEAR_LAYERS) * (CONV_K - 1) * LIN_CONV_DIM * 4;
+    const int spans = tp_ ? 2 : 1;
+    for (int d = 0; d < spans; ++d) {
+      check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "anchor device");
+      const cudaStream_t st = d == 0 ? s_ : s1_;
+      const float* from_state = d == 0 ? gdn_state_ : acts_[1].gdn_state;
+      const float* from_conv = d == 0 ? conv_state_ : acts_[1].conv_state;
+      check(cudaMemcpyAsync(gdn_anchor_[d], from_state, state, cudaMemcpyDeviceToDevice, st), "anchor save state");
+      check(cudaMemcpyAsync(conv_anchor_[d], from_conv, conv, cudaMemcpyDeviceToDevice, st), "anchor save conv");
+      check(cudaStreamSynchronize(st), "anchor save sync");
+    }
+    check(cudaSetDevice(dev0_), "anchor device");
+    return true;
+  } catch (const std::exception& e) {
+    if (error) *error = e.what();
+    return false;
+  }
+}
+
+bool Decoder::restore_anchor_gdn(std::string* error) {
+  try {
+    if (!gdn_ckpt_ready_) throw std::runtime_error("restore_anchor_gdn: no anchor was saved");
+    const std::size_t state = std::size_t(NUM_LINEAR_LAYERS) * LIN_VALUE_HEADS * LIN_KEY_DIM * LIN_VALUE_DIM * 4;
+    const std::size_t conv = std::size_t(NUM_LINEAR_LAYERS) * (CONV_K - 1) * LIN_CONV_DIM * 4;
+    const int spans = tp_ ? 2 : 1;
+    for (int d = 0; d < spans; ++d) {
+      check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "anchor device");
+      const cudaStream_t st = d == 0 ? s_ : s1_;
+      float* to_state = d == 0 ? gdn_state_ : acts_[1].gdn_state;
+      float* to_conv = d == 0 ? conv_state_ : acts_[1].conv_state;
+      check(cudaMemcpyAsync(to_state, gdn_anchor_[d], state, cudaMemcpyDeviceToDevice, st), "anchor restore state");
+      check(cudaMemcpyAsync(to_conv, conv_anchor_[d], conv, cudaMemcpyDeviceToDevice, st), "anchor restore conv");
+      check(cudaStreamSynchronize(st), "anchor restore sync");
+    }
+    check(cudaSetDevice(dev0_), "anchor device");
+    return true;
+  } catch (const std::exception& e) {
+    if (error) *error = e.what();
+    return false;
+  }
+}
+
+// ---- the accept loop: recorded recurrent inputs and the prefix replay ----
+
+const float* Decoder::batch_residual_dev(int t) const {
+  const float* base = tp_ ? tb_[0].x : ba_.x;
+  if (!base || t < 0 || t >= kernels::BATCH_MAX) return nullptr;
+  return base + std::size_t(t) * HIDDEN;
+}
+
+const float* Decoder::chunk_residual_dev(int t) const {
+  const float* base = ca_[0].x;
+  if (!base || t < 0 || t >= kPrefillRows) return nullptr;
+  return base + std::size_t(t) * HIDDEN;
+}
+
+void Decoder::ensure_linear_record() {
+  if (lin_rec_qkv_[0]) return;
+  const int spans = tp_ ? 2 : 1;
+  for (int d = 0; d < spans; ++d) {
+    check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "linear record device");
+    const std::size_t rows = std::size_t(NUM_LINEAR_LAYERS) * kernels::BATCH_MAX;
+    lin_rec_qkv_[d] = static_cast<float*>(alloc(rows * LIN_CONV_DIM * 4));
+    lin_rec_a_[d] = static_cast<float*>(alloc(rows * LIN_VALUE_HEADS * 4));
+    lin_rec_b_[d] = static_cast<float*>(alloc(rows * LIN_VALUE_HEADS * 4));
+  }
+  check(cudaSetDevice(dev0_), "linear record device");
+}
+
+void Decoder::record_linear_layer(int span, int slot, int n, const float* qkv, const float* a, const float* b) {
+  if (!linear_record_) return;
+  ensure_linear_record();
+  const cudaStream_t st = span == 0 ? s_ : s1_;
+  const std::size_t qkv_off = std::size_t(slot) * kernels::BATCH_MAX * LIN_CONV_DIM;
+  const std::size_t gate_off = std::size_t(slot) * kernels::BATCH_MAX * LIN_VALUE_HEADS;
+  check(cudaMemcpyAsync(lin_rec_qkv_[span] + qkv_off, qkv, std::size_t(n) * LIN_CONV_DIM * 4,
+                        cudaMemcpyDeviceToDevice, st), "record conv input");
+  check(cudaMemcpyAsync(lin_rec_a_[span] + gate_off, a, std::size_t(n) * LIN_VALUE_HEADS * 4,
+                        cudaMemcpyDeviceToDevice, st), "record in_proj_a");
+  check(cudaMemcpyAsync(lin_rec_b_[span] + gate_off, b, std::size_t(n) * LIN_VALUE_HEADS * 4,
+                        cudaMemcpyDeviceToDevice, st), "record in_proj_b");
+}
+
+bool Decoder::replay_linear_prefix(int rows, std::string* error) {
+  try {
+    if (!linear_record_) throw std::runtime_error("replay_linear_prefix: the inputs were not recorded");
+    if (!gdn_ckpt_ready_) throw std::runtime_error("replay_linear_prefix: no checkpoint was taken");
+    if (rows < 1 || rows > linear_record_rows_) {
+      throw std::runtime_error("replay_linear_prefix: rows " + std::to_string(rows) + " outside the recorded " +
+                               std::to_string(linear_record_rows_));
+    }
+    if (!restore_gdn(error)) return false;
+    const int spans = tp_ ? 2 : 1;
+    for (int l = 0; l < LAYERS; ++l) {
+      if (is_full_layer(l)) continue;
+      int slot = 0;
+      for (int i = 0; i < l; ++i) slot += is_full_layer(i) ? 0 : 1;
+      const std::string p = layer_name(l, "linear_attn.");
+      for (int d = 0; d < spans; ++d) {
+        check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "replay device");
+        const cudaStream_t st = d == 0 ? s_ : s1_;
+        const std::size_t qkv_off = std::size_t(slot) * kernels::BATCH_MAX * LIN_CONV_DIM;
+        const std::size_t gate_off = std::size_t(slot) * kernels::BATCH_MAX * LIN_VALUE_HEADS;
+        const float* qkv = lin_rec_qkv_[d] + qkv_off;
+        const float* a_in = lin_rec_a_[d] + gate_off;
+        const float* b_in = lin_rec_b_[d] + gate_off;
+        float* qkv2 = tp_ ? tb_[d].qkv2 : ba_.qkv2;
+        float* beta = tp_ ? tb_[d].beta : ba_.beta;
+        float* g = tp_ ? tb_[d].g : ba_.g;
+        float* q_lin = tp_ ? tb_[d].q_lin : ba_.q_lin;
+        float* k_lin = tp_ ? tb_[d].k_lin : ba_.k_lin;
+        float* v_lin = tp_ ? tb_[d].v_lin : ba_.v_lin;
+        float* gout = tp_ ? tb_[d].gout : ba_.gout;
+        float* conv_hist = (tp_ ? acts_[d].conv_state : conv_state_) +
+                           std::size_t(slot) * (CONV_K - 1) * LIN_CONV_DIM;
+        float* state = (tp_ ? acts_[d].gdn_state : gdn_state_) +
+                       std::size_t(slot) * LIN_VALUE_HEADS * LIN_KEY_DIM * LIN_VALUE_DIM;
+        const float* conv_w = tp_ ? tp_layers_[l].conv_w[d] : f32(p + "conv1d.weight");
+        const float* dt_bias = tp_ ? tp_layers_[l].dt_bias[d] : f32(p + "dt_bias");
+        const float* a_log = tp_ ? tp_layers_[l].a_log[d] : f32(p + "A_log");
+
+        kernels::ConvStepsArgs conv;
+        conv.x = qkv;
+        conv.weight = conv_w;
+        conv.history = conv_hist;
+        conv.y = qkv2;
+        conv.conv_dim = LIN_CONV_DIM;
+        conv.n = rows;
+        check(kernels::conv_silu_steps(conv, st), "replay conv");
+
+        kernels::GdnGatesRowsArgs gates;
+        gates.a = a_in;
+        gates.b = b_in;
+        gates.dt_bias = dt_bias;
+        gates.a_log = a_log;
+        gates.beta = beta;
+        gates.g = g;
+        gates.heads = LIN_VALUE_HEADS;
+        gates.rows = rows;
+        check(kernels::gdn_gates_rows(gates, st), "replay gates");
+
+        kernels::GatherQkvRowsArgs gather;
+        gather.qkv = qkv2;
+        gather.q = q_lin;
+        gather.k = k_lin;
+        gather.v = v_lin;
+        gather.key_heads = LIN_KEY_HEADS;
+        gather.key_dim = LIN_KEY_DIM;
+        gather.value_heads = LIN_VALUE_HEADS;
+        gather.value_dim = LIN_VALUE_DIM;
+        gather.rows = rows;
+        gather.grouped = grouped_qkv_;
+        check(kernels::gather_qkv_rows(gather, st), "replay gather");
+
+        kernels::GdnStepsArgs step;
+        step.q = q_lin;
+        step.k = k_lin;
+        step.v = v_lin;
+        step.beta = beta;
+        step.g = g;
+        step.state = state;
+        step.out = gout;
+        step.v_heads = LIN_VALUE_HEADS;
+        step.n = rows;
+        check(kernels::gdn_recurrent_steps(step, st), "replay gdn");
+      }
+    }
+    for (int d = 0; d < spans; ++d) {
+      check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "replay device");
+      check(cudaStreamSynchronize(d == 0 ? s_ : s1_), "replay sync");
+    }
+    check(cudaSetDevice(dev0_), "replay device");
+    linear_record_rows_ = 0;  // one restore per recorded block
+    return true;
+  } catch (const std::exception& e) {
+    if (error) *error = e.what();
+    return false;
+  }
 }
 
 bool Decoder::read_residual(std::vector<float>* out, std::string* error) {
@@ -2129,6 +2329,8 @@ void Decoder::batch_linear_layer(int l, int n) {
   gather.rows = n;
   gather.grouped = grouped_qkv_;
   check(kernels::gather_qkv_rows(gather, s_), "batch gather qkv");
+
+  record_linear_layer(0, slot, n, ba_.qkv, ba_.a, ba_.b);
 
   kernels::GdnStepsArgs step;
   step.q = ba_.q_lin;
@@ -3841,6 +4043,7 @@ bool Decoder::step_batch(const int* ids, int n, int pos, int* next_tokens, std::
     check(cudaSetDevice(dev0_), "set device 0");
     // One token is the single-token step: exact by construction, and faster than a block of one.
     if (n == 1 && !std::getenv("QWEN35MOE_BATCH_AT_ONE")) {
+      linear_record_rows_ = 0;
       return step(ids[0], pos, next_tokens, error);
     }
     if (tp_) {
@@ -3852,11 +4055,13 @@ bool Decoder::step_batch(const int* ids, int n, int pos, int* next_tokens, std::
         batch_residual_host_.resize(std::size_t(n) * HIDDEN);
       }
       last_pos_ = pos + n - 1;
+      linear_record_rows_ = linear_record_ ? n : 0;
       tp_step_batch(ids, n, pos, next_tokens);
       return true;
     }
     ensure_batch();
     last_pos_ = pos + n - 1;
+    linear_record_rows_ = linear_record_ ? n : 0;
     if (DecodeGraph* graph = batch_graph_for(n, pos)) {
       // One replay: the patch (position, ids, output destination) and the launch. The output copy is a node of
       // the graph, so the n ids land in `next_tokens` when the stream drains and the host copies nothing.
@@ -4089,7 +4294,9 @@ void Decoder::enqueue_batch_graph(int n, int pos, DecodeGraphCapture* cap) {
 }
 
 DecodeGraph* Decoder::batch_graph_for(int n, int pos) {
-  if (!use_graph_ || batch_graph_off_) return nullptr;
+  // The accept loop's recording is three copies a layer enqueued between kernels; a captured block would not
+  // carry them, so an armed recording forces the eager form.
+  if (!use_graph_ || batch_graph_off_ || linear_record_) return nullptr;
   const int splits = splits_at(pos + n - 1);
   const int key = n * (kernels::kMaxSplits + 1) + splits;
   const auto hit = batch_graphs_.find(key);
@@ -5428,6 +5635,8 @@ void Decoder::tp_batch_linear_layer(int l, int n) {
     gather.rows = n;
     gather.grouped = grouped_qkv_;
     check(kernels::gather_qkv_rows(gather, st), "tp batch gather qkv");
+
+    record_linear_layer(d, slot, n, a.qkv, a.a, a.b);
 
     kernels::GdnStepsArgs step;
     step.q = a.q_lin;
