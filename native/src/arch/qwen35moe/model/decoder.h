@@ -87,7 +87,11 @@ class Decoder {
   // queries them — row 8 of a chunk attends to rows 0..7 of it. The head runs only on `head_rows`, read back in
   // that order, VOCAB floats each. Under tp-output the output-axis layout has no chunked form and this ingests a
   // token at a time, exactly as step_batch_ingest does.
-  static constexpr int kPrefillRows = 128;  // the widest chunk the chunk state is allocated for
+  // The widest chunk the chunk state is allocated for. 128 was the first width that made the grouped expert block
+  // pay; 256 is where an expert sees eight rows instead of four, which is the next step on its staging cost, and the
+  // chunk state's cost is linear in it (the largest buffer, the tp grouped-MoE stage, is 12,288 floats a row).
+  // The default chunk stays at kPrefillChunk; QWEN35MOE_PREFILL_CHUNK selects up to this.
+  static constexpr int kPrefillRows = 256;
   bool step_chunk_ingest(const int* ids, int n, int pos, const int* head_rows, int head_count, float* logits,
                          std::string* error);
   // Logits of position t of the last step_batch (VOCAB values), or null when they were not kept: the block
