@@ -782,6 +782,9 @@ class Decoder {
   bool chunk_gdn_scan_ = true;
   int chunk_attn_tile_ = kernels::PREFILL_TILE_Q;
   int chunk_attn_splits_ = 0;  // 0 takes the rule in chunk_attn_splits
+  // QWEN35MOE_ATTN_MMA=1 selects the tensor-core attention form (kernels/attn/attn_mma.cuh): the chunk's 32-row
+  // tile and the decode split kernel's eight-head KV-group block. The FFMA paths stay the default and unchanged.
+  bool attn_mma_ = false;
   // PrefillSplitState per (query head, chunk row, split): the chunked mixer's only scratch beyond the batch
   // block's. One per span, sized for the widest head range a span runs.
   static constexpr int kChunkAttnSplits = 4;

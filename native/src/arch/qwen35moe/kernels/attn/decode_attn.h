@@ -37,6 +37,12 @@ inline constexpr int kMaxSplits = 64;
 // `d * (q - 8)`, behind the same one fp16 scale per block.
 enum class KvType : int { Bf16 = 0, Q8_0 = 1, Q4_0 = 2 };
 
+// Arithmetic form of the attention entry points. Ffma is the shipped path and stays the default, so every
+// existing caller and every existing 1e-5 gate is untouched. Mma stages each KV tile to f16 in shared memory
+// once per position and runs m16n8k16 tensor-core fragments for the score and value passes (attn_mma.cuh); it
+// carries its own error bound, an order below the cache's own quantisation.
+enum AttnImpl : int { kAttnFfma = 0, kAttnMma = 1 };
+
 inline constexpr int KV_BLOCK = 32;
 
 // Every block format keeps two parallel arrays in one allocation: the values first, then one __half scale per
@@ -126,6 +132,9 @@ struct DecodeAttnArgs {
   // layout is then [rows, kv_heads, ATTN_HEAD_DIM], so the same index arithmetic serves both.
   int kv_heads = ATTN_KV_HEADS;
   int kv_head_base = 0;
+  // kAttnMma runs the split kernel's tensor-core form. It needs `partial` (it is a split-kernel variant) and
+  // falls back to the FFMA single-pass kernel without one.
+  int impl = kAttnFfma;
 };
 
 // Rows the cache pointers span: the band width when a band is set, otherwise the whole capacity. The scale

@@ -35,6 +35,41 @@ constexpr int DIMS_PER_LANE = 16;
 constexpr int LANES_PER_POS = D / DIMS_PER_LANE;  // sixteen lanes cover one position
 constexpr int POS_PER_BLOCK_STEP = (D / 32) * (32 / LANES_PER_POS);  // eight warps x two streams = 16
 
+// The tensor-core form (attn_mma.cuh) stages each KV tile to f16 before it multiplies, so its error floor is the
+// f16 round of the staged operands: 2.4e-4 relative per element, an order below the cache's own q8_0
+// quantisation (5.8e-3). The FFMA kernels keep their 1e-5 gate; this path carries the two bounds its operands
+// justify:
+//   * RMS error over the head's 256 outputs <= 1e-3 of the reference rms, measured 2.0e-4..4.0e-4.
+//   * worst single element <= 5e-3 of the rms, measured 2.6e-3 (one token is a small sample, so the tail bound
+//     is tighter than the chunk's).
+constexpr double kMmaRmsTol = 1e-3;
+constexpr double kMmaMaxTol = 5e-3;
+
+// The mma path's gate: both the RMS and the worst element, so a localised fault cannot hide under a good average
+// and a drifting average cannot hide under a loose tail bound.
+bool close_mma(const char* tag, const std::vector<float>& got, const std::vector<float>& ref) {
+  double worst = 0.0, sum2 = 0.0, err2 = 0.0;
+  std::size_t at = 0, bad = 0;
+  for (std::size_t i = 0; i < ref.size(); ++i) {
+    const double e = double(got[i]) - double(ref[i]);
+    sum2 += double(ref[i]) * double(ref[i]);
+    err2 += e * e;
+    if (!std::isfinite(got[i])) ++bad;
+    if (std::fabs(e) > worst) {
+      worst = std::fabs(e);
+      at = i;
+    }
+  }
+  const double rms = std::sqrt(sum2 / double(ref.size()));
+  const double e_rms = std::sqrt(err2 / double(ref.size()));
+  const bool ok = bad == 0 && e_rms <= kMmaRmsTol * rms && worst <= kMmaMaxTol * rms;
+  std::printf("%s %s: err_rms=%.3e (%.2e of rms, tol %.0e) max_abs=%.3e (%.2e of rms, tol %.0e)%s"
+              " worst=head %zu dim %d\n",
+              ok ? "PASS" : "FAIL", tag, e_rms, e_rms / rms, kMmaRmsTol, worst, worst / rms, kMmaMaxTol,
+              bad ? " non-finite" : "", at / D, int(at % D));
+  return ok;
+}
+
 // The CUDA comparison needs the arch the pack builds for; `--force` runs it on any device, which is how the
 // kernel gets checked on a local card before the sm_120 run.
 bool have_usable_gpu(bool force) {
@@ -56,9 +91,12 @@ bool have_usable_gpu(bool force) {
 bool close(const char* tag, const std::vector<float>& got, const std::vector<float>& ref, double tol = 1e-5) {
   double worst = 0.0, rms = 0.0;
   std::size_t at = 0;
+  // A NaN compares false against every bound, so a non-finite output would pass the ratio test silently.
+  std::size_t bad = 0;
   for (std::size_t i = 0; i < ref.size(); ++i) {
     const double e = std::fabs(double(got[i]) - double(ref[i]));
     rms += double(ref[i]) * double(ref[i]);
+    if (!std::isfinite(got[i])) ++bad;
     if (e > worst) {
       worst = e;
       at = i;
@@ -66,9 +104,11 @@ bool close(const char* tag, const std::vector<float>& got, const std::vector<flo
   }
   rms = std::sqrt(rms / double(ref.size()));
   const double ratio = worst / (rms > 1e-12 ? rms : 1.0);
-  std::printf("%s %s: max_abs=%.3e rms(ref)=%.3e ratio=%.3e (tol %.1e) worst=head %zu dim %d\n",
-              ratio <= tol ? "PASS" : "FAIL", tag, worst, rms, ratio, tol, at / D, int(at % D));
-  return ratio <= tol;
+  const bool ok = ratio <= tol && bad == 0;
+  std::printf("%s %s: max_abs=%.3e rms(ref)=%.3e ratio=%.3e (tol %.1e)%s worst=head %zu dim %d\n",
+              ok ? "PASS" : "FAIL", tag, worst, rms, ratio, tol, bad ? " non-finite" : "", at / D,
+              int(at % D));
+  return ok;
 }
 
 // The kernel's own quantisation, mirrored on the host: one fp16 scale per 32-value block over the values array.
@@ -225,6 +265,72 @@ bool run_split_case(const char* tag, int pos, int max_pos, int splits, attn::KvT
   return ok && sane;
 }
 
+// The same case through the tensor-core split kernel: against the FP64 oracle at the mma bound, and against the
+// FFMA split kernel over the same bytes, which is the A/B the two paths owe each other.
+bool mma_case(const char* tag, int pos, int max_pos, int splits, attn::KvType tk, attn::KvType tv,
+              unsigned seed) {
+  Case c = make_case(pos, max_pos, tk, tv, seed);
+  std::vector<float> ref(std::size_t(H) * D, 0.0f);
+  attn::DecodeAttnArgs ref_args = base_args(c, ref.data());
+  attn::decode_attention_cpu(ref_args);
+
+  DeviceArray<float> dq(c.q), dk(c.k_new), dv(c.v_new), dout(std::size_t(H) * D);
+  DeviceArray<std::uint8_t> dkc(c.kc), dvc(c.vc);
+  DeviceArray<attn::SplitState> dpart(std::size_t(H) * splits);
+  attn::DecodeAttnArgs a = base_args(c, dout.get());
+  a.q = dq.get();
+  a.k_new = dk.get();
+  a.v_new = dv.get();
+  a.k_cache = dkc.get();
+  a.v_cache = dvc.get();
+  a.partial = dpart.get();
+  a.splits = splits;
+
+  a.impl = attn::kAttnFfma;
+  if (attn::decode_attention(a, nullptr) != cudaSuccess) {
+    std::printf("FAIL %s: ffma launch\n", tag);
+    return false;
+  }
+  INGINE_TEST_CUDA(cudaStreamSynchronize(nullptr));
+  const std::vector<float> ffma = dout.download();
+
+  a.impl = attn::kAttnMma;
+  if (attn::decode_attention(a, nullptr) != cudaSuccess) {
+    std::printf("FAIL %s: mma launch\n", tag);
+    return false;
+  }
+  INGINE_TEST_CUDA(cudaStreamSynchronize(nullptr));
+  const std::vector<float> mma = dout.download();
+
+  char name[192];
+  std::snprintf(name, sizeof name, "%s mma (%s cache, %d splits)", tag, cache_name(tk, tv), splits);
+  bool ok = close_mma(name, mma, ref);
+  std::snprintf(name, sizeof name, "%s mma vs ffma (%s cache, %d splits)", tag, cache_name(tk, tv), splits);
+  ok = close_mma(name, mma, ffma) && ok;
+
+  const std::vector<attn::SplitState> states = dpart.download();
+  int empty = 0;
+  bool sane = true;
+  for (int h = 0; h < H; ++h) {
+    for (int s = 0; s < splits; ++s) {
+      const attn::SplitState& st = states[std::size_t(h) * splits + s];
+      if (st.m == -INFINITY) {
+        ++empty;
+        if (st.l != 0.0f) sane = false;
+        for (int d = 0; d < D; ++d)
+          if (st.acc[d] != 0.0f) sane = false;
+        continue;
+      }
+      if (!std::isfinite(st.m) || !std::isfinite(st.l) || st.l <= 0.0f) sane = false;
+      for (int d = 0; d < D; ++d)
+        if (!std::isfinite(st.acc[d])) sane = false;
+    }
+  }
+  std::printf("%s %s mma: partial states sane (%d of %d empty)\n", sane ? "PASS" : "FAIL", tag, empty,
+              H * splits);
+  return ok && sane;
+}
+
 // Disjoint head-range launches must rebuild the full-range launch bit for bit: same kernel, same bytes, so any
 // difference means the lane-to-dimension mapping shifted with the head index.
 constexpr float kSentinel = 1234.5f;
@@ -241,7 +347,8 @@ bool bitwise_equal(const char* tag, const std::vector<float>& got, const std::ve
   return true;
 }
 
-bool head_range_case(int pos, int splits, attn::KvType tk, attn::KvType tv) {
+bool head_range_case(int pos, int splits, attn::KvType tk, attn::KvType tv,
+                     int impl = attn::kAttnFfma) {
   Case c = make_case(pos, 2048, tk, tv, 21);
   DeviceArray<float> dq(c.q), dk(c.k_new), dv(c.v_new);
   DeviceArray<std::uint8_t> dkc(c.kc), dvc(c.vc);
@@ -249,6 +356,7 @@ bool head_range_case(int pos, int splits, attn::KvType tk, attn::KvType tv) {
   DeviceArray<float> dfull(std::size_t(H) * D), dgot(std::size_t(H) * D);
 
   attn::DecodeAttnArgs full = base_args(c, dfull.get());
+  full.impl = impl;
   full.q = dq.get();
   full.k_new = dk.get();
   full.v_new = dv.get();
@@ -306,7 +414,7 @@ bool head_range_case(int pos, int splits, attn::KvType tk, attn::KvType tv) {
 }
 
 // An empty split range must write the inert state (m = -inf, l = 0, acc = 0) and must not poison the merge.
-bool empty_range_case() {
+bool empty_range_case(int impl = attn::kAttnFfma) {
   const int pos = 33, splits = attn::kMaxSplits;  // 34 positions over 64 ranges: 30 ranges get nothing
   Case c = make_case(pos, 64, attn::KvType::Q8_0, attn::KvType::Q8_0, 31);
   std::vector<float> ref(std::size_t(H) * D, 0.0f);
@@ -324,6 +432,7 @@ bool empty_range_case() {
   a.v_cache = dvc.get();
   a.partial = dpart.get();
   a.splits = splits;
+  a.impl = impl;
   if (attn::decode_attention(a, nullptr) != cudaSuccess) {
     std::printf("FAIL empty ranges: launch\n");
     return false;
@@ -345,7 +454,9 @@ bool empty_range_case() {
   }
   std::printf("%s empty ranges: %d ranges kept the inert state, no NaN in the merge\n",
               ok ? "PASS" : "FAIL", inert);
-  return ok && close("empty ranges merged", dout.download(), ref);
+  const std::vector<float> merged = dout.download();
+  return ok && (impl == attn::kAttnMma ? close_mma("empty ranges merged", merged, ref)
+                                      : close("empty ranges merged", merged, ref));
 }
 
 bool invalid_range_case() {
@@ -378,13 +489,14 @@ bool invalid_range_case() {
 // Manual on the target card: one token's attention pass at the serving depth. `heads` narrows the head range, so
 // the per-head cost of a narrow launch shows whether the cache rows are served from L2 across the query heads
 // that share a KV head, or from DRAM once per head.
-int bench_mode(int depth, int splits, attn::KvType type, int heads) {
+int bench_mode(int depth, int splits, attn::KvType type, int heads, int impl = attn::kAttnFfma) {
   Case c = make_case(depth - 1, depth, type, type, 5);
   DeviceArray<float> dq(c.q), dk(c.k_new), dv(c.v_new), dout(std::size_t(H) * D);
   DeviceArray<std::uint8_t> dkc(c.kc), dvc(c.vc);
   DeviceArray<attn::SplitState> dpart(std::size_t(H) * splits);
   attn::DecodeAttnArgs a = base_args(c, dout.get());
   a.head_count = heads;
+  a.impl = impl;
   a.q = dq.get();
   a.k_new = dk.get();
   a.v_new = dv.get();
@@ -412,9 +524,9 @@ int bench_mode(int depth, int splits, attn::KvType type, int heads) {
   // cache read once per query head. `ns/pos-head` is the cost that a narrower head range must not change if the
   // rows are served once and reused; it falls only when the launch leaves the machine idle.
   const double demanded = 2.0 * double(attn::kv_cache_bytes(type, depth)) * (double(heads) / KV);
-  std::printf("bench %s depth %d splits %d heads %d: %.1f us, %.1f GB/s demanded, %.3f ns/pos-head\n",
-              kv_label(type), depth, splits, heads, us, demanded / (us * 1e-6) / 1e9,
-              us * 1000.0 / (double(depth) * heads));
+  std::printf("bench %s %s depth %d splits %d heads %d: %.1f us, %.1f GB/s demanded, %.3f ns/pos-head\n",
+              kv_label(type), impl == attn::kAttnMma ? "mma" : "ffma", depth, splits, heads, us,
+              demanded / (us * 1e-6) / 1e9, us * 1000.0 / (double(depth) * heads));
   cudaEventDestroy(e0);
   cudaEventDestroy(e1);
   return 0;
@@ -423,12 +535,13 @@ int bench_mode(int depth, int splits, attn::KvType type, int heads) {
 }  // namespace
 
 int main(int argc, char** argv) {
-  bool bench = false, force = false;
+  bool bench = false, force = false, memcheck = false;
   std::vector<std::string> rest;
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];
     if (a == "--bench") bench = true;
     else if (a == "--force") force = true;
+    else if (a == "--memcheck") memcheck = true;
     else rest.push_back(a);
   }
 
@@ -436,6 +549,31 @@ int main(int argc, char** argv) {
   static_assert(POS_PER_BLOCK_STEP == 16, "a block step covers eight warps times two position streams");
 
   if (!have_usable_gpu(force)) return kSkip;
+  if (memcheck) {
+    // One tensor-core decode at the serving depth, for `compute-sanitizer --tool memcheck`: one launch touches
+    // every staged row, every probability tile and the whole split state, so a stray access shows up here.
+    const int depth = 258048, splits = attn::kMaxSplits;
+    Case c = make_case(depth - 1, depth, attn::KvType::Q8_0, attn::KvType::Q8_0, 5);
+    DeviceArray<float> dq(c.q), dk(c.k_new), dv(c.v_new), dout(std::size_t(H) * D);
+    DeviceArray<std::uint8_t> dkc(c.kc), dvc(c.vc);
+    DeviceArray<attn::SplitState> dpart(std::size_t(H) * splits);
+    attn::DecodeAttnArgs a = base_args(c, dout.get());
+    a.q = dq.get();
+    a.k_new = dk.get();
+    a.v_new = dv.get();
+    a.k_cache = dkc.get();
+    a.v_cache = dvc.get();
+    a.partial = dpart.get();
+    a.splits = splits;
+    a.impl = attn::kAttnMma;
+    if (attn::decode_attention(a, nullptr) != cudaSuccess) {
+      std::printf("FAIL memcheck: mma launch\n");
+      return 1;
+    }
+    INGINE_TEST_CUDA(cudaStreamSynchronize(nullptr));
+    std::printf("memcheck decode: one mma launch at depth %d, %d splits\n", depth, splits);
+    return 0;
+  }
   if (bench) {
     const int depth = rest.size() > 0 ? std::atoi(rest[0].c_str()) : 262144;
     const int splits = rest.size() > 1 ? std::atoi(rest[1].c_str()) : attn::kMaxSplits;
@@ -443,7 +581,8 @@ int main(int argc, char** argv) {
                               : rest.size() > 2 && rest[2] == "q4_0" ? attn::KvType::Q4_0
                                                                      : attn::KvType::Q8_0;
     const int heads = rest.size() > 3 ? std::atoi(rest[3].c_str()) : H;
-    return bench_mode(depth, splits, type, heads);
+    const bool mma = rest.size() > 4 && rest[4] == "mma";
+    return bench_mode(depth, splits, type, heads, mma ? attn::kAttnMma : attn::kAttnFfma);
   }
 
   bool ok = true;
@@ -470,6 +609,23 @@ int main(int argc, char** argv) {
   ok &= head_range_case(1023, attn::kMaxSplits, attn::KvType::Q8_0, attn::KvType::Q8_0);
   ok &= head_range_case(600, 32, attn::KvType::Bf16, attn::KvType::Q8_0);
   ok &= invalid_range_case();
+
+  // The tensor-core split kernel: every KvType pair against the FP64 oracle and against the FFMA split kernel at
+  // the mma bound, at block-step tails, at a depth past one tile, and with a full 64-column split plan.
+  for (attn::KvType tk : types) {
+    for (attn::KvType tv : types) {
+      ok &= mma_case("pos 33", 33, 64, 4, tk, tv,
+                     101u + unsigned(static_cast<int>(tk)) * 7u + unsigned(static_cast<int>(tv)));
+      ok &= mma_case("pos 600", 600, 608, 16, tk, tv,
+                     201u + unsigned(static_cast<int>(tk)) * 7u + unsigned(static_cast<int>(tv)));
+    }
+  }
+  ok &= mma_case("pos 2049", 2049, 2064, attn::kMaxSplits, attn::KvType::Q8_0, attn::KvType::Q8_0, 211);
+  ok &= mma_case("pos 1", 1, 64, 2, attn::KvType::Q8_0, attn::KvType::Q8_0, 212);
+  ok &= mma_case("pos 31", 31, 64, 2, attn::KvType::Q8_0, attn::KvType::Q4_0, 213);
+  ok &= empty_range_case(attn::kAttnMma);
+  ok &= head_range_case(1023, attn::kMaxSplits, attn::KvType::Q8_0, attn::KvType::Q8_0, attn::kAttnMma);
+  ok &= head_range_case(600, 32, attn::KvType::Bf16, attn::KvType::Q8_0, attn::kAttnMma);
 
   if (!ok) {
     std::printf("FAILURES\n");

@@ -45,6 +45,42 @@ constexpr int NARROW = attn::PREFILL_TILE_Q;        // 32 rows, 256 threads: the
 constexpr int WIDE = attn::PREFILL_TILE_Q_WIDE;     // 64 rows, 512 threads
 constexpr float kSentinel = 1234.5f;
 
+// The tensor-core chunk stages every KV tile to f16 before it multiplies, so its error floor is the f16 round of
+// the staged operands: 2.4e-4 relative per element, an order below the cache's own q8_0 quantisation (5.8e-3).
+// The FFMA chunk keeps the pack's 1e-5 gate; the mma form carries the two bounds its operands justify:
+//   * RMS error over the whole chunk <= 1e-3 of the reference rms. Measured 2.6e-4..3.9e-4, i.e. the f16
+//     operand floor once the softmax's average has spread it out.
+//   * worst single element <= 2e-2 of the rms. Measured 8.0e-3 at n = 512 (2 M samples of a flat softmax, where
+//     the reference rms is smallest); it is a tail statistic, so it is bounded separately instead of being
+//     allowed to set the average.
+constexpr double kMmaRmsTol = 1e-3;
+constexpr double kMmaMaxTol = 2e-2;
+
+// The mma path's gate: both the RMS and the worst element, so a localised fault cannot hide under a good average
+// and a drifting average cannot hide under a loose tail bound.
+bool close_mma(const char* tag, const std::vector<float>& got, const std::vector<float>& ref) {
+  double worst = 0.0, sum2 = 0.0, err2 = 0.0;
+  std::size_t at = 0, bad = 0;
+  for (std::size_t i = 0; i < ref.size(); ++i) {
+    const double e = double(got[i]) - double(ref[i]);
+    sum2 += double(ref[i]) * double(ref[i]);
+    err2 += e * e;
+    if (!std::isfinite(got[i])) ++bad;
+    if (std::fabs(e) > worst) {
+      worst = std::fabs(e);
+      at = i;
+    }
+  }
+  const double rms = std::sqrt(sum2 / double(ref.size()));
+  const double e_rms = std::sqrt(err2 / double(ref.size()));
+  const bool ok = bad == 0 && e_rms <= kMmaRmsTol * rms && worst <= kMmaMaxTol * rms;
+  std::printf("%s %s: err_rms=%.3e (%.2e of rms, tol %.0e) max_abs=%.3e (%.2e of rms, tol %.0e)%s"
+              " worst=row %zu head %zu\n",
+              ok ? "PASS" : "FAIL", tag, e_rms, e_rms / rms, kMmaRmsTol, worst, worst / rms, kMmaMaxTol,
+              bad ? " non-finite" : "", at / (D * H), (at / D) % H);
+  return ok;
+}
+
 bool have_usable_gpu(bool force) {
   int n = 0;
   if (cudaGetDeviceCount(&n) != cudaSuccess || n == 0) {
@@ -76,9 +112,12 @@ const char* cache_name(attn::KvType tk, attn::KvType tv) {
 bool close(const char* tag, const std::vector<float>& got, const std::vector<float>& ref, double tol = 1e-5) {
   double worst = 0.0, rms = 0.0;
   std::size_t at = 0;
+  // A NaN compares false against every bound, so a non-finite output would pass the ratio test silently.
+  std::size_t bad = 0;
   for (std::size_t i = 0; i < ref.size(); ++i) {
     const double e = std::fabs(double(got[i]) - double(ref[i]));
     rms += double(ref[i]) * double(ref[i]);
+    if (!std::isfinite(got[i])) ++bad;
     if (e > worst) {
       worst = e;
       at = i;
@@ -91,10 +130,11 @@ bool close(const char* tag, const std::vector<float>& got, const std::vector<flo
     err2 += e * e;
   }
   const double ratio = worst / (rms > 1e-12 ? rms : 1.0);
-  std::printf("%s %s: max_abs=%.3e rms(ref)=%.3e ratio=%.3e err_rms=%.3e (tol %.1e) worst=row %zu head %zu\n",
-              ratio <= tol ? "PASS" : "FAIL", tag, worst, rms, ratio, std::sqrt(err2 / double(ref.size())), tol,
-              at / (D * H), (at / D) % H);
-  return ratio <= tol;
+  const bool ok = ratio <= tol && bad == 0;
+  std::printf("%s %s: max_abs=%.3e rms(ref)=%.3e ratio=%.3e err_rms=%.3e (tol %.1e)%s worst=row %zu head %zu\n",
+              ok ? "PASS" : "FAIL", tag, worst, rms, ratio, std::sqrt(err2 / double(ref.size())), tol,
+              bad ? " non-finite" : "", at / (D * H), (at / D) % H);
+  return ok;
 }
 
 bool bitwise_equal(const char* tag, const std::vector<float>& got, const std::vector<float>& ref) {
@@ -168,6 +208,7 @@ struct Case {
   int n = 0;
   int max_pos = 0;
   attn::KvType tk = attn::KvType::Q8_0, tv = attn::KvType::Q8_0;
+  int impl = attn::kAttnFfma;
   std::vector<float> q, k_new, v_new;
   std::vector<std::uint8_t> kc, vc;
 };
@@ -221,13 +262,15 @@ attn::PrefillAttnArgs host_args(Case& c, float* out) {
   a.max_pos = c.max_pos;
   a.kv_type_k = c.tk;
   a.kv_type_v = c.tv;
+  a.impl = c.impl;
   return a;
 }
 
 // One chunk on the device against the FP64 reference over the same bytes.
 bool parity_case(const char* tag, int pos0, int n, int max_pos, int tile_q, int splits, attn::KvType tk,
-                 attn::KvType tv, unsigned seed) {
+                 attn::KvType tv, unsigned seed, int impl = attn::kAttnFfma) {
   Case c = make_case(pos0, n, max_pos, tk, tv, seed);
+  c.impl = impl;
   Case cpu = c;
   std::vector<float> ref(std::size_t(n) * H * D, 0.0f);
   attn::prefill_attention_cpu(host_args(cpu, ref.data()));
@@ -251,10 +294,10 @@ bool parity_case(const char* tag, int pos0, int n, int max_pos, int tile_q, int 
   INGINE_TEST_CUDA(cudaStreamSynchronize(nullptr));
 
   char name[192];
-  std::snprintf(name, sizeof name, "%s n %d pos0 %d tile %d splits %d (%s cache)", tag, n, pos0, tile_q, splits,
-                cache_name(tk, tv));
+  std::snprintf(name, sizeof name, "%s n %d pos0 %d tile %d splits %d (%s cache)%s", tag, n, pos0, tile_q, splits,
+                cache_name(tk, tv), impl == attn::kAttnMma ? " mma" : "");
   const std::vector<float> got_all = dout.download();
-  bool ok = close(name, got_all, ref);
+  bool ok = impl == attn::kAttnMma ? close_mma(name, got_all, ref) : close(name, got_all, ref);
   {
     // The device store and the FP64 mirror must leave the same bytes, or the two sides are not comparing the
     // same cache at all.
@@ -314,8 +357,10 @@ bool parity_case(const char* tag, int pos0, int n, int max_pos, int tile_q, int 
 // The chunk against the shipped path it replaces: n single-token decode calls over the same cache. Both are
 // FP32 implementations of the same softmax, so the bar is the same 1e-5 of the reference rms; the number
 // printed is the kernel-to-kernel difference.
-bool shipped_decode_case(const char* tag, int pos0, int n, attn::KvType type, unsigned seed) {
+bool shipped_decode_case(const char* tag, int pos0, int n, attn::KvType type, unsigned seed,
+                         int impl = attn::kAttnFfma) {
   Case c = make_case(pos0, n, pos0 + n + 8, type, type, seed);
+  c.impl = impl;
   const int max_pos = c.max_pos;
 
   DeviceArray<float> cq(c.q), ck(c.k_new), cv(c.v_new), cout(std::size_t(n) * H * D);
@@ -357,9 +402,9 @@ bool shipped_decode_case(const char* tag, int pos0, int n, attn::KvType type, un
   INGINE_TEST_CUDA(cudaStreamSynchronize(nullptr));
 
   char name[160];
-  std::snprintf(name, sizeof name, "%s: chunk n %d at pos0 %d vs %d single-token calls (%s)", tag, n, pos0, n,
-                kv_label(type));
-  return close(name, chunk, dout.download());
+  std::snprintf(name, sizeof name, "%s: chunk n %d at pos0 %d vs %d single-token calls (%s)%s", tag, n, pos0, n,
+                kv_label(type), impl == attn::kAttnMma ? " mma" : "");
+  return impl == attn::kAttnMma ? close_mma(name, chunk, dout.download()) : close(name, chunk, dout.download());
 }
 
 bool run_chunk(const Case& in, std::vector<float>& out) {
@@ -382,9 +427,11 @@ bool run_chunk(const Case& in, std::vector<float>& out) {
 // The causal staircase, in the direction that can fail: perturb the chunk's rows from `cut` up and require
 // every row below it to stay bit here for bit, while at least one row at or above it moves. Then the same for
 // a cache poisoned above the chunk, which no query may read at all.
-bool causal_case(int pos0, int n, attn::KvType type) {
+bool causal_case(int pos0, int n, attn::KvType type, int impl = attn::kAttnFfma) {
   Case c = make_case(pos0, n, pos0 + n + 16, type, type, 91);
+  c.impl = impl;
   Case clean = make_case(pos0, n, pos0 + n + 16, type, type, 91, /*poison_future=*/false);
+  clean.impl = impl;
   const int cut = n / 2;
 
   std::vector<float> base(std::size_t(n) * H * D, 0.0f), bumped(base.size()), quiet(base.size());
@@ -417,8 +464,9 @@ bool causal_case(int pos0, int n, attn::KvType type) {
       if (t >= cut && !same) above_moved = true;
     }
   }
-  std::printf("%s causal staircase (n %d, cut %d, %s): rows below the cut unchanged, rows above moved\n",
-              below_same && above_moved ? "PASS" : "FAIL", n, cut, kv_label(type));
+  std::printf("%s causal staircase (n %d, cut %d, %s%s): rows below the cut unchanged, rows above moved\n",
+              below_same && above_moved ? "PASS" : "FAIL", n, cut, kv_label(type),
+              impl == attn::kAttnMma ? " mma" : "");
   if (!below_same) std::printf("      a row below the cut read rows it must not see\n");
   if (!above_moved) std::printf("      the perturbation never reached the outputs, the case proves nothing\n");
   return ok && below_same && above_moved;
@@ -427,13 +475,14 @@ bool causal_case(int pos0, int n, attn::KvType type) {
 // Head split across two cards: card c holds one KV head (kv_heads = 1, kv_head_base = c) and attends the eight
 // query heads that group onto it, which is how the two cards run prefill without exchanging anything. The two
 // halves must rebuild the single-cache FP64 result.
-bool head_split_case(int pos0, int n, attn::KvType type, unsigned seed) {
+bool head_split_case(int pos0, int n, attn::KvType type, unsigned seed, int impl = attn::kAttnFfma) {
   int devices = 0;
   INGINE_TEST_CUDA(cudaGetDeviceCount(&devices));
   const bool two = devices >= 2;
   if (!two) std::printf("note head split: one device, the two halves run in sequence\n");
 
   Case c = make_case(pos0, n, pos0 + n + 8, type, type, seed);
+  c.impl = impl;
   Case cpu = c;
   std::vector<float> ref(std::size_t(n) * H * D, 0.0f);
   attn::prefill_attention_cpu(host_args(cpu, ref.data()));
@@ -491,9 +540,10 @@ bool head_split_case(int pos0, int n, attn::KvType type, unsigned seed) {
       }
     }
     char tag[160];
-    std::snprintf(tag, sizeof tag, "head split card %d (heads %d..%d, %s, two devices %d)", card,
-                  card * (H / 2), card * (H / 2) + H / 2 - 1, kv_label(type), int(two));
-    ok = close(tag, mine, want) && ok;
+    std::snprintf(tag, sizeof tag, "head split card %d (heads %d..%d, %s%s, two devices %d)", card,
+                  card * (H / 2), card * (H / 2) + H / 2 - 1, kv_label(type),
+                  impl == attn::kAttnMma ? " mma" : "", int(two));
+    ok = (impl == attn::kAttnMma ? close_mma(tag, mine, want) : close(tag, mine, want)) && ok;
   }
   if (two) INGINE_TEST_CUDA(cudaSetDevice(0));
   return ok;
@@ -619,7 +669,8 @@ struct BenchCtx {
 };
 
 double time_prefill(const BenchCtx& b, int pos0, int n, int row_off, int tile_q, int splits,
-                    attn::PrefillSplitState* partial, int iters, double* demanded) {
+                    attn::PrefillSplitState* partial, int iters, double* demanded,
+                    int impl = attn::kAttnFfma) {
   attn::PrefillAttnArgs a;
   a.q = b.q->get() + std::size_t(row_off) * H * D;
   a.k_new = b.k_new->get() + std::size_t(row_off) * KV * D;
@@ -628,6 +679,7 @@ double time_prefill(const BenchCtx& b, int pos0, int n, int row_off, int tile_q,
   a.v_cache = b.vc->get();
   a.kv_type_k = b.type;
   a.kv_type_v = b.type;
+  a.impl = impl;
   a.out = b.out->get();
   a.pos0 = pos0;
   a.n = n;
@@ -686,7 +738,7 @@ double time_shipped(const BenchCtx& b, int pos0, int n, int row_off, int splits,
   return us;
 }
 
-int bench_mode() {
+int bench_mode(int impl = attn::kAttnFfma) {
   int sms = 70;
   cudaDeviceProp p{};
   if (cudaGetDeviceProperties(&p, 0) == cudaSuccess) sms = p.multiProcessorCount;
@@ -696,7 +748,8 @@ int bench_mode() {
   const attn::KvType type = attn::KvType::Q8_0;
   const int shipped_splits = std::max(1, std::min(attn::kMaxSplits, sms / 4));
 
-  std::printf("bench: %s, one layer, one card, q8_0 cache, %d SMs\n", p.name, sms);
+  std::printf("bench: %s, one layer, one card, q8_0 cache, %d SMs, %s\n", p.name, sms,
+              impl == attn::kAttnMma ? "mma tiles" : "ffma lanes");
   std::printf("bench: shipped path = batch_attention over 8-row blocks, %d columns (the decoder's rule)\n",
               shipped_splits);
   std::printf("%-8s %5s %9s %10s %6s %9s %10s %6s\n", "depth", "n", "pref_us", "pref_GB/s", "tile",
@@ -729,7 +782,8 @@ int bench_mode() {
       const int row_off = max_n - n;
       double best_us = 1e30, best_demanded = 0.0;
       int best_splits = 1, best_tile = WIDE;
-      for (int tile : {WIDE, NARROW}) {
+      for (int q : (impl == attn::kAttnMma ? std::vector<int>{NARROW} : std::vector<int>{WIDE, NARROW})) {
+        const int tile = q;
         const int tiles = (n + tile - 1) / tile;
         for (int splits : {1, 2, 4, 8, 16, 32}) {
           const int blocks = H * tiles * splits;
@@ -738,7 +792,7 @@ int bench_mode() {
           if (std::size_t(H) * n * splits > partial.count) continue;
           double demanded = 0.0;
           const double us =
-              time_prefill(b, pos0, n, row_off, tile, splits, partial.get(), iters, &demanded);
+              time_prefill(b, pos0, n, row_off, tile, splits, partial.get(), iters, &demanded, impl);
           std::printf("[sweep] depth %d n %d tile %d splits %d blocks %d: %.1f us, %.2f GB demanded, %.1f GB/s\n",
                       depth, n, tile, splits, blocks, us, demanded / 1e9, demanded / (us * 1e-6) / 1e9);
           if (us < best_us) {
@@ -853,16 +907,17 @@ int bench_mode() {
 }  // namespace
 
 int main(int argc, char** argv) {
-  bool bench = false, force = false, brief = false;
+  bool bench = false, force = false, brief = false, mma = false;
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];
     if (a == "--bench") bench = true;
     else if (a == "--force") force = true;
     else if (a == "--brief") brief = true;
+    else if (a == "--mma") mma = true;
   }
 
   if (!have_usable_gpu(force)) return kSkip;
-  if (bench) return bench_mode();
+  if (bench) return bench_mode(mma ? attn::kAttnMma : attn::kAttnFfma);
   if (brief) {
     // The subset `compute-sanitizer --tool memcheck` runs: the two serving widths, a tail that is not a
     // multiple of the tile, a tail inside the causal staircase, and the two-card split.
@@ -875,6 +930,12 @@ int main(int argc, char** argv) {
     ok = parity_case("memcheck 512 (wide)", 8, 512, 528, WIDE, 1, attn::KvType::Q8_0, attn::KvType::Q8_0, 22) && ok;
     ok = causal_case(64, 64, attn::KvType::Q8_0) && ok;
     ok = head_split_case(32, 64, attn::KvType::Q8_0, 41) && ok;
+    ok = parity_case("memcheck 64 (mma)", 7, 64, 96, WIDE, 1, attn::KvType::Q8_0, attn::KvType::Q8_0, 11,
+                     attn::kAttnMma) && ok;
+    ok = parity_case("memcheck 512 (mma)", 8, 512, 528, NARROW, 1, attn::KvType::Q8_0, attn::KvType::Q8_0, 22,
+                     attn::kAttnMma) && ok;
+    ok = causal_case(64, 64, attn::KvType::Q8_0, attn::kAttnMma) && ok;
+    ok = head_split_case(32, 64, attn::KvType::Q8_0, 41, attn::kAttnMma) && ok;
     std::printf(ok ? "ALL PASS\n" : "FAILURES\n");
     return ok ? 0 : 1;
   }
@@ -912,6 +973,27 @@ int main(int argc, char** argv) {
 
   ok = head_split_case(32, 64, attn::KvType::Q8_0, 41) && ok;
   ok = head_split_case(16, 128, attn::KvType::Bf16, 42) && ok;
+
+  // The tensor-core chunk: the same widths, tiles and split plans at the mma bound, the causal staircase inside
+  // the mma path, and the two-card KV-head split.
+  constexpr int MMA = attn::kAttnMma;
+  ok = parity_case("mma wide tile", 7, 37, 64, WIDE, 1, attn::KvType::Q8_0, attn::KvType::Q8_0, 11, MMA) && ok;
+  ok = parity_case("mma wide tile, split", 7, 37, 64, WIDE, 4, attn::KvType::Q8_0, attn::KvType::Q8_0, 12, MMA) && ok;
+  ok = parity_case("mma narrow tile", 5, 100, 128, NARROW, 1, attn::KvType::Q8_0, attn::KvType::Q8_0, 13, MMA) && ok;
+  ok = parity_case("mma narrow tile, split", 5, 100, 128, NARROW, 8, attn::KvType::Q8_0, attn::KvType::Q8_0, 14,
+                   MMA) && ok;
+  ok = parity_case("mma one row", 0, 1, 8, WIDE, 1, attn::KvType::Q8_0, attn::KvType::Q8_0, 15, MMA) && ok;
+  ok = parity_case("mma tail of one tile", 3, 17, 32, WIDE, 1, attn::KvType::Q8_0, attn::KvType::Q8_0, 16, MMA) && ok;
+  ok = parity_case("mma bf16 both sides", 9, 64, 96, WIDE, 1, attn::KvType::Bf16, attn::KvType::Bf16, 17, MMA) && ok;
+  ok = parity_case("mma q4_0 both sides", 9, 64, 96, WIDE, 1, attn::KvType::Q4_0, attn::KvType::Q4_0, 18, MMA) && ok;
+  ok = parity_case("mma q8_0 K, q4_0 V", 9, 64, 96, WIDE, 2, attn::KvType::Q8_0, attn::KvType::Q4_0, 19, MMA) && ok;
+  ok = parity_case("mma bf16 K, q8_0 V", 9, 64, 96, NARROW, 2, attn::KvType::Bf16, attn::KvType::Q8_0, 20, MMA) && ok;
+  ok = parity_case("mma chunk 256", 8, 256, 272, WIDE, 1, attn::KvType::Q8_0, attn::KvType::Q8_0, 23, MMA) && ok;
+  ok = parity_case("mma chunk 512", 8, 512, 528, NARROW, 1, attn::KvType::Q8_0, attn::KvType::Q8_0, 22, MMA) && ok;
+  ok = shipped_decode_case("mma shipped path", 40, 32, attn::KvType::Q8_0, 32, MMA) && ok;
+  ok = causal_case(64, 64, attn::KvType::Q8_0, MMA) && ok;
+  ok = causal_case(0, 64, attn::KvType::Bf16, MMA) && ok;
+  ok = head_split_case(32, 64, attn::KvType::Q8_0, 41, MMA) && ok;
 
   if (!ok) {
     std::printf("FAILURES\n");

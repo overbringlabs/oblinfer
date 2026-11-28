@@ -5,6 +5,8 @@
 #include <cstddef>
 #include <vector>
 
+#include "arch/qwen35moe/kernels/attn/attn_mma.cuh"
+
 namespace ingine::arch::qwen35moe::kernels {
 namespace {
 
@@ -386,6 +388,230 @@ __global__ __launch_bounds__(32 * WARPS, WARPS == 8 ? 2 : 1) void prefill_flash_
   write_rows<QPW>(sink, g, q0, args.n, acc, mx, sm);
 }
 
+// ---- tensor-core tile --------------------------------------------------------------------------------------
+//
+// The same (head, query tile, split) grid, with the arithmetic on the f16 tensor cores: a key tile of 16
+// positions is dequantised once into shared f16 (attn_mma.cuh), the score pass runs m16n8k16 over it (M = query
+// rows, N = positions, K = dims) and the value pass runs it again (M = query rows, N = output dims, K =
+// positions), so the tile's cache read feeds all 32 query rows and every mma is fully populated.
+//
+// Block shape: 32 query rows, eight warps. Two m16 fragments, four warps each; a warp owns one fragment and 64
+// of the 256 output dims, and a quarter of the score's key dims. A score tile therefore costs the four warps of
+// a fragment 8 mmas each (4 k steps x 2 n fragments) and needs one fixed-order add of their partials; the value
+// tile costs each warp 8 more (8 n fragments of 8 dims, K = the whole 16-position tile). Per 16 positions a
+// block issues 64 + 64 mmas, exactly the tile's 2 x 32 x 16 x 256 multiply-adds at 4096 flops per instruction.
+//
+// Registers: 32 accumulators, 16 query words, 8 score/probability floats and the staging temporaries, ~96 per
+// lane, which is two blocks an SM at 256 threads. Shared: 2 x 2 x 16 x 264 halfs of staged K/V (33 KB), the
+// probability tile (1.5 KB) and the score partials (8 KB), 43.5 KB, under the 48 KB static budget.
+constexpr int kMmaRows = 16;             // query rows per m16 fragment
+constexpr int kMmaWarpsPerFrag = 4;      // warps that share one fragment's rows
+constexpr int kMmaFrags = 2;             // 32-row block
+constexpr int kMmaWarpDims = kDim / kMmaWarpsPerFrag;
+constexpr int kMmaNFrag = kMmaWarpDims / 8;
+constexpr int kMmaKStep = kMmaWarpDims / 16;
+constexpr int kMmaPitchP = 24;           // probabilities: 16 positions + 8, off the next row's banks
+
+template <KvType TK, KvType TV>
+__global__ __launch_bounds__(256, 2) void prefill_flash_mma_kernel(PrefillAttnArgs args) {
+  const int warp = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int g = lane >> 2, t = lane & 3;
+  const int frag = warp / kMmaWarpsPerFrag;
+  const int dq = warp % kMmaWarpsPerFrag;
+  const int h0 = args.head_begin + int(blockIdx.x);
+  const int kh = h0 / kGroup - args.kv_head_base;
+  const int split = int(blockIdx.y);
+  const int q0 = int(blockIdx.z) * (kMmaFrags * kMmaRows) + frag * kMmaRows;
+  CacheView cv{args.k_cache, args.v_cache, std::uint64_t(args.cache_rows) * args.kv_heads * kDim,
+               args.kv_heads, kh};
+  RowSink sink;
+  if (args.splits > 1) {
+    sink.partial = args.partial + (std::size_t(h0 - args.head_begin) * args.n) * args.splits + split;
+    sink.split_stride = args.splits;
+  } else {
+    sink.out = args.out + std::size_t(h0) * kDim;
+  }
+
+  const int count = args.pos0 + args.n;
+  const int per_split = (count + args.splits - 1) / args.splits;
+  const int begin = split * per_split;
+  const int end = min(count, begin + per_split);
+  const int lo = max(begin, args.pos_begin);
+  const int hi = min(end, args.pos_begin + args.cache_rows);
+
+  __shared__ __align__(16) __half s_k[2][attn_mma::kTileK][attn_mma::kPitch];
+  __shared__ __align__(16) __half s_v[2][attn_mma::kTileK][attn_mma::kPitch];
+  __shared__ __align__(16) __half s_p[kMmaFrags][kMmaRows][kMmaPitchP];
+  __shared__ float s_part[kMmaWarpsPerFrag][kMmaFrags][kMmaRows][16];
+
+  // Query registers: rows g and g+8 of this fragment, this warp's 64 dims, as the four A fragments of the score
+  // pass. The 1/sqrt(256) score scale rides here, as it does in the FFMA kernel: a power of two, so exact.
+  constexpr float kScoreScale = 0.0625f;
+  const int dbase = dq * kMmaWarpDims;
+  const int row_lo = q0 + g, row_hi = q0 + g + 8;
+  const float* const qlo = row_lo < args.n ? args.q + (std::size_t(row_lo) * ATTN_HEADS + h0) * kDim : nullptr;
+  const float* const qhi = row_hi < args.n ? args.q + (std::size_t(row_hi) * ATTN_HEADS + h0) * kDim : nullptr;
+  std::uint32_t qa[kMmaKStep][4];
+#pragma unroll
+  for (int kk = 0; kk < kMmaKStep; ++kk) {
+    const int d = dbase + kk * 16;
+    qa[kk][0] = qlo ? attn_mma::pack2(qlo[d + 2 * t], qlo[d + 2 * t + 1], kScoreScale) : 0u;
+    qa[kk][1] = qhi ? attn_mma::pack2(qhi[d + 2 * t], qhi[d + 2 * t + 1], kScoreScale) : 0u;
+    qa[kk][2] = qlo ? attn_mma::pack2(qlo[d + 8 + 2 * t], qlo[d + 9 + 2 * t], kScoreScale) : 0u;
+    qa[kk][3] = qhi ? attn_mma::pack2(qhi[d + 8 + 2 * t], qhi[d + 9 + 2 * t], kScoreScale) : 0u;
+  }
+
+  float mx[2] = {-INFINITY, -INFINITY}, sm[2] = {0.0f, 0.0f};
+  float acc[kMmaNFrag][4];
+#pragma unroll
+  for (int j = 0; j < kMmaNFrag; ++j)
+#pragma unroll
+    for (int c = 0; c < 4; ++c) acc[j][c] = 0.0f;
+  const int lim[2] = {args.pos0 + row_lo, args.pos0 + row_hi};
+
+  if (lo < hi) {
+    // Each warp stages two positions of the tile, both sides, a lane's eight dims as one 16-byte store.
+    auto stage = [&](int base, int buf) {
+#pragma unroll
+      for (int u = 0; u < attn_mma::kTileK / (kMmaFrags * kMmaWarpsPerFrag); ++u) {
+        const int slot = warp * 2 + u;
+        const int p = base + slot;
+        const int row = min(p, hi - 1);  // a position past the column reads the last real row and is masked
+        attn_mma::stage_position<TK, TV>(cv.k, cv.v, cv.values, cv.kv_heads, cv.kh, row, lane,
+                                         &s_k[buf][slot][0], &s_v[buf][slot][0]);
+      }
+    };
+
+    stage(lo, 0);
+    __syncthreads();
+    int buf = 0;
+    for (int base = lo; base < hi; base += attn_mma::kTileK) {
+      // ---- score: partial over this warp's quarter of the key dims
+      float d[2][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
+#pragma unroll
+      for (int kk = 0; kk < kMmaKStep; ++kk) {
+        const int dd = dbase + kk * 16;
+#pragma unroll
+        for (int nf = 0; nf < 2; ++nf) {
+          std::uint32_t b[2];
+          b[0] = *reinterpret_cast<const std::uint32_t*>(&s_k[buf][8 * nf + g][dd + 2 * t]);
+          b[1] = *reinterpret_cast<const std::uint32_t*>(&s_k[buf][8 * nf + g][dd + 8 + 2 * t]);
+          attn_mma::mma_m16n8k16(d[nf], qa[kk], b);
+        }
+      }
+#pragma unroll
+      for (int nf = 0; nf < 2; ++nf) {
+        s_part[dq][frag][g][8 * nf + 2 * t] = d[nf][0];
+        s_part[dq][frag][g][8 * nf + 2 * t + 1] = d[nf][1];
+        s_part[dq][frag][g + 8][8 * nf + 2 * t] = d[nf][2];
+        s_part[dq][frag][g + 8][8 * nf + 2 * t + 1] = d[nf][3];
+      }
+      __syncthreads();
+
+      // ---- mask, online softmax over the tile's 16 positions, probabilities to shared
+      float px[2][4];
+#pragma unroll
+      for (int r = 0; r < 2; ++r) {
+        const int rl = r ? g + 8 : g;
+        float v[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          const int pos = (j & 1) + 8 * (j >> 1) + 2 * t;
+          float sum = 0.0f;
+#pragma unroll
+          for (int qq = 0; qq < kMmaWarpsPerFrag; ++qq) sum += s_part[qq][frag][rl][pos];
+          const int p = base + pos;
+          v[j] = (p <= lim[r] && p < hi) ? sum : -INFINITY;
+        }
+        float local = fmaxf(fmaxf(v[0], v[1]), fmaxf(v[2], v[3]));
+        local = fmaxf(local, __shfl_xor_sync(0xffffffffu, local, 1));
+        local = fmaxf(local, __shfl_xor_sync(0xffffffffu, local, 2));
+        const float m_new = fmaxf(mx[r], local);
+        const float corr = (m_new == mx[r]) ? 1.0f : attn_mma::exp_weight(mx[r] - m_new);
+        float sum = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          px[r][j] = v[j] == -INFINITY ? 0.0f : attn_mma::exp_weight(v[j] - m_new);
+          sum += px[r][j];
+        }
+        sum += __shfl_xor_sync(0xffffffffu, sum, 1);
+        sum += __shfl_xor_sync(0xffffffffu, sum, 2);
+        sm[r] = fmaf(sm[r], corr, sum);
+        mx[r] = m_new;
+        if (corr != 1.0f) {
+#pragma unroll
+          for (int j = 0; j < kMmaNFrag; ++j) {
+            acc[j][2 * r + 0] *= corr;
+            acc[j][2 * r + 1] *= corr;
+          }
+        }
+      }
+      // Position order of px: 2t, 2t+1, then 8+2t, 8+2t+1; the pairs are adjacent columns of the P tile.
+      *reinterpret_cast<__half2*>(&s_p[frag][g][2 * t]) = __floats2half2_rn(px[0][0], px[0][1]);
+      *reinterpret_cast<__half2*>(&s_p[frag][g + 8][2 * t]) = __floats2half2_rn(px[1][0], px[1][1]);
+      *reinterpret_cast<__half2*>(&s_p[frag][g][8 + 2 * t]) = __floats2half2_rn(px[0][2], px[0][3]);
+      *reinterpret_cast<__half2*>(&s_p[frag][g + 8][8 + 2 * t]) = __floats2half2_rn(px[1][2], px[1][3]);
+      __syncthreads();
+
+      // ---- value: P (rows x positions) against the staged V, transposed on the load
+      const std::uint32_t a[4] = {
+          *reinterpret_cast<const std::uint32_t*>(&s_p[frag][g][2 * t]),
+          *reinterpret_cast<const std::uint32_t*>(&s_p[frag][g + 8][2 * t]),
+          *reinterpret_cast<const std::uint32_t*>(&s_p[frag][g][8 + 2 * t]),
+          *reinterpret_cast<const std::uint32_t*>(&s_p[frag][g + 8][8 + 2 * t])};
+#pragma unroll
+      for (int j = 0; j < kMmaNFrag; ++j) {
+        // B is V^T: this lane's n row is dim 8j+g, and the two k columns of b0/b1 are positions 2t and 8+2t,
+        // which sit one staged row apart.
+        const int dim = dbase + 8 * j + g;
+        const __half* const vcol = &s_v[buf][0][dim];
+        const std::uint32_t b[2] = {attn_mma::half2_at(vcol + 2 * t * attn_mma::kPitch, attn_mma::kPitch),
+                                    attn_mma::half2_at(vcol + (8 + 2 * t) * attn_mma::kPitch,
+                                                       attn_mma::kPitch)};
+        attn_mma::mma_m16n8k16(acc[j], a, b);
+      }
+
+      // The next tile is staged into the other buffer while this one computes; the barrier is what hands both
+      // the staged rows and the finished probability reads to the next iteration.
+      if (base + attn_mma::kTileK < hi) stage(base + attn_mma::kTileK, buf ^ 1);
+      __syncthreads();
+      buf ^= 1;
+    }
+  }
+
+  // ---- epilogue: rows this fragment owns, this warp's 64 dims
+  const float inv[2] = {sm[0] > 0.0f ? 1.0f / sm[0] : 0.0f, sm[1] > 0.0f ? 1.0f / sm[1] : 0.0f};
+#pragma unroll
+  for (int j = 0; j < kMmaNFrag; ++j) {
+    const int dim = dbase + 8 * j + 2 * t;
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+      const int row = q0 + (r ? g + 8 : g);
+      if (row >= args.n) continue;
+      if (sink.partial == nullptr) {
+        float* const dst = sink.out + std::size_t(row) * ATTN_HEADS * kDim + dim;
+        dst[0] = acc[j][2 * r + 0] * inv[r];
+        dst[1] = acc[j][2 * r + 1] * inv[r];
+      } else {
+        PrefillSplitState& st = sink.partial[std::size_t(row) * sink.split_stride];
+        st.acc[dim] = acc[j][2 * r + 0];
+        st.acc[dim + 1] = acc[j][2 * r + 1];
+      }
+    }
+  }
+  if (sink.partial != nullptr && dq == 0 && t == 0) {
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+      const int row = q0 + (r ? g + 8 : g);
+      if (row >= args.n) continue;
+      PrefillSplitState& st = sink.partial[std::size_t(row) * sink.split_stride];
+      st.m = mx[r];
+      st.l = sm[r];
+    }
+  }
+}
+
 // Merge the splits per (head, query): log-sum-exp over the split maxima, then normalise.
 __global__ __launch_bounds__(kDim) void prefill_combine_kernel(PrefillAttnArgs args) {
   const int h_local = int(blockIdx.x);
@@ -518,8 +744,13 @@ constexpr int kThreadsWide = 32 * 16;
 
 template <KvType TK, KvType TV>
 cudaError_t launch_flash(const PrefillAttnArgs& args, dim3 grid, int tile, cudaStream_t stream) {
-  if (tile == PREFILL_TILE_Q_WIDE) prefill_flash_kernel<TK, TV, 16><<<grid, kThreadsWide, 0, stream>>>(args);
-  else prefill_flash_kernel<TK, TV, 8><<<grid, kThreadsDefault, 0, stream>>>(args);
+  if (args.impl == kAttnMma) {
+    prefill_flash_mma_kernel<TK, TV><<<grid, kThreadsDefault, 0, stream>>>(args);
+  } else if (tile == PREFILL_TILE_Q_WIDE) {
+    prefill_flash_kernel<TK, TV, 16><<<grid, kThreadsWide, 0, stream>>>(args);
+  } else {
+    prefill_flash_kernel<TK, TV, 8><<<grid, kThreadsDefault, 0, stream>>>(args);
+  }
   return cudaGetLastError();
 }
 
@@ -549,7 +780,9 @@ cudaError_t prefill_attention_store(const PrefillAttnArgs& in, cudaStream_t stre
 cudaError_t prefill_attention_split(const PrefillAttnArgs& in, cudaStream_t stream) {
   const PrefillAttnArgs args = normalised(in);
   if (!valid_split(args)) return cudaErrorInvalidValue;
-  const int tile = tile_for(args);
+  // The mma block is 32 query rows (two m16 fragments); the wide 64-row tile has no mma form, so it takes the
+  // narrow tile's grid and blocks.
+  const int tile = args.impl == kAttnMma ? PREFILL_TILE_Q : tile_for(args);
   const int tiles = (args.n + tile - 1) / tile;
   const dim3 grid(args.head_count, args.splits, tiles);
   const KvType tk = args.kv_type_k;

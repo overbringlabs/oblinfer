@@ -97,6 +97,9 @@ struct PrefillAttnArgs {
   // splits > 1; unused (and can stay null) otherwise, where the split kernel writes `out` directly.
   PrefillSplitState* partial = nullptr;
   int splits = 1;
+  // kAttnMma runs the tensor-core tiles (attn_mma.cuh): the same grid, 32 query rows per block. The wide tile is
+  // not built for it, so tile_q = 0/32 is what the mma path uses.
+  int impl = kAttnFfma;
 };
 
 // Stores the chunk's n rows into the cache, then attends them. With splits == 1 this is store + split; above

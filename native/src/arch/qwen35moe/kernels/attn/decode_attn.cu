@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <vector>
 
+#include "arch/qwen35moe/kernels/attn/attn_mma.cuh"
 #include "arch/qwen35moe/model/model_data.h"
 
 namespace ingine::arch::qwen35moe::kernels {
@@ -662,6 +663,219 @@ __global__ __launch_bounds__(kDim) void decode_split_kernel(DecodeAttnArgs args)
   }
 }
 
+// ---- tensor-core split kernel ------------------------------------------------------------------------------
+//
+// One KV group (the eight query heads behind one KV head) per block, walking the same column window as the FFMA
+// split kernel and writing the same SplitState. The tile's 16 positions are the M dimension of the score pass and
+// the K dimension of the value pass, the eight query heads are the N dimension of both, and the 256 dims are the
+// K of the score and the M of the value: every mma is fully populated and one decoded KV row feeds all eight
+// heads, which is the GQA packing.
+//
+//     score^T (positions x heads) = K (M = positions, K = dims) x Q^T (N = heads)
+//     out^T   (dims x heads)      = V^T (M = dims, N = heads, K = positions) x P^T
+//
+// Block shape: eight warps, 32 output dims each. A warp runs two score k-steps of 16 dims (the eight warps'
+// partials meet in shared, one fixed-order add per score) and two value n-fragments of 16 dims. Per 16 positions
+// a block issues 16 score and 16 value mmas, exactly the tile's 16 x 8 x 256 x 2 multiply-adds twice over.
+//
+// Registers are small (8 accumulators, 4 score floats, the two heads' softmax state), so the block is bound by
+// the staged tile and the two barriers per 16 positions; shared is 41.6 KB.
+constexpr int kMmaHeads = ATTN_HEADS / ATTN_KV_HEADS;  // query heads behind one KV head
+constexpr int kMmaWarpDims = kDim / kWarps;            // 32 output dims per warp
+constexpr int kMmaKStep = kMmaWarpDims / 16;           // score k-steps per warp
+constexpr int kMmaNFrag = kMmaWarpDims / 16;           // 16-dim value tiles per warp
+constexpr int kMmaPitchP = kMmaHeads + 8;              // staged probabilities: 8 heads, padded to 16 bytes
+
+template <KvType TK, KvType TV>
+__global__ __launch_bounds__(kDim) void decode_split_mma_kernel(DecodeAttnArgs args) {
+  const int warp = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int g = lane >> 2, t = lane & 3;
+  const int group = args.head_begin / kMmaHeads + int(blockIdx.x);
+  const int h0 = group * kMmaHeads;
+  const int hbase = h0 - args.head_begin;  // this block's head 0 as an index into the launch's head range
+  const int kh = group - args.kv_head_base;
+  const std::uint64_t cache_values = kv_cache_values(args);
+  const int band = args.pos_begin;  // global position of this cache's row 0
+
+  const int col = args.col_begin + int(blockIdx.y);
+  const int per_split = (args.pos + 1 + args.splits - 1) / args.splits;
+  const int begin = col * per_split;
+  const int end = min(args.pos + 1, begin + per_split);
+
+  if (begin >= end) {
+    // A column past the query writes the inert state the combine skips, for every head of this group in range.
+#pragma unroll
+    for (int j = 0; j < kMmaHeads; ++j) {
+      const int hl = hbase + j;
+      if (hl < 0 || hl >= args.head_count) continue;
+      SplitState& st = args.partial[std::size_t(hl) * args.splits + col];
+      st.acc[threadIdx.x] = 0.0f;
+      if (threadIdx.x == 0) {
+        st.m = -INFINITY;
+        st.l = 0.0f;
+      }
+    }
+    return;
+  }
+
+  __shared__ __align__(16) __half s_q[kMmaHeads][attn_mma::kPitch];
+  __shared__ __align__(16) __half s_k[2][attn_mma::kTileK][attn_mma::kPitch];
+  __shared__ __align__(16) __half s_v[2][attn_mma::kTileK][attn_mma::kPitch];
+  __shared__ __align__(16) __half s_pb[kMmaHeads][kMmaPitchP];
+  __shared__ float s_part[kWarps][attn_mma::kTileK][kMmaHeads];
+
+  // The block's eight query heads, one warp each, f16 with the 1/sqrt(256) score scale folded in (a power of
+  // two, so exact). A head outside the launch's range stages zeros and is never written back.
+  constexpr float kScoreScale = 0.0625f;
+  {
+    const int hl = hbase + warp;
+    const int h = h0 + warp;
+    const bool live = hl >= 0 && hl < args.head_count;
+    float v[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) v[i] = live ? args.q[h * kDim + lane * 8 + i] * kScoreScale : 0.0f;
+    std::uint32_t w4[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) w4[i] = attn_mma::pack2(v[2 * i], v[2 * i + 1], 1.0f);
+    *reinterpret_cast<uint4*>(&s_q[warp][lane * 8]) = make_uint4(w4[0], w4[1], w4[2], w4[3]);
+  }
+
+  // Softmax state of this lane's two heads (columns 2t and 2t+1 of the score tile) and the output accumulators,
+  // 16 dims x 8 heads per fragment: d0/d1 are row g at the two heads, d2/d3 row g+8.
+  float m[2] = {-INFINITY, -INFINITY}, l[2] = {0.0f, 0.0f};
+  float acc[kMmaNFrag][4];
+#pragma unroll
+  for (int j = 0; j < kMmaNFrag; ++j)
+#pragma unroll
+    for (int c = 0; c < 4; ++c) acc[j][c] = 0.0f;
+  __syncthreads();
+
+  auto stage = [&](int base, int buf) {
+#pragma unroll
+    for (int u = 0; u < attn_mma::kTileK / kWarps; ++u) {
+      const int slot = warp * (attn_mma::kTileK / kWarps) + u;
+      const int p = base + slot;
+      const int row = min(p, end - 1) - band;  // a position past the column reads the last real row
+      attn_mma::stage_position<TK, TV>(args.k_cache, args.v_cache, cache_values, args.kv_heads, kh, row, lane,
+                                       &s_k[buf][slot][0], &s_v[buf][slot][0]);
+    }
+  };
+
+  stage(begin, 0);
+  __syncthreads();
+  int buf = 0;
+  for (int base = begin; base < end; base += attn_mma::kTileK) {
+    // ---- score: this warp's two 16-dim k-steps against all 16 positions and all eight heads
+    float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+    for (int kk = 0; kk < kMmaKStep; ++kk) {
+      const int k0 = warp * kMmaWarpDims + kk * 16;
+      std::uint32_t a[4], b[2];
+      a[0] = *reinterpret_cast<const std::uint32_t*>(&s_k[buf][g][k0 + 2 * t]);
+      a[1] = *reinterpret_cast<const std::uint32_t*>(&s_k[buf][g + 8][k0 + 2 * t]);
+      a[2] = *reinterpret_cast<const std::uint32_t*>(&s_k[buf][g][k0 + 8 + 2 * t]);
+      a[3] = *reinterpret_cast<const std::uint32_t*>(&s_k[buf][g + 8][k0 + 8 + 2 * t]);
+      b[0] = *reinterpret_cast<const std::uint32_t*>(&s_q[g][k0 + 2 * t]);
+      b[1] = *reinterpret_cast<const std::uint32_t*>(&s_q[g][k0 + 8 + 2 * t]);
+      attn_mma::mma_m16n8k16(d, a, b);
+    }
+    s_part[warp][g][2 * t] = d[0];
+    s_part[warp][g][2 * t + 1] = d[1];
+    s_part[warp][g + 8][2 * t] = d[2];
+    s_part[warp][g + 8][2 * t + 1] = d[3];
+    __syncthreads();
+
+    // ---- mask, online softmax down the positions (the score tile's rows), probabilities to shared
+    float px[2][2];  // [head of the pair][position g / g+8]
+#pragma unroll
+    for (int c = 0; c < 2; ++c) {
+      float v0 = 0.0f, v1 = 0.0f;
+#pragma unroll
+      for (int w = 0; w < kWarps; ++w) {
+        v0 += s_part[w][g][2 * t + c];
+        v1 += s_part[w][g + 8][2 * t + c];
+      }
+      const bool ok0 = base + g < end, ok1 = base + g + 8 < end;
+      v0 = ok0 ? v0 : -INFINITY;
+      v1 = ok1 ? v1 : -INFINITY;
+      float local = fmaxf(v0, v1);
+      for (int off = 4; off <= 16; off <<= 1) local = fmaxf(local, __shfl_xor_sync(0xffffffffu, local, off));
+      const float mn = fmaxf(m[c], local);
+      const float corr = (mn == m[c]) ? 1.0f : attn_mma::exp_weight(m[c] - mn);
+      const float x0 = ok0 ? attn_mma::exp_weight(v0 - mn) : 0.0f;
+      const float x1 = ok1 ? attn_mma::exp_weight(v1 - mn) : 0.0f;
+      float sum = x0 + x1;
+      for (int off = 4; off <= 16; off <<= 1) sum += __shfl_xor_sync(0xffffffffu, sum, off);
+      l[c] = fmaf(l[c], corr, sum);
+      m[c] = mn;
+      px[c][0] = x0;
+      px[c][1] = x1;
+      if (corr != 1.0f) {
+#pragma unroll
+        for (int j = 0; j < kMmaNFrag; ++j) {
+          acc[j][c] *= corr;
+          acc[j][2 + c] *= corr;
+        }
+      }
+    }
+    // The value pass wants P as an N x K fragment (head x position), so the probabilities go to shared head-major
+    // and a lane's two heads at one position are one 32-bit read later.
+    s_pb[2 * t][g] = __float2half(px[0][0]);
+    s_pb[2 * t + 1][g] = __float2half(px[1][0]);
+    s_pb[2 * t][g + 8] = __float2half(px[0][1]);
+    s_pb[2 * t + 1][g + 8] = __float2half(px[1][1]);
+    __syncthreads();
+
+    // ---- value: out^T (dims x heads) = V^T (16 dims) x P (heads x 16 positions)
+    const int pb0 = *reinterpret_cast<const std::uint32_t*>(&s_pb[g][2 * t]);
+    const int pb1 = *reinterpret_cast<const std::uint32_t*>(&s_pb[g][8 + 2 * t]);
+    const std::uint32_t bp[2] = {unsigned(pb0), unsigned(pb1)};
+#pragma unroll
+    for (int j = 0; j < kMmaNFrag; ++j) {
+      // A is V^T: this lane's m rows are dims g and g+8 of the warp's 16-dim tile, its k columns positions 2t
+      // and 8+2t, so each word is two staged V rows one pitch apart.
+      const int d0 = warp * kMmaWarpDims + 16 * j + g;
+      const __half* const v = &s_v[buf][0][d0];
+      const std::uint32_t a[4] = {
+          attn_mma::half2_at(v + 2 * t * attn_mma::kPitch, attn_mma::kPitch),
+          attn_mma::half2_at(v + 2 * t * attn_mma::kPitch + 8, attn_mma::kPitch),
+          attn_mma::half2_at(v + (8 + 2 * t) * attn_mma::kPitch, attn_mma::kPitch),
+          attn_mma::half2_at(v + (8 + 2 * t) * attn_mma::kPitch + 8, attn_mma::kPitch)};
+      attn_mma::mma_m16n8k16(acc[j], a, bp);
+    }
+
+    if (base + attn_mma::kTileK < end) stage(base + attn_mma::kTileK, buf ^ 1);
+    __syncthreads();
+    buf ^= 1;
+  }
+
+  // ---- epilogue: this warp's 32 dims of its two heads, and the block's softmax state
+#pragma unroll
+  for (int j = 0; j < kMmaNFrag; ++j) {
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+      const int dim = warp * kMmaWarpDims + 16 * j + g + 8 * r;
+#pragma unroll
+      for (int c = 0; c < 2; ++c) {
+        const int hl = hbase + 2 * t + c;
+        if (hl < 0 || hl >= args.head_count) continue;
+        args.partial[std::size_t(hl) * args.splits + col].acc[dim] = acc[j][2 * r + c];
+      }
+    }
+  }
+  if (warp == 0) {
+#pragma unroll
+    for (int c = 0; c < 2; ++c) {
+      const int hl = hbase + 2 * t + c;
+      if (hl < 0 || hl >= args.head_count) continue;
+      SplitState& st = args.partial[std::size_t(hl) * args.splits + col];
+      st.m = m[c];
+      st.l = l[c];
+    }
+  }
+}
+
 // Merge the splits per head: log-sum-exp over the split maxima, then normalise.
 __global__ __launch_bounds__(kDim) void combine_splits_kernel(DecodeAttnArgs args) {
   const int h_local = blockIdx.x;
@@ -704,11 +918,21 @@ int split_pairing(const DecodeAttnArgs& args) {
 
 template <KvType TK, KvType TV>
 cudaError_t launch_split(const DecodeAttnArgs& args, dim3 grid, cudaStream_t stream) {
+  if (args.impl == kAttnMma) {
+    decode_split_mma_kernel<TK, TV><<<grid, kDim, 0, stream>>>(args);
+    return cudaGetLastError();
+  }
   const int heads = split_pairing(args);
   if (heads == 4) decode_split_kernel<TK, TV, 4><<<grid, kDim, 0, stream>>>(args);
   else if (heads == 2) decode_split_kernel<TK, TV, 2><<<grid, kDim, 0, stream>>>(args);
   else decode_split_kernel<TK, TV, 1><<<grid, kDim, 0, stream>>>(args);
   return cudaGetLastError();
+}
+
+// Blocks an mma launch needs: one per KV group the head range touches. A group is one KV head, so no block
+// straddles two of them and the eight heads behind a KV head share one decode of every cache row.
+int mma_group_count(const DecodeAttnArgs& args) {
+  return (args.head_begin + args.head_count - 1) / kMmaHeads - args.head_begin / kMmaHeads + 1;
 }
 
 }  // namespace
@@ -742,8 +966,10 @@ cudaError_t decode_split(const DecodeAttnArgs& args, int band_splits, cudaStream
   const int first = args.col_begin * per_split;
   const int last = std::min(args.pos + 1, first + band_splits * per_split);
   if (first < args.pos_begin || last > args.pos_begin + kv_cache_rows(args)) return cudaErrorInvalidValue;
-  // One block per head group shares the K/V decode; a range that cannot be grouped keeps the narrower shape.
-  const dim3 grid(args.head_count / split_pairing(args), band_splits);
+  // One block per head group shares the K/V decode; a range that cannot be grouped keeps the narrower shape. The
+  // mma form always serves a whole KV group per block.
+  const dim3 grid = args.impl == kAttnMma ? dim3(mma_group_count(args), band_splits)
+                                          : dim3(args.head_count / split_pairing(args), band_splits);
   // One instantiation per (K, V) pair, so the measured loop carries only its own decode and the register count
   // stays at the four blocks per SM the layout was chosen for.
   const KvType tk = args.kv_type_k;
@@ -781,7 +1007,8 @@ cudaError_t decode_attention(const DecodeAttnArgs& args, cudaStream_t stream) {
   if (args.pos_end >= 0 && !(args.partial && args.splits > 1)) return cudaErrorInvalidValue;
   cudaError_t err = decode_kv_store(args, stream);
   if (err != cudaSuccess) return err;
-  if (args.partial && args.splits > 1) {
+  // The mma form is a split-kernel variant, so it takes the split+combine path even for a single column.
+  if (args.partial && (args.splits > 1 || args.impl == kAttnMma)) {
     err = decode_split(args, args.splits, stream);
     if (err != cudaSuccess) return err;
     return decode_combine(args, stream);

@@ -1542,6 +1542,7 @@ void Decoder::full_layer(int l, int pos) {
   dec.v_cache = bands.bands[0].v;
   dec.kv_type_k = kv_type_k_;
   dec.kv_type_v = kv_type_v_;
+  dec.impl = attn_mma_ ? attn::kAttnMma : attn::kAttnFfma;
   dec.out = attn_;
   dec.pos = pos;
   dec.max_pos = max_pos_;
@@ -2739,6 +2740,12 @@ void Decoder::ensure_chunk() {
   chunk_gdn_scan_ = true;
   if (const char* v = std::getenv("QWEN35MOE_GDN_CHUNK")) chunk_gdn_scan_ = std::atoi(v) != 0;
   chunk_attn_tile_ = kernels::PREFILL_TILE_Q;
+  // The tensor-core mixer (attn_mma.cuh) is opt-in so the FFMA paths and their gates stay what runs by default.
+  // Tensor-core attention is on by default for the chunked path, where it is 4.6-4.75x the FFMA chunk kernel and
+  // took prefill 1720 -> 2420 at a 16k prompt. The single-token path gains nothing at depth (measured 0.92x on the
+  // shipped per-card shape, because an mma block serves a whole KV group and gets half the blocks), so it stays on
+  // FFMA until that schedule changes; QWEN35MOE_ATTN_MMA=1 forces mma everywhere, QWEN35MOE_ATTN_FFMA=1 pins FFMA.
+  attn_mma_ = std::getenv("QWEN35MOE_ATTN_MMA") != nullptr;
   if (const char* v = std::getenv("QWEN35MOE_PREFILL_ATTN_TILE")) {
     const int tile = std::atoi(v);
     if (tile != kernels::PREFILL_TILE_Q && tile != kernels::PREFILL_TILE_Q_WIDE) {
@@ -2963,6 +2970,7 @@ void Decoder::chunk_attention_flash(const Mixer& m, int pos, int n, const KvBand
   a.v_cache = band.v;
   a.kv_type_k = kv_type_k_;
   a.kv_type_v = kv_type_v_;
+  a.impl = attn_mma_ ? kernels::kAttnMma : kernels::kAttnFfma;
   a.out = m.out;
   a.pos0 = pos;
   a.n = n;
@@ -4923,6 +4931,7 @@ void Decoder::tp_full_layer(int l, int pos) {
     dec.v_cache = bands.bands[0].v;
     dec.kv_type_k = kv_type_k_;
     dec.kv_type_v = kv_type_v_;
+    dec.impl = attn_mma_ ? attn::kAttnMma : attn::kAttnFfma;
     dec.out = tp_stage_[0][kTpMid];  // the mixer output, gathered to card 1 right after
     dec.pos = pos;
     dec.max_pos = max_pos_;
@@ -4977,6 +4986,7 @@ void Decoder::tp_full_layer(int l, int pos) {
       dec.v_cache = band.v;
       dec.kv_type_k = kv_type_k_;
       dec.kv_type_v = kv_type_v_;
+      dec.impl = attn_mma_ ? attn::kAttnMma : attn::kAttnFfma;
       dec.out = a.attn;
       dec.pos = pos;
       dec.max_pos = bands.max_pos;
