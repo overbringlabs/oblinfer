@@ -23,6 +23,13 @@
 //            2.6x the FFMA form on the dense shapes at M = 512, and lossy: activations and weights are
 //            rounded to fp16, so the test bounds it separately (2e-3 of the output scale, measured 1e-4 to
 //            7e-4).
+//   Fp4Mma — the native block-scaled FP4 tensor core,
+//            `mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64`: the NVFP4 weight tile is
+//            staged as the checkpoint's own packed nibbles and ue4m3 block scales (no decode, no expansion)
+//            and the activations are quantized to e2m1 with one ue4m3 scale per 16 columns before the tile is
+//            run. The accumulator is fp32, but both operands are 4-bit; the test bounds it against the shipped
+//            fp32 GEMV from the measured error (see the header of the parity test). Requires NVFP4 weights and
+//            an sm_120a device; Fp4Mma with any other weight type is rejected.
 #pragma once
 
 #include <cstdint>
@@ -40,7 +47,7 @@ enum class PrefillWeight : int {
   Bf16 = 2,   // [rows, cols] unquantized
 };
 
-enum class PrefillGemm : int { Ffma = 0, MmaF16 = 1 };
+enum class PrefillGemm : int { Ffma = 0, MmaF16 = 1, Fp4Mma = 2 };
 
 struct PrefillGemmArgs {
   const void* w = nullptr;               // see PrefillWeight
@@ -55,6 +62,10 @@ struct PrefillGemmArgs {
   int y_stride = 0;  // floats; 0 means rows
   PrefillWeight type = PrefillWeight::Fp8;
   PrefillGemm mode = PrefillGemm::Ffma;
+  // The checkpoint's per-tensor `input_scale`, used by Fp4Mma only: the activation quantizer divides by it and
+  // the epilogue multiplies it back together with the weight tensor scale. The fp32 and fp16 forms take
+  // activations at full precision and ignore it.
+  float input_scale = 1.0f;
 };
 
 cudaError_t prefill_gemm(const PrefillGemmArgs& args, cudaStream_t stream);

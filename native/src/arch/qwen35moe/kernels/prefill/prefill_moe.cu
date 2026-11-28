@@ -55,14 +55,15 @@ __global__ __launch_bounds__(pf::kThreads) void plan_kernel(const int* __restric
 // the pair's own scratch row and folds the router weight into the store.
 enum Proj { kGate = 0, kUp = 1, kDown = 2 };
 
-template <int MT, int PROJ, bool MMA>
+template <int MT, int PROJ, bool MMA, bool FP4 = false>
 __global__ __launch_bounds__(pf::kThreads) void expert_kernel(const BatchExpertBlock* __restrict__ layers,
                                                              const int4* __restrict__ tiles,
                                                              const int* __restrict__ tile_count,
                                                              const int* __restrict__ slot_pair,
                                                              const float* __restrict__ x,
                                                              const float* __restrict__ pair_weight,
-                                                             float* __restrict__ y) {
+                                                             float* __restrict__ y,
+                                                             const float* __restrict__ input_scale) {
   INGINE_BATCH_E2M1_TABLE(s_lut, pf::kThreads);
   if (blockIdx.x >= *tile_count) return;
   const int4 td = tiles[blockIdx.x];
@@ -93,11 +94,13 @@ __global__ __launch_bounds__(pf::kThreads) void expert_kernel(const BatchExpertB
   const std::uint8_t* se = L.s_base + std::size_t(td.x) * std::size_t(L.scale_stride_bytes) + s_off;
   const pf::MoeRows rows{x, y, slot_pair, kIsDown ? pair_weight : nullptr, kXStride, kRows, td.y, td.z,
                          kIsDown ? 1 : MOE_TOP_K};
-  __shared__ __align__(16) char smem[pf::smem_bytes<MT, MMA, kKT>()];
+  __shared__ __align__(16) char smem[pf::smem_bytes<MT, MMA, kKT, pf::kNT, FP4>()];
+  // Per-tensor activation scale of this projection of this expert (W4A4 only; 1 elsewhere).
+  const float act_scale = input_scale ? input_scale[std::size_t(td.x) * 3 + PROJ] : 1.0f;
   // One tile of the compressed weights is prefetched ahead of the inner product on the fp32 path; the mma path
   // already hides the global latency behind its K tile and does not need the registers.
-  pf::tile_gemm<pf::kTypeNvfp4, MT, MMA, pf::MoeRows, kKT, 0, MMA ? 0 : 1>(smem, we, se, scale2, kRows, kCols,
-                                                                          n0, rows, lut);
+  pf::tile_gemm<pf::kTypeNvfp4, MT, MMA, pf::MoeRows, kKT, 0, MMA ? 0 : 1, pf::kNT, false, FP4>(
+      smem, we, se, scale2, kRows, kCols, n0, rows, lut, act_scale);
 }
 
 __global__ __launch_bounds__(256) void reduce_kernel(const float* __restrict__ down, float* __restrict__ y,
@@ -115,7 +118,7 @@ __global__ __launch_bounds__(256) void reduce_kernel(const float* __restrict__ d
 
 // One launch of a projection: grid.x is the worst-case tile count (blocks past `tile_count` return), grid.y
 // the row tiles of the projection.
-template <int MT, bool MMA>
+template <int MT, bool MMA, bool FP4 = false>
 cudaError_t launch_proj(const PrefillMoeArgs& args, int max_tiles, int proj, cudaStream_t stream) {
   const BatchExpertBlock* layers = args.layers;
   const int4* tiles = args.plan.tiles;
@@ -124,31 +127,31 @@ cudaError_t launch_proj(const PrefillMoeArgs& args, int max_tiles, int proj, cud
   if (proj == kDown) {
     const dim3 grid(max_tiles, MOE_HIDDEN / pf::kNT);
     // The down projection reads the post-silu activation of the pair's own scratch row, not the token row.
-    expert_kernel<MT, kDown, MMA><<<grid, pf::kThreads, 0, stream>>>(layers, tiles, tile_count, slot_pair,
-                                                                    args.scratch_gate, args.weights,
-                                                                    args.scratch_down);
+    expert_kernel<MT, kDown, MMA, FP4><<<grid, pf::kThreads, 0, stream>>>(
+        layers, tiles, tile_count, slot_pair, args.scratch_gate, args.weights, args.scratch_down,
+        args.input_scale);
   } else {
     const dim3 grid(max_tiles, MOE_INTER / pf::kNT);
     float* dst = proj == kGate ? args.scratch_gate : args.scratch_up;
     if (proj == kGate) {
-      expert_kernel<MT, kGate, MMA><<<grid, pf::kThreads, 0, stream>>>(layers, tiles, tile_count, slot_pair,
-                                                                       args.x, nullptr, dst);
+      expert_kernel<MT, kGate, MMA, FP4><<<grid, pf::kThreads, 0, stream>>>(
+          layers, tiles, tile_count, slot_pair, args.x, nullptr, dst, args.input_scale);
     } else {
-      expert_kernel<MT, kUp, MMA><<<grid, pf::kThreads, 0, stream>>>(layers, tiles, tile_count, slot_pair,
-                                                                     args.x, nullptr, dst);
+      expert_kernel<MT, kUp, MMA, FP4><<<grid, pf::kThreads, 0, stream>>>(
+          layers, tiles, tile_count, slot_pair, args.x, nullptr, dst, args.input_scale);
     }
   }
   return cudaGetLastError();
 }
 
 // gate, up, silu and down of one chunk: the six-launch sequence's four expert launches.
-template <int MT, bool MMA>
+template <int MT, bool MMA, bool FP4 = false>
 cudaError_t apply_stages(const PrefillMoeArgs& args, int max_tiles, int pairs, cudaStream_t stream) {
-  cudaError_t err = launch_proj<MT, MMA>(args, max_tiles, kGate, stream);
-  if (err == cudaSuccess) err = launch_proj<MT, MMA>(args, max_tiles, kUp, stream);
+  cudaError_t err = launch_proj<MT, MMA, FP4>(args, max_tiles, kGate, stream);
+  if (err == cudaSuccess) err = launch_proj<MT, MMA, FP4>(args, max_tiles, kUp, stream);
   if (err == cudaSuccess)
     err = silu_mul_batch(args.scratch_gate, args.scratch_up, pairs * MOE_INTER, stream);
-  if (err == cudaSuccess) err = launch_proj<MT, MMA>(args, max_tiles, kDown, stream);
+  if (err == cudaSuccess) err = launch_proj<MT, MMA, FP4>(args, max_tiles, kDown, stream);
   return err;
 }
 
@@ -200,7 +203,8 @@ cudaError_t prefill_moe_apply(const PrefillMoeArgs& args, cudaStream_t stream) {
     return cudaErrorInvalidValue;
   }
   if (args.m < 1 || args.m > PREFILL_MAX_M) return cudaErrorInvalidValue;
-  const bool mma = args.gemm == PrefillGemm::MmaF16;
+  const bool fp4 = args.gemm == PrefillGemm::Fp4Mma;
+  const bool mma = args.gemm != PrefillGemm::Ffma;
   int mt = args.tile_rows ? args.tile_rows : prefill_moe_tile_rows(args.m);
   // The mma tile walks the tokens in 16-row fragments, so its narrowest tile is 16.
   if (mma && mt < 16) mt = 16;
@@ -214,9 +218,11 @@ cudaError_t prefill_moe_apply(const PrefillMoeArgs& args, cudaStream_t stream) {
 
   if (mma) {
     if (mt == 16) {
-      err = apply_stages<16, true>(args, max_tiles, pairs, stream);
+      err = fp4 ? apply_stages<16, true, true>(args, max_tiles, pairs, stream)
+                : apply_stages<16, true>(args, max_tiles, pairs, stream);
     } else {
-      err = apply_stages<32, true>(args, max_tiles, pairs, stream);
+      err = fp4 ? apply_stages<32, true, true>(args, max_tiles, pairs, stream)
+                : apply_stages<32, true>(args, max_tiles, pairs, stream);
     }
   } else if (mt == 8) {
     err = apply_stages<8, false>(args, max_tiles, pairs, stream);

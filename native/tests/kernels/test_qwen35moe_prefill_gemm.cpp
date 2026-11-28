@@ -16,6 +16,16 @@
 // max|a - b| / max|b| over the whole matrix — fp32 reduction order, nothing else. The mma-f16 path rounds
 // activations and weights to fp16 and is held to 2e-3 of the same scale; it prints what it got.
 //
+// The native FP4 tensor-core path (`PrefillGemm::Fp4Mma`) runs on the NVFP4 shapes with the checkpoint's own
+// per-tensor `input_scale`: the activation side is quantized to e2m1 with one ue4m3 scale per 16 columns, so
+// its error is 4-bit activation quantization, not reduction order. It is held to the bound in
+// kFp4DenseBound/kFp4MoeBound, which is set from the measured error. On the FP8 and BF16 shapes the mode must
+// be rejected (there is no e2m1 B operand), and that rejection is checked.
+//
+// PREFILL_SANITIZE=1 instead runs one Fp4Mma launch of the dense NVFP4 head and of the grouped expert path at
+// M = 64 and M = 512 over synthetic activations and router ids, with no reference pass, for
+// `compute-sanitizer --tool memcheck`.
+//
 // Skipped unless QWEN35MOE_SNAPSHOT points at nvidia/Qwen3.6-35B-A3B-NVFP4, and off sm_120.
 #include "common/test_util.h"
 
@@ -56,6 +66,16 @@ namespace {
 
 bool ok_all = true;
 long checks_run = 0;
+
+// Fp4Mma bound, of the output scale (max|a - b| / max|b|). Both operands are e2m1 with one ue4m3 scale per 16
+// columns, so the error is the 4-bit quantization of the activation side on top of the checkpoint's own weight
+// quantization, not a reduction-order difference: per-element activation error is ~1/8 of the group maximum, and
+// a 2048-term dot product with cancellation carries that through at ~1e-1 of the matrix maximum. Measured
+// (sm_120a, 2x RTX 5070 Ti): dense NVFP4 `lm_head` 8.1e-2 .. 1.1e-1 over M = 1..512; grouped 2.7e-2 .. 1.25e-1
+// (card 1 at M = 1 is the worst). 2e-1 leaves 1.6x over the worst measurement and still fails hard on a wrong
+// fragment or scale order, which the synthetic layout pin pins at 1e-5 independently of the quantizer.
+constexpr double kFp4DenseBound = 2e-1;
+constexpr double kFp4MoeBound = 2e-1;
 
 void check(bool cond, const std::string& what) {
   ++checks_run;
@@ -164,7 +184,8 @@ struct Model {
     for (const auto& p : arena->placed) {
       const bool s2 = p.name.ends_with(".weight_scale_2");
       const bool s1 = !s2 && p.name.ends_with(".weight_scale");
-      if (p.bytes == 4 && (s1 || s2)) {
+      const bool s0 = p.name.ends_with(".input_scale");
+      if (p.bytes == 4 && (s1 || s2 || s0)) {
         CUDA_OK(cudaSetDevice(device_of(p.name)));
         float v = 0.0f;
         CUDA_OK(cudaMemcpy(&v, ptr(p.name), 4, cudaMemcpyDeviceToHost));
@@ -332,6 +353,20 @@ std::vector<bk::BatchExpertBlock> expert_table(Model& m, int l, int card) {
   return table;
 }
 
+// Per-tensor activation scale of layer l's routed experts, [EXPERTS][3] gate/up/down, the layout the grouped
+// Fp4Mma path reads. Experts without a placed tensor keep 1 (the kernel never reads a remote expert's scale).
+std::vector<float> expert_input_scale(Model& m, int l) {
+  std::vector<float> out(std::size_t(qwen::EXPERTS) * 3, 1.0f);
+  for (int e = 0; e < qwen::EXPERTS; ++e) {
+    const std::string base = layer_name(l, "mlp.experts.") + std::to_string(e) + ".";
+    if (m.placed.find(base + "gate_proj.weight") == m.placed.end()) continue;
+    out[std::size_t(e) * 3 + 0] = m.scalar(base + "gate_proj.input_scale", 1.0f);
+    out[std::size_t(e) * 3 + 1] = m.scalar(base + "up_proj.input_scale", 1.0f);
+    out[std::size_t(e) * 3 + 2] = m.scalar(base + "down_proj.input_scale", 1.0f);
+  }
+  return out;
+}
+
 // The shipped decode path for one (token, expert) pair on this card: three shipped GEMVs with the silu and the
 // router weight on the host, exactly the arithmetic `kernels/moe/moe_apply.cu` folds into registers.
 void pair_reference(const bk::BatchExpertBlock& L, int e, const float* x_row, float w, std::vector<float>* acc,
@@ -357,6 +392,100 @@ void pair_reference(const bk::BatchExpertBlock& L, int e, const float* x_row, fl
   std::vector<float> down(bk::MOE_HIDDEN);
   CUDA_OK(cudaMemcpy(down.data(), scratch_d + bk::MOE_INTER, bk::MOE_HIDDEN * 4, cudaMemcpyDeviceToHost));
   for (int i = 0; i < bk::MOE_HIDDEN; ++i) (*acc)[std::size_t(i)] += w * down[std::size_t(i)];
+}
+
+// ---- FP4 fragment-layout pin -------------------------------------------------------------------------------
+//
+// The tensor-core path rests on orderings that a wrong guess turns into an O(1) error: which 16-column group
+// each byte of a 64-column scale word addresses, which (row, column quarter) each A register holds, the B
+// fragment's row-is-K / column-is-N mapping, and the D store. (The nibble order inside a byte is not
+// observable: A and B use the same packing, so a consistent swap contracts the same columns.) This builds an
+// NVFP4 weight and an activation the quantizer reproduces exactly — e2m1 levels times a power-of-two block
+// scale, input_scale 1 — so the product is known on the host from the same bytes, independently of how good
+// the activation quantization is.
+void fp4_layout_pin() {
+  constexpr int kN = 64;   // one output-row tile
+  constexpr int kK = 128;  // two k64 steps
+  constexpr int kM = 64;   // four 16-token fragments
+  constexpr int kRowW = kK / 2, kScaleW = kK / 16;
+  std::vector<std::uint8_t> w(std::size_t(kN) * kRowW);
+  std::vector<std::uint8_t> ws(std::size_t(kN) * kScaleW);
+  std::vector<float> x(std::size_t(kM) * kK);
+  std::vector<float> ref(std::size_t(kM) * kN);
+
+  // Weight: byte k/2 holds column k (low nibble) and k+1 (high nibble); block scales 1, 2, 4, 8 repeat along
+  // the row, so the four groups of a k64 step always differ.
+  for (int n = 0; n < kN; ++n) {
+    for (int g = 0; g < kScaleW; ++g) ws[std::size_t(n) * kScaleW + g] = std::uint8_t(0x38 + 8 * (g & 3));
+    for (int k = 0; k < kK; k += 2) {
+      const std::uint8_t lo = std::uint8_t(((n * 5 + k * 3) & 7) | (((n + k) & 1) << 3));
+      const std::uint8_t hi = std::uint8_t(((n * 5 + (k + 1) * 3) & 7) | (((n + k + 1) & 1) << 3));
+      w[std::size_t(n) * kRowW + k / 2] = std::uint8_t(lo | (hi << 4));
+    }
+  }
+  // Activation: every group is an exact e2m1 level times that group's power-of-two scale, and carries a 6.0 so
+  // the quantizer's amax/6 lands exactly on the scale (no rounding, no saturation).
+  for (int t = 0; t < kM; ++t) {
+    for (int g = 0; g < kScaleW; ++g) {
+      const float s = float(1 << (g & 3));
+      for (int j = 0; j < 16; ++j) {
+        const int mag = j == 15 ? 7 : ((t * 3 + g * 5 + j * 7) & 7);
+        const float sign = ((t + g + j) & 1) ? -1.0f : 1.0f;
+        x[std::size_t(t) * kK + g * 16 + j] = sign * quant::e2m1_to_float(std::uint8_t(mag)) * s;
+      }
+    }
+  }
+  for (int t = 0; t < kM; ++t) {
+    for (int n = 0; n < kN; ++n) {
+      double acc = 0.0;
+      for (int k = 0; k < kK; ++k) {
+        const std::uint8_t b = w[std::size_t(n) * kRowW + k / 2];
+        const std::uint8_t c = (k & 1) ? std::uint8_t(b >> 4) : std::uint8_t(b & 0x0f);
+        const float sw = quant::fp8_e4m3_to_float(ws[std::size_t(n) * kScaleW + k / 16]);
+        acc += double(x[std::size_t(t) * kK + k]) * double(quant::e2m1_to_float(c)) * double(sw);
+      }
+      ref[std::size_t(t) * kN + n] = float(acc);
+    }
+  }
+
+  std::uint8_t *wd = nullptr, *sd = nullptr;
+  float *xd = nullptr, *yd = nullptr;
+  CUDA_OK(cudaMalloc(reinterpret_cast<void**>(&wd), w.size()));
+  CUDA_OK(cudaMalloc(reinterpret_cast<void**>(&sd), ws.size()));
+  CUDA_OK(cudaMalloc(reinterpret_cast<void**>(&xd), x.size() * 4));
+  CUDA_OK(cudaMalloc(reinterpret_cast<void**>(&yd), std::size_t(kM) * kN * 4));
+  CUDA_OK(cudaMemcpy(wd, w.data(), w.size(), cudaMemcpyHostToDevice));
+  CUDA_OK(cudaMemcpy(sd, ws.data(), ws.size(), cudaMemcpyHostToDevice));
+  CUDA_OK(cudaMemcpy(xd, x.data(), x.size() * 4, cudaMemcpyHostToDevice));
+  bk::PrefillGemmArgs a;
+  a.w = wd;
+  a.scales = sd;
+  a.scale = 1.0f;
+  a.input_scale = 1.0f;
+  a.x = xd;
+  a.y = yd;
+  a.rows = kN;
+  a.cols = kK;
+  a.m = kM;
+  a.type = bk::PrefillWeight::Nvfp4;
+  a.mode = bk::PrefillGemm::Fp4Mma;
+  CUDA_OK(bk::prefill_gemm(a, nullptr));
+  CUDA_OK(cudaDeviceSynchronize());
+  std::vector<float> got(std::size_t(kM) * kN);
+  CUDA_OK(cudaMemcpy(got.data(), yd, got.size() * 4, cudaMemcpyDeviceToHost));
+  double worst = 0.0, scale = 0.0;
+  for (std::size_t i = 0; i < got.size(); ++i) {
+    worst = std::max(worst, std::fabs(double(got[i]) - double(ref[i])));
+    scale = std::max(scale, std::fabs(double(ref[i])));
+  }
+  char line[160];
+  std::snprintf(line, sizeof(line), "fp4 layout pin M=%d K=%d N=%d exact-product rel %.2e", kM, kK, kN,
+                worst / (scale > 0 ? scale : 1.0));
+  check(worst / (scale > 0 ? scale : 1.0) <= 1e-5, line);
+  CUDA_OK(cudaFree(wd));
+  CUDA_OK(cudaFree(sd));
+  CUDA_OK(cudaFree(xd));
+  CUDA_OK(cudaFree(yd));
 }
 
 }  // namespace
@@ -393,6 +522,106 @@ int main() {
 
   Model model;
   model.init(arena);
+
+  // Synthetic and checkpoint-free, so it also runs inside the sanitizer pass.
+  std::printf("\n");
+  fp4_layout_pin();
+
+  // PREFILL_SANITIZE=1 runs only the new arithmetic: one Fp4Mma launch of the dense NVFP4 head and of the
+  // grouped expert path at M = 64 and M = 512 over synthetic activations and router ids, with no reference
+  // pass, so `compute-sanitizer --tool memcheck` finishes in minutes. The default run below does the parity.
+  if (std::getenv("PREFILL_SANITIZE")) {
+    const std::vector<bk::BatchExpertBlock> table = expert_table(model, 0, model.dev0);
+    bk::BatchExpertBlock* table_dev = nullptr;
+    CUDA_OK(cudaMalloc(reinterpret_cast<void**>(&table_dev), table.size() * sizeof(bk::BatchExpertBlock)));
+    CUDA_OK(cudaMemcpy(table_dev, table.data(), table.size() * sizeof(bk::BatchExpertBlock),
+                       cudaMemcpyHostToDevice));
+    const std::vector<float> iscale_host = expert_input_scale(model, 0);
+    float* iscale = nullptr;
+    CUDA_OK(cudaMalloc(reinterpret_cast<void**>(&iscale), iscale_host.size() * 4));
+    CUDA_OK(cudaMemcpy(iscale, iscale_host.data(), iscale_host.size() * 4, cudaMemcpyHostToDevice));
+
+    float* xd = nullptr;
+    CUDA_OK(cudaMalloc(reinterpret_cast<void**>(&xd), std::size_t(bk::PREFILL_MAX_M) * qwen::HIDDEN * 4));
+    {
+      std::vector<float> hx(std::size_t(bk::PREFILL_MAX_M) * qwen::HIDDEN);
+      for (std::size_t i = 0; i < hx.size(); ++i) hx[i] = float(int(i % 17) - 8) * 0.125f;
+      CUDA_OK(cudaMemcpy(xd, hx.data(), hx.size() * 4, cudaMemcpyHostToDevice));
+    }
+    const std::size_t pairs_max = std::size_t(bk::PREFILL_MAX_M) * qwen::TOP_K;
+    int* ids = nullptr;
+    float* wts = nullptr;
+    {
+      std::vector<int> hi(pairs_max);
+      for (std::size_t i = 0; i < hi.size(); ++i) hi[i] = int(i % qwen::EXPERTS);
+      std::vector<float> hw(hi.size(), 1.0f / float(qwen::TOP_K));
+      CUDA_OK(cudaMalloc(reinterpret_cast<void**>(&ids), hi.size() * 4));
+      CUDA_OK(cudaMalloc(reinterpret_cast<void**>(&wts), hw.size() * 4));
+      CUDA_OK(cudaMemcpy(ids, hi.data(), hi.size() * 4, cudaMemcpyHostToDevice));
+      CUDA_OK(cudaMemcpy(wts, hw.data(), hw.size() * 4, cudaMemcpyHostToDevice));
+    }
+    float *yd = nullptr, *sg = nullptr, *su = nullptr, *sd = nullptr;
+    CUDA_OK(cudaMalloc(reinterpret_cast<void**>(&yd), std::size_t(bk::PREFILL_MAX_M) * qwen::HIDDEN * 4));
+    CUDA_OK(cudaMalloc(reinterpret_cast<void**>(&sg), pairs_max * bk::MOE_INTER * 4));
+    CUDA_OK(cudaMalloc(reinterpret_cast<void**>(&su), pairs_max * bk::MOE_INTER * 4));
+    CUDA_OK(cudaMalloc(reinterpret_cast<void**>(&sd), pairs_max * bk::MOE_HIDDEN * 4));
+    void* plan_mem = nullptr;
+    CUDA_OK(cudaMalloc(&plan_mem, bk::prefill_moe_plan_bytes()));
+    bk::PrefillMoePlan plan;
+    check(bk::prefill_moe_plan_attach(plan_mem, &plan), "sanitize plan attach");
+
+    float* yh = nullptr;
+    CUDA_OK(cudaMalloc(reinterpret_cast<void**>(&yh), std::size_t(bk::PREFILL_MAX_M) * 248320 * 4));
+    bk::PrefillGemmArgs dense;
+    dense.w = model.ptr("lm_head.weight");
+    dense.scales = static_cast<const std::uint8_t*>(model.ptr("lm_head.weight_scale"));
+    dense.scale = model.scalar("lm_head.weight_scale_2", 1.0f);
+    dense.input_scale = model.scalar("lm_head.input_scale", 1.0f);
+    dense.x = xd;
+    dense.y = yh;
+    dense.rows = 248320;
+    dense.cols = qwen::HIDDEN;
+    dense.type = bk::PrefillWeight::Nvfp4;
+    dense.mode = bk::PrefillGemm::Fp4Mma;
+    for (int m : {64, 512}) {
+      dense.m = m;
+      CUDA_OK(bk::prefill_gemm(dense, nullptr));
+      bk::PrefillMoeArgs moe;
+      moe.layers = table_dev;
+      moe.x = xd;
+      moe.ids = ids;
+      moe.weights = wts;
+      moe.y = yd;
+      moe.scratch_gate = sg;
+      moe.scratch_up = su;
+      moe.scratch_down = sd;
+      moe.plan = plan;
+      moe.m = m;
+      moe.input_scale = iscale;
+      moe.gemm = bk::PrefillGemm::Fp4Mma;
+      CUDA_OK(bk::prefill_moe_apply(moe, nullptr));
+      if (m == 512) {  // the 32-slot grouped tile as well
+        moe.tile_rows = 32;
+        CUDA_OK(bk::prefill_moe_apply(moe, nullptr));
+      }
+      CUDA_OK(cudaDeviceSynchronize());
+      std::printf("sanitize: M=%d dense NVFP4 Fp4Mma + grouped Fp4Mma launched\n", m);
+    }
+    CUDA_OK(cudaFree(yh));
+    CUDA_OK(cudaFree(yd));
+    CUDA_OK(cudaFree(sg));
+    CUDA_OK(cudaFree(su));
+    CUDA_OK(cudaFree(sd));
+    CUDA_OK(cudaFree(ids));
+    CUDA_OK(cudaFree(wts));
+    CUDA_OK(cudaFree(xd));
+    CUDA_OK(cudaFree(iscale));
+    CUDA_OK(cudaFree(table_dev));
+    CUDA_OK(cudaFree(plan_mem));
+    std::printf("\n%d checks, %s\n", checks_run, ok_all ? "all PASS" : "FAILURES");
+    return ok_all ? 0 : 1;
+  }
+
   Layer0 l0;
   l0.init(model);
 
@@ -476,10 +705,12 @@ int main() {
     args.rows = c.rows;
     args.cols = c.cols;
     args.type = c.type;
-    std::printf("\ndense %s %s [%d, %d]\n", c.name, c.type == bk::PrefillWeight::Fp8 ? "FP8"
-                                                : c.type == bk::PrefillWeight::Bf16 ? "BF16"
-                                                                                    : "NVFP4",
-                c.rows, c.cols);
+    args.input_scale = model.scalar(std::string(c.base) + ".input_scale", 1.0f);
+    std::printf("\ndense %s %s [%d, %d]  weight scale %.6g  input scale %.6g\n", c.name,
+                c.type == bk::PrefillWeight::Fp8    ? "FP8"
+                : c.type == bk::PrefillWeight::Bf16 ? "BF16"
+                                                    : "NVFP4",
+                c.rows, c.cols, args.scale, args.input_scale);
     // The shipped reference is computed eight rows at a time (its own buffer is eight rows) but every row of
     // every M is compared.
     auto compare = [&](int m) {
@@ -521,6 +752,23 @@ int main() {
       std::snprintf(line, sizeof(line), "M=%3d rows %6d ffma %.2e mma %.2e", m, c.rows, d_ffma, d_mma);
       check(d_ffma <= 1e-5, std::string(c.name) + " " + line + " (ffma bound 1e-5)");
       check(d_mma <= 2e-3, std::string(c.name) + " " + line + " (mma bound 2e-3)");
+      // Native FP4 tensor cores over the same shipped reference and the checkpoint's own `input_scale`. An FP8
+      // or BF16 weight tile has no e2m1 B operand, so that mode must be rejected before any launch.
+      if (c.type == bk::PrefillWeight::Nvfp4) {
+        args.mode = bk::PrefillGemm::Fp4Mma;
+        CUDA_OK(bk::prefill_gemm(args, nullptr));
+        CUDA_OK(cudaDeviceSynchronize());
+        const double d_fp4 = compare(m);
+        char l4[256];
+        std::snprintf(l4, sizeof(l4), "M=%3d rows %6d fp4 %.2e", m, c.rows, d_fp4);
+        check(d_fp4 <= kFp4DenseBound, std::string(c.name) + " " + l4 + " (fp4 bound 2e-1)");
+      } else {
+        args.mode = bk::PrefillGemm::Fp4Mma;
+        const cudaError_t rejected = bk::prefill_gemm(args, nullptr);
+        check(rejected != cudaSuccess,
+              std::string(c.name) + " rejects Fp4Mma with a non-NVFP4 weight");
+        args.mode = bk::PrefillGemm::Ffma;
+      }
     }
     CUDA_OK(cudaFree(y));
     CUDA_OK(cudaFree(ref));
@@ -549,11 +797,16 @@ int main() {
     }
     std::printf("\nlayer 0 experts local to card 0/1: %d/%d of %d\n", local[0], local[1], qwen::EXPERTS);
 
+    // Per-expert, per-projection activation scale, [EXPERTS][3] gate/up/down, the layout the grouped Fp4Mma
+    // path reads.
+    const std::vector<float> iscale_host = expert_input_scale(model, 0);
+
     for (int card = 0; card < 2; ++card) {
       if (card == 1 && model.dev1 == model.dev0) break;
       const int dev = card == 0 ? model.dev0 : model.dev1;
       CUDA_OK(cudaSetDevice(dev));
       float *xd = nullptr, *yd = nullptr, *sg = nullptr, *su = nullptr, *sd = nullptr, *xr = nullptr;
+      float* iscale = nullptr;
       int *ids = nullptr, *ids_host = nullptr;
       float* wts = nullptr;
       void* plan_mem = nullptr;
@@ -565,11 +818,13 @@ int main() {
       CUDA_OK(cudaMalloc(reinterpret_cast<void**>(&sd), std::size_t(kPairsMax) * bk::MOE_HIDDEN * 4));
       CUDA_OK(cudaMalloc(reinterpret_cast<void**>(&ids), std::size_t(kPairsMax) * 4));
       CUDA_OK(cudaMalloc(reinterpret_cast<void**>(&wts), std::size_t(kPairsMax) * 4));
+      CUDA_OK(cudaMalloc(reinterpret_cast<void**>(&iscale), iscale_host.size() * 4));
       CUDA_OK(cudaMallocHost(reinterpret_cast<void**>(&ids_host), std::size_t(kPairsMax) * 4));
       CUDA_OK(cudaMalloc(&plan_mem, bk::prefill_moe_plan_bytes()));
       CUDA_OK(cudaMemcpy(xd, h2_log.data(), h2_log.size() * 4, cudaMemcpyHostToDevice));
       CUDA_OK(cudaMemcpy(ids, ids_log.data(), ids_log.size() * 4, cudaMemcpyHostToDevice));
       CUDA_OK(cudaMemcpy(wts, wts_log.data(), wts_log.size() * 4, cudaMemcpyHostToDevice));
+      CUDA_OK(cudaMemcpy(iscale, iscale_host.data(), iscale_host.size() * 4, cudaMemcpyHostToDevice));
       bk::PrefillMoePlan plan;
       check(bk::prefill_moe_plan_attach(plan_mem, &plan), "plan attach");
 
@@ -636,7 +891,41 @@ int main() {
         std::snprintf(line, sizeof(line), "card %d M=%3d pairs %4d rel %.2e scale %.3g", card, m, pairs, rel_m,
                       scale);
         check(rel_m <= 2e-3, std::string("grouped mma-f16 ") + line + " (bound 2e-3)");
+
+        // The native FP4 form over the same real router output and the checkpoint's per-expert,
+        // per-projection `input_scale`. Both sides are 4-bit, so it carries its own bound.
+        args.gemm = bk::PrefillGemm::Fp4Mma;
+        args.input_scale = iscale;
+        CUDA_OK(bk::prefill_moe_apply(args, nullptr));
+        CUDA_OK(cudaDeviceSynchronize());
+        std::vector<float> y_fp4(std::size_t(m) * qwen::HIDDEN);
+        CUDA_OK(cudaMemcpy(y_fp4.data(), yd, y_fp4.size() * 4, cudaMemcpyDeviceToHost));
+        double worst_p = 0.0;
+        for (std::size_t i = 0; i < y_ref.size(); ++i)
+          worst_p = std::max(worst_p, std::fabs(double(y_fp4[i]) - double(y_ref[i])));
+        const double rel_p = worst_p / (scale > 0 ? scale : 1.0);
+        std::snprintf(line, sizeof(line), "card %d M=%3d pairs %4d rel %.2e scale %.3g", card, m, pairs, rel_p,
+                      scale);
+        check(rel_p <= kFp4MoeBound, std::string("grouped fp4 ") + line + " (bound 2e-1)");
+        // The other shipped grouped instantiation: a 32-slot tile, which the row heuristic never picks at this
+        // width (512 tokens over 256 experts average 16) but `tile_rows` can force.
+        if (m == 512) {
+          args.tile_rows = 32;
+          CUDA_OK(bk::prefill_moe_apply(args, nullptr));
+          CUDA_OK(cudaDeviceSynchronize());
+          std::vector<float> y32(std::size_t(m) * qwen::HIDDEN);
+          CUDA_OK(cudaMemcpy(y32.data(), yd, y32.size() * 4, cudaMemcpyDeviceToHost));
+          double worst32 = 0.0;
+          for (std::size_t i = 0; i < y_ref.size(); ++i)
+            worst32 = std::max(worst32, std::fabs(double(y32[i]) - double(y_ref[i])));
+          const double rel32 = worst32 / (scale > 0 ? scale : 1.0);
+          std::snprintf(line, sizeof(line), "card %d M=%3d pairs %4d tile32 rel %.2e scale %.3g", card, m, pairs,
+                        rel32, scale);
+          check(rel32 <= kFp4MoeBound, std::string("grouped fp4 ") + line + " (bound 2e-1)");
+          args.tile_rows = 0;
+        }
         args.gemm = bk::PrefillGemm::Ffma;
+        args.input_scale = nullptr;
         CUDA_OK(cudaSetDevice(dev));
       }
       CUDA_OK(cudaFree(xd));
@@ -647,6 +936,7 @@ int main() {
       CUDA_OK(cudaFree(sd));
       CUDA_OK(cudaFree(ids));
       CUDA_OK(cudaFree(wts));
+      CUDA_OK(cudaFree(iscale));
       CUDA_OK(cudaFree(plan_mem));
       cudaFreeHost(ids_host);
       CUDA_OK(cudaSetDevice(model.dev0));

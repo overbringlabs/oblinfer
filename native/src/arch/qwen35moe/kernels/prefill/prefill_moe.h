@@ -75,8 +75,14 @@ struct PrefillMoeArgs {
   int tile_rows = 0;  // 0 picks from `m` (prefill_moe_tile_rows); 8, 16 and 32 are the instantiations
   // Arithmetic of the grouped tile. Ffma is the fp32 accumulate path and is what the parity test holds to 1e-5;
   // MmaF16 stages the weights and activations as fp16 and runs mma.sync.m16n8k16 (fp32 accumulate), which is
-  // lossy: the test bounds it at 2e-3 of the output scale. MmaF16 runs a 16-slot token tile at minimum.
+  // lossy: the test bounds it at 2e-3 of the output scale. Fp4Mma keeps the NVFP4 weights packed and runs the
+  // native block-scaled FP4 tensor-core instruction over quantized activations, with its own bound (see the
+  // parity test). MmaF16 and Fp4Mma run a 16-slot token tile at minimum.
   PrefillGemm gemm = PrefillGemm::Ffma;
+  // The checkpoint's per-tensor activation scale, [EXPERTS][3] with gate, up and down in that order (the layout
+  // of BatchExpertBlock's gate_scale2/up_scale2/down_scale2). Read by Fp4Mma only; null means 1 for every
+  // projection. The activation quantizer divides by it and the store multiplies it back with the weight scale.
+  const float* input_scale = nullptr;
 };
 
 // Six launches: plan, gate, up, silu, down, reduce. Gate and up are separate launches because each writes its
