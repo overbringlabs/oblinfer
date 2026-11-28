@@ -149,6 +149,17 @@ bool Decoder::init(const TextArena& arena, int max_pos, std::string* error) {
   try {
     step_trace_ = std::getenv("QWEN38_STEP_TRACE") != nullptr;
     nocoll_ = std::getenv("QWEN38_NOCOLL") != nullptr;
+    // KV side types, the anchor's house convention: the serving profile runs q8_0 K / q4_0 V, and
+    // greedy ids only match a reference run when both sides carry the same cache rounding.
+    auto kv_from_env = [](const char* v, kernels::KvType fallback) {
+      if (v == nullptr) return fallback;
+      if (std::strcmp(v, "bf16") == 0) return kernels::KvType::Bf16;
+      if (std::strcmp(v, "q8_0") == 0) return kernels::KvType::Q8_0;
+      if (std::strcmp(v, "q4_0") == 0) return kernels::KvType::Q4_0;
+      return fallback;
+    };
+    kv_type_k_ = kv_from_env(std::getenv("QWEN38_CTK"), kernels::KvType::Bf16);
+    kv_type_v_ = kv_from_env(std::getenv("QWEN38_CTV"), kernels::KvType::Bf16);
     arena_ = &arena;
     max_pos_ = max_pos;
     dev0_ = arena.spans[0].cuda_device;
