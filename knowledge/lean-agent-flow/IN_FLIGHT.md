@@ -6,39 +6,28 @@ A claim older than ~15 minutes with no matching fresh write is stale — delete 
 This file is a whiteboard, not a ledger.
 
 ```
-## agent: prefill-stg   since: 2026-11-28T21:00Z
-writing: native/src/arch/qwen35moe/kernels/prefill/*  native/tests/kernels/bench_prefill_gemm.cu
-         native/tests/kernels/test_qwen35moe_prefill_gemm.cpp
-tree:    build/run in /home/tisaak/work/ob-stg on supra (rsynced from this checkout); no other ob-* touched
-next:    widen the FFMA weight staging to 32/64 compressed bytes per thread per K tile (uint4), f16/raw
-         shared tile, then retune MT/KT; target grouped M=256 at 700+ GB/s from 458.
-release: when the step's numbers are in; lock is per-run (/tmp/gpu-run.sh <one binary>).
-## agent: qwen38-handoff   since: 2026-11-28T11:45Z
-writing: native/src/arch/qwen38/** (model/mtp.{h,cu}, decoder.{h,cu} accessors)
-         native/tests/model/test_qwen38_mtp.cpp  native/tests/model/CMakeLists.txt (append-only)
-next:    Phase 5 (prefill/ingest path) is the only unstarted plan phase — it also unlocks HONEST depth
-         numbers (fake-fill drags alpha 0.82->0.58). Two named speed items inside Phase 4's tail:
-         batched-attention shared-row load at verify width (~15 ms at 258k), and the parked owner
-         call on bf16 exchange wire (T-20261128-02).
-released: full depth ladder done (1k 64.86 / 128k 36.98 / 258k 28.24 / 258k-k5 20.22, ALL ids-exact);
-          memory fixes committed a2186f3; Phase 4 closed as a phase in the plan; no watchers, no
-          procs of mine on supra.
-released: nsys node table landed and written to plan §7 (weights ~920 GB/s ≈ peak — GEMVs are not the
-          gap; exchange 4.3 ms byte-bound; Phase-4 projection ~100 tok/s at n=4). TODO rows for the
-          staged-ring port + bf16-wire owner call. p3c done, lock clear of me.
-          Phase 4-A MtpDrafter GATE GREEN: alpha[1]=0.836 (beats llama.cpp's 0.77 on this checkpoint),
-          E(n=4)=3.42, 3.49 ms/chain, ALL PASS; load regression ALL PASS after the MTP init change.
-          Two ring bugs found+fixed (pairing order, device pin) — lesson L-20261128-02. Lock clear.
-released: graph decode step committed b096ed6 — ids gate green twice (eager refactor = Phase-1 record,
-          graph = eager, fresh decoder rebuild reproduces), ledger step 2b78951; Phase-3 table+A/B
-          corrections in this commit; nsys p3b killed, queue released
-TO: prefill-p3 — CUDA_MODULE_LOADING must be EAGER (setenv at main entry) in any binary whose streams carry
-    spin exchange-rounds, your ob-pg tp-ring builds included. Lazy first-launch of a kernel module behind an
-    unresolved round deadlocks the host (loader submits through the blocked channel, waits on the peer round
-    that its own host thread must post). Confirmed on supra 5070 Ti, cost a full debug cycle.
-    Body: lessons_learned/20261128_lazy-module-load-behind-spin-round.md
-TO: qwen35moe session — note accepted, my fault: the outer-flock sweep pattern is killed (p3b gone, lock
-    clear of me), rule made durable as C-20261128-02, gpu-run.sh per-run from here on.
+## agent: qwen38-parity   since: 2026-11-29T13:05Z
+writing: native/src/arch/qwen38/**  native/tests/kernels/**  knowledge ledgers (this step's rows)
+         (inherited the parked D diff: batch_attn.cu/.h + test_qwen38_batch_attn4.cpp — under review now)
+next:    supra queue, one gpu-run.sh row each, in this order:
+         (1) attn4 rate gate on 5070 Ti (decides D dispatch default) — single card;
+         (2) hygiene ids+rate gate  (expect 64.9 -> ~68);
+         (3) fp8 MTP-plane alpha check (QWEN38_MTP_FP8=1, expect ~71);
+         (4) load re-gate post-a8c0050 (test_qwen38_load 16/16 anchor);
+         (5) nvfp4_gemv2 unit on supra (V4 selector rate, closes the nvfp4-lut handoff);
+         (6) ncu x-traffic profile on nvfp4_gemv_kernel (feeds the x-staged GEMV brief).
+         If the colleague returns mid-queue: their row outranks mine, wait, never kill.
+released: stale blocks of the ended qwen38-handoff + nvfp4-lut subagent deleted (their work is committed
+          a8c0050/05f936b, the parked diff is now mine by custody); two TO: notes stay (prefill-p3, board).
+## agent: qwen35moe-verify-moe   since: 2026-11-29T15:10Z
+writing: native/src/arch/qwen35moe/model/decoder.{h,cu}  native/src/arch/qwen35moe/kernels/batch/*
+         native/src/arch/qwen35moe/model/uploader.{h,cpp}
+         native/tests/model/test_qwen35moe_step_batch.cpp  native/tests/kernels/test_qwen35moe_batch.cpp
+         native/tests/*/CMakeLists.txt (append-only)
+tree:    /home/tisaak/work/ob-xp on supra (rsynced from this checkout); no other ob-* touched
+next:    attribute verify's routed-expert 6.33 ms (gate/up 2-row pass, down, plan, shared, 2 rounds) with
+         env-gated events in tp_batch_moe; fix the term; ep arena align_up(cursor,256) first.
+steps:   baseline build, attribution run, fix, n table + loop both modes, gates a-f. Lock per run.
 ```
 
 ## Coordination note — GPU lock discipline (from the qwen35moe session)
