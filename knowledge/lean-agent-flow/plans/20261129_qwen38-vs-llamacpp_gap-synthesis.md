@@ -70,6 +70,35 @@ and the raw bandwidth split. Theirs is 79-82 at REAL depth — our honest apples
 Sequence: #1 first (it moves n=1 AND verify AND spec, and it's one profiling run to root-cause);
 #2 is a half-day; #3 is the depth unlock; #4/#5 are decisions/dependencies outside kernels.
 
+## Execution status (2026-11-29, session qwen38-parity)
+
+Lever numbering follows the §1b revised table.
+
+| row | what | state | evidence |
+|---|---|---|---|
+| 1 | draft hygiene | LANDED a8c0050; ids+rate gate QUEUED (supra row `mtp`, /tmp/qwen38-par-mtp.log) | expect 64.9 -> ~68 |
+| 2 | fp8 MTP planes | LANDED gated; alpha + rate gates QUEUED (rows `mtpfp8`, `fp8q`) | expect ~71 |
+| 3 | shared-row batch attention | **LANDED 375cc4c** — supra unit gate green (24 checks; flip risk 5.5e-6); dispatch depth-gated `kVerify4Depth=131072` from the measured crossover table (1.148@16k / 1.024@65k / 0.967@131k / **0.926@262k**); model ids gate at depth QUEUED (row `mtpdepth`) | §1b estimate "+10-15" was optimistic — it assumed the 2->1 KV pass converts ~0.5x; measured 0.926x. The FFMA shape cannot take the rest; that is row 3b |
+| 3b | **MMA verify attention** | BRIEF written `todo/20261129_mma-verify-kernel.md` — the depth lever: qwen35moe `attn_mma.cuh` is head-dim-256 m16n8k16 f16, directly portable; target <=0.5x of pair at 262144 | per-query arithmetic term is 512 FMA and does not amortize in FFMA (D's proof, 0.90x); MMA cuts it 8-64x |
+| 4 | x-staged/multi-row GEMV | **BLOCKED on counters**: ncu ERR_NVGPUCTRPERM on the workstation, ncu not installed on supra. Options for owner: enable profiling perms on workstation, or install toolkit on supra, or accept a differential-measurement design (build the staged variant, A/B rates — no ncu). Unit runs closed meanwhile (row `nvfp4`, QUEUED) | notes /tmp/nvfp4_gemv2_notes.md |
+| — | **nvfp4_gemv2 ruling (supra, 2026-11-29)** | row `nvfp4` RC=0, bitwise all pass; **V4 loses on the serving card**: v4/shared 0.997 at 4096 rows, 0.821 at 17408 (local 5060 Ti showed 1.131 — the gain is card-dependent). Ruling: shared `kernels/quant/nvfp4_gemv.cu` stays the decode kernel; the qwen38_nvfp4_gemv2 unit stays unlinked. The lever remains only the x-traffic axis (row 4). | /tmp/qwen38-par-nvfp4.log |
+| — | load re-gate post-scouts | **PASS** (row `load`): anchor ids `2739 1822 363 ...` exact, planes byte-checked, determinism green, `QWEN38_MTP_FP8` default-off unchanged. | /tmp/qwen38-par-load.log |
+| 5 | bf16 exchange wire | 🟡 owner call T-20261128-02 — surfaced to operator 2026-11-29 | +5-6 |
+| 6 | Phase 5 real prefill | BRIEF written `todo/20261129_qwen38-prefill-phase5.md` — pp parity (llama.cpp 779) + honest depth alpha; routes settled by house precedent (qwen35moe 70d1145/6570722 + prefill_flash.cu) | no prefill.cu in the qwen38 tree yet |
+
+Supra queue rows are single `gpu-run.sh` acquisitions with the house gate() loop
+(`/tmp/qwen38-parity.sh`, chain pid was 448767); the colleague's runs outrank by yielding.
+
+## 3c. Where the remaining tg gap lives (post-attn4 arithmetic, supra numbers)
+
+At 258k the round is attention-dominated: pair n=4 attention is ~1.8 ms/layer/card -> ~87 ms
+of 48-layer stream per verify against a 74 ms round at 28.24 tok/s (fake-fill alpha aside).
+The four-shape removes 0.13 ms/layer (~7%). The MMA form attacks the 1.3 ms/layer arithmetic
+term directly (D: n=1 0.53 ms load floor vs n=4 1.81 ms => +1.28 ms/layer is FMA, not bytes),
+and the load floor itself halves again when K/V tiles serve 8-32 query rows per staged tile
+(llama.cpp fattn shape, `fattn.cu:192-194`). Realistic landing 0.6-0.9 ms/layer at n=4:
+n=1 stays 0.53 and n=4 ~2x, not ~3.4x — that is where parity at depth comes from.
+
 ## 4. Big-picture opportunities past parity (where llama.cpp structurally cannot follow)
 
 - **Per-card TP balance**: they have no token axis at all (`ggml-backend.h:404-418`); our split is

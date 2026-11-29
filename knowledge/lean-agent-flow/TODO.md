@@ -49,3 +49,5 @@ Ordered. Each row names its prerequisite; none is free to start out of order.
 | **bf16 exchange wire (qwen38)** | 🟡 | Owner parity-vs-speed call; unpark after Phase 4 + the staged-ring port, if the 4.3 ms term still hurts. | `todo/20261128_bf16-wire-decision.md` |
 | **Host sync at verify width (qwen38)** | ⚪ | Measure when the n=4 verify step exists; graphs alone proved the n=1 step ~99% GPU-busy. | `todo/20261128_graph-undershoot-host-sync.md` |
 | **Spec draft collapse (qwen38 4-C speed)** | ✅ | Resolved: trunk-rooted round seeds, live draft1 18/22, spec 46.7 tok/s ids-exact; replay tax → 4-D. | `todo/20261128_spec-draft-collapse.md` |
+| **MMA verify attention (qwen38)** | 🔴 | The depth lever after attn4's 0.926x FFMA win: port qwen35moe `attn_mma.cuh` (head-dim 256, ready) to batch verify; target <=0.5x pair at 262144. | `todo/20261129_mma-verify-kernel.md` |
+| **qwen38 Phase 5 real prefill** | 🔴 | pp parity (779 bar) + the honest depth alpha every 258k claim waits on; routes settled by house precedent (70d1145/6570722). | `todo/20261129_qwen38-prefill-phase5.md` |
