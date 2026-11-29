@@ -418,15 +418,21 @@ bool upload_text_model(const std::filesystem::path& snapshot_dir, bool include_m
     layout[i].dense = cursor[0];
     cursor[0] += lp.dense_bytes;
     if (!lp.has_experts) continue;
+    // An expert block base is where a 16-byte row load lands, and the layer areas before it are sized by tensor
+    // bytes, so the cursor can sit at 8 mod 16 (the MTP block's base did, and the uint4 loads faulted there).
+    // Every block starts on a 256-byte boundary, as the tensor-parallel layout's plane alignment already does.
     if (packed_block(lp.experts)) {
+      cursor[0] = align_up(cursor[0], 256);
       layout[i].experts[0] = cursor[0];
       layout[i].experts_per_span[0] = 1;
       cursor[0] += lp.experts.bytes;
       continue;
     }
+    cursor[0] = align_up(cursor[0], 256);
     layout[i].experts[0] = cursor[0];
     layout[i].experts_per_span[0] = std::uint64_t(split);
     cursor[0] += std::uint64_t(split) * lp.experts.stride;
+    cursor[1] = align_up(cursor[1], 256);
     layout[i].experts[1] = cursor[1];
     layout[i].experts_per_span[1] = std::uint64_t(EXPERTS - split);
     cursor[1] += std::uint64_t(EXPERTS - split) * lp.experts.stride;

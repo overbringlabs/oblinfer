@@ -44,6 +44,7 @@ __global__ __launch_bounds__(kThreads) void fp8_gemv_batch_kernel(const Fp8GemvB
 #pragma unroll
     for (int t = 0; t < N; ++t) acc[r][t] = 0.0f;
 
+#pragma unroll 4
   for (int step = 0; step < cols / bd::kWarpCols; ++step) {
     const int c = c0 + step * bd::kWarpCols;
     float2 xv[N][kLanePairs];
@@ -108,6 +109,7 @@ __global__ __launch_bounds__(kThreads) void nvfp4_gemv_batch_kernel(const Nvfp4G
 #pragma unroll
     for (int t = 0; t < N; ++t) acc[r][t] = 0.0f;
 
+#pragma unroll 4
   for (int step = 0; step < cols / bd::kWarpCols; ++step) {
     const int c = c0 + step * bd::kWarpCols;
     float2 xv[N][kLanePairs];
@@ -172,6 +174,7 @@ __global__ __launch_bounds__(kThreads) void bf16_gemv_batch_kernel(const Bf16Gem
 #pragma unroll
     for (int t = 0; t < N; ++t) acc[r][t] = 0.0f;
 
+#pragma unroll 4
   for (int step = 0; step < cols / bd::kWarpCols; ++step) {
     const int c = c0 + step * bd::kWarpCols;
     float2 xv[N][kLanePairs];

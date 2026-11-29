@@ -268,24 +268,33 @@ __global__ __launch_bounds__(256) void batch_reduce_kernel(const BatchMoeArgs ar
 // Router at verify width: one warp per expert reads its row once and dots every token's hidden state against
 // it, with one accumulator per token. The per-token column walk (lane, lane + 32, ...) and the butterfly are
 // kernels/moe/router.cu's, so logits[t] is the same fp32 value the single-token router produces.
-constexpr int kRouterThreads = 256;
+//
+// The block is four warps, so the 256 experts fill 64 blocks and spread over every SM, and both loops are
+// instantiated: eight column steps in flight per warp and the token count unrolled. Measured on supra at n = 4
+// the latency-bound shape (one load a step, a runtime token loop) cost 2.7 ms of the verify step's 14.2; the
+// 4 KB of a warp's row is 64 loads of 64 bytes and the strided order is what keeps the sum bit-identical.
+constexpr int kRouterThreads = 128;
 constexpr int kRouterPerBlock = kRouterThreads / 32;
 
+template <int N>
 __global__ __launch_bounds__(kRouterThreads) void router_logits_rows_kernel(const __nv_bfloat16* w, const float* x,
-                                                                           float* logits, int n) {
+                                                                            float* logits) {
   const int expert = blockIdx.x * kRouterPerBlock + (threadIdx.x >> 5);
   if (expert >= ROUTER_EXPERTS) return;
   const int lane = threadIdx.x & 31;
   const __nv_bfloat16* row = w + std::size_t(expert) * ROUTER_HIDDEN;
 
-  float acc[BATCH_MAX];
+  float acc[N];
 #pragma unroll
-  for (int t = 0; t < BATCH_MAX; ++t) acc[t] = 0.0f;
+  for (int t = 0; t < N; ++t) acc[t] = 0.0f;
+#pragma unroll 8
   for (int i = lane; i < ROUTER_HIDDEN; i += 32) {
-    const float wi = __bfloat162float(row[i]);
-    for (int t = 0; t < n; ++t) acc[t] += wi * x[std::size_t(t) * ROUTER_HIDDEN + i];
+    const float wi = __bfloat162float(__ldg(row + i));
+#pragma unroll
+    for (int t = 0; t < N; ++t) acc[t] = fmaf(wi, __ldg(x + std::size_t(t) * ROUTER_HIDDEN + i), acc[t]);
   }
-  for (int t = 0; t < n; ++t) {
+#pragma unroll
+  for (int t = 0; t < N; ++t) {
     acc[t] = bd::warp_sum(acc[t]);
     if (lane == 0) logits[std::size_t(t) * ROUTER_EXPERTS + expert] = acc[t];
   }
@@ -442,7 +451,16 @@ cudaError_t route_rows(const BatchRouterArgs& args, cudaStream_t stream) {
   if (!args.weight || !args.x || !args.ids || !args.weights || !args.logits) return cudaErrorInvalidValue;
   if (args.n < 1 || args.n > BATCH_MAX) return cudaErrorInvalidValue;
   const int blocks = (ROUTER_EXPERTS + kRouterPerBlock - 1) / kRouterPerBlock;
-  router_logits_rows_kernel<<<blocks, kRouterThreads, 0, stream>>>(args.weight, args.x, args.logits, args.n);
+  switch (args.n) {
+    case 1: router_logits_rows_kernel<1><<<blocks, kRouterThreads, 0, stream>>>(args.weight, args.x, args.logits); break;
+    case 2: router_logits_rows_kernel<2><<<blocks, kRouterThreads, 0, stream>>>(args.weight, args.x, args.logits); break;
+    case 3: router_logits_rows_kernel<3><<<blocks, kRouterThreads, 0, stream>>>(args.weight, args.x, args.logits); break;
+    case 4: router_logits_rows_kernel<4><<<blocks, kRouterThreads, 0, stream>>>(args.weight, args.x, args.logits); break;
+    case 5: router_logits_rows_kernel<5><<<blocks, kRouterThreads, 0, stream>>>(args.weight, args.x, args.logits); break;
+    case 6: router_logits_rows_kernel<6><<<blocks, kRouterThreads, 0, stream>>>(args.weight, args.x, args.logits); break;
+    case 7: router_logits_rows_kernel<7><<<blocks, kRouterThreads, 0, stream>>>(args.weight, args.x, args.logits); break;
+    default: router_logits_rows_kernel<8><<<blocks, kRouterThreads, 0, stream>>>(args.weight, args.x, args.logits); break;
+  }
   cudaError_t err = cudaGetLastError();
   if (err != cudaSuccess) return err;
   router_select_rows_kernel<<<args.n, ROUTER_EXPERTS, 0, stream>>>(args.logits, args.ids, args.weights);

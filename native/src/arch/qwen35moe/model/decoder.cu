@@ -384,7 +384,7 @@ __global__ __launch_bounds__(kExpertThreads) void tp_moe_plan_kernel(const TpMoe
 // most hold one or two tokens, so the read count approaches the union.
 constexpr int kGateUpGroup = 2;
 
-__global__ __launch_bounds__(kExpertThreads, 6) void tp_batch_gate_up_kernel(SplitRowsArgs a, const TpMoePlan plan) {
+__global__ __launch_bounds__(kExpertThreads, 8) void tp_batch_gate_up_kernel(SplitRowsArgs a, const TpMoePlan plan) {
   INGINE_BATCH_E2M1_TABLE(s_lut, kExpertThreads);
   (void)lut;
   const int groups = (a.row_count + kGateUpRowsPerBlock - 1) / kGateUpRowsPerBlock;
@@ -414,6 +414,9 @@ __global__ __launch_bounds__(kExpertThreads, 6) void tp_batch_gate_up_kernel(Spl
 #pragma unroll
       for (int q = 0; q < QG; ++q) part_g[r][q] = part_u[r][q] = 0.0f;
 
+    // The plane read is one 8-column word a lane, so a pass is four independent column steps on the input-axis
+    // plane; unrolled, a warp has all four of a row's loads in flight before the first dequant needs one.
+#pragma unroll 4
     for (int base = 0; base < a.cols; base += kExpertWarpCols) {
       const int c = base + lane * kExpertColChunk;
       if (c >= a.cols) continue;
@@ -493,7 +496,7 @@ __global__ __launch_bounds__(kExpertThreads, 6) void tp_batch_gate_up_kernel(Spl
 // down for one unique expert: the weight row is read and decoded once per column step and dotted against the
 // group's silu rows, the router weight folded in here. Each token keeps its own running sum in registers, so a
 // token's eight contributions still meet in one warp reduction exactly as the per-token kernel's do.
-__global__ __launch_bounds__(kExpertThreads, 6) void tp_batch_down_kernel(SplitRowsArgs a, const TpMoePlan plan) {
+__global__ __launch_bounds__(kExpertThreads, 8) void tp_batch_down_kernel(SplitRowsArgs a, const TpMoePlan plan) {
   INGINE_BATCH_E2M1_TABLE(s_lut, kExpertThreads);
   (void)lut;
   const int row = blockIdx.x * kDownRowsPerBlock + (threadIdx.x >> 5);
@@ -505,6 +508,7 @@ __global__ __launch_bounds__(kExpertThreads, 6) void tp_batch_down_kernel(SplitR
   for (int t = 0; t < kN; ++t) total[t] = 0.0f;
 
   const int unique = *plan.unique_count;
+#pragma unroll 4
   for (int u = 0; u < unique; ++u) {
     const int rows = plan.rows[u];
     if (rows == 0) continue;
@@ -6288,6 +6292,12 @@ void Decoder::ensure_tp_batch() {
   check(cudaSetDevice(dev0_), "tp batch device");
   tp_batch_logits_ = static_cast<float*>(alloc(std::size_t(n) * VOCAB * 4));
   tp_batch_argmax_ = static_cast<int*>(alloc(std::size_t(n) * 4));
+  tp_moe_prof_ = std::getenv("QWEN35MOE_TP_MOE_PROF") != nullptr;
+  if (tp_moe_prof_) {
+    tp_moe_ev_.resize(std::size_t(kTpMoeStages + 1) * LAYERS);
+    tp_moe_stage_.resize(tp_moe_ev_.size());
+    for (cudaEvent_t& ev : tp_moe_ev_) check(cudaEventCreate(&ev), "tp moe prof event");
+  }
   tp_batch_ready_ = true;
 }
 
@@ -6320,6 +6330,49 @@ void Decoder::tp_batch_gemv(int card, const TpMatmul& m, const float* x, int x_s
   a.x_stride = x_stride;
   a.y_stride = y_stride;
   check(kernels::fp8_gemv_batch(a, st), "tp batch matmul");
+}
+
+void Decoder::tp_moe_prof_mark(int stage) {
+  if (!tp_moe_prof_) return;
+  if (tp_moe_marks_ >= static_cast<int>(tp_moe_ev_.size())) return;
+  check(cudaSetDevice(dev0_), "tp moe prof device");
+  check(cudaEventRecord(tp_moe_ev_[std::size_t(tp_moe_marks_)], s_), "tp moe prof record");
+  tp_moe_stage_[std::size_t(tp_moe_marks_++)] = stage;
+}
+
+void Decoder::tp_moe_prof_flush() {
+  if (!tp_moe_prof_ || tp_moe_marks_ < 2) {
+    tp_moe_marks_ = 0;
+    return;
+  }
+  check(cudaSetDevice(dev0_), "tp moe prof device");
+  check(cudaEventSynchronize(tp_moe_ev_[std::size_t(tp_moe_marks_ - 1)]), "tp moe prof sync");
+  for (int j = 1; j < tp_moe_marks_; ++j) {
+    const int stage = tp_moe_stage_[std::size_t(j)];
+    if (stage < 1 || stage > kTpMoeStages) continue;  // stage 0 opens a layer; the interval before it is not ours
+    float ms = 0.0f;
+    check(cudaEventElapsedTime(&ms, tp_moe_ev_[std::size_t(j - 1)], tp_moe_ev_[std::size_t(j)]), "tp moe prof elapsed");
+    tp_moe_acc_[stage - 1] += double(ms);
+  }
+  // The stage's own duration, from a layer's opening mark to its last: it must equal the sum of the terms above.
+  for (int j = 0; j < tp_moe_marks_; ++j) {
+    if (tp_moe_stage_[std::size_t(j)] != 0) continue;
+    int end = j + 1;
+    while (end < tp_moe_marks_ && tp_moe_stage_[std::size_t(end)] != 0) ++end;
+    if (end >= tp_moe_marks_) break;
+    float ms = 0.0f;
+    check(cudaEventElapsedTime(&ms, tp_moe_ev_[std::size_t(j)], tp_moe_ev_[std::size_t(end - 1)]),
+          "tp moe prof elapsed");
+    tp_moe_acc_[kTpMoeStages - 1] += double(ms);
+  }
+  static const char* const kName[kTpMoeStages] = {"router", "gate/up", "shared-up", "round-a", "silu",
+                                                  "down",   "shared-dn", "round-b", "finish", "stage"};
+  std::fprintf(stderr, "[tp-moe] ms:");
+  for (int i = 0; i < kTpMoeStages; ++i) std::fprintf(stderr, " %s=%.3f", kName[i], tp_moe_acc_[i]);
+  std::fprintf(stderr, "\n");
+  std::fflush(stderr);
+  for (double& v : tp_moe_acc_) v = 0.0;
+  tp_moe_marks_ = 0;
 }
 
 void Decoder::tp_batch_round(float* const block[2], int floats) {
@@ -6640,6 +6693,7 @@ void Decoder::tp_batch_moe(int l, int n) {
   // Group A: the router over the block, the block's (token, expert) pairs compacted to their union, the routed
   // experts' gate/up once per unique expert over its whole group, and the shared expert's gate/up. One round of
   // n rows sums all four planes.
+  tp_moe_prof_mark(0);
   for (int d = 0; d < 2; ++d) {
     check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "tp batch moe");
     const cudaStream_t st = d == 0 ? s_ : s1_;
@@ -6670,6 +6724,7 @@ void Decoder::tp_batch_moe(int l, int n) {
         std::fflush(stderr);
       }
     }
+    if (d == 0) tp_moe_prof_mark(1);
 
     SplitRowsArgs ea;
     ea.w_base = b.base;
@@ -6698,11 +6753,14 @@ void Decoder::tp_batch_moe(int l, int n) {
       split_gate_up_rows_kernel<<<TOP_K * groups, kExpertThreads, 0, st>>>(ea);
     }
     check(cudaGetLastError(), "tp batch expert gate/up");
+    if (d == 0) tp_moe_prof_mark(2);
 
     tp_batch_gemv(d, t.shared_gate, a.h2, HIDDEN, stage[d] + 2 * TOP_K * MOE_INTER, kStage, n);
     tp_batch_gemv(d, t.shared_up, a.h2, HIDDEN, stage[d] + 2 * TOP_K * MOE_INTER + SHARED_INTER, kStage, n);
   }
+  tp_moe_prof_mark(3);
   tp_batch_round(stage, n * kStage);
+  tp_moe_prof_mark(4);
 
   // Group B: the SiLU products over the assembled gate/up, the routed experts' down once per unique expert over
   // its whole group, the shared expert's down, one round of n rows.
@@ -6721,6 +6779,7 @@ void Decoder::tp_batch_moe(int l, int n) {
     tp_silu_rows_kernel<<<dim3((SHARED_INTER + 255) / 256, n), 256, 0, st>>>(
         stage[d] + 2 * TOP_K * MOE_INTER, stage[d] + 2 * TOP_K * MOE_INTER + SHARED_INTER, SHARED_INTER, kStage);
     check(cudaGetLastError(), "tp batch silu");
+    if (d == 0) tp_moe_prof_mark(5);
 
     SplitRowsArgs da;
     da.w_base = b.base;
@@ -6747,10 +6806,13 @@ void Decoder::tp_batch_moe(int l, int n) {
       split_down_rows_kernel<<<b.down_row_count / kDownRowsPerBlock, kExpertThreads, 0, st>>>(da);
       check(cudaGetLastError(), "tp batch expert down");
     }
+    if (d == 0) tp_moe_prof_mark(6);
 
     tp_batch_gemv(d, t.shared_down, stage[d] + 2 * TOP_K * MOE_INTER, kStage, mid[d] + HIDDEN, 2 * HIDDEN, n);
   }
+  tp_moe_prof_mark(7);
   tp_batch_round(mid, n * 2 * HIDDEN);
+  tp_moe_prof_mark(8);
 
   for (int d = 0; d < 2; ++d) {
     check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "tp batch moe");
@@ -6758,6 +6820,7 @@ void Decoder::tp_batch_moe(int l, int n) {
                                                                 tb_[d].moe, tb_[d].shared);
     check(cudaGetLastError(), "tp batch moe finish");
   }
+  tp_moe_prof_mark(9);
 }
 
 // The tensor-parallel block without its head: the same layer loop over n rows and the final norm on card 0,
@@ -6817,6 +6880,7 @@ void Decoder::tp_batch_trunk(const int* ids, int n, int pos) {
 
   check(cudaSetDevice(dev0_), "tp batch device");
   check(kernels::rms_norm_rows(tb_[0].x, tp_final_norm_[0], tb_[0].h, n, HIDDEN, EPS, s_), "tp batch final norm");
+  tp_moe_prof_flush();
 }
 
 void Decoder::tp_batch_body(const int* ids, int n, int pos, int* next_tokens) {

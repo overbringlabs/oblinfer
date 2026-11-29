@@ -18,6 +18,7 @@
 //      QWEN35MOE_KV_BANDS=0 is needed above it, where the whole cache has to fit on one card.
 #include "common/test_util.h"
 
+#include "arch/qwen35moe/kernels/mtp/mtp_experts.h"
 #include "arch/qwen35moe/model/decoder.h"
 #include "arch/qwen35moe/model/uploader.h"
 
@@ -72,6 +73,9 @@ double ms_between(cudaEvent_t a, cudaEvent_t b) {
 }  // namespace
 
 int main(int argc, char** argv) {
+  // The tp mode's exchange rounds spin on the peer; a lazily loaded kernel module behind an unresolved round
+  // deadlocks the host, so every module loads before the first launch.
+  setenv("CUDA_MODULE_LOADING", "EAGER", 1);
   const char* snapshot = std::getenv("QWEN35MOE_SNAPSHOT");
   if (!snapshot) {
     std::printf("skip: set QWEN35MOE_SNAPSHOT to the snapshot directory\n");
@@ -124,7 +128,153 @@ int main(int argc, char** argv) {
     return 1;
   }
 
+  // ---- the drafter's expert block: 16-byte row loads on the arena's own base ----
+  //
+  // kernels/mtp/mtp_experts.cu states its weight rows as uint4, and the expert-parallel layout lays the MTP
+  // block back to back from the model area's end, where it landed at 8 mod 16 and compute-sanitizer faulted
+  // gate_up_kernel on a 16-byte load. uploader.cpp aligns every expert block base to 256 bytes now; this runs the
+  // drafter's own two kernels on the arena's weights (the fault path) and holds them to an FP64 reference, so the
+  // memcheck run has the 16-byte loads in it.
   bool ok = true;
+  if (!timing_only) {
+    const qwen::PlacedTensor* gu = nullptr;
+    const qwen::PlacedTensor* dn = nullptr;
+    for (const qwen::PlacedTensor& t : arena.placed) {
+      if (t.span != 0) continue;
+      if (t.name == "mtp.layers.0.mlp.experts.gate_up_proj") gu = &t;
+      if (t.name == "mtp.layers.0.mlp.experts.down_proj") dn = &t;
+    }
+    bool aligned = gu && dn && gu->offset % 16 == 0 && dn->offset % 16 == 0;
+    std::printf("%s MTP expert block: gate_up at %llu B (%llu mod 16), down at %llu B (%llu mod 16)\n",
+                aligned ? "PASS" : "FAIL", static_cast<unsigned long long>(gu ? gu->offset : 0),
+                static_cast<unsigned long long>(gu ? gu->offset % 16 : 0),
+                static_cast<unsigned long long>(dn ? dn->offset : 0),
+                static_cast<unsigned long long>(dn ? dn->offset % 16 : 0));
+    // Every layer's per-expert block: the base of expert 0's gate rows, and the stride between experts as a
+    // datum. The base is what a 16-byte row load lands on; the stride is the checkpoint's own tensor sum (8 mod
+    // 16 here), which no pass assumes: the NVFP4 kernels read 4-byte words and the prefill tile's cp.async
+    // copies are 8 bytes for exactly this reason.
+    int layer_count = 0;
+    std::uint64_t stride = 0, stride_mod = 0;
+    for (const qwen::LayerPlan& lp : arena.plan.layers) {
+      if (!lp.has_experts) continue;
+      const std::string n0 =
+          "model.language_model.layers." + std::to_string(lp.layer) + ".mlp.experts.0.gate_proj.weight";
+      const std::string n1 =
+          "model.language_model.layers." + std::to_string(lp.layer) + ".mlp.experts.1.gate_proj.weight";
+      std::uint64_t o0 = 0, o1 = 0;
+      for (const qwen::PlacedTensor& t : arena.placed) {
+        if (t.name == n0) o0 = t.offset;
+        if (t.name == n1) o1 = t.offset;
+      }
+      ++layer_count;
+      const std::uint64_t base_mod = o0 % 16;
+      if (o1 > o0) {
+        stride = o1 - o0;
+        stride_mod = stride % 16;
+      }
+      if (base_mod != 0) {
+        std::printf("FAIL layer %d expert block base is %llu mod 16\n", lp.layer,
+                    static_cast<unsigned long long>(base_mod));
+        aligned = false;
+      }
+    }
+    std::printf("%s %d layer expert blocks: every base on 16 bytes (expert stride %llu B, %llu mod 16)\n",
+                aligned ? "PASS" : "FAIL", layer_count, static_cast<unsigned long long>(stride),
+                static_cast<unsigned long long>(stride_mod));
+    ok &= aligned;
+
+    const bool ep = arena.mode == qwen::PlacementMode::ExpertParallel;
+    if (gu && dn && !ep) {
+      std::printf("skip MTP expert run: the tp arena splits the block; the fault path is the ep layout\n");
+    } else if (gu && dn) {
+      constexpr int H = qwen::kernels::MOE_HIDDEN, I = qwen::kernels::MOE_INTER;
+      constexpr int K = qwen::kernels::MOE_TOP_K;
+      const int ids_host[K] = {5, 17, 33, 200, 5, 17, 33, 200};
+      const float w_host[K] = {0.17f, 0.11f, 0.29f, 0.08f, 0.13f, 0.09f, 0.07f, 0.06f};
+      std::vector<float> x_host(H), y_host(H, 0.0f), scratch(K * I, 0.0f);
+      for (int i = 0; i < H; ++i) x_host[std::size_t(i)] = std::sin(0.01f * float(i)) * 0.5f;
+      int* ids_dev = nullptr;
+      float* w_dev = nullptr;
+      float* x_dev = nullptr;
+      float* y_dev = nullptr;
+      float* scratch_dev = nullptr;
+      cudaMalloc(&ids_dev, sizeof(int) * K);
+      cudaMalloc(&w_dev, sizeof(float) * K);
+      cudaMalloc(&x_dev, sizeof(float) * H);
+      cudaMalloc(&y_dev, sizeof(float) * H);
+      cudaMalloc(&scratch_dev, sizeof(float) * K * I);
+      cudaMemcpy(ids_dev, ids_host, sizeof(int) * K, cudaMemcpyHostToDevice);
+      cudaMemcpy(w_dev, w_host, sizeof(float) * K, cudaMemcpyHostToDevice);
+      cudaMemcpy(x_dev, x_host.data(), sizeof(float) * H, cudaMemcpyHostToDevice);
+      cudaMemset(y_dev, 0, sizeof(float) * H);
+      qwen::kernels::Bf16MoeArgs a;
+      a.gate_up = reinterpret_cast<const __nv_bfloat16*>(
+          static_cast<std::byte*>(arena.spans[0].device) + gu->offset);
+      a.down = reinterpret_cast<const __nv_bfloat16*>(
+          static_cast<std::byte*>(arena.spans[0].device) + dn->offset);
+      a.x = x_dev;
+      a.ids = ids_dev;
+      a.weights = w_dev;
+      a.y = y_dev;
+      a.scratch_h = scratch_dev;
+      const bool ran = qwen::kernels::bf16_moe_apply(a, nullptr) == cudaSuccess &&
+                       cudaDeviceSynchronize() == cudaSuccess;
+      cudaMemcpy(y_host.data(), y_dev, sizeof(float) * H, cudaMemcpyDeviceToHost);
+      cudaFree(ids_dev);
+      cudaFree(w_dev);
+      cudaFree(x_dev);
+      cudaFree(y_dev);
+      cudaFree(scratch_dev);
+
+      // FP64 reference over the same bytes: h_k = silu(gate_k x) * (up_k x), y = sum_k w_k down_k h_k.
+      std::vector<float> gu_expert(std::size_t(2) * I * H), dn_expert(std::size_t(H) * I);
+      std::vector<double> g(I), u(I), h(I), acc(H, 0.0);
+      for (int k = 0; k < K; ++k) {
+        const std::size_t gu_off = std::size_t(ids_host[k]) * 2 * I * H;
+        const std::size_t dn_off = std::size_t(ids_host[k]) * H * I;
+        cudaMemcpy(gu_expert.data(),
+                   reinterpret_cast<const __nv_bfloat16*>(static_cast<std::byte*>(arena.spans[0].device) + gu->offset) +
+                       gu_off,
+                   sizeof(__nv_bfloat16) * gu_expert.size(), cudaMemcpyDeviceToHost);
+        cudaMemcpy(dn_expert.data(),
+                   reinterpret_cast<const __nv_bfloat16*>(static_cast<std::byte*>(arena.spans[0].device) + dn->offset) +
+                       dn_off,
+                   sizeof(__nv_bfloat16) * dn_expert.size(), cudaMemcpyDeviceToHost);
+        const __nv_bfloat16* gp = reinterpret_cast<const __nv_bfloat16*>(gu_expert.data());
+        for (int i = 0; i < I; ++i) {
+          double sg = 0.0, su = 0.0;
+          for (int j = 0; j < H; ++j) {
+            sg += double(__bfloat162float(gp[std::size_t(i) * H + j])) * double(x_host[std::size_t(j)]);
+            su += double(__bfloat162float(gp[std::size_t(I + i) * H + j])) * double(x_host[std::size_t(j)]);
+          }
+          g[std::size_t(i)] = sg;
+          u[std::size_t(i)] = su;
+          h[std::size_t(i)] = (sg / (1.0 + std::exp(-sg))) * su;
+        }
+        const __nv_bfloat16* dp = reinterpret_cast<const __nv_bfloat16*>(dn_expert.data());
+        for (int r = 0; r < H; ++r) {
+          double d = 0.0;
+          for (int j = 0; j < I; ++j) d += double(__bfloat162float(dp[std::size_t(r) * I + j])) * h[std::size_t(j)];
+          acc[std::size_t(r)] += double(w_host[k]) * d;
+        }
+      }
+      double max_diff = 0.0, max_abs = 0.0;
+      for (int r = 0; r < H; ++r) {
+        max_abs = std::max(max_abs, std::fabs(acc[std::size_t(r)]));
+        if (ran) max_diff = std::max(max_diff, std::fabs(double(y_host[std::size_t(r)]) - acc[std::size_t(r)]));
+      }
+      const double rel = max_abs > 0.0 ? max_diff / max_abs : max_diff;
+      const bool good = ran && rel <= 2e-2;
+      std::printf("%s MTP experts on the arena base: %.2e relative against the FP64 reference (bound 2e-2)\n",
+                  good ? "PASS" : "FAIL", rel);
+      ok &= good;
+    } else {
+      std::printf("FAIL the arena does not hold the MTP expert block\n");
+      ok = false;
+    }
+  }
+
   const std::vector<int> prompt = prompt_ids(env_int("QWEN35MOE_STEP_BATCH_PREFIX", 64));
   const std::vector<int> drafts = draft_ids();
   const int pos = int(prompt.size());

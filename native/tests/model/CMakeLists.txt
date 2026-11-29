@@ -162,3 +162,5 @@ ingine_add_test(NAME model_qwen38_mtp_fp8_quality SOURCES test_qwen38_mtp_fp8_qu
 # model/prefill.cu feeds the drafter's prompt-cache rows (MtpDrafter::fill_cache_batch) in the same pass that
 # ingests them when its `drafter` argument is set, so a consumer of the prefill driver links the MTP module too.
 target_link_libraries(model_qwen35moe_decoder PRIVATE qwen35moe_mtp qwen35moe_mtp_kernels)
+target_link_libraries(model_qwen35moe_bench PRIVATE qwen35moe_mtp qwen35moe_mtp_kernels)
+target_link_libraries(model_qwen35moe_step_batch PRIVATE qwen35moe_mtp qwen35moe_mtp_kernels)

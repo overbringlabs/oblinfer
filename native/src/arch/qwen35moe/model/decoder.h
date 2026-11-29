@@ -1013,6 +1013,17 @@ class Decoder {
   int* tp_batch_argmax_ = nullptr;    // card 0, [BATCH_MAX]
   bool tp_batch_ready_ = false;
   bool tp_batch_serial_reported_ = false;
+  // QWEN35MOE_TP_MOE_PROF=1: card 0's event pairs inside tp_batch_moe, accumulated over a step's layers and
+  // printed once per step_batch. `mark(i)` closes stage i; the interval from the previous mark is that stage's.
+  // Measurement only.
+  bool tp_moe_prof_ = false;
+  std::vector<cudaEvent_t> tp_moe_ev_;
+  std::vector<int> tp_moe_stage_;
+  static constexpr int kTpMoeStages = 10;
+  double tp_moe_acc_[kTpMoeStages] = {};
+  int tp_moe_marks_ = 0;
+  void tp_moe_prof_mark(int stage);
+  void tp_moe_prof_flush();
 };
 
 }  // namespace ingine::arch::qwen35moe
