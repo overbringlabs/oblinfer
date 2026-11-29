@@ -944,8 +944,12 @@ bool Decoder::ensure_batch_scratch(std::string* error) {
       a(&b.gateup, std::size_t(K) * 2 * S::INTERMEDIATE);
       a(&b.inter, std::size_t(K) * S::INTERMEDIATE);
       a(&b.logits, std::size_t(K) * (VOCAB / 2));
+      // Sized by attn_splits_, never kMaxSplits: a QWEN38_SPLITS pin escapes the wave cap and the kernels
+      // index partial[h_local * splits + split] (a 70-pin on the default 64-sizing wrote ~590 KB past the
+      // allocation in the 2026-11-29 A/B and the ids gates still passed — silent heap straddle). The
+      // SplitState alloc in init already follows this rule; this one must too.
       check(cudaMalloc(reinterpret_cast<void**>(&b.bpartial),
-                       std::size_t(S::HEADS / 2) * attn::kMaxSplits * sizeof(attn::BatchSplitState)),
+                       std::size_t(S::HEADS / 2) * std::size_t(attn_splits_) * sizeof(attn::BatchSplitState)),
             "batch partial alloc");
       owned_.emplace_back(dev, static_cast<void*>(b.bpartial));
       // 4-D row snapshots: state after each verify row, per linear layer, sized to the rollback

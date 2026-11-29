@@ -237,7 +237,7 @@ class Decoder {
     float* gateup = nullptr; // [8, 2*INTERMEDIATE]
     float* inter = nullptr;  // [8, INTERMEDIATE]
     float* logits = nullptr; // [8, VOCAB/2]
-    kernels::BatchSplitState* bpartial = nullptr;  // [ATTN_HEADS/2, kMaxSplits]
+    kernels::BatchSplitState* bpartial = nullptr;  // [ATTN_HEADS/2, attn_splits_] — pin-sized, see decoder.cu
     float* gsnaps = nullptr;   // [NUM_LINEAR_LAYERS][kBatchMax][heads,kd,vd] 4-D row snapshots
     float* csnaps = nullptr;   // [NUM_LINEAR_LAYERS][kBatchMax][(CONV_K-1)*conv_dim]
     int* ids = nullptr;      // [8] staged token ids
