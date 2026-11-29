@@ -1,4 +1,4 @@
-// The block body shared by the dense and the grouped prefill GEMMs: one launch block owns a 64-row output
+// The block body shared by the dense and the grouped prefill GEMMs: one launch block owns a 128-row output
 // tile (kNT), a K tile of KT columns and MT token rows, stages the weight tile once per K tile into shared
 // memory and runs every token of the tile against it. The FFMA form stages the weights as two bytes per
 // column (an exact narrowing for e4m3 and e2m1) and runs an eight-value fp32 dot; the MmaF16 form stages both
@@ -14,15 +14,20 @@
 // FP4 form reads the packed nibbles as they are, so its ring stage is its weight tile and it has no expansion
 // pass at all.
 //
-// Tile geometry, why it is 64 rows:
-//   * 64 output rows per block and 8 rows per warp means a warp reads a weight row once and every lane of it
-//     keeps 8 accumulators per token, so a K column costs one broadcast LDS.128 per lane group and four FFMA
-//     per row.
-//   * The token count per block (MT) amortises the staged weight bytes; the grouped path picks 8 or 16 from the
+// Tile geometry, why it is 128 rows:
+//   * 128 output rows per block with eight warps gives a warp 16 rows, i.e. two 8-row C fragments, so a warp
+//     keeps 2 x MT/16 c-tiles in flight per k16 step (8 at the 64-token tile the launcher runs, 16 at 128)
+//     against the 4 of a 64-row block. A pair of warps owns the 32 rows llama.cpp's Blackwell MMQ calls
+//     `rows_per_warp`, and one block covers the 128 output rows of its `I`.
+//   * The token count per block (MT) amortises the staged weight bytes; the grouped path picks 8..32 from the
 //     chunk width, and a 64-token tile halves the weight bytes staged per token against a 32-token tile.
-//   * A block that owns a whole 64-row weight tile lets the launcher put the token blocks of one row tile next
-//     to each other in blockIdx.x, so the weight tile is read from DRAM once and every other token block hits
-//     L2.
+//   * A block that owns a whole 128-row weight tile lets the launcher put the token blocks of one row tile
+//     next to each other in blockIdx.x, so the weight tile is read from DRAM once and every other token block
+//     hits L2.
+//   * Shared memory, not registers, sets the ceiling: 128 rows x (KT + 8) halfs is 18 KB of weight tile and a
+//     128-token activation tile is the same again, 36 KB a stage. That is one block per SM at the static
+//     budget, which is the occupancy the config targets; a tile that also carried the cp.async ring at
+//     128 rows would not fit, so the ring stays on the grouped shapes whose token tile is 8..32.
 //
 // Shared pits: the fp32 activation tile is KT + 4 floats per row, the two-byte weight tile KT/2 + 4 u32 words,
 // the half tile KT + 8 halves. The pad keeps consecutive rows off the same bank column, and every row start is
@@ -48,10 +53,10 @@ namespace bd = batch::detail;
 // Weight codes, in the order of PrefillWeight.
 enum : int { kTypeFp8 = 0, kTypeNvfp4 = 1, kTypeBf16 = 2 };
 
-constexpr int kThreads = 256;  // eight warps, one warp owns eight output rows
-constexpr int kNT = 64;        // output rows per block
+constexpr int kThreads = 256;   // eight warps, one warp owns kNT / 8 = 16 output rows
+constexpr int kNT = 128;        // output rows per block (llama.cpp's I; a warp pair owns 32 of them)
+constexpr int kMTFfma = 64;     // tokens per block the fp32 form can stage beside a 128-row weight tile
 constexpr int kKT = 64;        // K columns staged per pass
-constexpr int kFfmaKT = 128;   // K columns per pass on the fp32-accumulate form (16 compressed bytes per thread)
 constexpr int kCpStages = 2;   // compressed stages of the cp.async ring (one tile in flight)
 constexpr int kPitch = kKT + 4;
 constexpr int kPitchH = kKT + 8;
@@ -61,16 +66,27 @@ __host__ __device__ __forceinline__ constexpr int weight_row_bytes(int type, int
   return type == kTypeFp8 ? k : (type == kTypeNvfp4 ? k / 2 : 2 * k);
 }
 
-// Lane geometry of a token tile. With MT = 64 a lane keeps two tokens at eight rows each; below 32 the lanes
-// of a warp split the eight rows of a token instead, so no lane idles at the narrow grouped tiles.
-template <int MT> struct Geom {
-  static_assert(MT == 8 || MT == 16 || MT == 32 || MT == 64, "token tile");
-  static constexpr int kLanesPerToken = MT >= 32 ? 1 : 32 / MT;
-  static constexpr int kTokensPerLane = MT > 32 ? MT / 32 : 1;
-  static constexpr int kRowsPerLane = 8 / kLanesPerToken;
+// Lane geometry of a token tile: a warp owns RPW output rows and MT tokens, and its 32 lanes split into row
+// groups and token groups so a lane holds kRowsPerLane rows by kTokensPerLane tokens. The row hold is as deep as
+// the tile allows (8, then 4, then 2 rows), because one broadcast weight load then serves every token of the
+// lane; the token count is the only other lever at a narrow grouped tile.
+constexpr bool geom_fits(int mt, int rpw, int rpl) {
+  return rpw % rpl == 0 && (rpw / rpl) <= 32 && 32 % (rpw / rpl) == 0 && mt >= 32 / (rpw / rpl) &&
+         mt % (32 / (rpw / rpl)) == 0;
+}
+
+template <int MT, int RPW> struct Geom {
+  static constexpr int kRowsPerLane = geom_fits(MT, RPW, 8) ? 8 : (geom_fits(MT, RPW, 4) ? 4 : 2);
+  static constexpr int kRowGroups = RPW / kRowsPerLane;
+  static constexpr int kTokenGroups = 32 / kRowGroups;
+  static constexpr int kTokensPerLane = MT / kTokenGroups;
+  static_assert(geom_fits(MT, RPW, kRowsPerLane), "token tile");
+  static_assert(kRowGroups * kTokenGroups == 32, "lane geometry");
+  static_assert(kRowGroups * kRowsPerLane == RPW, "row tile");
+  static_assert(kTokenGroups * kTokensPerLane == MT, "token tile");
 };
 
-// Wide mapping of the grouped tiles: a warp owns RPW output rows instead of eight, so a lane holds two rows and
+// Wide mapping of the grouped tiles: a lane holds two rows whatever the tile, so a warp owns RPW rows and
 // MT / (32 / (RPW / 2)) tokens. At MT = 8 and RPW = 32 that is eight accumulators per lane and one shared load
 // per four multiples, against two accumulators and one per 2.7 for the eight-row warp; the token count of a
 // narrow expert tile cannot be raised, so the row count is the only lever the FFMA inner loop has.
@@ -495,16 +511,18 @@ __device__ __forceinline__ void mma_fp4(float* d, const std::uint32_t* a, const 
 
 // ---- the block --------------------------------------------------------------------------------------------
 
-// One NT-row x MT-token block over the full K range. `w`/`s` point at the tile's first weight row (the caller
-// has already applied the expert base and the projection offset), `n0` is the tile's first output row within
-// the projection.
+// One NT-row x MT-token block over `k` columns starting at the caller's column offset within a row of `k_total`
+// columns. `w`/`s` point at the tile's first weight row (the caller has already applied the expert base, the
+// projection offset and the split's column offset), `n0` is the tile's first output row within the projection,
+// and `k_total` is the full row width whose stride the weight and scale rows keep (0 means `k`, the unsplit
+// case).
 //
 // KT is the K columns staged per pass. CP > 0 runs the cp.async ring: CP compressed stages of the weight tile
 // are in flight and the stage the tile is expanded from is awaited one tile behind, so the global latency of
 // the weights sits behind the expansion and the inner product. CP = 0 keeps the synchronous staging, which
 // copies the packed words to registers and expands them before the tile runs (the dense path's default). PFD =
 // 1 is the register prefetch of the synchronous path. ABL disables one stage for the ablation bench. WIDE
-// selects the wide warp mapping (GeomWide) instead of the eight-row warp (Geom). FP4 replaces the fp16
+// selects the wide warp mapping (GeomWide) instead of the row-depth one (Geom). FP4 replaces the fp16
 // tensor-core inner loop with the native NVFP4 block-scaled one (MMA must be set and the weight type NVFP4);
 // `act_scale` is the checkpoint's per-tensor activation scale, applied by the quantizer and multiplied back
 // into the output, and is 1 for every other form.
@@ -512,7 +530,7 @@ template <int WT, int MT, bool MMA, typename Rows, int KT = kKT, int ABL = 0, in
           bool WIDE = false, bool FP4 = false, int CP = 0>
 __device__ __forceinline__ void tile_gemm(char* smem, const std::uint8_t* w, const std::uint8_t* s, float scale,
                                           int n_rows, int k, int n0, const Rows& rows,
-                                          const std::uint32_t* lut, float act_scale = 1.0f) {
+                                          const std::uint32_t* lut, float act_scale = 1.0f, int k_total = 0) {
   static_assert(!FP4 || (MMA && WT == kTypeNvfp4), "the fp4 form needs an mma block over NVFP4 weights");
   constexpr int kPitchT = KT + 4;
   constexpr int kPitchHT = KT + 8;
@@ -523,12 +541,12 @@ __device__ __forceinline__ void tile_gemm(char* smem, const std::uint8_t* w, con
   const int nrows_tile = min(NT, n_rows - n0);
   const int lane = threadIdx.x & 31;
   const int warp = threadIdx.x >> 5;
-  const int wrow_bytes = weight_row_bytes(WT, k);
-  const int srow_bytes = k / 16;
+  const int wrow_bytes = weight_row_bytes(WT, k_total > 0 ? k_total : k);
+  const int srow_bytes = (k_total > 0 ? k_total : k) / 16;
 
   if constexpr (!MMA) {
-    constexpr int kRPL = WIDE ? GeomWide<MT, kRowsPerWarp>::kRowsPerLane : Geom<MT>::kRowsPerLane;
-    constexpr int kTPL = WIDE ? GeomWide<MT, kRowsPerWarp>::kTokensPerLane : Geom<MT>::kTokensPerLane;
+    constexpr int kRPL = WIDE ? GeomWide<MT, kRowsPerWarp>::kRowsPerLane : Geom<MT, kRowsPerWarp>::kRowsPerLane;
+    constexpr int kTPL = WIDE ? GeomWide<MT, kRowsPerWarp>::kTokensPerLane : Geom<MT, kRowsPerWarp>::kTokensPerLane;
     constexpr int kPitchW = KT / 2 + 4;  // two columns per u32 word of the two-byte weight tile
     constexpr int kTileWB = weight_row_bytes(WT, KT);
     constexpr int kRawPitch = ((kTileWB + 15) / 16) * 16 + 16;
@@ -541,15 +559,15 @@ __device__ __forceinline__ void tile_gemm(char* smem, const std::uint8_t* w, con
     // Compressed stages of the cp.async ring, behind the two tiles. Each stage holds the K tile's packed weight
     // bytes verbatim, so a stage is KT/2 bytes per e2m1 row (KT for e4m3, 2KT for bf16).
     std::uint8_t* const raw = reinterpret_cast<std::uint8_t*>(smem) + NT * kPitchW * 4 + MT * kPitchT * 4;
-    // Legacy: lanes split tokens, the warp owns eight rows and a lane kRPL of them. Wide: lanes split into row
+    // Legacy: lanes split tokens, the warp owns RPW rows and a lane kRPL of them. Wide: lanes split into row
     // groups and token groups, so the warp owns kRowsPerWarp rows and a lane kRPL rows by kTPL tokens.
-    constexpr int kRowGroups = WIDE ? GeomWide<MT, kRowsPerWarp>::kRowGroups : Geom<MT>::kLanesPerToken;
-    const int row_group = WIDE ? (lane % kRowGroups) : (lane % Geom<MT>::kLanesPerToken);
-    const int tok_group = WIDE ? (lane / kRowGroups) : (lane / Geom<MT>::kLanesPerToken);
+    constexpr int kRowGroups = WIDE ? GeomWide<MT, kRowsPerWarp>::kRowGroups : Geom<MT, kRowsPerWarp>::kRowGroups;
+    const int row_group = lane % kRowGroups;
+    const int tok_group = lane / kRowGroups;
     const int r0 = warp * kRowsPerWarp + row_group * kRPL;
-    // Wide: adjacent tokens from t0. Legacy: t0 is the lane's token and the warp's other token is 32 above
-    // it, which is why kTokStep is 32 below.
-    const int t0 = WIDE ? (tok_group * kTPL) : tok_group;
+    // A lane's j-th token is t0 + j; token groups are contiguous either mapping, so the tile's stores stay in
+    // row order.
+    const int t0 = tok_group * kTPL;
     float acc[kRPL][kTPL];
 #pragma unroll
     for (int r = 0; r < kRPL; ++r)
@@ -654,8 +672,8 @@ __device__ __forceinline__ void tile_gemm(char* smem, const std::uint8_t* w, con
         }
       }
     };
-    // A lane's j-th token is t0 + tokstep*j: adjacent for the wide mapping, 32 apart for the legacy one.
-    constexpr int kTokStep = WIDE ? 1 : 32;
+    // A lane's j-th token is t0 + j: token groups are contiguous under both mappings.
+    constexpr int kTokStep = 1;
     auto compute = [&]() {
       if constexpr (!(ABL & kAblNoCompute)) {
         for (int c = 0; c < KT; c += 8) {
@@ -776,10 +794,12 @@ __device__ __forceinline__ void tile_gemm(char* smem, const std::uint8_t* w, con
       for (int r = 0; r < nend; ++r) yo[n0 + r0 + r] = acc[r][j] * wgt;
     }
   } else if constexpr (!FP4) {
-    // mma.sync.m16n8k16: m is the token, n the output row. A warp keeps the eight rows of its slice and walks
-    // the tile's tokens in 16-row fragments; B is shared by every fragment of a k step.
+    // mma.sync.m16n8k16: m is the token, n the output row. A warp keeps its kRowsPerWarp rows as 8-row C
+    // fragments and walks the tile's tokens in 16-row fragments; the fragments of one k step share the A
+    // registers, so a warp issues kRowSlices x MT/16 independent mma per k16 step.
     constexpr int kSlices = MT / 16;
-    static_assert(NT == kNT, "the mma path is the 64-row tile");
+    constexpr int kRowSlices = kRowsPerWarp / 8;
+    static_assert(NT % (kThreads / 32) == 0 && kRowsPerWarp % 8 == 0, "the mma path tiles whole 8-row fragments");
     constexpr int kTileWB = weight_row_bytes(WT, KT);
     constexpr int kRawPitch = ((kTileWB + 15) / 16) * 16 + 16;
     constexpr int kChunksPerRow = kTileWB / 8;
@@ -788,12 +808,14 @@ __device__ __forceinline__ void tile_gemm(char* smem, const std::uint8_t* w, con
     __half* const xsh = reinterpret_cast<__half*>(smem + NT * (kPitchHT / 2) * 4);
     std::uint8_t* const raw = reinterpret_cast<std::uint8_t*>(xsh) + MT * kPitchHT * 2;
     const int g = lane >> 2, t = lane & 3;
-    const int row_base = warp * (NT / (kThreads / 32));
-    float d[kSlices][4];
+    const int row_base = warp * kRowsPerWarp;
+    float d[kRowSlices][kSlices][4];
 #pragma unroll
-    for (int sl = 0; sl < kSlices; ++sl)
+    for (int rs = 0; rs < kRowSlices; ++rs)
 #pragma unroll
-      for (int q = 0; q < 4; ++q) d[sl][q] = 0.0f;
+      for (int sl = 0; sl < kSlices; ++sl)
+#pragma unroll
+        for (int q = 0; q < 4; ++q) d[rs][sl][q] = 0.0f;
 
     auto xstage = [&](int k0) {
       for (int task = threadIdx.x; task < MT * kGroups; task += kThreads) {
@@ -842,8 +864,12 @@ __device__ __forceinline__ void tile_gemm(char* smem, const std::uint8_t* w, con
     };
     auto mma_step = [&]() {
       for (int kk = 0; kk < KT; kk += 16) {
-        const std::uint32_t b0 = wsh[(row_base + g) * (kPitchHT / 2) + (kk + 2 * t) / 2];
-        const std::uint32_t b1 = wsh[(row_base + g) * (kPitchHT / 2) + (kk + 8 + 2 * t) / 2];
+        std::uint32_t b[kRowSlices][2];
+#pragma unroll
+        for (int rs = 0; rs < kRowSlices; ++rs) {
+          b[rs][0] = wsh[(row_base + rs * 8 + g) * (kPitchHT / 2) + (kk + 2 * t) / 2];
+          b[rs][1] = wsh[(row_base + rs * 8 + g) * (kPitchHT / 2) + (kk + 8 + 2 * t) / 2];
+        }
 #pragma unroll
         for (int sl = 0; sl < kSlices; ++sl) {
           const int m0s = sl * 16;
@@ -855,10 +881,13 @@ __device__ __forceinline__ void tile_gemm(char* smem, const std::uint8_t* w, con
               *reinterpret_cast<const std::uint32_t*>(xsh + (m0s + g) * kPitchHT + kk + 8 + 2 * t);
           const std::uint32_t a3 =
               *reinterpret_cast<const std::uint32_t*>(xsh + (m0s + g + 8) * kPitchHT + kk + 8 + 2 * t);
-          asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, "
-              "{%8, %9}, {%0, %1, %2, %3};"
-              : "+f"(d[sl][0]), "+f"(d[sl][1]), "+f"(d[sl][2]), "+f"(d[sl][3])
-              : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#pragma unroll
+          for (int rs = 0; rs < kRowSlices; ++rs) {
+            asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, "
+                "{%8, %9}, {%0, %1, %2, %3};"
+                : "+f"(d[rs][sl][0]), "+f"(d[rs][sl][1]), "+f"(d[rs][sl][2]), "+f"(d[rs][sl][3])
+                : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b[rs][0]), "r"(b[rs][1]));
+          }
         }
       }
     };
@@ -895,21 +924,25 @@ __device__ __forceinline__ void tile_gemm(char* smem, const std::uint8_t* w, con
       }
     }
 
-    // D is 16 tokens x 8 rows: a lane holds tokens {g, g+8} at rows {2t, 2t+1} of the warp's slice.
-    const int r_out = n0 + row_base + 2 * t;
+    // D is 16 tokens x 8 rows: a lane holds tokens {g, g+8} at rows {2t, 2t+1} of each 8-row fragment. Every row
+    // is still stored once, by the same lane and in the same token order as the 64-row tile.
 #pragma unroll
-    for (int sl = 0; sl < kSlices; ++sl) {
-      const int token = sl * 16 + g;
-      if (float* const yo = token < MT ? rows.out(token) : nullptr) {
-        const float wgt = rows.weight(token) * scale;
-        if (r_out < n_rows) yo[r_out] = d[sl][0] * wgt;
-        if (r_out + 1 < n_rows) yo[r_out + 1] = d[sl][1] * wgt;
-      }
-      const int token_hi = sl * 16 + g + 8;
-      if (float* const yh = token_hi < MT ? rows.out(token_hi) : nullptr) {
-        const float wgt = rows.weight(token_hi) * scale;
-        if (r_out < n_rows) yh[r_out] = d[sl][2] * wgt;
-        if (r_out + 1 < n_rows) yh[r_out + 1] = d[sl][3] * wgt;
+    for (int rs = 0; rs < kRowSlices; ++rs) {
+      const int r_out = n0 + row_base + rs * 8 + 2 * t;
+#pragma unroll
+      for (int sl = 0; sl < kSlices; ++sl) {
+        const int token = sl * 16 + g;
+        if (float* const yo = token < MT ? rows.out(token) : nullptr) {
+          const float wgt = rows.weight(token) * scale;
+          if (r_out < n_rows) yo[r_out] = d[rs][sl][0] * wgt;
+          if (r_out + 1 < n_rows) yo[r_out + 1] = d[rs][sl][1] * wgt;
+        }
+        const int token_hi = sl * 16 + g + 8;
+        if (float* const yh = token_hi < MT ? rows.out(token_hi) : nullptr) {
+          const float wgt = rows.weight(token_hi) * scale;
+          if (r_out < n_rows) yh[r_out] = d[rs][sl][2] * wgt;
+          if (r_out + 1 < n_rows) yh[r_out + 1] = d[rs][sl][3] * wgt;
+        }
       }
     }
   } else {
@@ -917,7 +950,8 @@ __device__ __forceinline__ void tile_gemm(char* smem, const std::uint8_t* w, con
     // row and scale row, the activation side is quantized into the same shape, and one m16n8k64 step covers
     // 64 K columns. D is the m16n8k16 fragment, so the epilogue is the same.
     constexpr int kSlices = MT / 16;
-    static_assert(NT == kNT, "the fp4 path is the 64-row tile");
+    constexpr int kRowSlices = kRowsPerWarp / 8;
+    static_assert(NT % (kThreads / 32) == 0 && kRowsPerWarp % 8 == 0, "the fp4 path tiles whole 8-row fragments");
     static_assert(MT % 16 == 0, "the fp4 path walks tokens in 16-row fragments");
     static_assert(KT % 64 == 0, "one mma consumes 64 K columns");
     constexpr int kWQ = KT / 2 + 8;   // nibble bytes per staged weight row (8-aligned staging stores)
@@ -934,16 +968,18 @@ __device__ __forceinline__ void tile_gemm(char* smem, const std::uint8_t* w, con
     std::uint8_t* const xq = ring + kStages * kStageBytes;
     std::uint8_t* const xs = xq + MT * kXQ;
     const int g = lane >> 2, t = lane & 3;
-    const int row_base = warp * (NT / (kThreads / 32));
+    const int row_base = warp * kRowsPerWarp;
     const bool scale_ok = act_scale > 0.0f && act_scale < 1e30f;
     const float inv_input = scale_ok ? 1.0f / act_scale : 1.0f;
     const float out_scale = scale * (scale_ok ? act_scale : 1.0f);
     (void)lut;
-    float d[kSlices][4];
+    float d[kRowSlices][kSlices][4];
 #pragma unroll
-    for (int sl = 0; sl < kSlices; ++sl)
+    for (int rs = 0; rs < kRowSlices; ++rs)
 #pragma unroll
-      for (int q = 0; q < 4; ++q) d[sl][q] = 0.0f;
+      for (int sl = 0; sl < kSlices; ++sl)
+#pragma unroll
+        for (int q = 0; q < 4; ++q) d[rs][sl][q] = 0.0f;
 
     auto xstage = [&](int k0) {
       for (int task = threadIdx.x; task < MT * kGroups; task += kThreads) {
@@ -983,11 +1019,15 @@ __device__ __forceinline__ void tile_gemm(char* smem, const std::uint8_t* w, con
       for (int kk = 0; kk < KT; kk += 64) {
         const int kb = kk / 2;   // first nibble byte of the k64 step inside a staged row
         const int sb = kk / 16;  // first of its four scale bytes
-        const std::uint8_t* const brow = wq + (row_base + g) * kWQ + kb + t * 4;
-        const std::uint32_t b[2] = {*reinterpret_cast<const std::uint32_t*>(brow),
-                                    *reinterpret_cast<const std::uint32_t*>(brow + 16)};
-        const std::uint32_t bscale =
-            *reinterpret_cast<const std::uint32_t*>(ws + (row_base + g) * kWS + sb);
+        std::uint32_t b[kRowSlices][2];
+        std::uint32_t bscale[kRowSlices];
+#pragma unroll
+        for (int rs = 0; rs < kRowSlices; ++rs) {
+          const std::uint8_t* const brow = wq + (row_base + rs * 8 + g) * kWQ + kb + t * 4;
+          b[rs][0] = *reinterpret_cast<const std::uint32_t*>(brow);
+          b[rs][1] = *reinterpret_cast<const std::uint32_t*>(brow + 16);
+          bscale[rs] = *reinterpret_cast<const std::uint32_t*>(ws + (row_base + rs * 8 + g) * kWS + sb);
+        }
 #pragma unroll
         for (int sl = 0; sl < kSlices; ++sl) {
           const int m0s = sl * 16;
@@ -999,7 +1039,8 @@ __device__ __forceinline__ void tile_gemm(char* smem, const std::uint8_t* w, con
                                       *reinterpret_cast<const std::uint32_t*>(hi + 16)};
           const std::uint32_t ascale = *reinterpret_cast<const std::uint32_t*>(
               xs + ((t & 1) ? (m0s + g + 8) : (m0s + g)) * kXS + sb);
-          mma_fp4(d[sl], a, b, ascale, bscale);
+#pragma unroll
+          for (int rs = 0; rs < kRowSlices; ++rs) mma_fp4(d[rs][sl], a, b[rs], ascale, bscale[rs]);
         }
       }
     };
@@ -1049,20 +1090,23 @@ __device__ __forceinline__ void tile_gemm(char* smem, const std::uint8_t* w, con
       }
     }
 
-    const int r_out = n0 + row_base + 2 * t;
 #pragma unroll
-    for (int sl = 0; sl < kSlices; ++sl) {
-      const int token = sl * 16 + g;
-      if (float* const yo = token < MT ? rows.out(token) : nullptr) {
-        const float wgt = rows.weight(token) * out_scale;
-        if (r_out < n_rows) yo[r_out] = d[sl][0] * wgt;
-        if (r_out + 1 < n_rows) yo[r_out + 1] = d[sl][1] * wgt;
-      }
-      const int token_hi = sl * 16 + g + 8;
-      if (float* const yh = token_hi < MT ? rows.out(token_hi) : nullptr) {
-        const float wgt = rows.weight(token_hi) * out_scale;
-        if (r_out < n_rows) yh[r_out] = d[sl][2] * wgt;
-        if (r_out + 1 < n_rows) yh[r_out + 1] = d[sl][3] * wgt;
+    for (int rs = 0; rs < kRowSlices; ++rs) {
+      const int r_out = n0 + row_base + rs * 8 + 2 * t;
+#pragma unroll
+      for (int sl = 0; sl < kSlices; ++sl) {
+        const int token = sl * 16 + g;
+        if (float* const yo = token < MT ? rows.out(token) : nullptr) {
+          const float wgt = rows.weight(token) * out_scale;
+          if (r_out < n_rows) yo[r_out] = d[rs][sl][0] * wgt;
+          if (r_out + 1 < n_rows) yo[r_out + 1] = d[rs][sl][1] * wgt;
+        }
+        const int token_hi = sl * 16 + g + 8;
+        if (float* const yh = token_hi < MT ? rows.out(token_hi) : nullptr) {
+          const float wgt = rows.weight(token_hi) * out_scale;
+          if (r_out < n_rows) yh[r_out] = d[rs][sl][2] * wgt;
+          if (r_out + 1 < n_rows) yh[r_out + 1] = d[rs][sl][3] * wgt;
+        }
       }
     }
   }

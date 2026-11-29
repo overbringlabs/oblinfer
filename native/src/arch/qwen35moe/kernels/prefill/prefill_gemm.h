@@ -3,14 +3,16 @@
 // pass per weight instead of one per token.
 //
 // This is the arithmetic twin of `kernels/quant/gemv.*` at width: the same bytes, the same dequantisers, the
-// same per-tensor scale applied once at the end, fp32 accumulation — but a 64-row x 64-token tile per block,
+// same per-tensor scale applied once at the end, fp32 accumulation — but a 128-row x 64-token tile per block,
 // so the weight tile is read from DRAM once and reused by 64 tokens instead of being streamed once per
 // token. At the shapes this pack has, a 512-token chunk costs the weight read plus the arithmetic; the
 // committed `bench_prefill_gemm` table measured the tile at 8.9-21.4 TFLOP/s against 157 GB/s for the
 // per-token GEMV.
 //
-// Contract, as the rest of the pack: nothing is allocated and nothing is synchronised, so a launch is
-// stream-capturable; `y` is overwritten; x is [m, cols] and y is [m, rows] row-major at the given strides.
+// Contract, as the rest of the pack: nothing is allocated by the caller and nothing is synchronised, so a
+// launch is stream-capturable; `y` is overwritten; x is [m, cols] and y is [m, rows] row-major at the given
+// strides. A shape narrower than one row tile may split its reduction range across blocks; the partials live
+// in a module-owned device block indexed by the launch, since every call on a device is ordered on one stream.
 //
 // Widths: `cols` must be a multiple of 64 (every tensor of this pack is), `m` is 1..PREFILL_MAX_M. `rows`
 // may be any positive width; the last row tile is masked.
@@ -63,6 +65,10 @@ struct PrefillGemmArgs {
   int y_stride = 0;  // floats; 0 means rows
   PrefillWeight type = PrefillWeight::Fp8;
   PrefillGemm mode = PrefillGemm::Ffma;
+  // Split-K of the reduction range for a shape narrower than one output-row tile (the 32-row in_proj_a /
+  // in_proj_b). 0 picks it from how few blocks the shape would launch, a positive value pins the number of
+  // splits, a negative value switches it off. Ignored when `rows` or `y_stride` is wider than PREFILL_N_TILE.
+  int split_k = 0;
   // The checkpoint's per-tensor `input_scale`, used by Fp4Mma only: the activation quantizer divides by it and
   // the epilogue multiplies it back together with the weight tensor scale. The fp32 and fp16 forms take
   // activations at full precision and ignore it.
@@ -73,7 +79,7 @@ cudaError_t prefill_gemm(const PrefillGemmArgs& args, cudaStream_t stream);
 
 // Tile shape, for the cost model and the benchmark: output rows x K columns staged per block, tokens per
 // block, and the cells that blocks walk.
-inline constexpr int PREFILL_N_TILE = 64;
+inline constexpr int PREFILL_N_TILE = 128;
 inline constexpr int PREFILL_K_TILE = 64;
 inline constexpr int PREFILL_M_TILE = 64;  // 32 for a chunk of at most 32 rows
 

@@ -73,11 +73,10 @@ __global__ __launch_bounds__(pf::kThreads) void expert_kernel(const BatchExpertB
   constexpr int kCols = kIsDown ? MOE_INTER : MOE_HIDDEN;
   constexpr int kXStride = kIsDown ? MOE_INTER : MOE_HIDDEN;
   // K pass per form: the native FP4 path has no expansion pass, so it runs 256 columns (128-byte weight rows)
-  // from its ring; the fp16 mma tile is built by a decode pass over the compressed ring, which measures best at
-  // 128 columns; the two-byte fp32-accumulate tile is 128 for the 8-row grouped tiles and 64 for the wider ones,
-  // where the larger activation tile and extra compressed stages would push the block past the static shared
-  // budget (the 16-row tile measures 178 GB/s at 64 columns against 156 at 128 at M = 512).
-  constexpr int kKT = FP4 ? 256 : (MMA ? 128 : (MT <= 8 ? pf::kFfmaKT : pf::kKT));
+  // from its ring, which at 128 output rows is 44 KB of shared memory; the fp16 mma and the two-byte
+  // fp32-accumulate tiles both stage 64 columns, because at 128 rows a 128-column fp16 tile plus its two
+  // compressed stages would pass the static budget.
+  constexpr int kKT = FP4 ? 256 : pf::kKT;
   constexpr int kCP = MT <= 16 ? pf::kCpStages : 2;
   const int nrows_tile = min(pf::kNT, kRows - n0);
   const BatchExpertBlock& L = layers[td.x];

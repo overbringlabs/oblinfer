@@ -671,7 +671,7 @@ int main() {
   CUDA_OK(cudaMalloc(reinterpret_cast<void**>(&xdev), std::size_t(kM) * qwen::HIDDEN * 4));
   CUDA_OK(cudaMemcpy(xdev, h2_log.data(), h2_log.size() * 4, cudaMemcpyHostToDevice));
 
-  const int widths[5] = {1, 8, 64, 128, 512};
+  const int widths[6] = {1, 8, 64, 128, 256, 512};
 
   // ---- dense FP8, dense BF16 and the NVFP4 head, against the shipped per-token kernels
   struct DenseCase {
@@ -681,11 +681,15 @@ int main() {
     int cols;
     bk::PrefillWeight type;
   };
-  const DenseCase dense_cases[3] = {
+  const DenseCase dense_cases[4] = {
       {"in_proj_qkv", "model.language_model.layers.0.linear_attn.in_proj_qkv", 8192, 2048,
        bk::PrefillWeight::Fp8},
       {"mlp.gate", "model.language_model.layers.0.mlp.gate", 256, 2048, bk::PrefillWeight::Bf16},
       {"lm_head", "lm_head", 248320, 2048, bk::PrefillWeight::Nvfp4},
+      // A projection narrower than one output-row tile: four blocks at a 256-row chunk, so the launcher splits
+      // the reduction range and adds the partials. The same 1e-5 / 2e-3 bounds hold either way.
+      {"in_proj_a", "model.language_model.layers.0.linear_attn.in_proj_a", 32, 2048,
+       bk::PrefillWeight::Bf16},
   };
   for (const DenseCase& c : dense_cases) {
     float* y = nullptr;
@@ -768,6 +772,19 @@ int main() {
         check(rejected != cudaSuccess,
               std::string(c.name) + " rejects Fp4Mma with a non-NVFP4 weight");
         args.mode = bk::PrefillGemm::Ffma;
+      }
+      // A projection narrower than one output-row tile splits its reduction range by default. Pin it off and
+      // hold the same fp32 bound, so the split's reassociation is the only difference.
+      if (c.rows <= bk::PREFILL_N_TILE) {
+        args.split_k = -1;
+        args.mode = bk::PrefillGemm::Ffma;
+        CUDA_OK(bk::prefill_gemm(args, nullptr));
+        CUDA_OK(cudaDeviceSynchronize());
+        const double d_unsplit = compare(m);
+        args.split_k = 0;
+        char lu[256];
+        std::snprintf(lu, sizeof(lu), "M=%3d rows %6d unsplit ffma %.2e", m, c.rows, d_unsplit);
+        check(d_unsplit <= 1e-5, std::string(c.name) + " " + lu + " (ffma bound 1e-5)");
       }
     }
     CUDA_OK(cudaFree(y));

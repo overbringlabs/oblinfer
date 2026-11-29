@@ -10,10 +10,10 @@
 // byte counts are real. One card at a time. BENCH_M / BENCH_REPS / BENCH_SHAPE / BENCH_DEVICE narrow it down.
 //
 // The second half of the file measures the committed module (kernels/prefill) on the same bytes: the dense
-// 64-row x 64-token tile in its fp32-FFMA and mma-f16 forms and the grouped expert path over a chunk's
+// 128-row x 64-token tile in its fp32-FFMA and mma-f16 forms and the grouped expert path over a chunk's
 // compaction, each at M = 8/64/128/512 with the DRAM floor of the bytes it reads beside it. BENCH_PROD picks a
-// shape (in_proj_qkv / o_proj / router / lm_head / moe); BENCH_FP4_PROBE adds the native block-scaled FP4 mma
-// reachability probe and its opcode rate.
+// shape (in_proj_qkv / o_proj / router / lm_head / moe / narrow); BENCH_FP4_PROBE adds the native block-scaled
+// FP4 mma reachability probe and its opcode rate.
 //
 //     /tmp/gpu-run.sh ./bench_prefill_gemm
 #include <algorithm>
@@ -592,7 +592,7 @@ void run_shape(const Shape& sh, int m_chunk, int reps) {
 // ---- production kernels: the shipped module (kernels/prefill) at M = 8 .. 512 ---------------------------------
 //
 // The table above measures first-pass kernels on the same bytes; the tables below measure the committed
-// module: the dense 64-row x 64-token tile in its fp32-FFMA and mma-f16 forms, and the grouped expert path over
+// module: the dense 128-row x 64-token tile in its fp32-FFMA and mma-f16 forms, and the grouped expert path over
 // a chunk's compaction. Read floor = the DRAM time of the weight bytes one pass has to touch, from the same
 // read-only kernel.
 
@@ -680,8 +680,9 @@ void prod_dense(const char* name, pk::PrefillWeight type, int n, int k, int reps
   std::printf("\nprod dense  %s %s [%d, %d]  weights %.1f MB  read floor %.3f ms (%.0f GB/s)\n", name,
               type_name(type), n, k, wbytes / 1e6, ms_d, gbs_d);
   std::printf("     M |  gemv/tok ms |  ffma ms   tok/s  TFLOP/s   GB/s  flr |   mma ms   tok/s  TFLOP/s  flr\n");
-  for (int m : {8, 64, 128, 512}) {
-    if (g_sanitize && m != 64 && m != 256 && m != 512) continue;
+  for (int m : {8, 64, 96, 128, 512}) {
+    // 96 is the ragged tail: a 64-token tile followed by 32, which is where a masked store goes wrong.
+    if (g_sanitize && m != 64 && m != 96 && m != 512) continue;
     pk::PrefillGemmArgs a;
     a.w = w;
     a.scales = s;
@@ -733,13 +734,79 @@ void prod_dense(const char* name, pk::PrefillWeight type, int n, int k, int reps
   CHECK(cudaFree(ref));
 }
 
+// ---- the narrow projections --------------------------------------------------------------------------------
+//
+// in_proj_a and in_proj_b are [32, 2048] BF16, so a 256-row chunk launches ceil(256/64) = 4 blocks of the
+// 128-row tile and leaves most of the card idle. The launcher splits the reduction range until the grid is a
+// wave and a fixup pass adds the partials; this prices the split against the unsplit launch at the chunk width.
+
+void prod_narrow(int reps) {
+  constexpr int kN = 32, kK = 2048;
+  const int kM = pk::PREFILL_MAX_M;
+  const std::size_t wbytes = std::size_t(kN) * 2 * kK;
+  std::uint8_t* w = nullptr;
+  float *x = nullptr, *y = nullptr;
+  CHECK(cudaMalloc(&w, wbytes));
+  CHECK(cudaMalloc(&x, std::size_t(kM) * kK * 4));
+  CHECK(cudaMalloc(&y, std::size_t(kM) * kN * 4));
+  {
+    std::vector<std::uint8_t> h(wbytes);
+    fill_weight_bytes(pk::PrefillWeight::Bf16, h.data(), wbytes);
+    CHECK(cudaMemcpy(w, h.data(), wbytes, cudaMemcpyHostToDevice));
+    std::vector<float> hx(std::size_t(kM) * kK);
+    fill_x(hx.data(), hx.size());
+    CHECK(cudaMemcpy(x, hx.data(), hx.size() * 4, cudaMemcpyHostToDevice));
+  }
+  std::printf("\nprod narrow BF16 [%d, %d]  weights %.0f KB\n", kN, kK, wbytes / 1e3);
+  std::printf("     M | gemv/tok ms | split |  tile ms  TFLOP/s  GB/s\n");
+  for (int m : {64, 256}) {
+    pk::PrefillGemmArgs a;
+    a.w = w;
+    a.scale = 1.0f;
+    a.x = x;
+    a.y = y;
+    a.rows = kN;
+    a.cols = kK;
+    a.m = m;
+    a.type = pk::PrefillWeight::Bf16;
+    a.mode = pk::PrefillGemm::MmaF16;
+    const double flops = 2.0 * double(m) * kN * kK;
+    const double ms_g = time_ms(
+        [&] {
+          for (int t = 0; t < m; ++t)
+            CHECK(dense::gemv_bf16(reinterpret_cast<const __nv_bfloat16*>(w), x + std::size_t(t) * kK,
+                                   y + std::size_t(t) * kN, kN, kK, nullptr));
+        },
+        reps);
+    for (int split : {-1, 0, 2, 4, 8, 16}) {
+      a.split_k = split;
+      const double ms = time_ms([&] { CHECK(pk::prefill_gemm(a, 0)); }, reps);
+      char label[8];
+      if (split < 0) {
+        std::snprintf(label, sizeof(label), "off");
+      } else if (split == 0) {
+        std::snprintf(label, sizeof(label), "auto");
+      } else {
+        std::snprintf(label, sizeof(label), "%d", split);
+      }
+      std::printf("%6d | %11.3f | %5s | %8.3f %6.1f %5.0f\n", m, ms_g / m, label, ms, flops / (ms / 1e3) / 1e12,
+                  wbytes / (ms / 1e3) / 1e9);
+    }
+  }
+  CHECK(cudaFree(w));
+  CHECK(cudaFree(x));
+  CHECK(cudaFree(y));
+}
+
 // ---- ablation of the grouped tile -------------------------------------------------------------------------
 //
 // The same block body the grouped expert kernel runs, instantiated with the ablation switches of
 // prefill_tile.cuh. It is launched over one projection's worst-case tile grid, with the plan the production
-// path built, so a variant differs from production only in the term under test.
+// path built, so a variant differs from production only in the term under test. The default NT is the 64-row
+// tile the ablation matrix was built around: the wide K tiles and deep cp.async rings only fit at 64 rows, and
+// the rows that measure the shipped 128-row tile pass it explicitly.
 
-template <int MT, int KT, int ABL, int PFD, bool MMA, int NT = pk::prefill::kNT, bool WIDE = false, int CP = 0,
+template <int MT, int KT, int ABL, int PFD, bool MMA, int NT = 64, bool WIDE = false, int CP = 0,
           bool FP4 = false>
 __global__ __launch_bounds__(pk::prefill::kThreads) void ablate_gate_kernel(
     const pk::BatchExpertBlock* __restrict__ layers, const int4* __restrict__ tiles,
@@ -769,7 +836,7 @@ __global__ __launch_bounds__(pk::prefill::kThreads) void ablate_gate_kernel(
                                                                                kCols, n0, rows, lut);
 }
 
-template <int MT, int KT, int ABL, int PFD, bool MMA, int NT = pk::prefill::kNT, bool WIDE = false, int CP = 0,
+template <int MT, int KT, int ABL, int PFD, bool MMA, int NT = 64, bool WIDE = false, int CP = 0,
           bool FP4 = false>
 void ablate_run(const pk::PrefillMoeArgs& a, int m, int reps, const char* tag) {
   namespace pf = pk::prefill;
@@ -864,8 +931,8 @@ void prod_moe(int reps) {
               " %.3f ms for all 256 (%.0f GB/s)\n",
               block_bytes / 1e6, ms_d, double(kE) * block_bytes / (ms_d / 1e3) / 1e9);
   std::printf("     M  pairs uniq |  moe ms   tok/s  TFLOP/s  GB/s  flr | gemv/pair ms  chunk ms\n");
-  for (int m : {8, 64, 128, 256, 512}) {
-    if (g_sanitize && m != 64 && m != 256 && m != 512) continue;
+  for (int m : {8, 64, 96, 128, 256, 512}) {
+    if (g_sanitize && m != 64 && m != 96 && m != 256 && m != 512) continue;
     const int pairs = m * 8;
     pk::PrefillMoeArgs a;
     a.layers = table;
@@ -968,7 +1035,10 @@ void prod_moe(int reps) {
       CHECK(cudaMemcpy(&tiles, plan.tile_count, 4, cudaMemcpyDeviceToHost));
       std::printf("\nablate gate  M=%d  tile_rows %d  tiles %d  rows/expert %.1f\n", m,
                   pk::prefill_moe_tile_rows(m), tiles, double(m) * 8.0 / pk::PREFILL_EXPERTS);
-      ablate_run<8, 64, 0, false, false>(a, m, reps, "V0 FFMA mt8 kt64 (production)");
+      ablate_run<8, 64, 0, false, false>(a, m, reps, "V0 FFMA mt8 kt64 nt64");
+      ablate_run<8, 64, 0, 0, false, pk::prefill::kNT, false, 2>(a, m, reps, "N0 FFMA mt8 kt64 nt128 cp2");
+      if (m >= 64) ablate_run<16, 64, 0, 0, true, pk::prefill::kNT, false, 2>(a, m, reps, "N1 mma-f16 mt16 kt64 nt128 cp2");
+      ablate_run<16, 256, 0, 0, true, pk::prefill::kNT, false, 2, true>(a, m, reps, "N2 fp4 mt16 kt256 nt128 cp2");
       if (m >= 64) ablate_run<16, 64, 0, false, false>(a, m, reps, "V1 FFMA mt16 kt64");
       if (m >= 128) ablate_run<32, 64, 0, false, false>(a, m, reps, "V2 FFMA mt32 kt64");
       ablate_run<8, 128, 0, false, false>(a, m, reps, "V3 FFMA mt8 kt128");
@@ -992,31 +1062,31 @@ void prod_moe(int reps) {
       if (m >= 64) ablate_run<16, 64, 0, false, true>(a, m, reps, "M1 mma-f16 mt16 kt64");
       if (m >= 64) ablate_run<16, 128, 0, false, true>(a, m, reps, "M2 mma-f16 mt16 kt128");
       if (m >= 64) ablate_run<16, 256, 0, false, true>(a, m, reps, "M3 mma-f16 mt16 kt256");
-      if (m >= 64) ablate_run<16, 128, 0, 0, true, pk::prefill::kNT, false, 2>(a, m, reps, "M4 mma-f16 mt16 kt128 cp2");
-      ablate_run<16, 128, 0, 0, true, pk::prefill::kNT, false, 0, true>(a, m, reps, "F1 fp4 mt16 kt128");
-      ablate_run<16, 256, 0, 0, true, pk::prefill::kNT, false, 0, true>(a, m, reps, "F2 fp4 mt16 kt256");
-      ablate_run<32, 256, 0, 0, true, pk::prefill::kNT, false, 0, true>(a, m, reps, "F3 fp4 mt32 kt256");
-      ablate_run<16, 256, 0, 0, true, pk::prefill::kNT, false, 2, true>(a, m, reps, "F4 fp4 mt16 kt256 cp2");
-      ablate_run<16, 256, 0, 0, true, pk::prefill::kNT, false, 4, true>(a, m, reps, "F5 fp4 mt16 kt256 cp4");
-      ablate_run<16, 256, 0, 0, true, pk::prefill::kNT, false, 3, true>(a, m, reps, "F6 fp4 mt16 kt256 cp3");
-      ablate_run<16, 512, 0, 0, true, pk::prefill::kNT, false, 2, true>(a, m, reps, "F7 fp4 mt16 kt512 cp2");
-      ablate_run<16, 512, 0, 0, true, pk::prefill::kNT, false, 3, true>(a, m, reps, "F8 fp4 mt16 kt512 cp3");
-      if (m >= 64) ablate_run<16, 128, 0, 0, true, pk::prefill::kNT, false, 3>(a, m, reps, "M5 mma-f16 mt16 kt128 cp3");
-      if (m >= 64) ablate_run<16, 128, 0, 0, true, pk::prefill::kNT, false, 5>(a, m, reps, "M6 mma-f16 mt16 kt128 cp5");
+      if (m >= 64) ablate_run<16, 128, 0, 0, true, 64, false, 2>(a, m, reps, "M4 mma-f16 mt16 kt128 cp2");
+      ablate_run<16, 128, 0, 0, true, 64, false, 0, true>(a, m, reps, "F1 fp4 mt16 kt128");
+      ablate_run<16, 256, 0, 0, true, 64, false, 0, true>(a, m, reps, "F2 fp4 mt16 kt256");
+      ablate_run<32, 256, 0, 0, true, 64, false, 0, true>(a, m, reps, "F3 fp4 mt32 kt256");
+      ablate_run<16, 256, 0, 0, true, 64, false, 2, true>(a, m, reps, "F4 fp4 mt16 kt256 cp2");
+      ablate_run<16, 256, 0, 0, true, 64, false, 4, true>(a, m, reps, "F5 fp4 mt16 kt256 cp4");
+      ablate_run<16, 256, 0, 0, true, 64, false, 3, true>(a, m, reps, "F6 fp4 mt16 kt256 cp3");
+      ablate_run<16, 512, 0, 0, true, 64, false, 2, true>(a, m, reps, "F7 fp4 mt16 kt512 cp2");
+      ablate_run<16, 512, 0, 0, true, 64, false, 3, true>(a, m, reps, "F8 fp4 mt16 kt512 cp3");
+      if (m >= 64) ablate_run<16, 128, 0, 0, true, 64, false, 3>(a, m, reps, "M5 mma-f16 mt16 kt128 cp3");
+      if (m >= 64) ablate_run<16, 128, 0, 0, true, 64, false, 5>(a, m, reps, "M6 mma-f16 mt16 kt128 cp5");
       ablate_run<8, 64, 0, 0, false>(a, m, reps, "V8 FFMA mt8 kt64 f16 tile (sync)");
       ablate_run<8, 128, 0, 0, false>(a, m, reps, "V9 FFMA mt8 kt128 f16 tile (sync)");
-      ablate_run<8, 128, 0, 0, false, pk::prefill::kNT, false, 2>(a, m, reps, "V10 FFMA mt8 kt128 cp2");
-      ablate_run<8, 128, 0, 0, false, pk::prefill::kNT, false, 3>(a, m, reps, "V11 FFMA mt8 kt128 cp3");
-      ablate_run<8, 128, 0, 0, false, pk::prefill::kNT, false, 4>(a, m, reps, "V12 FFMA mt8 kt128 cp4");
-      if (m >= 64) ablate_run<16, 128, 0, 0, false, pk::prefill::kNT, false, 4>(a, m, reps, "V13 FFMA mt16 kt128 cp4");
-      if (m >= 128) ablate_run<32, 128, 0, 0, false, pk::prefill::kNT, false, 2>(a, m, reps, "V14 FFMA mt32 kt128 cp2");
-      if (m >= 128) ablate_run<16, 64, 0, 0, false, pk::prefill::kNT, false, 2>(a, m, reps, "V16 FFMA mt16 kt64 cp2");
-      if (m >= 128) ablate_run<16, 128, 0, 0, false, pk::prefill::kNT, false, 2>(a, m, reps, "V17 FFMA mt16 kt128 cp2");
-      if (m >= 128) ablate_run<16, 64, 0, 0, false, pk::prefill::kNT, false, 4>(a, m, reps, "V18 FFMA mt16 kt64 cp4");
-      ablate_run<8, 64, 0, 0, false, pk::prefill::kNT, false, 4>(a, m, reps, "V15 FFMA mt8 kt64 cp4");
-      ablate_run<8, 128, pk::prefill::kAblNoCompute, 0, false, pk::prefill::kNT, false, 4>(
+      ablate_run<8, 128, 0, 0, false, 64, false, 2>(a, m, reps, "V10 FFMA mt8 kt128 cp2");
+      ablate_run<8, 128, 0, 0, false, 64, false, 3>(a, m, reps, "V11 FFMA mt8 kt128 cp3");
+      ablate_run<8, 128, 0, 0, false, 64, false, 4>(a, m, reps, "V12 FFMA mt8 kt128 cp4");
+      if (m >= 64) ablate_run<16, 128, 0, 0, false, 64, false, 4>(a, m, reps, "V13 FFMA mt16 kt128 cp4");
+      if (m >= 128) ablate_run<32, 128, 0, 0, false, 64, false, 2>(a, m, reps, "V14 FFMA mt32 kt128 cp2");
+      if (m >= 128) ablate_run<16, 64, 0, 0, false, 64, false, 2>(a, m, reps, "V16 FFMA mt16 kt64 cp2");
+      if (m >= 128) ablate_run<16, 128, 0, 0, false, 64, false, 2>(a, m, reps, "V17 FFMA mt16 kt128 cp2");
+      if (m >= 128) ablate_run<16, 64, 0, 0, false, 64, false, 4>(a, m, reps, "V18 FFMA mt16 kt64 cp4");
+      ablate_run<8, 64, 0, 0, false, 64, false, 4>(a, m, reps, "V15 FFMA mt8 kt64 cp4");
+      ablate_run<8, 128, pk::prefill::kAblNoCompute, 0, false, 64, false, 4>(
           a, m, reps, "A6 mt8 kt128 cp4 stage+decode only");
-      ablate_run<8, 128, pk::prefill::kAblRawWeight | pk::prefill::kAblNoCompute, 0, false, pk::prefill::kNT, false,
+      ablate_run<8, 128, pk::prefill::kAblRawWeight | pk::prefill::kAblNoCompute, 0, false, 64, false,
                  4>(a, m, reps, "A7 mt8 kt128 cp4 stage only");
     }
   }
@@ -1139,6 +1209,7 @@ int main() {
   if (want("o_proj")) prod_dense("attn o_proj", pk::PrefillWeight::Fp8, 2048, 4096, reps);
   if (want("router")) prod_dense("mlp gate (router)", pk::PrefillWeight::Bf16, 256, 2048, reps);
   if (want("lm_head")) prod_dense("lm_head", pk::PrefillWeight::Nvfp4, 248320, 2048, reps);
+  if (want("narrow")) prod_narrow(reps);
   if (want("moe")) prod_moe(reps);
   if (std::getenv("BENCH_FP4_PROBE")) fp4_mma_probe();
   return 0;

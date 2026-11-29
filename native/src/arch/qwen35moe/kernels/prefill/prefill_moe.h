@@ -10,7 +10,7 @@
 //      descriptor {expert, first slot, rows} per (expert, row tile). Row counts are data dependent (0..all),
 //      so nothing about the plan reaches the host: the grid is sized to the worst case and blocks past
 //      `tile_count` return.
-//   2. each tile runs the shared 64-row x MT-token block body (`prefill_tile.cuh`) once per expert, so an
+//   2. each tile runs the shared 128-row x MT-token block body (`prefill_tile.cuh`) once per expert, so an
 //      expert's weights are read from DRAM once for the whole chunk instead of once per token that asked for
 //      it. MT is 8, 16 or 32 by the chunk width, chosen on the host from m alone.
 //
