@@ -876,6 +876,11 @@ class Decoder {
     float* peer_y = nullptr;
     int* peer_ids = nullptr;
     float* peer_weights = nullptr;
+    // bf16 transport of the hop, used by the FP4 expert form (whose activations are already e2m1): halves the
+    // bytes on the wire, and its ~4e-3 of rounding is orders below that form's 3e-1 bound. The lossless form
+    // (QWEN35MOE_PREFILL_FP4=0) keeps the fp32 path, so its byte gate is untouched.
+    void* x_bf = nullptr;  // [kPrefillRows * HIDDEN] bf16
+    void* y_bf = nullptr;
   };
   ChunkActs ca_[2];
   ChunkMoeCard cm_[2];

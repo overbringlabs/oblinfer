@@ -551,29 +551,76 @@ __global__ __launch_bounds__(kernels::ATTN_HEAD_DIM) void chunk_rope_kernel(floa
   }
 }
 
-// The router over a chunk: one warp per expert, one block per (expert group, eight-row tile), eight accumulators
-// per lane, so a token's logit is the fp32 value the token path produces.
-constexpr int kChunkRouterTile = 8;
+// The router over a chunk. The first version gave one warp one expert and one block eight experts over an
+// eight-row tile; every warp in the block re-read the same eight activation rows, and every expert-group block
+// re-read them again, so a layer moved ~512 MB of activation traffic (L2 bound at ~2.6 TB/s) for a 1 MB matrix:
+// measured 8.05 ms a 256-row chunk. Now the tile is staged once in shared memory per block, each warp holds four
+// experts and reuses one staged activation row across them, and a block covers 32 experts, so an activation row
+// crosses L2 once per (row tile, 32-expert group): ~16 MB a layer against 512. The per-expert accumulation order
+// is unchanged (lane stride 32, then the warp sum), so a token's logit is still the fp32 value the token path
+// produces.
+constexpr int kChunkRouterTile = 4;
+constexpr int kChunkRouterExpertsPerWarp = 8;
+constexpr int kChunkRouterExpertsPerBlock = 8 * kChunkRouterExpertsPerWarp;
+
 __global__ __launch_bounds__(256) void chunk_router_logits_kernel(const __nv_bfloat16* w, const float* x,
                                                                  float* logits, int rows) {
-  const int expert = blockIdx.x * 8 + (threadIdx.x >> 5);
-  if (expert >= kernels::ROUTER_EXPERTS) return;
+  extern __shared__ float s_x[];  // [kChunkRouterTile, kStride], padded so the tile rows do not share a bank
+  constexpr int kHidden = kernels::ROUTER_HIDDEN;
+  constexpr int kStride = kHidden + 1;
   const int t0 = blockIdx.y * kChunkRouterTile;
   const int count = min(kChunkRouterTile, rows - t0);
   const int lane = threadIdx.x & 31;
-  const __nv_bfloat16* row = w + std::size_t(expert) * kernels::ROUTER_HIDDEN;
+  const int warp = threadIdx.x >> 5;
+  for (int i = threadIdx.x; i < count * kHidden; i += 256) {
+    s_x[(i >> 11) * kStride + (i & 2047)] = __ldg(x + std::size_t(t0) * kHidden + i);
+  }
+  __syncthreads();
 
-  float acc[kChunkRouterTile];
+  const int expert0 = blockIdx.x * kChunkRouterExpertsPerBlock + warp * kChunkRouterExpertsPerWarp;
+  const __nv_bfloat16* row0 = w + std::size_t(expert0) * kHidden;
+  float acc[kChunkRouterExpertsPerWarp][kChunkRouterTile];
 #pragma unroll
-  for (int t = 0; t < kChunkRouterTile; ++t) acc[t] = 0.0f;
-  for (int i = lane; i < kernels::ROUTER_HIDDEN; i += 32) {
-    const float wi = __bfloat162float(row[i]);
-    for (int t = 0; t < count; ++t) acc[t] += wi * x[std::size_t(t0 + t) * kernels::ROUTER_HIDDEN + i];
+  for (int e = 0; e < kChunkRouterExpertsPerWarp; ++e)
+#pragma unroll
+    for (int t = 0; t < kChunkRouterTile; ++t) acc[e][t] = 0.0f;
+  // The tile width is compile time so the accumulators stay in registers; rows past `count` read staged-but-unused
+  // shared memory and are not written out.
+  for (int i = lane; i < kHidden; i += 32) {
+    float xv[kChunkRouterTile];
+#pragma unroll
+    for (int t = 0; t < kChunkRouterTile; ++t) xv[t] = t < count ? s_x[t * kStride + i] : 0.0f;
+#pragma unroll
+    for (int e = 0; e < kChunkRouterExpertsPerWarp; ++e) {
+      const float wi = __bfloat162float(__ldg(row0 + std::size_t(e) * kHidden + i));
+#pragma unroll
+      for (int t = 0; t < kChunkRouterTile; ++t) acc[e][t] += wi * xv[t];
+    }
   }
-  for (int t = 0; t < count; ++t) {
-    acc[t] = bd::warp_sum(acc[t]);
-    if (lane == 0) logits[std::size_t(t0 + t) * kernels::ROUTER_EXPERTS + expert] = acc[t];
+#pragma unroll
+  for (int e = 0; e < kChunkRouterExpertsPerWarp; ++e) {
+    const int expert = expert0 + e;
+    if (expert >= kernels::ROUTER_EXPERTS) break;
+#pragma unroll
+    for (int t = 0; t < kChunkRouterTile; ++t) {
+      acc[e][t] = bd::warp_sum(acc[e][t]);
+      if (lane == 0 && t < count) logits[std::size_t(t0 + t) * kernels::ROUTER_EXPERTS + expert] = acc[e][t];
+    }
   }
+}
+
+inline void chunk_router_logits_launch(const __nv_bfloat16* w, const float* x, float* logits, int rows,
+                                       cudaStream_t stream) {
+  constexpr int kStride = kernels::ROUTER_HIDDEN + 1;
+  constexpr int kSmem = kChunkRouterTile * kStride * int(sizeof(float));
+  static bool configured = false;
+  if (!configured) {
+    cudaFuncSetAttribute(chunk_router_logits_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem);
+    configured = true;
+  }
+  const dim3 grid((kernels::ROUTER_EXPERTS + kChunkRouterExpertsPerBlock - 1) / kChunkRouterExpertsPerBlock,
+                  (rows + kChunkRouterTile - 1) / kChunkRouterTile);
+  chunk_router_logits_kernel<<<grid, 256, kSmem, stream>>>(w, x, logits, rows);
 }
 
 // The rank sweep of kernels/moe/router.cu, one block per token: the same total order, the same weights.
@@ -632,8 +679,21 @@ __global__ __launch_bounds__(256) void chunk_scale_sigmoid_kernel(float* y, cons
   for (int i = threadIdx.x; i < width; i += blockDim.x) yt[i] *= gate;
 }
 
-}  // namespace
+// Half-width transport for the FP4 expert hop: the activations the expert tile consumes are quantised to e2m1
+// anyway, so rounding the wire to bf16 (8-bit mantissa) costs ~4e-3 relative against that form's 3e-1 bound.
+__global__ void chunk_to_bf16_kernel(const float* __restrict__ src, __nv_bfloat16* __restrict__ dst, int n) {
+  for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += blockDim.x * gridDim.x) {
+    dst[i] = __float2bfloat16(src[i]);
+  }
+}
 
+__global__ void chunk_from_bf16_kernel(const __nv_bfloat16* __restrict__ src, float* __restrict__ dst, int n) {
+  for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += blockDim.x * gridDim.x) {
+    dst[i] = __bfloat162float(src[i]);
+  }
+}
+
+}  // namespace
 enum : int { kTpSmall = 0, kTpMid = 1, kTpAttention = 2, kTpLinear = 3 };
 constexpr int kTpWidths[4] = {2048, 4096, 9216, 12288};
 
@@ -2931,11 +2991,12 @@ void Decoder::prof_flush() {
     check(cudaEventElapsedTime(&ms, prof_ev_[i - 1], prof_ev_[i]), "prof elapsed");
     prof_acc_[prof_stage_[i - 1]] += double(ms);  // the interval between two marks is the first mark's stage
   }
-  static const char* const kName[13] = {"embed",     "norms",     "linear-in", "gdn",    "linear-out",
-                                        "full-proj", "attn",      "full-out",  "router", "experts",
-                                        "shared",    "residual",  "final-norm"};
+  static const char* const kName[16] = {"embed",     "norms",     "linear-in", "gdn",    "linear-out",
+                                        "full-proj", "attn",      "full-out",  "router", "moe-hop",
+                                        "shared",    "residual",  "final-norm", "moe-xpert", "moe-merge",
+                                        "router-sel"};
   std::fprintf(stderr, "[chunk] ms:");
-  for (int i = 0; i < 13; ++i) {
+  for (int i = 0; i < 16; ++i) {
     if (prof_acc_[i] > 0.0) std::fprintf(stderr, " %s=%.2f", kName[i], prof_acc_[i]);
   }
   std::fprintf(stderr, "\n");
@@ -3077,6 +3138,9 @@ void Decoder::ensure_chunk() {
         c.peer_ids = static_cast<int*>(alloc(std::size_t(rows) * TOP_K * 4));
         c.peer_weights = static_cast<float*>(alloc(std::size_t(rows) * TOP_K * 4));
       }
+      // Both cards hold a bf16 x and y staging buffer for the FP4 form's half-width hop.
+      c.x_bf = alloc(std::size_t(rows) * HIDDEN * 2);
+      c.y_bf = alloc(std::size_t(rows) * HIDDEN * 2);
     }
     check(cudaSetDevice(dev0_), "chunk device 0");
     if (dev1_ != dev0_) {
@@ -3629,8 +3693,15 @@ void Decoder::chunk_moe(int l, int n) {
     const __nv_bfloat16* router =
         static_cast<const __nv_bfloat16*>(weight_on(d, layer_name(l, "mlp.gate.weight")));
     const std::size_t at = std::size_t(s.row_begin);
-    chunk_router_logits_kernel<<<dim3((attn::ROUTER_EXPERTS + 7) / 8, (s.rows + 7) / 8), 256, 0, st>>>(
-        router, a.h2 + at * HIDDEN, a.router_logits + at * attn::ROUTER_EXPERTS, s.rows);
+    chunk_router_logits_launch(router, a.h2 + at * HIDDEN, a.router_logits + at * attn::ROUTER_EXPERTS, s.rows,
+                               st);
+    if (d == 0) prof_mark(15);  // [8,15) is the logits kernel; [15,9) the rank sweep
+    if (std::getenv("QWEN35MOE_ROUTER_PROF")) {
+      std::fprintf(stderr,
+                   "[router] l=%d card=%d logits grid=(%d,%d) block=256 rows=%d; select grid=%d block=%d\n", l, d,
+                   (attn::ROUTER_EXPERTS + kChunkRouterExpertsPerBlock - 1) / kChunkRouterExpertsPerBlock,
+                   (s.rows + kChunkRouterTile - 1) / kChunkRouterTile, s.rows, s.rows, attn::ROUTER_EXPERTS);
+    }
     chunk_router_select_kernel<<<s.rows, attn::ROUTER_EXPERTS, 0, st>>>(
         a.router_logits + at * attn::ROUTER_EXPERTS, a.ids + at * TOP_K, a.weights + at * TOP_K);
     check(cudaGetLastError(), "chunk router");
@@ -3685,8 +3756,7 @@ void Decoder::chunk_moe(int l, int n) {
       // reproduces the two shards' ids and weights exactly; only the diagnostic pays for it.
       const __nv_bfloat16* router =
           static_cast<const __nv_bfloat16*>(weight_on(0, layer_name(l, "mlp.gate.weight")));
-      chunk_router_logits_kernel<<<dim3((attn::ROUTER_EXPERTS + 7) / 8, (n + 7) / 8), 256, 0, s_>>>(
-          router, ca_[0].h2, ca_[0].router_logits, n);
+      chunk_router_logits_launch(router, ca_[0].h2, ca_[0].router_logits, n, s_);
       chunk_router_select_kernel<<<n, attn::ROUTER_EXPERTS, 0, s_>>>(ca_[0].router_logits, ca_[0].ids,
                                                                     ca_[0].weights);
       check(cudaGetLastError(), "chunk router log");
@@ -3701,9 +3771,17 @@ void Decoder::chunk_moe(int l, int n) {
     float* slot_w = reinterpret_cast<float*>(slot_ids + std::size_t(kPrefillRows) * TOP_K);
     ChunkActs& a = ca_[0];
     const std::size_t row_bytes = std::size_t(n) * HIDDEN * 4;
+    const std::size_t row_bytes_h = std::size_t(n) * HIDDEN * 2;
     const std::size_t routing = std::size_t(n) * TOP_K;
+    const bool hop_bf16 = chunk_fp4_;
+    const int conv_n = n * HIDDEN, conv_b = std::min((conv_n + 255) / 256, 1024);
     if (l >= 2) check(cudaStreamWaitEvent(s_, cev_x_free_[parity], 0), "chunk x free");
-    check(cudaMemcpyAsync(slot_x, a.h2, row_bytes, cudaMemcpyDeviceToHost, s_), "chunk x out");
+    if (hop_bf16) {
+      chunk_to_bf16_kernel<<<conv_b, 256, 0, s_>>>(a.h2, static_cast<__nv_bfloat16*>(cm_[0].x_bf), conv_n);
+      check(cudaMemcpyAsync(slot_x, cm_[0].x_bf, row_bytes_h, cudaMemcpyDeviceToHost, s_), "chunk x out");
+    } else {
+      check(cudaMemcpyAsync(slot_x, a.h2, row_bytes, cudaMemcpyDeviceToHost, s_), "chunk x out");
+    }
     check(cudaMemcpyAsync(slot_ids, a.ids, routing * 4, cudaMemcpyDeviceToHost, s_), "chunk ids out");
     check(cudaMemcpyAsync(slot_w, a.weights, routing * 4, cudaMemcpyDeviceToHost, s_), "chunk weights out");
     check(cudaEventRecord(cev_x_[parity], s_), "chunk x ready");
@@ -3711,7 +3789,12 @@ void Decoder::chunk_moe(int l, int n) {
     check(cudaSetDevice(dev1_), "chunk device 1");
     check(cudaStreamWaitEvent(s1_, cev_x_[parity], 0), "chunk wait x");
     ChunkMoeCard& c1 = cm_[1];
-    check(cudaMemcpyAsync(c1.peer_x, slot_x, row_bytes, cudaMemcpyHostToDevice, s1_), "chunk x in");
+    if (hop_bf16) {
+      check(cudaMemcpyAsync(c1.x_bf, slot_x, row_bytes_h, cudaMemcpyHostToDevice, s1_), "chunk x in");
+      chunk_from_bf16_kernel<<<conv_b, 256, 0, s1_>>>(static_cast<const __nv_bfloat16*>(c1.x_bf), c1.peer_x, conv_n);
+    } else {
+      check(cudaMemcpyAsync(c1.peer_x, slot_x, row_bytes, cudaMemcpyHostToDevice, s1_), "chunk x in");
+    }
     check(cudaMemcpyAsync(c1.peer_ids, slot_ids, routing * 4, cudaMemcpyHostToDevice, s1_), "chunk ids in");
     check(cudaMemcpyAsync(c1.peer_weights, slot_w, routing * 4, cudaMemcpyHostToDevice, s1_), "chunk weights in");
     check(cudaEventRecord(cev_x_free_[parity], s1_), "chunk x consumed");
@@ -3721,6 +3804,7 @@ void Decoder::chunk_moe(int l, int n) {
     log_route(l, last_pos_ - n + 1, n, ca_[0].ids, ca_[0].router_logits);
   }
 
+  prof_mark(13);  // end of the routing exchange: [9,13) is the hop-out
   // The routed experts: every card runs its own experts over the whole chunk, so both start them together.
   for (int d = 0; d < 2; ++d) {
     if (d == 1 && dev1_ == dev0_) continue;
@@ -3741,6 +3825,34 @@ void Decoder::chunk_moe(int l, int n) {
     args.gemm = chunk_fp4_ ? kernels::PrefillGemm::Fp4Mma
                            : chunk_mma_ ? kernels::PrefillGemm::MmaF16 : kernels::PrefillGemm::Ffma;
     check(kernels::prefill_moe_apply(args, st), "chunk moe");
+  }
+
+  check(cudaSetDevice(dev0_), "chunk device 0");
+  prof_mark(14);  // end of card 0's expert launches: [13,14) is card 0's expert stage
+
+  if (!balanced && hop) {
+    // Card 1 posts its expert partial back. Without this the merge below read a never-written host slot and the
+    // chunk silently ran on card 0's experts only; the FP4 activation bound (3e-1) hid it, the lossless form
+    // (FP4=0) does not. The slot is double buffered per layer parity, so the post waits for the merge two layers
+    // back to have consumed it.
+    const std::size_t slot_floats =
+        2 * std::size_t(kPrefillRows) * HIDDEN + 2 * std::size_t(kPrefillRows) * TOP_K;
+    float* slot = chunk_pinned_ + std::size_t(parity) * slot_floats;
+    float* slot_y = slot + std::size_t(kPrefillRows) * HIDDEN + 2 * std::size_t(kPrefillRows) * TOP_K;
+    const std::size_t row_bytes = std::size_t(n) * HIDDEN * 4;
+    const std::size_t row_bytes_h = std::size_t(n) * HIDDEN * 2;
+    const int conv_n = n * HIDDEN, conv_b = std::min((conv_n + 255) / 256, 1024);
+    check(cudaSetDevice(dev1_), "chunk device 1");
+    if (l >= 2) check(cudaStreamWaitEvent(s1_, cev_y_free_[parity], 0), "chunk y free");
+    if (chunk_fp4_) {
+      chunk_to_bf16_kernel<<<conv_b, 256, 0, s1_>>>(cm_[1].peer_y, static_cast<__nv_bfloat16*>(cm_[1].y_bf),
+                                                    conv_n);
+      check(cudaMemcpyAsync(slot_y, cm_[1].y_bf, row_bytes_h, cudaMemcpyDeviceToHost, s1_), "chunk y out");
+    } else {
+      check(cudaMemcpyAsync(slot_y, cm_[1].peer_y, row_bytes, cudaMemcpyDeviceToHost, s1_), "chunk y out");
+    }
+    check(cudaEventRecord(cev_y_[parity], s1_), "chunk y ready");
+    check(cudaSetDevice(dev0_), "chunk device 0");
   }
 
   if (balanced) {
@@ -3768,18 +3880,6 @@ void Decoder::chunk_moe(int l, int n) {
             "chunk merge expert partials");
     }
     check(cudaSetDevice(dev0_), "chunk device 0");
-  } else if (hop) {
-    ChunkActs& a = ca_[0];
-    const std::size_t slot_floats = 2 * std::size_t(kPrefillRows) * HIDDEN + 2 * std::size_t(kPrefillRows) * TOP_K;
-    float* slot = chunk_pinned_ + std::size_t(parity) * slot_floats;
-    float* slot_y = slot + std::size_t(kPrefillRows) * HIDDEN + 2 * std::size_t(kPrefillRows) * TOP_K;
-    const std::size_t row_bytes = std::size_t(n) * HIDDEN * 4;
-    // The expert loop above left the peer's device current; the event and the stream are card 0's.
-    check(cudaSetDevice(dev0_), "chunk device 0");
-    check(cudaStreamWaitEvent(s_, cev_y_[parity], 0), "chunk wait y");
-    check(cudaMemcpyAsync(a.y, slot_y, row_bytes, cudaMemcpyHostToDevice, s_), "chunk y in");
-    check(attn::axpy(a.moe, a.y, 1.0f, n * HIDDEN, s_), "chunk merge expert partials");
-    check(cudaEventRecord(cev_y_free_[parity], s_), "chunk y consumed");
   }
 
   // The shared expert: the same dense tile, one shard a card, then the silu product and the bf16 scalar gate.
@@ -3806,6 +3906,31 @@ void Decoder::chunk_moe(int l, int n) {
         static_cast<const __nv_bfloat16*>(weight_on(d, layer_name(l, "mlp.shared_expert_gate.weight"))),
         a.h2 + at * HIDDEN, HIDDEN);
     check(cudaGetLastError(), "chunk shared gate");
+  }
+  check(cudaSetDevice(dev0_), "chunk device 0");
+  prof_mark(14);  // [10,14) is the shared expert; the hop merge that follows is [14,11)
+  // The hop's return comes after the shared expert on purpose: card 1's partial is on the wire from the moment
+  // its experts finish, and the shared expert (independent of `a.moe`, it reads `a.h2` and writes `a.shared`)
+  // fills the wait, so the exchange's latency hides behind work instead of stalling the merge.
+  if (!balanced && hop) {
+    ChunkActs& a = ca_[0];
+    const std::size_t slot_floats =
+        2 * std::size_t(kPrefillRows) * HIDDEN + 2 * std::size_t(kPrefillRows) * TOP_K;
+    float* slot = chunk_pinned_ + std::size_t(parity) * slot_floats;
+    float* slot_y = slot + std::size_t(kPrefillRows) * HIDDEN + 2 * std::size_t(kPrefillRows) * TOP_K;
+    const std::size_t row_bytes = std::size_t(n) * HIDDEN * 4;
+    const std::size_t row_bytes_h = std::size_t(n) * HIDDEN * 2;
+    const int conv_n = n * HIDDEN, conv_b = std::min((conv_n + 255) / 256, 1024);
+    check(cudaSetDevice(dev0_), "chunk device 0");
+    check(cudaStreamWaitEvent(s_, cev_y_[parity], 0), "chunk wait y");
+    if (chunk_fp4_) {
+      check(cudaMemcpyAsync(cm_[0].y_bf, slot_y, row_bytes_h, cudaMemcpyHostToDevice, s_), "chunk y in");
+      chunk_from_bf16_kernel<<<conv_b, 256, 0, s_>>>(static_cast<const __nv_bfloat16*>(cm_[0].y_bf), a.y, conv_n);
+    } else {
+      check(cudaMemcpyAsync(a.y, slot_y, row_bytes, cudaMemcpyHostToDevice, s_), "chunk y in");
+    }
+    check(attn::axpy(a.moe, a.y, 1.0f, n * HIDDEN, s_), "chunk merge expert partials");
+    check(cudaEventRecord(cev_y_free_[parity], s_), "chunk y consumed");
   }
   check(cudaSetDevice(dev0_), "chunk device 0");
 }
@@ -4172,8 +4297,7 @@ void Decoder::tp_chunk_moe(int l, int n) {
     ChunkActs& a = ca_[d];
     const TpExpertBlock& b = t.experts[d];
     const __nv_bfloat16* router = reinterpret_cast<const __nv_bfloat16*>(t.router[d]);
-    chunk_router_logits_kernel<<<dim3((attn::ROUTER_EXPERTS + 7) / 8, (n + 7) / 8), 256, 0, st>>>(
-        router, a.h2, a.router_logits, n);
+    chunk_router_logits_launch(router, a.h2, a.router_logits, n, st);
     chunk_router_select_kernel<<<n, attn::ROUTER_EXPERTS, 0, st>>>(a.router_logits, a.ids, a.weights);
     check(cudaGetLastError(), "tp chunk router");
     if (d == 0) log_route(l, last_pos_ - n + 1, n, a.ids, a.router_logits);
