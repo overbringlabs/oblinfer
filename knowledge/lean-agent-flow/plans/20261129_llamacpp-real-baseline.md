@@ -249,3 +249,21 @@ constant.
 
 At 47 of ~88 TFLOP/s (53% of fp16 peak), closing to 80% would take the 55 s of attention at 251k to ~36 s and
 the 105 s prefill to ~86 s, against llama.cpp's 80 s with the drafter loaded.
+
+## 10. Two more prefill changes the hardware refused, and the one that is blocked
+
+* **`ldmatrix.trans` for the value pass.** The value fragment was assembled with four 2-byte gathers
+  (`half2_at`) per mma; one `ldmatrix.sync.aligned.m8n8.x2.trans` replaces them. FP64 gate ALL PASS on the first
+  try, and at 251k it measures **109.27 ms/block against 107.14** — 2% slower. Reverted: the stored tile's pitch
+  (264 halfs) makes the eight-row transposing load conflict-free, so the gathers were not the cost.
+* **512-row chunks.** `kPrefillRows`/`kPrefillChunk` at 512 against 256, same binary: **106.52 s against 104.60 s**
+  at 251k. Worse. The 256-row chunk stands, consistent with the recorded 128-row result.
+* **Dense balance (`QWEN35MOE_SPLIT_MODE=tp`, the mixed layout).** This is the one that should pay: with the
+  expert split every dense stage (linear-in, linear-out, full-proj, shared, GDN, router — 21 ms of the 106 ms
+  block) runs on card 0 while card 1 carries only its experts. It **fails at 262144**: `tp embedding: invalid
+  argument` on a 251k chunk. The mixed layout has only ever been exercised at 32k, and its depth bug blocks the
+  experiment worth an estimated 8-10% of prefill.
+
+So the prefill gap is now attributed: not split count, not KV bytes, not chunk width, not occupancy, not tile
+depth, not fragment assembly. It is the dense work sitting on one card (blocked by a bug) plus the attention
+instruction mix, and neither has a knob left.
