@@ -390,41 +390,49 @@ __global__ __launch_bounds__(32 * WARPS, WARPS == 8 ? 2 : 1) void prefill_flash_
 
 // ---- tensor-core tile --------------------------------------------------------------------------------------
 //
-// The same (head, query tile, split) grid, with the arithmetic on the f16 tensor cores: a key tile of 16
-// positions is dequantised once into shared f16 (attn_mma.cuh), the score pass runs m16n8k16 over it (M = query
-// rows, N = positions, K = dims) and the value pass runs it again (M = query rows, N = output dims, K =
-// positions), so the tile's cache read feeds all 32 query rows and every mma is fully populated.
+// One block per (KV head, key split, query tile), and the block owns the whole GQA group: the eight query heads
+// that share one KV head, over a tile of sixteen query rows. A 16-position key tile is dequantised once into
+// shared f16 (attn_mma.cuh) and read by every head of the group, so one staged position feeds 8 x 16 query
+// vectors instead of 32, and the dequantisation per (row, head) pair is four times lower than the one-head,
+// 32-row block this replaces. The arithmetic is unchanged: the score pass runs m16n8k16 (M = query rows, N =
+// positions, K = dims), the value pass runs it again (M = query rows, N = output dims, K = positions), and every
+// mma is fully populated.
 //
-// Block shape: 32 query rows, eight warps. Two m16 fragments, four warps each; a warp owns one fragment and 64
-// of the 256 output dims, and a quarter of the score's key dims. A score tile therefore costs the four warps of
-// a fragment 8 mmas each (4 k steps x 2 n fragments) and needs one fixed-order add of their partials; the value
-// tile costs each warp 8 more (8 n fragments of 8 dims, K = the whole 16-position tile). Per 16 positions a
-// block issues 64 + 64 mmas, exactly the tile's 2 x 32 x 16 x 256 multiply-adds at 4096 flops per instruction.
+// Block shape: 512 threads, sixteen warps, two per head. A warp owns its head's 128 dims of the 16-row m16
+// fragment: the score pass is 8 k-steps x 2 position fragments, the value pass 16 dim fragments, and both rows
+// of a fragment live in the same warp, so the fused probabilities stay in registers as the value pass's A
+// fragment and need no shared copy. The two warps of a head are the only exchange: they write their score
+// partials to shared (8 heads x 2 halves x 16 rows x 16 positions) and each fuses them for itself.
 //
-// Registers: 32 accumulators, 16 query words, 8 score/probability floats and the staging temporaries, ~96 per
-// lane, which is two blocks an SM at 256 threads. Shared: 2 x 2 x 16 x 264 halfs of staged K/V (33 KB), the
-// probability tile (1.5 KB) and the score partials (8 KB), 43.5 KB, under the 48 KB static budget.
-constexpr int kMmaRows = 16;             // query rows per m16 fragment
-constexpr int kMmaWarpsPerFrag = 4;      // warps that share one fragment's rows
-constexpr int kMmaFrags = 2;             // 32-row block
-constexpr int kMmaWarpDims = kDim / kMmaWarpsPerFrag;
-constexpr int kMmaNFrag = kMmaWarpDims / 8;
-constexpr int kMmaKStep = kMmaWarpDims / 16;
-constexpr int kMmaPitchP = 24;           // probabilities: 16 positions + 8, off the next row's banks
+// Registers: 32 query words, 64 value accumulators, 16 score/probability floats and the staging temporaries,
+// ~120 per lane, which is one block an SM at 512 threads. Shared: the double-buffered K/V tile (33 KB, static)
+// and the score partials (16 KB, dynamic — together they are past the 48 KB static budget, so the launcher opts
+// the block in).
+constexpr int kMmaRows = 16;              // query rows one block carries: one m16 fragment
+constexpr int kMmaHeads = kGroup;         // query heads behind one KV head: the block's GQA group
+constexpr int kMmaWarps = 2 * kMmaHeads;  // two warps per head: each owns half the head's dims
+constexpr int kMmaDimsW = kDim / 2;       // dims one warp covers
+constexpr int kMmaKStep = kMmaDimsW / 16;
+constexpr int kMmaNFrag = kMmaDimsW / 8;
+constexpr int kMmaThreads = 32 * kMmaWarps;
+constexpr int kMmaPos = attn_mma::kTileK;  // positions a tile stages, and the value pass's K
+constexpr std::size_t kMmaPartFloats = std::size_t(kMmaHeads) * 2 * kMmaRows * kMmaPos;
+constexpr std::size_t kMmaPartBytes = kMmaPartFloats * sizeof(float);
 
 template <KvType TK, KvType TV>
-__global__ __launch_bounds__(256, 2) void prefill_flash_mma_kernel(PrefillAttnArgs args) {
+__global__ __launch_bounds__(kMmaThreads, 1) void prefill_flash_mma_kernel(PrefillAttnArgs args) {
   const int warp = threadIdx.x >> 5;
   const int lane = threadIdx.x & 31;
   const int g = lane >> 2, t = lane & 3;
-  const int frag = warp / kMmaWarpsPerFrag;
-  const int dq = warp % kMmaWarpsPerFrag;
-  const int h0 = args.head_begin + int(blockIdx.x);
-  const int kh = h0 / kGroup - args.kv_head_base;
+  const int hh = warp >> 1;  // the head inside the group
+  const int dq = warp & 1;   // this warp's half of the head's dims
+  // blockIdx.x walks the KV slots the launch's head window covers: the heads of one group are one block.
+  const int kv_slot = (args.head_begin / kGroup - args.kv_head_base) + int(blockIdx.x);
+  const int h0 = (args.kv_head_base + kv_slot) * kGroup + hh;
   const int split = int(blockIdx.y);
-  const int q0 = int(blockIdx.z) * (kMmaFrags * kMmaRows) + frag * kMmaRows;
+  const int q0 = int(blockIdx.z) * kMmaRows;
   CacheView cv{args.k_cache, args.v_cache, std::uint64_t(args.cache_rows) * args.kv_heads * kDim,
-               args.kv_heads, kh};
+               args.kv_heads, kv_slot};
   RowSink sink;
   if (args.splits > 1) {
     sink.partial = args.partial + (std::size_t(h0 - args.head_begin) * args.n) * args.splits + split;
@@ -440,15 +448,14 @@ __global__ __launch_bounds__(256, 2) void prefill_flash_mma_kernel(PrefillAttnAr
   const int lo = max(begin, args.pos_begin);
   const int hi = min(end, args.pos_begin + args.cache_rows);
 
-  __shared__ __align__(16) __half s_k[2][attn_mma::kTileK][attn_mma::kPitch];
-  __shared__ __align__(16) __half s_v[2][attn_mma::kTileK][attn_mma::kPitch];
-  __shared__ __align__(16) __half s_p[kMmaFrags][kMmaRows][kMmaPitchP];
-  __shared__ float s_part[kMmaWarpsPerFrag][kMmaFrags][kMmaRows][16];
+  extern __shared__ __align__(16) float s_part[];  // [head][half][row][position]
+  __shared__ __align__(16) __half s_k[2][kMmaPos][attn_mma::kPitch];
+  __shared__ __align__(16) __half s_v[2][kMmaPos][attn_mma::kPitch];
 
-  // Query registers: rows g and g+8 of this fragment, this warp's 64 dims, as the four A fragments of the score
-  // pass. The 1/sqrt(256) score scale rides here, as it does in the FFMA kernel: a power of two, so exact.
+  // Query registers: rows g and g+8 of the fragment, this warp's 128 dims, as the four A fragments of the score
+  // pass. The 1/sqrt(256) score scale rides here: a power of two, so exact.
   constexpr float kScoreScale = 0.0625f;
-  const int dbase = dq * kMmaWarpDims;
+  const int dbase = dq * kMmaDimsW;
   const int row_lo = q0 + g, row_hi = q0 + g + 8;
   const float* const qlo = row_lo < args.n ? args.q + (std::size_t(row_lo) * ATTN_HEADS + h0) * kDim : nullptr;
   const float* const qhi = row_hi < args.n ? args.q + (std::size_t(row_hi) * ATTN_HEADS + h0) * kDim : nullptr;
@@ -471,23 +478,19 @@ __global__ __launch_bounds__(256, 2) void prefill_flash_mma_kernel(PrefillAttnAr
   const int lim[2] = {args.pos0 + row_lo, args.pos0 + row_hi};
 
   if (lo < hi) {
-    // Each warp stages two positions of the tile, both sides, a lane's eight dims as one 16-byte store.
+    // One warp stages one position of the tile, both sides, a lane's eight dims as one 16-byte store per side.
     auto stage = [&](int base, int buf) {
-#pragma unroll
-      for (int u = 0; u < attn_mma::kTileK / (kMmaFrags * kMmaWarpsPerFrag); ++u) {
-        const int slot = warp * 2 + u;
-        const int p = base + slot;
-        const int row = min(p, hi - 1);  // a position past the column reads the last real row and is masked
-        attn_mma::stage_position<TK, TV>(cv.k, cv.v, cv.values, cv.kv_heads, cv.kh, row, lane,
-                                         &s_k[buf][slot][0], &s_v[buf][slot][0]);
-      }
+      const int p = base + warp;
+      const int row = min(p, hi - 1);  // a position past the column reads the last real row and is masked
+      attn_mma::stage_position<TK, TV>(cv.k, cv.v, cv.values, cv.kv_heads, cv.kh, row, lane,
+                                       &s_k[buf][warp][0], &s_v[buf][warp][0]);
     };
 
     stage(lo, 0);
     __syncthreads();
     int buf = 0;
-    for (int base = lo; base < hi; base += attn_mma::kTileK) {
-      // ---- score: partial over this warp's quarter of the key dims
+    for (int base = lo; base < hi; base += kMmaPos) {
+      // ---- score: this warp's half of its head's key dims
       float d[2][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
 #pragma unroll
       for (int kk = 0; kk < kMmaKStep; ++kk) {
@@ -500,16 +503,18 @@ __global__ __launch_bounds__(256, 2) void prefill_flash_mma_kernel(PrefillAttnAr
           attn_mma::mma_m16n8k16(d[nf], qa[kk], b);
         }
       }
+      float* const part = s_part + (std::size_t(hh) * 2 + dq) * kMmaRows * kMmaPos;
 #pragma unroll
       for (int nf = 0; nf < 2; ++nf) {
-        s_part[dq][frag][g][8 * nf + 2 * t] = d[nf][0];
-        s_part[dq][frag][g][8 * nf + 2 * t + 1] = d[nf][1];
-        s_part[dq][frag][g + 8][8 * nf + 2 * t] = d[nf][2];
-        s_part[dq][frag][g + 8][8 * nf + 2 * t + 1] = d[nf][3];
+        part[g * kMmaPos + 8 * nf + 2 * t] = d[nf][0];
+        part[g * kMmaPos + 8 * nf + 2 * t + 1] = d[nf][1];
+        part[(g + 8) * kMmaPos + 8 * nf + 2 * t] = d[nf][2];
+        part[(g + 8) * kMmaPos + 8 * nf + 2 * t + 1] = d[nf][3];
       }
       __syncthreads();
 
-      // ---- mask, online softmax over the tile's 16 positions, probabilities to shared
+      // ---- mask, online softmax over the tile's 16 positions, probabilities to the value pass's A fragment
+      const float* const halves = s_part + std::size_t(hh) * 2 * kMmaRows * kMmaPos;
       float px[2][4];
 #pragma unroll
       for (int r = 0; r < 2; ++r) {
@@ -518,9 +523,7 @@ __global__ __launch_bounds__(256, 2) void prefill_flash_mma_kernel(PrefillAttnAr
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
           const int pos = (j & 1) + 8 * (j >> 1) + 2 * t;
-          float sum = 0.0f;
-#pragma unroll
-          for (int qq = 0; qq < kMmaWarpsPerFrag; ++qq) sum += s_part[qq][frag][rl][pos];
+          const float sum = halves[rl * kMmaPos + pos] + halves[kMmaRows * kMmaPos + rl * kMmaPos + pos];
           const int p = base + pos;
           v[j] = (p <= lim[r] && p < hi) ? sum : -INFINITY;
         }
@@ -548,22 +551,16 @@ __global__ __launch_bounds__(256, 2) void prefill_flash_mma_kernel(PrefillAttnAr
         }
       }
       // Position order of px: 2t, 2t+1, then 8+2t, 8+2t+1; the pairs are adjacent columns of the P tile.
-      *reinterpret_cast<__half2*>(&s_p[frag][g][2 * t]) = __floats2half2_rn(px[0][0], px[0][1]);
-      *reinterpret_cast<__half2*>(&s_p[frag][g + 8][2 * t]) = __floats2half2_rn(px[1][0], px[1][1]);
-      *reinterpret_cast<__half2*>(&s_p[frag][g][8 + 2 * t]) = __floats2half2_rn(px[0][2], px[0][3]);
-      *reinterpret_cast<__half2*>(&s_p[frag][g + 8][8 + 2 * t]) = __floats2half2_rn(px[1][2], px[1][3]);
-      __syncthreads();
+      const std::uint32_t a[4] = {attn_mma::pack2(px[0][0], px[0][1], 1.0f),
+                                  attn_mma::pack2(px[1][0], px[1][1], 1.0f),
+                                  attn_mma::pack2(px[0][2], px[0][3], 1.0f),
+                                  attn_mma::pack2(px[1][2], px[1][3], 1.0f)};
 
       // ---- value: P (rows x positions) against the staged V, transposed on the load
-      const std::uint32_t a[4] = {
-          *reinterpret_cast<const std::uint32_t*>(&s_p[frag][g][2 * t]),
-          *reinterpret_cast<const std::uint32_t*>(&s_p[frag][g + 8][2 * t]),
-          *reinterpret_cast<const std::uint32_t*>(&s_p[frag][g][8 + 2 * t]),
-          *reinterpret_cast<const std::uint32_t*>(&s_p[frag][g + 8][8 + 2 * t])};
 #pragma unroll
       for (int j = 0; j < kMmaNFrag; ++j) {
-        // B is V^T: this lane's n row is dim 8j+g, and the two k columns of b0/b1 are positions 2t and 8+2t,
-        // which sit one staged row apart.
+        // B is V^T: this lane's n row is dim dbase+8j+g, and the two k columns of b0/b1 are positions 2t and
+        // 8+2t, which sit one staged row apart.
         const int dim = dbase + 8 * j + g;
         const __half* const vcol = &s_v[buf][0][dim];
         const std::uint32_t b[2] = {attn_mma::half2_at(vcol + 2 * t * attn_mma::kPitch, attn_mma::kPitch),
@@ -574,13 +571,13 @@ __global__ __launch_bounds__(256, 2) void prefill_flash_mma_kernel(PrefillAttnAr
 
       // The next tile is staged into the other buffer while this one computes; the barrier is what hands both
       // the staged rows and the finished probability reads to the next iteration.
-      if (base + attn_mma::kTileK < hi) stage(base + attn_mma::kTileK, buf ^ 1);
+      if (base + kMmaPos < hi) stage(base + kMmaPos, buf ^ 1);
       __syncthreads();
       buf ^= 1;
     }
   }
 
-  // ---- epilogue: rows this fragment owns, this warp's 64 dims
+  // ---- epilogue: rows this fragment owns, this warp's 128 dims
   const float inv[2] = {sm[0] > 0.0f ? 1.0f / sm[0] : 0.0f, sm[1] > 0.0f ? 1.0f / sm[1] : 0.0f};
 #pragma unroll
   for (int j = 0; j < kMmaNFrag; ++j) {
@@ -723,6 +720,9 @@ bool valid_core(const PrefillAttnArgs& args) {
   if (!(args.head_begin >= 0 && args.head_count > 0 && args.head_count <= ATTN_HEADS - args.head_begin)) {
     return false;
   }
+  // The mma block runs whole GQA groups, so a head window has to start and end on a group boundary; the FFMA
+  // blocks are per head and take any window.
+  if (args.impl == kAttnMma && (args.head_begin % kGroup != 0 || args.head_count % kGroup != 0)) return false;
   const int first = args.head_begin / kGroup - args.kv_head_base;
   const int last = (args.head_begin + args.head_count - 1) / kGroup - args.kv_head_base;
   if (first < 0 || last >= args.kv_heads) return false;
@@ -745,7 +745,20 @@ constexpr int kThreadsWide = 32 * 16;
 template <KvType TK, KvType TV>
 cudaError_t launch_flash(const PrefillAttnArgs& args, dim3 grid, int tile, cudaStream_t stream) {
   if (args.impl == kAttnMma) {
-    prefill_flash_mma_kernel<TK, TV><<<grid, kThreadsDefault, 0, stream>>>(args);
+    // The score partials are dynamic shared memory: with the staged tile they are past the 48 KB static budget,
+    // so the block opts in. The attribute is per function *and per device context*, and a launch under a card
+    // that has not opted in fails with invalid-argument, so it is set once for whichever device is current.
+    int device = 0;
+    if (cudaGetDevice(&device) != cudaSuccess) return cudaGetLastError();
+    static bool configured[16] = {};
+    if (device < 16 && !configured[device]) {
+      const cudaError_t err = cudaFuncSetAttribute(prefill_flash_mma_kernel<TK, TV>,
+                                                   cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                                   int(kMmaPartBytes));
+      if (err != cudaSuccess) return err;
+      configured[device] = true;
+    }
+    prefill_flash_mma_kernel<TK, TV><<<grid, kMmaThreads, kMmaPartBytes, stream>>>(args);
   } else if (tile == PREFILL_TILE_Q_WIDE) {
     prefill_flash_kernel<TK, TV, 16><<<grid, kThreadsWide, 0, stream>>>(args);
   } else {
@@ -780,11 +793,12 @@ cudaError_t prefill_attention_store(const PrefillAttnArgs& in, cudaStream_t stre
 cudaError_t prefill_attention_split(const PrefillAttnArgs& in, cudaStream_t stream) {
   const PrefillAttnArgs args = normalised(in);
   if (!valid_split(args)) return cudaErrorInvalidValue;
-  // The mma block is 32 query rows (two m16 fragments); the wide 64-row tile has no mma form, so it takes the
-  // narrow tile's grid and blocks.
-  const int tile = args.impl == kAttnMma ? PREFILL_TILE_Q : tile_for(args);
+  // The mma block is one KV head's whole GQA group over PREFILL_TILE_Q_MMA query rows, so its grid walks the KV
+  // slots the head window covers; the wide 64-row FFMA tile has no mma form, so it takes the narrow tile's grid.
+  const int tile = args.impl == kAttnMma ? PREFILL_TILE_Q_MMA : tile_for(args);
   const int tiles = (args.n + tile - 1) / tile;
-  const dim3 grid(args.head_count, args.splits, tiles);
+  const int groups = args.impl == kAttnMma ? args.head_count / (ATTN_HEADS / ATTN_KV_HEADS) : args.head_count;
+  const dim3 grid(groups, args.splits, tiles);
   const KvType tk = args.kv_type_k;
   const KvType tv = args.kv_type_v;
   // One instantiation per (K, V) pair, so the measured loop carries only its own decode.

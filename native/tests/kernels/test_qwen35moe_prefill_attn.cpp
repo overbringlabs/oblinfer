@@ -14,7 +14,8 @@
 //   - the argument guards and the inert state an empty split writes.
 //
 // `--bench` times one layer's attention pass: the chunk kernel against the shipped per-8-row path at
-// 32768 / 98304 / 258048 for n = 8 / 64 / 128 / 512, and the 512-row case across two cards.
+// 32768 / 98304 / 258048 for n = 8 / 64 / 128 / 512, and the 512-row case across two cards. `--mma` runs the
+// same sweep through the tensor-core blocks, which are one KV head's whole GQA group over 16 query rows.
 //
 // The CUDA comparison runs only on sm_120 (the pack builds for sm_120a) unless `--force` is given; the host
 // halves run everywhere.
@@ -595,8 +596,18 @@ bool guard_case() {
     if (!got) std::printf("FAIL guard split without partial: not refused\n");
     refused = refused && got;
   }
+  // An mma block owns whole GQA groups, so a head window that cuts one has nowhere to write the heads past it:
+  // refused rather than silently written. The FFMA tiles are per head and take the same window.
+  {
+    attn::PrefillAttnArgs a = base;
+    a.impl = attn::kAttnMma;
+    a.head_count = H - 1;
+    const bool got = attn::prefill_attention(a, nullptr) == cudaErrorInvalidValue;
+    if (!got) std::printf("FAIL guard mma group cut: not refused\n");
+    refused = refused && got;
+  }
   std::printf("%s guards: %zu malformed launches refused with cudaErrorInvalidValue\n", refused ? "PASS" : "FAIL",
-              sizeof(bad) / sizeof(bad[0]) + 1);
+              sizeof(bad) / sizeof(bad[0]) + 2);
   return refused;
 }
 
@@ -934,6 +945,8 @@ int main(int argc, char** argv) {
                      attn::kAttnMma) && ok;
     ok = parity_case("memcheck 512 (mma)", 8, 512, 528, NARROW, 1, attn::KvType::Q8_0, attn::KvType::Q8_0, 22,
                      attn::kAttnMma) && ok;
+    ok = parity_case("memcheck 192 (mma, split)", 64, 192, 272, NARROW, 2, attn::KvType::Q8_0,
+                     attn::KvType::Q8_0, 25, attn::kAttnMma) && ok;
     ok = causal_case(64, 64, attn::KvType::Q8_0, attn::kAttnMma) && ok;
     ok = head_split_case(32, 64, attn::KvType::Q8_0, 41, attn::kAttnMma) && ok;
     std::printf(ok ? "ALL PASS\n" : "FAILURES\n");
@@ -975,7 +988,8 @@ int main(int argc, char** argv) {
   ok = head_split_case(16, 128, attn::KvType::Bf16, 42) && ok;
 
   // The tensor-core chunk: the same widths, tiles and split plans at the mma bound, the causal staircase inside
-  // the mma path, and the two-card KV-head split.
+  // the mma path, and the two-card KV-head split. The block owns a whole GQA group, so `tile_q` is the FFMA
+  // knob and the mma cases vary the split count and the row count instead.
   constexpr int MMA = attn::kAttnMma;
   ok = parity_case("mma wide tile", 7, 37, 64, WIDE, 1, attn::KvType::Q8_0, attn::KvType::Q8_0, 11, MMA) && ok;
   ok = parity_case("mma wide tile, split", 7, 37, 64, WIDE, 4, attn::KvType::Q8_0, attn::KvType::Q8_0, 12, MMA) && ok;
@@ -989,6 +1003,10 @@ int main(int argc, char** argv) {
   ok = parity_case("mma q8_0 K, q4_0 V", 9, 64, 96, WIDE, 2, attn::KvType::Q8_0, attn::KvType::Q4_0, 19, MMA) && ok;
   ok = parity_case("mma bf16 K, q8_0 V", 9, 64, 96, NARROW, 2, attn::KvType::Bf16, attn::KvType::Q8_0, 20, MMA) && ok;
   ok = parity_case("mma chunk 256", 8, 256, 272, WIDE, 1, attn::KvType::Q8_0, attn::KvType::Q8_0, 23, MMA) && ok;
+  ok = parity_case("mma chunk 256, two splits", 8, 256, 272, WIDE, 2, attn::KvType::Q8_0, attn::KvType::Q8_0, 24,
+                   MMA) && ok;
+  ok = parity_case("mma chunk 192 (tail)", 64, 192, 272, WIDE, 2, attn::KvType::Q8_0, attn::KvType::Q8_0, 25, MMA) &&
+       ok;
   ok = parity_case("mma chunk 512", 8, 512, 528, NARROW, 1, attn::KvType::Q8_0, attn::KvType::Q8_0, 22, MMA) && ok;
   ok = shipped_decode_case("mma shipped path", 40, 32, attn::KvType::Q8_0, 32, MMA) && ok;
   ok = causal_case(64, 64, attn::KvType::Q8_0, MMA) && ok;

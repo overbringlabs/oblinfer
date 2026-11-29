@@ -31,7 +31,9 @@
 // Split-K is kept for the widths that cannot fill the card on query tiles alone: n = 8 or 64 with sixteen
 // heads is a handful of blocks, so the caller cuts the key range into `splits` columns, each block writes one
 // PrefillSplitState per (head, query), and prefill_attention_combine merges them with the same log-sum-exp the
-// decode path's combine kernel uses. The chunk's own rows are written to the cache by prefill_attention_store
+// decode path's combine kernel uses. The mma block carries one KV head's whole GQA group over
+// PREFILL_TILE_Q_MMA rows, so its block count is kv_heads x ceil(n / PREFILL_TILE_Q_MMA) and a 256-row chunk
+// needs two splits to fill the SMs. The chunk's own rows are written to the cache by prefill_attention_store
 // first; query row t then sees positions up to and including pos0 + t, which is the causal staircase.
 //
 // Same contract as the pack's other attention entry points: FP32 q / k_new / v_new in, cache bytes in `KvType`
@@ -58,6 +60,11 @@ inline constexpr int PREFILL_MAX_N = 512;
 // supra: 111 GB/s demanded against 52 at every depth).
 inline constexpr int PREFILL_TILE_Q = 32;
 inline constexpr int PREFILL_TILE_Q_WIDE = 64;
+// Query rows one tensor-core block carries. Its block owns the whole GQA group (ATTN_HEADS / ATTN_KV_HEADS query
+// heads) so one staged KV tile is decoded once for all of them, which is what the 16 rows buy: at 16 rows x 8
+// heads a block holds 128 query vectors in 64 accumulator floats a lane, the largest group the register file
+// takes at 512 threads.
+inline constexpr int PREFILL_TILE_Q_MMA = 16;
 
 // One split's state for one (query head, query row): the running max, the denominator and the unnormalised
 // numerator, exactly as SplitState carries them for one position.
@@ -97,8 +104,10 @@ struct PrefillAttnArgs {
   // splits > 1; unused (and can stay null) otherwise, where the split kernel writes `out` directly.
   PrefillSplitState* partial = nullptr;
   int splits = 1;
-  // kAttnMma runs the tensor-core tiles (attn_mma.cuh): the same grid, 32 query rows per block. The wide tile is
-  // not built for it, so tile_q = 0/32 is what the mma path uses.
+  // kAttnMma runs the tensor-core tiles (attn_mma.cuh): one block per (KV head, split, 16-row query tile), the
+  // block owning all the query heads of that KV head's GQA group, so a KV row is decoded once for the group. The
+  // head window must then start and end on a group boundary; the FFMA tiles take any window. tile_q is not used
+  // by the mma path.
   int impl = kAttnFfma;
 };
 

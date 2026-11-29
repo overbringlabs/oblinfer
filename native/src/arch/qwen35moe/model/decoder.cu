@@ -1628,7 +1628,7 @@ void Decoder::full_layer(int l, int pos) {
   dec.v_cache = bands.bands[0].v;
   dec.kv_type_k = kv_type_k_;
   dec.kv_type_v = kv_type_v_;
-  dec.impl = attn_mma_ ? attn::kAttnMma : attn::kAttnFfma;
+  dec.impl = attn_step_mma_ ? attn::kAttnMma : attn::kAttnFfma;
   dec.out = attn_;
   dec.pos = pos;
   dec.max_pos = max_pos_;
@@ -3026,12 +3026,14 @@ void Decoder::ensure_chunk() {
   chunk_gdn_scan_ = true;
   if (const char* v = std::getenv("QWEN35MOE_GDN_CHUNK")) chunk_gdn_scan_ = std::atoi(v) != 0;
   chunk_attn_tile_ = kernels::PREFILL_TILE_Q;
-  // The tensor-core mixer (attn_mma.cuh) is opt-in so the FFMA paths and their gates stay what runs by default.
-  // Tensor-core attention is on by default for the chunked path, where it is 4.6-4.75x the FFMA chunk kernel and
-  // took prefill 1720 -> 2420 at a 16k prompt. The single-token path gains nothing at depth (measured 0.92x on the
-  // shipped per-card shape, because an mma block serves a whole KV group and gets half the blocks), so it stays on
-  // FFMA until that schedule changes; QWEN35MOE_ATTN_MMA=1 forces mma everywhere, QWEN35MOE_ATTN_FFMA=1 pins FFMA.
-  attn_mma_ = std::getenv("QWEN35MOE_ATTN_MMA") != nullptr;
+  // The tensor-core mixer (attn_mma.cuh) is the chunked path's default: one block per KV head's GQA group over
+  // 16 query rows, which is 85-88 -> 14.9 ms of a 16384 prompt's last chunk and 1.5x the chunk kernel's own
+  // 4.6-4.75x over FFMA. QWEN35MOE_ATTN_FFMA=1 pins the FFMA tiles. The single-token path gains nothing at depth
+  // (measured 0.92x on the shipped per-card shape, because an mma block serves a whole KV group and gets half the
+  // blocks), so it keeps FFMA unless QWEN35MOE_ATTN_MMA=1 opts in.
+  const bool ffma_pinned = std::getenv("QWEN35MOE_ATTN_FFMA") != nullptr;
+  attn_mma_ = !ffma_pinned;
+  attn_step_mma_ = !ffma_pinned && std::getenv("QWEN35MOE_ATTN_MMA") != nullptr;
   if (const char* v = std::getenv("QWEN35MOE_PREFILL_ATTN_TILE")) {
     const int tile = std::atoi(v);
     if (tile != kernels::PREFILL_TILE_Q && tile != kernels::PREFILL_TILE_Q_WIDE) {
@@ -3304,12 +3306,21 @@ void Decoder::chunk_gdn_steps(int l, int n, float* state, const float* q, const 
   }
 }
 
-int Decoder::chunk_attn_splits(int head_count, int n) const {
+int Decoder::chunk_attn_splits(int head_count, int n, int impl, int kv_heads) const {
   if (chunk_attn_splits_ > 0) return chunk_attn_splits_;
   // One wave of blocks, as the batch column rule counts: a (head, tile, split) block is 256 threads, and a
   // chunk under a tile is on the sub-block path anyway. Split-K leaves the key traffic unchanged (the splits
   // partition the column) and only adds the state write and the merge, so it is worth exactly the blocks it
   // fills.
+  if (impl == kernels::kAttnMma) {
+    // The tensor-core block is one KV head's whole GQA group over PREFILL_TILE_Q_MMA rows: kv_heads x ceil(n/16)
+    // blocks of 512 threads, one an SM. Floor rather than ceiling, because a split past the SM count adds a
+    // second wave instead of filling the first.
+    const int tiles = (n + kernels::PREFILL_TILE_Q_MMA - 1) / kernels::PREFILL_TILE_Q_MMA;
+    const int blocks = kv_heads * tiles;
+    if (blocks >= sm_count_) return 1;
+    return std::min(kChunkAttnSplits, sm_count_ / blocks);
+  }
   const int tiles = (n + chunk_attn_tile_ - 1) / chunk_attn_tile_;
   const int blocks = head_count * tiles;
   if (blocks >= sm_count_) return 1;
@@ -3339,7 +3350,7 @@ void Decoder::chunk_attention_flash(const Mixer& m, int pos, int n, const KvBand
   a.head_begin = head_begin;
   a.head_count = head_count;
   a.tile_q = chunk_attn_tile_;
-  a.splits = chunk_attn_splits(head_count, n);
+  a.splits = chunk_attn_splits(head_count, n, a.impl, kv_heads);
   a.partial = a.splits > 1 ? partial : nullptr;
   check(kernels::prefill_attention(a, stream), "chunk attention");
 }
@@ -5688,7 +5699,7 @@ void Decoder::tp_full_layer(int l, int pos) {
     dec.v_cache = bands.bands[0].v;
     dec.kv_type_k = kv_type_k_;
     dec.kv_type_v = kv_type_v_;
-    dec.impl = attn_mma_ ? attn::kAttnMma : attn::kAttnFfma;
+    dec.impl = attn_step_mma_ ? attn::kAttnMma : attn::kAttnFfma;
     dec.out = tp_stage_[0][kTpMid];  // the mixer output, gathered to card 1 right after
     dec.pos = pos;
     dec.max_pos = max_pos_;
@@ -5743,7 +5754,7 @@ void Decoder::tp_full_layer(int l, int pos) {
       dec.v_cache = band.v;
       dec.kv_type_k = kv_type_k_;
       dec.kv_type_v = kv_type_v_;
-      dec.impl = attn_mma_ ? attn::kAttnMma : attn::kAttnFfma;
+      dec.impl = attn_step_mma_ ? attn::kAttnMma : attn::kAttnFfma;
       dec.out = a.attn;
       dec.pos = pos;
       dec.max_pos = bands.max_pos;

@@ -480,7 +480,7 @@ class Decoder {
   // the bands): the chunk's q / new K/V cross through pinned memory and the peer's half of the output comes back,
   // the verify block's exchange at chunk width.
   void chunk_attention_head_split(int pos, int n, const Mixer& m, const KvBands& bands);
-  int chunk_attn_splits(int head_count, int n) const;
+  int chunk_attn_splits(int head_count, int n, int impl, int kv_heads) const;
   // The GDN scan over n rows: one chunk-width launch, or the BATCH_MAX-row sub-blocks when pinned off.
   void chunk_gdn_steps(int l, int n, float* state, const float* q, const float* k, const float* v,
                        const float* beta, const float* g, float* out, cudaStream_t st);
@@ -907,9 +907,13 @@ class Decoder {
   bool chunk_gdn_scan_ = true;
   int chunk_attn_tile_ = kernels::PREFILL_TILE_Q;
   int chunk_attn_splits_ = 0;  // 0 takes the rule in chunk_attn_splits
-  // QWEN35MOE_ATTN_MMA=1 selects the tensor-core attention form (kernels/attn/attn_mma.cuh): the chunk's 32-row
-  // tile and the decode split kernel's eight-head KV-group block. The FFMA paths stay the default and unchanged.
-  bool attn_mma_ = false;
+  // Tensor cores for the chunked mixer (kernels/attn/attn_mma.cuh): one block per (KV head, split, 16-row tile)
+  // owning the whole GQA group, so a KV row is decoded once for the eight heads that read it. On by default;
+  // QWEN35MOE_ATTN_FFMA=1 pins the FFMA tiles of both this and the single-token path.
+  bool attn_mma_ = true;
+  // The single-token / verify path's tensor-core form, which serves a whole KV group per block and so gets half
+  // the blocks a quad-head FFMA block does: 0.92x at depth, measured. QWEN35MOE_ATTN_MMA=1 opts in.
+  bool attn_step_mma_ = false;
   // PrefillSplitState per (query head, chunk row, split): the chunked mixer's only scratch beyond the batch
   // block's. One per span, sized for the widest head range a span runs.
   static constexpr int kChunkAttnSplits = 4;
