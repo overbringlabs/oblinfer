@@ -193,3 +193,36 @@ three times where a plain step reads it once (`kernels/batch/batch_attn.cu`, `kS
 per card at 262k, so that is the largest per-row term. llama.cpp's flash attention puts the whole verify batch
 against one K/V tile. One fix — multi-query KV sharing in the verify path — attacks the spec gap; the same
 sharing at a larger query tile attacks the prefill gap.
+
+## 8. Verify width and the three A/Bs that killed the obvious fixes
+
+Fixed-k sweep at 251,658 (ep, K8V8, 32 greedy tokens, alpha 1.0 on this synthetic prompt):
+
+| k | rows | E tok/round | tok/s | draft ms | verify ms |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 2 | 2.13 | 117.3 | 1.5 | 14.8 |
+| 2 | 3 | 3.20 | 99.8 | 3.0 | 26.8 |
+| 3 | 4 | 4.00 | 132.4 | 4.5 | 23.2 |
+| 4 | 5 | 5.33 | 136.1 | 6.1 | 30.2 |
+| 5 | 6 | 6.40 | **147.8** | 7.6 | 32.5 |
+| 6 | 7 | 6.40 | 123.4 | 9.1 | 39.6 |
+| 7 | 8 | 6.40 | 116.3 | 10.6 | 41.3 |
+
+Marginal verify cost: ~4.5 ms per extra row = 0.52 plain steps at this depth. k=5 is best, but k=3..5 sit
+within the run-to-run noise of a 32-token sample; the adaptive rule's 133.4 is inside that band, so there is no
+policy bug to fix at this depth.
+
+Three fixes that the numbers refused:
+
+* **Fewer split columns for a wide verify** (`QWEN35MOE_ATTN_SPLITS=8` against the 35 the wave rule picks):
+  plain decode fell 114.9 -> 66.0 tok/s and verify got worse at every k (39.4 vs 32.5 at k=5). The 35 columns
+  are not state-traffic overhead; they are what fills the card. Dead end.
+* **Cheaper KV bytes** (`QWEN35MOE_CT_V=q4_0`, K8V4): prefill 105.9 vs 107.1 ms/block (+1.2%), decode 114.1 vs
+  114.9 (-0.8%). If attention were KV-bandwidth-bound at depth, dropping a quarter of the cache bytes would move
+  it several percent. It does not. The chunk attention is compute-bound, so a larger KV tile will not pay.
+* **The FFMA chunk tile** (`QWEN35MOE_ATTN_FFMA=1`, tiles 32 and 64): did not finish a 251k prefill inside the
+  900 s cap on either width, against 105 s for the tensor-core path. Keep the mma default.
+
+What is left, then, is MMA efficiency in the chunk attention: 2,580 TFLOP of causal attention at 251k in ~55 s
+is ~47 TFLOP/s across the two cards against a ~88 TFLOP/s fp16 peak, i.e. ~53%. That, and the same efficiency
+question in the verify round, is kernel work; no configuration knob moves it.
