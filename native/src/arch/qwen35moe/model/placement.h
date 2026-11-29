@@ -78,10 +78,27 @@ SpanLayout span_layout(const TensorSplit& split, int span);
 
 // Which of the two layouts a plan describes, and for the tensor-parallel ones, which axis the matmul tensors
 // take. The axis is a measurement: both are implemented so the split can be decided by numbers.
-enum class PlacementMode : std::uint8_t { ExpertParallel, TensorParallelInput, TensorParallelOutput };
+//
+// `TensorParallelMixed` is the tensor-parallel layout with one axis per tensor class: every dense tensor on the
+// input axis (one round sums the two partials), and the trunk's routed-expert planes on the output axis (each span
+// owns whole rows of every expert, so the verify block's expert round gathers disjoint rows instead of summing a
+// whole one). The expert axis is per-tensor state, not a mode, so the decoder reads it from the plan; a dense
+// tensor stays on the input axis in this mode, which is what keeps one round per matmul group.
+enum class PlacementMode : std::uint8_t {
+  ExpertParallel,
+  TensorParallelInput,
+  TensorParallelOutput,
+  TensorParallelMixed,
+};
 
-// "ep", "tp" (= tp-input) or "tp-output"; nullopt for anything else. The uploader reads QWEN35MOE_SPLIT_MODE
-// through this.
+// Do the routed experts' planes hold whole output rows (a gather) or a column slice (a sum)? True under the
+// output-axis and the mixed layouts; the decoder's expert passes and their round both key on it.
+[[nodiscard]] inline bool experts_on_output_axis(PlacementMode mode) noexcept {
+  return mode == PlacementMode::TensorParallelOutput || mode == PlacementMode::TensorParallelMixed;
+}
+
+// "" and "tp" (= the mixed layout), "tp-in"/"tp-input"/"input" (every plane on the input axis, the A/B), "ep"
+// and "tp-output"; nullopt for anything else. The uploader reads QWEN35MOE_SPLIT_MODE through this.
 std::optional<PlacementMode> parse_placement_mode(std::string_view text);
 
 struct TensorSlot {

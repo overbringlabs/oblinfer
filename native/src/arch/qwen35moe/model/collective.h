@@ -234,6 +234,26 @@ struct GatherShape {
   int count[2] = {0, 0};
 };
 
+// The verify block's round, row by row. One row holds `groups` intervals in `out`, each `out_group` floats wide
+// with the two cards' disjoint ranges at `begin[card]`/`count[card]` (a gather), and then a `sum_count`-float
+// tail at `sum_begin` that is the same outputs on both cards (a sum). One card's payload is `rows` rows of
+// `groups * count[card] + sum_count` floats, packed that way, so a row's intervals and its tail are contiguous.
+//
+// Why one round and not two: the MoE block's routed part is output-axis (each card owns whole rows of every
+// expert, so the ranges are disjoint) while the shared expert stays input-axis (each card holds a partial over
+// half of its input columns). Two rounds would cost two flag round trips a layer, which at verify width is more
+// than the bytes saved.
+struct GatherRows {
+  int rows = 0;
+  int groups = 0;
+  int out_stride = 0;  // floats a row occupies in `out`
+  int out_group = 0;   // floats an interval occupies in `out`
+  int begin[2] = {0, 0};
+  int count[2] = {0, 0};
+  int sum_begin = 0;
+  int sum_count = 0;
+};
+
 class ExchangeRing {
  public:
   ExchangeRing() = default;
@@ -295,6 +315,12 @@ class ExchangeRing {
   // up rows — which one contiguous range per card cannot express.
   cudaError_t post_gather_blocks(int card, int slot, const float* own, int groups, int stride,
                                  const GatherShape& shape, float* out, cudaStream_t stream);
+  // The verify block's MoE round, `rows` rows of `groups` intervals plus a summed tail: the routed experts'
+  // intervals are disjoint between the cards and the shared expert's tail is a partial on each. `own` is this
+  // card's packed payload, `rows * (groups * count[card] + sum_count)` floats. Both cards end with `out` whole and
+  // the tail added in the same order a post_sum would (`own + peer`).
+  cudaError_t post_gather_sum_rows(int card, int slot, const float* own, const GatherRows& shape, float* out,
+                                   cudaStream_t stream);
 
   static constexpr int kDefaultSlots = 3;
 

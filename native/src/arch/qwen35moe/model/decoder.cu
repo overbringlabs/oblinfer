@@ -496,7 +496,23 @@ __global__ __launch_bounds__(kExpertThreads, 8) void tp_batch_gate_up_kernel(Spl
 // down for one unique expert: the weight row is read and decoded once per column step and dotted against the
 // group's silu rows, the router weight folded in here. Each token keeps its own running sum in registers, so a
 // token's eight contributions still meet in one warp reduction exactly as the per-token kernel's do.
-__global__ __launch_bounds__(kExpertThreads, 8) void tp_batch_down_kernel(SplitRowsArgs a, const TpMoePlan plan) {
+//
+// The tile form below is the prefill grouped GEMM's shape ported over: a block owns a tile of output rows and
+// stages the block's activation rows — one per (token, slot) pair, `n * TOP_K` of them — in shared memory once
+// instead of re-reading them per block. It measured slower at both layouts (supra, n = 4: 2.30 against 1.75 ms a
+// stage in the mixed layout, 2.69 against 1.75 on the input axis), so it runs only under QWEN35MOE_DOWN_TILE and
+// the four-row kernel is the default. The reason is that the port kept the per-row dot: a lane still reads one
+// activation pair per weight word, just from shared, so the load count is the row kernel's and the tile only
+// changes where it reads — while its shared budget (n * TOP_K * cols floats, 64 KB at n = 4) leaves one block an
+// SM against the row kernel's four. What the prefill tile has that this does not is register reuse of both
+// operands: a lane holding R rows and T tokens reads one weight value per R * T products, and reaching that here
+// means re-deriving the down dot's reduction order.
+constexpr int kDownTile = 16;  // output rows one block covers
+constexpr int kDownTileWarps = 16;
+constexpr int kDownTileThreads = kDownTileWarps * 32;
+
+// The four-row form, one warp a row, reading the activation rows from global memory: the shipped down pass.
+__global__ __launch_bounds__(kExpertThreads, 8) void tp_batch_down_rows_kernel(SplitRowsArgs a, const TpMoePlan plan) {
   INGINE_BATCH_E2M1_TABLE(s_lut, kExpertThreads);
   (void)lut;
   const int row = blockIdx.x * kDownRowsPerBlock + (threadIdx.x >> 5);
@@ -549,6 +565,74 @@ __global__ __launch_bounds__(kExpertThreads, 8) void tp_batch_down_kernel(SplitR
     if (t >= a.n) break;
     const float out = bd::warp_sum(total[t]);
     if (lane == 0) a.down[std::size_t(t) * a.down_stride + row] = out;
+  }
+}
+
+__global__ __launch_bounds__(kDownTileThreads) void tp_batch_down_kernel(SplitRowsArgs a, const TpMoePlan plan) {
+  INGINE_BATCH_E2M1_TABLE(s_lut, kDownTileThreads);
+  (void)lut;
+  extern __shared__ float s_h[];  // [n * TOP_K][cols]: this block's silu rows
+  const int pairs = a.n * TOP_K;
+  for (int i = threadIdx.x; i < pairs * a.cols; i += blockDim.x) {
+    const int p = i / a.cols;
+    const int c = i - p * a.cols;
+    const int t = p / TOP_K;
+    const int k = p - t * TOP_K;
+    s_h[i] = a.h[std::size_t(t) * a.gate_stride + std::size_t(k) * MOE_INTER + a.h_begin + c];
+  }
+  __syncthreads();
+
+  const int lane = threadIdx.x & 31;
+  const int row0 = blockIdx.x * kDownTile;
+  const int unique = *plan.unique_count;
+  constexpr int kN = kernels::BATCH_MAX;
+  for (int r = threadIdx.x >> 5; r < kDownTile; r += kDownTileWarps) {
+    const int row = row0 + r;
+    if (row >= a.down_count) break;
+    float total[kN];
+#pragma unroll
+    for (int t = 0; t < kN; ++t) total[t] = 0.0f;
+
+#pragma unroll 4
+    for (int u = 0; u < unique; ++u) {
+      const int rows = plan.rows[u];
+      if (rows == 0) continue;
+      const int eid = plan.unique_ids[u];
+      const std::uint8_t* w = a.w_base + std::int64_t(eid) * a.stride + a.down_w;
+      const std::uint8_t* s = a.w_base + std::int64_t(eid) * a.stride + a.down_s;
+      const float s2 = a.scale2[eid * 3 + 2];
+      for (int base = 0; base < a.cols; base += kExpertWarpCols) {
+        const int c = base + lane * kExpertColChunk;
+        if (c >= a.cols) continue;
+        const std::uint32_t code =
+            *reinterpret_cast<const std::uint32_t*>(w + std::int64_t(row) * (a.cols / 2) + c / 2);
+        const float2 sc =
+            bd::e4m3x2_decode(reinterpret_cast<const std::uint16_t*>(s + std::int64_t(row) * (a.cols / 16))[c / 32]);
+        std::uint32_t gv[4];
+        bd::deq4w(code, lut, gv);
+        const float block = (c / 16) & 1 ? sc.y : sc.x;
+#pragma unroll
+        for (int j = 0; j < kN; ++j) {
+          if (j >= rows) break;
+          const int pair = plan.pair_of[u * kN + j];
+          const int t = pair / TOP_K;
+          const float2* hp = reinterpret_cast<const float2*>(s_h + std::size_t(pair) * a.cols + c);
+          float d = 0.0f;
+#pragma unroll
+          for (int i = 0; i < 4; ++i) {
+            const float2 g = bd::halves(gv[i]);
+            d += g.x * hp[i].x + g.y * hp[i].y;
+          }
+          total[t] += block * s2 * a.weights[pair] * d;
+        }
+      }
+    }
+#pragma unroll
+    for (int t = 0; t < kN; ++t) {
+      if (t >= a.n) break;
+      const float out = bd::warp_sum(total[t]);
+      if (lane == 0) a.down[std::size_t(t) * a.down_stride + row] = out;
+    }
   }
 }
 
@@ -1502,6 +1586,7 @@ bool Decoder::init(const TextArena& arena, int max_pos, std::string* error) {
       alloc_span_acts(0);
       alloc_span_acts(1);
       tp_output_ = arena.mode == PlacementMode::TensorParallelOutput;
+      tp_experts_output_ = experts_on_output_axis(arena.mode);
       tp_nocoll_ = std::getenv("QWEN35MOE_TP_NOCOLL") != nullptr;
       std::fprintf(stderr, "[qwen35moe] tp: %s layout, ring %d floats a round, one stream per card\n",
                    tp_output_ ? "output-axis" : "input-axis", tp_ring_.cols());
@@ -3332,6 +3417,7 @@ void Decoder::ensure_chunk() {
     if (tp_) {
       chunk_stage_[d] = allocate(kChunkMoeWidth);
       chunk_mid_[d] = allocate(2 * HIDDEN);
+      if (tp_experts_output_) chunk_own_[d] = allocate(kChunkMoeWidth);
     }
   }
 
@@ -4526,6 +4612,10 @@ void Decoder::tp_chunk_moe(int l, int n) {
   };
   float* stage[2] = {chunk_stage_[0], chunk_stage_[1]};
   float* mid[2] = {chunk_mid_[0], chunk_mid_[1]};
+  float* own[2] = {chunk_own_[0], chunk_own_[1]};
+  // Under the output-axis expert layout a span's payload is its own rows of every expert then the shared
+  // expert's partials: the routed block of a row, then the shared gate/up; the down block the same way. The
+  // stride is the span's own, so an uneven split of the rows still packs.
 
   // Group A: the router (replicated, so both spans agree), the routed experts' gate/up per span, the shared
   // expert's gate/up per span; one round of n rows sums all four planes.
@@ -4534,6 +4624,7 @@ void Decoder::tp_chunk_moe(int l, int n) {
     const cudaStream_t st = d == 0 ? s_ : s1_;
     ChunkActs& a = ca_[d];
     const TpExpertBlock& b = t.experts[d];
+    const int up_row = tp_experts_output_ ? 2 * TOP_K * b.row_count + 2 * SHARED_INTER : kChunkMoeWidth;
     const __nv_bfloat16* router = reinterpret_cast<const __nv_bfloat16*>(t.router[d]);
     chunk_router_logits_launch(router, a.h2, a.router_logits, n, st);
     chunk_router_select_kernel<<<n, attn::ROUTER_EXPERTS, 0, st>>>(a.router_logits, a.ids, a.weights);
@@ -4551,9 +4642,9 @@ void Decoder::tp_chunk_moe(int l, int n) {
     ea.x = a.h2 + b.gate_begin;
     ea.ids = a.ids;
     ea.weights = a.weights;
-    ea.gate = stage[d];
+    ea.gate = tp_experts_output_ ? own[d] : stage[d];
     ea.x_stride = HIDDEN;
-    ea.gate_stride = kChunkMoeWidth;
+    ea.gate_stride = up_row;
     ea.cols = b.gate_cols;
     ea.row_begin = b.row_begin;
     ea.row_count = b.row_count;
@@ -4562,12 +4653,19 @@ void Decoder::tp_chunk_moe(int l, int n) {
     split_gate_up_rows_kernel<<<TOP_K * groups, kExpertThreads, 0, st>>>(ea);
     check(cudaGetLastError(), "tp chunk expert gate/up");
 
-    chunk_gemm(d, view(t.shared_gate, d), a.h2, HIDDEN, stage[d] + std::size_t(2 * TOP_K * MOE_INTER),
-               kChunkMoeWidth, 0, n);
-    chunk_gemm(d, view(t.shared_up, d), a.h2, HIDDEN,
-               stage[d] + std::size_t(2 * TOP_K * MOE_INTER + SHARED_INTER), kChunkMoeWidth, 0, n);
+    float* shared_gate = tp_experts_output_ ? own[d] + std::size_t(2 * TOP_K * b.row_count)
+                                            : stage[d] + std::size_t(2 * TOP_K * MOE_INTER);
+    chunk_gemm(d, view(t.shared_gate, d), a.h2, HIDDEN, shared_gate, up_row, 0, n);
+    chunk_gemm(d, view(t.shared_up, d), a.h2, HIDDEN, shared_gate + SHARED_INTER, up_row, 0, n);
   }
-  tp_batch_round(stage, n * kChunkMoeWidth);
+  if (tp_experts_output_) {
+    const int up_begin[2] = {t.experts[0].row_begin, t.experts[1].row_begin};
+    const int up_count[2] = {t.experts[0].row_count, t.experts[1].row_count};
+    tp_expert_gather(n, 2 * TOP_K, kChunkMoeWidth, MOE_INTER, up_begin, up_count, 2 * TOP_K * MOE_INTER,
+                     2 * SHARED_INTER, own, stage);
+  } else {
+    tp_batch_round(stage, n * kChunkMoeWidth);
+  }
 
   // Group B: the SiLU products, the routed experts' down per span, the shared expert's down; one round.
   for (int d = 0; d < 2; ++d) {
@@ -4594,8 +4692,8 @@ void Decoder::tp_chunk_moe(int l, int n) {
     da.h = stage[d];
     da.gate_stride = kChunkMoeWidth;
     da.h_begin = b.down_h_begin;
-    da.down = mid[d];
-    da.down_stride = 2 * HIDDEN;
+    da.down = tp_experts_output_ ? own[d] : mid[d];
+    da.down_stride = tp_experts_output_ ? b.down_row_count + HIDDEN : 2 * HIDDEN;
     da.down_begin = b.down_row_begin;
     da.down_count = b.down_row_count;
     da.cols = b.down_cols;
@@ -4604,9 +4702,16 @@ void Decoder::tp_chunk_moe(int l, int n) {
     check(cudaGetLastError(), "tp chunk expert down");
 
     chunk_gemm(d, view(t.shared_down, d), stage[d] + std::size_t(2 * TOP_K * MOE_INTER), kChunkMoeWidth,
-               mid[d] + HIDDEN, 2 * HIDDEN, 0, n);
+               tp_experts_output_ ? own[d] + b.down_row_count : mid[d] + HIDDEN,
+               tp_experts_output_ ? b.down_row_count + HIDDEN : 2 * HIDDEN, 0, n);
   }
-  tp_batch_round(mid, n * 2 * HIDDEN);
+  if (tp_experts_output_) {
+    const int down_begin[2] = {t.experts[0].down_row_begin, t.experts[1].down_row_begin};
+    const int down_count[2] = {t.experts[0].down_row_count, t.experts[1].down_row_count};
+    tp_expert_gather(n, 1, 2 * HIDDEN, HIDDEN, down_begin, down_count, HIDDEN, HIDDEN, own, mid);
+  } else {
+    tp_batch_round(mid, n * 2 * HIDDEN);
+  }
 
   for (int d = 0; d < 2; ++d) {
     check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "tp chunk moe");
@@ -6027,6 +6132,28 @@ void Decoder::tp_gather_rows(int card, const float* own, int groups, int stride,
   ++tp_collectives_;
 }
 
+void Decoder::tp_expert_gather(int rows, int groups, int stride, int group, const int begin[2], const int count[2],
+                               int sum_begin, int sum_count, float* const payload[2], float* const out[2]) {
+  if (tp_nocoll_) return;
+  GatherRows shape;
+  shape.rows = rows;
+  shape.groups = groups;
+  shape.out_stride = stride;
+  shape.out_group = group;
+  for (int d = 0; d < 2; ++d) {
+    shape.begin[d] = begin[d];
+    shape.count[d] = count[d];
+  }
+  shape.sum_begin = sum_begin;
+  shape.sum_count = sum_count;
+  for (int d = 0; d < 2; ++d) {
+    check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "tp expert gather device");
+    check(tp_ring_.post_gather_sum_rows(d, 0, payload[d], shape, out[d], d == 0 ? s_ : s1_), "tp expert gather");
+  }
+  check(cudaSetDevice(dev0_), "tp expert gather device");
+  ++tp_collectives_;
+}
+
 void Decoder::tp_moe(int l) {
   const TpLayer& t = tp_layers_[l];
   constexpr int kRouted = 2 * TOP_K * MOE_INTER;  // the routed gate/up block, before the shared expert's
@@ -6065,7 +6192,7 @@ void Decoder::tp_moe(int l) {
     ea.x = a.h2 + b.gate_begin;
     ea.ids = a.ids;
     ea.weights = a.weights;
-    ea.gate = tp_output_ ? tp_own_[d] : stage;
+    ea.gate = tp_experts_output_ ? tp_own_[d] : stage;
     ea.up = ea.gate + TOP_K * b.row_count;
     ea.cols = b.gate_cols;
     ea.row_begin = b.row_begin;
@@ -6074,19 +6201,32 @@ void Decoder::tp_moe(int l) {
     split_gate_up_kernel<<<TOP_K * groups, kExpertThreads, 0, st>>>(ea);
     check(cudaGetLastError(), "tp expert gate/up");
 
-    if (!tp_output_) {
+    if (!tp_experts_output_) {
       // Input-axis layout: the routed partials already sit where the shared expert's go next, so one round of
       // 9216 sums all four planes.
       tp_gemv(d, t.shared_gate, a.h2, stage + kRouted, SHARED_INTER, st);
       tp_gemv(d, t.shared_up, a.h2, stage + kRouted + SHARED_INTER, SHARED_INTER, st);
       tp_sum_round(d, stage, kTpWidths[kTpAttention]);
-    } else {
+    } else if (tp_output_) {
       // Output-axis layout: each span owns whole rows of every expert, so the two contributions are disjoint and
       // the round assembles them — sixteen intervals, gate's eight and then up's.
       tp_gather_rows(d, tp_own_[d], 2 * TOP_K, MOE_INTER, rows_begin, rows_count, stage);
       tp_mm(d, t.shared_gate, a.h2, stage, kRouted);
       tp_mm(d, t.shared_up, a.h2, stage, kRouted + SHARED_INTER);
+    } else {
+      // Mixed layout: the routed rows are disjoint (a gather) and the shared expert is still a partial over half
+      // its input columns (a sum), in the one round — the payload is the routed block then the shared partials.
+      // The round itself is enqueued once, after both cards have written their payloads.
+      const int rows_floats = 2 * TOP_K * b.row_count;
+      tp_gemv(d, t.shared_gate, a.h2, tp_own_[d] + rows_floats, SHARED_INTER, st);
+      tp_gemv(d, t.shared_up, a.h2, tp_own_[d] + rows_floats + SHARED_INTER, SHARED_INTER, st);
     }
+  }
+  if (tp_experts_output_ && !tp_output_) {
+    float* const payload[2] = {tp_own_[0], tp_own_[1]};
+    float* const outs[2] = {tp_stage_[0][kTpAttention], tp_stage_[1][kTpAttention]};
+    tp_expert_gather(1, 2 * TOP_K, kTpWidths[kTpAttention], MOE_INTER, rows_begin, rows_count, kRouted,
+                     2 * SHARED_INTER, payload, outs);
   }
 
   // Group B: the down projections over the assembled intermediate.
@@ -6112,20 +6252,27 @@ void Decoder::tp_moe(int l) {
     ea.ids = a.ids;
     ea.weights = a.weights;
     ea.h = stage;
-    ea.down = tp_output_ ? tp_own_[d] : tp_stage_[d][kTpMid];
+    ea.down = tp_experts_output_ ? tp_own_[d] : tp_stage_[d][kTpMid];
     ea.cols = b.down_cols;
     ea.h_begin = b.down_h_begin;
     ea.down_begin = b.down_row_begin;
     ea.down_count = b.down_row_count;
     split_down_kernel<<<b.down_row_count / kDownRowsPerBlock, kExpertThreads, 0, st>>>(ea);
     check(cudaGetLastError(), "tp expert down");
-    if (!tp_output_) {
+    if (!tp_experts_output_) {
       tp_gemv(d, t.shared_down, z, tp_stage_[d][kTpMid] + HIDDEN, HIDDEN, st);
       tp_sum_round(d, tp_stage_[d][kTpMid], kTpWidths[kTpMid]);
-    } else {
+    } else if (tp_output_) {
       tp_gather_rows(d, tp_own_[d], 1, HIDDEN, down_begin, down_count, tp_stage_[d][kTpMid]);
       tp_mm(d, t.shared_down, z, tp_stage_[d][kTpMid], HIDDEN);
+    } else {
+      tp_gemv(d, t.shared_down, z, tp_own_[d] + b.down_row_count, HIDDEN, st);
     }
+  }
+  if (tp_experts_output_ && !tp_output_) {
+    float* const payload[2] = {tp_own_[0], tp_own_[1]};
+    float* const outs[2] = {tp_stage_[0][kTpMid], tp_stage_[1][kTpMid]};
+    tp_expert_gather(1, 1, kTpWidths[kTpMid], HIDDEN, down_begin, down_count, HIDDEN, HIDDEN, payload, outs);
   }
 
   for (int d = 0; d < 2; ++d) {
@@ -6288,6 +6435,26 @@ void Decoder::ensure_tp_batch() {
         alloc(std::size_t(HEADS) * kernels::kMaxSplits * sizeof(kernels::BatchSplitState)));
     tp_bstage_[d][0] = rows(2 * HIDDEN);                                  // routed down + shared down
     tp_bstage_[d][1] = rows(2 * TOP_K * MOE_INTER + 2 * SHARED_INTER);    // gate, up, shared gate, shared up
+    // The output-axis experts' payload: the same two blocks with this span's rows only, then the shared
+    // expert's partials. One round moves it, packed, so it is a buffer of its own.
+    if (tp_experts_output_) {
+      tp_bmoe_up_[d] = rows(2 * TOP_K * MOE_INTER + 2 * SHARED_INTER);
+      tp_bmoe_dn_[d] = rows(2 * HIDDEN);
+    }
+    // The tile down pass stages the block's activation rows in shared, past the 48 KB default. The opt-in
+    // limit is the ceiling it can ask for; a block whose pair set is wider falls back to the four-row kernel.
+    // The tile kernel carries the e2m1 table in static shared, so the opt-in it may ask for is the device's
+    // per-block maximum minus what it already holds. Requesting the whole maximum fails with invalid argument
+    // (which is what made every tensor-parallel run die here, before it ever reached a layer).
+    cudaFuncAttributes down_attrs{};
+    check(cudaFuncGetAttributes(&down_attrs, tp_batch_down_kernel), "tp batch down attrs");
+    int optin = 0;
+    check(cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, d == 0 ? dev0_ : dev1_),
+          "tp batch down shared limit");
+    const int dynamic_max = std::max(0, optin - int(down_attrs.sharedSizeBytes));
+    down_tile_smem_ = std::size_t(dynamic_max);
+    check(cudaFuncSetAttribute(tp_batch_down_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, dynamic_max),
+          "tp batch down shared");
   }
   check(cudaSetDevice(dev0_), "tp batch device");
   tp_batch_logits_ = static_cast<float*>(alloc(std::size_t(n) * VOCAB * 4));
@@ -6684,6 +6851,14 @@ void Decoder::tp_batch_moe(int l, int n) {
   constexpr int kStage = 2 * TOP_K * MOE_INTER + 2 * SHARED_INTER;
   float* stage[2] = {tp_bstage_[0][1], tp_bstage_[1][1]};
   float* mid[2] = {tp_bstage_[0][0], tp_bstage_[1][0]};
+  // The output-axis expert layout packs this span's rows of each expert, then the shared expert's partials, into
+  // a payload of its own; the round assembles the stage from the two and adds the shared halves.
+  float* own_up[2] = {tp_bmoe_up_[0], tp_bmoe_up_[1]};
+  float* own_dn[2] = {tp_bmoe_dn_[0], tp_bmoe_dn_[1]};
+  const int up_begin[2] = {t.experts[0].row_begin, t.experts[1].row_begin};
+  const int up_count[2] = {t.experts[0].row_count, t.experts[1].row_count};
+  const int down_begin[2] = {t.experts[0].down_row_begin, t.experts[1].down_row_begin};
+  const int down_count[2] = {t.experts[0].down_row_count, t.experts[1].down_row_count};
   // The routed experts are read once per unique expert across the block's rows, unless the A/B flags restore
   // the per-token loop for one of the two stages.
   const bool dedup = std::getenv("QWEN35MOE_VERIFY_DEDUP") == nullptr;
@@ -6737,9 +6912,9 @@ void Decoder::tp_batch_moe(int l, int n) {
     ea.x = a.h2 + b.gate_begin;  // this span's slice of the input columns
     ea.ids = a.ids;
     ea.weights = a.weights;
-    ea.gate = stage[d];
+    ea.gate = tp_experts_output_ ? own_up[d] : stage[d];
     ea.x_stride = HIDDEN;
-    ea.gate_stride = kStage;
+    ea.gate_stride = tp_experts_output_ ? 2 * TOP_K * b.row_count + 2 * SHARED_INTER : kStage;
     ea.cols = b.gate_cols;
     ea.row_begin = b.row_begin;
     ea.row_count = b.row_count;
@@ -6755,11 +6930,21 @@ void Decoder::tp_batch_moe(int l, int n) {
     check(cudaGetLastError(), "tp batch expert gate/up");
     if (d == 0) tp_moe_prof_mark(2);
 
-    tp_batch_gemv(d, t.shared_gate, a.h2, HIDDEN, stage[d] + 2 * TOP_K * MOE_INTER, kStage, n);
-    tp_batch_gemv(d, t.shared_up, a.h2, HIDDEN, stage[d] + 2 * TOP_K * MOE_INTER + SHARED_INTER, kStage, n);
+    // The shared expert's gate/up go next to the routed rows, in the payload under the output-axis layout and in
+    // the stage row otherwise.
+    float* shared_gate = tp_experts_output_ ? own_up[d] + std::size_t(2 * TOP_K * b.row_count)
+                                            : stage[d] + std::size_t(2 * TOP_K * MOE_INTER);
+    const int shared_stride = tp_experts_output_ ? 2 * TOP_K * b.row_count + 2 * SHARED_INTER : kStage;
+    tp_batch_gemv(d, t.shared_gate, a.h2, HIDDEN, shared_gate, shared_stride, n);
+    tp_batch_gemv(d, t.shared_up, a.h2, HIDDEN, shared_gate + SHARED_INTER, shared_stride, n);
   }
   tp_moe_prof_mark(3);
-  tp_batch_round(stage, n * kStage);
+  if (tp_experts_output_) {
+    tp_expert_gather(n, 2 * TOP_K, kStage, MOE_INTER, up_begin, up_count, 2 * TOP_K * MOE_INTER,
+                     2 * SHARED_INTER, own_up, stage);
+  } else {
+    tp_batch_round(stage, n * kStage);
+  }
   tp_moe_prof_mark(4);
 
   // Group B: the SiLU products over the assembled gate/up, the routed experts' down once per unique expert over
@@ -6793,14 +6978,23 @@ void Decoder::tp_batch_moe(int l, int n) {
     da.h = stage[d];
     da.gate_stride = kStage;
     da.h_begin = b.down_h_begin;
-    da.down = mid[d];
-    da.down_stride = 2 * HIDDEN;
+    da.down = tp_experts_output_ ? own_dn[d] : mid[d];
+    da.down_stride = tp_experts_output_ ? b.down_row_count + HIDDEN : 2 * HIDDEN;
     da.down_begin = b.down_row_begin;
     da.down_count = b.down_row_count;
     da.cols = b.down_cols;
     da.n = n;
     if (dedup_down) {
-      tp_batch_down_kernel<<<b.down_row_count / kDownRowsPerBlock, kExpertThreads, 0, st>>>(da, plan);
+      // The tile form stages the block's activation rows in shared and measured slower than the four-row kernel
+      // on supra (n = 4: 2.30 against 1.75 ms a stage in the mixed layout, 2.69 against 1.75 on the input axis),
+      // so it is the A/B and not the default: QWEN35MOE_DOWN_TILE=1 runs it where the budget allows.
+      const std::size_t smem = std::size_t(n) * TOP_K * std::size_t(b.down_cols) * sizeof(float);
+      if (std::getenv("QWEN35MOE_DOWN_TILE") != nullptr && smem <= down_tile_smem_) {
+        const int tiles = (b.down_row_count + kDownTile - 1) / kDownTile;
+        tp_batch_down_kernel<<<tiles, kDownTileThreads, smem, st>>>(da, plan);
+      } else {
+        tp_batch_down_rows_kernel<<<b.down_row_count / kDownRowsPerBlock, kExpertThreads, 0, st>>>(da, plan);
+      }
       check(cudaGetLastError(), "tp batch expert down");
     } else {
       split_down_rows_kernel<<<b.down_row_count / kDownRowsPerBlock, kExpertThreads, 0, st>>>(da);
@@ -6808,10 +7002,16 @@ void Decoder::tp_batch_moe(int l, int n) {
     }
     if (d == 0) tp_moe_prof_mark(6);
 
-    tp_batch_gemv(d, t.shared_down, stage[d] + 2 * TOP_K * MOE_INTER, kStage, mid[d] + HIDDEN, 2 * HIDDEN, n);
+    float* shared_down = tp_experts_output_ ? own_dn[d] + b.down_row_count : mid[d] + HIDDEN;
+    tp_batch_gemv(d, t.shared_down, stage[d] + 2 * TOP_K * MOE_INTER, kStage, shared_down,
+                  tp_experts_output_ ? b.down_row_count + HIDDEN : 2 * HIDDEN, n);
   }
   tp_moe_prof_mark(7);
-  tp_batch_round(mid, n * 2 * HIDDEN);
+  if (tp_experts_output_) {
+    tp_expert_gather(n, 1, 2 * HIDDEN, HIDDEN, down_begin, down_count, HIDDEN, HIDDEN, own_dn, mid);
+  } else {
+    tp_batch_round(mid, n * 2 * HIDDEN);
+  }
   tp_moe_prof_mark(8);
 
   for (int d = 0; d < 2; ++d) {

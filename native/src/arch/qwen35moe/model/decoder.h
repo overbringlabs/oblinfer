@@ -350,6 +350,13 @@ class Decoder {
   // experts' gate/up block is sixteen intervals, the down block and every dense matmul just one.
   void tp_gather_rows(int card, const float* own, int groups, int stride, const int begin[2], const int count[2],
                       float* out);
+  // One round of the MoE block under the output-axis expert layout: `rows` rows of `groups` intervals of `stride`
+  // floats in `out`, each interval this span's `count[card]` rows at `begin[card]` (disjoint between the spans),
+  // then the shared expert's partials at `sum_begin`, which the pair adds. `payload` is each card's packed block
+  // and `out` each card's assembled stage. Both halves are enqueued here, so it is called once a round — not
+  // inside a per-card loop, which enqueues the round twice and measured 2.4x the rounds' cost at n = 1.
+  void tp_expert_gather(int rows, int groups, int stride, int group, const int begin[2], const int count[2],
+                        int sum_begin, int sum_count, float* const payload[2], float* const out[2]);
   // The same handshake used as a one-way copy: card 0 gathers its own row and card 1 gathers it from the peer,
   // so both end with card 0's block. Used once per full-attention layer to give card 1 the mixer output the
   // split `o_proj` needs.
@@ -891,6 +898,7 @@ class Decoder {
   int chunk_head_rows_ = 0;
   float* chunk_stage_[2] = {nullptr, nullptr};  // tp: [span] grouped-MoE stage, kPrefillRows * kChunkMoeWidth
   float* chunk_mid_[2] = {nullptr, nullptr};    // tp: [span] down block, kPrefillRows * 2 * HIDDEN
+  float* chunk_own_[2] = {nullptr, nullptr};    // tp: [span] the output-axis experts' payload at chunk width
   cudaEvent_t cev_x_[2] = {};
   cudaEvent_t cev_x_free_[2] = {};
   cudaEvent_t cev_y_[2] = {};
@@ -946,6 +954,9 @@ class Decoder {
   // SplitAxis::Output: every round gathers and no matmul sums. Exact but slower than the input-axis layout
   // (supra, 1024 positions: 8.99 against 6.40 ms a token), so it stays a mode and not the default.
   bool tp_output_ = false;
+  // The routed experts' planes hold whole output rows (placement.h, experts_on_output_axis): the mixed layout,
+  // where every dense plane still sums. The expert passes and their round branch on this, not on `tp_output_`.
+  bool tp_experts_output_ = false;
   TpLayer tp_layers_[LAYERS];
   Acts acts_[2];                       // [0] aliases the members below, [1] exists only under tp
   float* tp_stage_[2][4] = {};         // [span][width bucket]: the block a round moves, summed or gathered in it
@@ -1009,6 +1020,14 @@ class Decoder {
   // (routed gate, routed up, shared gate, shared up = 9216 a row) and [0] the down block (routed down then
   // shared down = 4096 a row).
   float* tp_bstage_[2][2] = {};
+  // The verify block's MoE payload under the output-axis expert layout: [span][BATCH_MAX] rows of the routed
+  // gate/up rows this span computed followed by the shared expert's partials, and the same for the down block.
+  // Sized to the input-axis widths, so a split of halves or a lopsided one both fit.
+  float* tp_bmoe_up_[2] = {nullptr, nullptr};
+  float* tp_bmoe_dn_[2] = {nullptr, nullptr};
+  // The tile down pass's shared budget, from the device (99 KB on the 5070 Ti): a verify block whose staged pair
+  // set is wider runs the four-row kernel instead.
+  std::size_t down_tile_smem_ = 0;
   float* tp_batch_logits_ = nullptr;  // card 0, [BATCH_MAX, VOCAB]
   int* tp_batch_argmax_ = nullptr;    // card 0, [BATCH_MAX]
   bool tp_batch_ready_ = false;

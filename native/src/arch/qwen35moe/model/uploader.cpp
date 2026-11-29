@@ -246,7 +246,9 @@ static bool upload_tensor_parallel(const SafetensorsModel& model, const Placemen
   std::fprintf(stderr,
                "[qwen35moe] tensor-parallel placement (%s): %llu + %llu MiB of weights on the two cards, %d "
                "planes (%.2f GB), %.2f GB read, %.1f s\n",
-               plan.mode == PlacementMode::TensorParallelOutput ? "output axis" : "input axis",
+               plan.mode == PlacementMode::TensorParallelOutput  ? "output axis"
+               : plan.mode == PlacementMode::TensorParallelMixed ? "input axis, experts output axis"
+                                                                 : "input axis",
                static_cast<unsigned long long>(arena.spans[0].bytes >> 20),
                static_cast<unsigned long long>(arena.spans[1].bytes >> 20), tensors,
                double(placed_bytes) / 1e9, double(read_bytes) / 1e9, arena.seconds);
@@ -301,14 +303,15 @@ bool upload_text_model(const std::filesystem::path& snapshot_dir, bool include_m
     sizes.push_back(std::move(size));
   }
 
-  // QWEN35MOE_SPLIT_MODE picks the layout: `tp` (the default), `ep` for an unequal pair or a narrow link, and `tp-output` for
-  // every matmul split on its input axis, `tp-output` for the output axis.
+  // QWEN35MOE_SPLIT_MODE picks the layout: `tp` (the default, dense planes on the input axis and the routed
+  // experts on the output axis), `tp-in` for every plane on the input axis, `ep` for an unequal pair or a narrow
+  // link, and `tp-output` for every plane on the output axis.
   // No override means the topology decides, and on a matching pair that is tensor parallel: measured faster at
   // every depth (166.4 / 158.5 / 118.7 tok/s at 1k / 32k / 258048 against ep's 158.5 / 144.7 / 104.4).
-  PlacementMode mode = PlacementMode::TensorParallelInput;
+  PlacementMode mode = PlacementMode::TensorParallelMixed;
   if (const char* text = std::getenv("QWEN35MOE_SPLIT_MODE")) {
     const std::optional<PlacementMode> parsed = parse_placement_mode(text);
-    if (!parsed) return fail("QWEN35MOE_SPLIT_MODE: expected ep, tp or tp-output, got " + std::string(text));
+    if (!parsed) return fail("QWEN35MOE_SPLIT_MODE: expected ep, tp, tp-in or tp-output, got " + std::string(text));
     mode = *parsed;
   }
 

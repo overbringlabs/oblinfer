@@ -264,7 +264,10 @@ int tensor_parallel_case(qwen::PlacementMode mode) {
   if (!plan) std::fprintf(stderr, "tp plan failed: %s\n", error.c_str());
   CHECK(plan.has_value());
   CHECK(plan->mode == mode);
-  const bool input = mode == qwen::PlacementMode::TensorParallelInput;
+  // The mixed layout is two axes: every dense plane on the input axis and the routed experts on the output one.
+  const bool input = mode != qwen::PlacementMode::TensorParallelOutput;
+  const bool expert_input = mode != qwen::PlacementMode::TensorParallelOutput &&
+                            mode != qwen::PlacementMode::TensorParallelMixed;
 
   // Matmul weights: half each way, the span's range recorded, and a partial only on the input axis.
   const qwen::TensorSlot* qkv = find(*plan, "model.language_model.layers.0.linear_attn.in_proj_qkv.weight");
@@ -308,11 +311,11 @@ int tensor_parallel_case(qwen::PlacementMode mode) {
     }
   }
   CHECK(gate != nullptr && gate_scale != nullptr);
-  CHECK(gate->split.axis == (input ? qwen::SplitAxis::Input : qwen::SplitAxis::Output));
+  CHECK(gate->split.axis == (expert_input ? qwen::SplitAxis::Input : qwen::SplitAxis::Output));
   CHECK(gate_scale->split.axis == gate->split.axis);
   // The NVFP4 weight stores two values per byte and the block scale one per 16 values, so a span's column range
   // is eight stored weight columns per stored scale column.
-  if (input) {
+  if (expert_input) {
     CHECK(qwen::span_layout(gate->split, 1).cols == qwen::span_layout(gate_scale->split, 1).cols * 8);
   }
 
@@ -415,9 +418,10 @@ int other_shapes_case() {
 }
 
 int mode_parse_case() {
-  CHECK(qwen::parse_placement_mode("") == qwen::PlacementMode::ExpertParallel);
+  CHECK(qwen::parse_placement_mode("") == qwen::PlacementMode::TensorParallelMixed);
   CHECK(qwen::parse_placement_mode("ep") == qwen::PlacementMode::ExpertParallel);
-  CHECK(qwen::parse_placement_mode("tp") == qwen::PlacementMode::TensorParallelInput);
+  CHECK(qwen::parse_placement_mode("tp") == qwen::PlacementMode::TensorParallelMixed);
+  CHECK(qwen::parse_placement_mode("tp-in") == qwen::PlacementMode::TensorParallelInput);
   CHECK(qwen::parse_placement_mode("tp-output") == qwen::PlacementMode::TensorParallelOutput);
   CHECK(!qwen::parse_placement_mode("tensor").has_value());
   CHECK(!qwen::parse_placement_mode("Ep").has_value());
@@ -548,6 +552,7 @@ int main() {
   error_cases();
   tensor_parallel_case(qwen::PlacementMode::TensorParallelInput);
   tensor_parallel_case(qwen::PlacementMode::TensorParallelOutput);
+  tensor_parallel_case(qwen::PlacementMode::TensorParallelMixed);
   other_shapes_case();
   mode_parse_case();
   replicated_layout_case();

@@ -78,6 +78,10 @@ TensorSplit whole_tensor(const TensorSize& tensor) {
 //   - under kMinSplitBytes -> whole: the half does not pay for the collective;
 //   - an input split whose reduce would exceed kMaxReduceFloats -> whole, unless the tensor is a routed expert
 //     (its per-invocation output is one expert's rows, at most MOE_INTER wide).
+//
+// Under the mixed layout the routed experts of the trunk's layers take the output axis: a row of an expert's
+// plane is a whole output row, so the block the verify block assembles is disjoint and a gather moves half of
+// what a sum would. Every other tensor, the shared expert and the MTP block included, keeps the input axis.
 TensorSplit plan_tensor_split(const TensorSize& tensor, const TensorName& parsed, PlacementMode mode) {
   TensorSplit split = whole_tensor(tensor);
   if (tensor.shape.size() < 2 || tensor.shape.size() > 3) return split;
@@ -88,7 +92,10 @@ TensorSplit plan_tensor_split(const TensorSize& tensor, const TensorName& parsed
   // A rank-3 tensor is a stack over experts, so its outermost dimension is not a matmul axis; the pack's only
   // other rank-3 tensor is the depthwise conv, which has no axis to share.
   if (tensor.shape.size() == 3 && parsed.role != Role::Expert) return split;
-  const bool input = mode != PlacementMode::TensorParallelOutput;
+  const bool expert_rows =
+      parsed.role == Role::Expert && tensor.shape.size() == 2 && parsed.layer >= 0 && parsed.layer < LAYERS;
+  const bool input = mode != PlacementMode::TensorParallelOutput &&
+                     !(expert_rows && mode == PlacementMode::TensorParallelMixed);
   const std::size_t axis_dim = input ? tensor.shape.size() - 1 : 0;
   const std::uint64_t extent = tensor.shape[axis_dim];
   if (extent < 2 || extent % 2 != 0 || tensor.bytes % 2 != 0) return split;
@@ -157,10 +164,13 @@ SpanLayout span_layout(const TensorSplit& split, int span) {
 std::optional<PlacementMode> parse_placement_mode(std::string_view text) {
   // Empty means "choose from the topology": tensor parallel, because it is faster at every depth measured on a
   // matching pair (supra, 2026-11-28: 166.4 / 158.5 / 118.7 tok/s at 1k / 32k / 258048 against ep's 158.5 / 144.7
-  // / 104.4) and the exchange is no longer the cost it was. EP stays reachable with QWEN35MOE_SPLIT_MODE=ep for an
-  // unequal pair, a narrow link (one card behind a PCH at x4), or VRAM too asymmetric to halve every tensor.
-  if (text.empty() || text == "tp" || text == "tp-input" || text == "input")
-    return PlacementMode::TensorParallelInput;
+  // / 104.4) and the exchange is no longer the cost it was. It is the mixed layout: the dense planes keep the
+  // input axis, and the routed experts take the output axis so their verify round gathers disjoint rows. EP stays
+  // reachable with QWEN35MOE_SPLIT_MODE=ep for an unequal pair, a narrow link (one card behind a PCH at x4), or
+  // VRAM too asymmetric to halve every tensor; `tp-in` pins every plane to the input axis as the A/B against it.
+  if (text.empty() || text == "tp" || text == "tp-mixed" || text == "mixed")
+    return PlacementMode::TensorParallelMixed;
+  if (text == "tp-in" || text == "tp-input" || text == "input") return PlacementMode::TensorParallelInput;
   if (text == "ep" || text == "expert") return PlacementMode::ExpertParallel;
   if (text == "tp-output" || text == "output") return PlacementMode::TensorParallelOutput;
   return std::nullopt;

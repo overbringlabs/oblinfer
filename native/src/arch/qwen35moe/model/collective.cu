@@ -353,6 +353,97 @@ __global__ __launch_bounds__(kRingThreads) void gather_blocks_staged_kernel(
   exchange_release_peer(slot);
 }
 
+// The row form: every row's payload is its `groups` intervals (a gather, the cards disjoint) followed by
+// `sum_count` floats of the same outputs on both cards (a sum). Both halves of a round in one launch when
+// `staged` is null — publish, wait, then write and add; the staged path is handed the peer's payload already in
+// this card's memory and only releases the slot.
+//
+// Work is one interval a warp (or a warp group, when there are fewer intervals than warps) and 16-byte words when
+// the shape allows them, so a host read is one instruction per lane with the rest of the round in flight beside
+// it. Scalar loads are what a round pays for: the first form spread each interval across the whole grid, and at
+// a 4-byte load a lane the sixteen intervals of a row serialised into 121 us a round at 20480 floats.
+__global__ __launch_bounds__(kRingThreads) void exchange_gather_rows_kernel(
+    ExchangeSlot slot, const float* __restrict__ own, const float* __restrict__ staged, int own_begin,
+    int own_count, int peer_begin, int peer_count, int rows, int groups, int out_stride, int out_group,
+    int sum_begin, int sum_count, float* __restrict__ out) {
+  const int own_row = groups * own_count + sum_count;
+  const int peer_row = groups * peer_count + sum_count;
+  if (staged == nullptr) {
+    exchange_acquire(slot);
+    for (int r = 0; r < rows; ++r) {
+      store_host(slot.own + std::size_t(r) * std::size_t(own_row), own + std::size_t(r) * std::size_t(own_row),
+                 own_row);
+    }
+    exchange_publish(slot);
+    exchange_wait_peer(slot);
+  }
+  const float* peer = staged != nullptr ? staged : slot.peer;
+  const int lane = threadIdx.x & 31;
+  const int gwarp = int((blockIdx.x * blockDim.x + threadIdx.x) >> 5);
+  const int warps = int((gridDim.x * blockDim.x) >> 5);
+  const int intervals = rows * groups;
+  const int wpi = warps / (intervals < warps ? intervals : warps);  // warps an interval, at least one
+  const int passes = warps / wpi;                                    // intervals in flight
+  const int start = (gwarp % wpi) * 32 + lane;                       // this lane's first interval element
+  const int lanes = wpi * 32;
+  // Every interval of the verify block and of the prefill chunk starts on a 16-byte word and is a multiple of one,
+  // which is what lets the round move float4s; a caller that breaks that gets scalars.
+  const bool vec = ((own_count | peer_count | own_begin | peer_begin) & 3) == 0;
+  for (int iv = gwarp / wpi; iv < intervals; iv += passes) {
+    const int r = iv / groups;
+    const int g = iv - r * groups;
+    const float* mine = own + std::size_t(r) * std::size_t(own_row) + std::size_t(g) * std::size_t(own_count);
+    const float* theirs = peer + std::size_t(r) * std::size_t(peer_row) + std::size_t(g) * std::size_t(peer_count);
+    float* d = out + std::size_t(r) * std::size_t(out_stride) + std::size_t(g) * std::size_t(out_group);
+    if (vec) {
+      const int own_words = own_count >> 2, peer_words = peer_count >> 2;
+      for (int i = start; i < own_words; i += lanes) {
+        *reinterpret_cast<float4*>(d + own_begin + i * 4) = *reinterpret_cast<const float4*>(mine + i * 4);
+      }
+      for (int i = start; i < peer_words; i += lanes) {
+        const float4 v = staged != nullptr ? *reinterpret_cast<const float4*>(theirs + i * 4)
+                                           : __ldcv(reinterpret_cast<const float4*>(theirs + i * 4));
+        *reinterpret_cast<float4*>(d + peer_begin + i * 4) = v;
+      }
+    } else {
+      for (int i = start; i < own_count; i += lanes) d[own_begin + i] = mine[i];
+      for (int i = start; i < peer_count; i += lanes) {
+        d[peer_begin + i] = staged != nullptr ? theirs[i] : __ldcv(theirs + i);
+      }
+    }
+  }
+  // The summed tail: `rows` ranges of `sum_count`, one flat sweep over the whole grid.
+  const int step = int(gridDim.x * blockDim.x);
+  const int base = int(blockIdx.x * blockDim.x + threadIdx.x);
+  if ((sum_count & 3) == 0) {
+    const int words = (rows * sum_count) >> 2;
+    for (int i = base; i < words; i += step) {
+      const int at = i * 4;
+      const int r = at / sum_count;
+      const int c = at - r * sum_count;
+      const float* mine = own + std::size_t(r) * std::size_t(own_row) + std::size_t(groups) * std::size_t(own_count);
+      const float* theirs =
+          peer + std::size_t(r) * std::size_t(peer_row) + std::size_t(groups) * std::size_t(peer_count);
+      const float4 a = *reinterpret_cast<const float4*>(mine + c);
+      const float4 b = staged != nullptr ? *reinterpret_cast<const float4*>(theirs + c)
+                                         : __ldcv(reinterpret_cast<const float4*>(theirs + c));
+      *reinterpret_cast<float4*>(out + std::size_t(r) * std::size_t(out_stride) + sum_begin + c) =
+          make_float4(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w);
+    }
+  } else {
+    for (int i = base; i < rows * sum_count; i += step) {
+      const int r = i / sum_count;
+      const int c = i - r * sum_count;
+      const float* mine = own + std::size_t(r) * std::size_t(own_row) + std::size_t(groups) * std::size_t(own_count);
+      const float* theirs =
+          peer + std::size_t(r) * std::size_t(peer_row) + std::size_t(groups) * std::size_t(peer_count);
+      out[std::size_t(r) * std::size_t(out_stride) + sum_begin + c] =
+          mine[c] + (staged != nullptr ? theirs[c] : __ldcv(theirs + c));
+    }
+  }
+  exchange_release_peer(slot);
+}
+
 unsigned int* flags_at(unsigned int* flags, int direction, int slot, int slots, int kind) {
   return flags + (std::size_t(direction) * std::size_t(slots) + std::size_t(slot)) * 2 + kind;
 }
@@ -626,6 +717,44 @@ cudaError_t ExchangeRing::post_gather_blocks(int card, int slot, const float* ow
   exchange_gather_kernel<<<ring_blocks(std::max(1, floats)), kRingThreads, 0, stream>>>(
       view(card, slot), own, shape.begin[card], shape.count[card], shape.begin[peer], shape.count[peer], groups,
       stride, out);
+  return cudaGetLastError();
+}
+
+cudaError_t ExchangeRing::post_gather_sum_rows(int card, int slot, const float* own, const GatherRows& shape,
+                                              float* out, cudaStream_t stream) {
+  if (!own || !out) return cudaErrorInvalidValue;
+  cudaError_t status = check_target(card, slot);
+  if (status != cudaSuccess) return status;
+  if (shape.rows < 1 || shape.groups < 1 || shape.out_stride < 1 || shape.out_group < 1) return cudaErrorInvalidValue;
+  if (shape.sum_begin < 0 || shape.sum_count < 0 || shape.sum_begin + shape.sum_count > shape.out_stride) {
+    return cudaErrorInvalidValue;
+  }
+  for (int d = 0; d < 2; ++d) {
+    if (shape.begin[d] < 0 || shape.count[d] < 0 || shape.begin[d] + shape.count[d] > shape.out_group) {
+      return cudaErrorInvalidValue;
+    }
+    if ((shape.groups * shape.count[d] + shape.sum_count) * shape.rows > cols_) return cudaErrorInvalidValue;
+  }
+  // The gathered ranges may not overlap; the summed tail is the same outputs on both cards, which is the point.
+  const int low = std::min(shape.begin[0] + shape.count[0], shape.begin[1] + shape.count[1]);
+  const int high = std::max(shape.begin[0], shape.begin[1]);
+  if (high < low) return cudaErrorInvalidValue;
+  const int peer = 1 - card;
+  const int floats = (shape.groups * std::max(shape.count[0], shape.count[1]) + shape.sum_count) * shape.rows;
+  const int payload = (shape.groups * shape.count[card] + shape.sum_count) * shape.rows;
+  const int peer_payload = (shape.groups * shape.count[peer] + shape.sum_count) * shape.rows;
+  if (staged_round(std::max(1, floats))) {
+    if ((status = stage_produce(card, slot, own, payload, true, stream)) != cudaSuccess) return status;
+    if ((status = stage_copy_in(card, slot, peer_payload, stream)) != cudaSuccess) return status;
+    exchange_gather_rows_kernel<<<ring_blocks(std::max(1, floats)), kRingThreads, 0, stream>>>(
+        view(card, slot), own, scratch_[card][slot], shape.begin[card], shape.count[card], shape.begin[peer],
+        shape.count[peer], shape.rows, shape.groups, shape.out_stride, shape.out_group, shape.sum_begin,
+        shape.sum_count, out);
+    return cudaGetLastError();
+  }
+  exchange_gather_rows_kernel<<<ring_blocks(std::max(1, floats)), kRingThreads, 0, stream>>>(
+      view(card, slot), own, nullptr, shape.begin[card], shape.count[card], shape.begin[peer], shape.count[peer],
+      shape.rows, shape.groups, shape.out_stride, shape.out_group, shape.sum_begin, shape.sum_count, out);
   return cudaGetLastError();
 }
 
