@@ -418,7 +418,7 @@ int other_shapes_case() {
 }
 
 int mode_parse_case() {
-  CHECK(qwen::parse_placement_mode("") == qwen::PlacementMode::TensorParallelMixed);
+  CHECK(qwen::parse_placement_mode("") == qwen::PlacementMode::ExpertParallel);
   CHECK(qwen::parse_placement_mode("ep") == qwen::PlacementMode::ExpertParallel);
   CHECK(qwen::parse_placement_mode("tp") == qwen::PlacementMode::TensorParallelMixed);
   CHECK(qwen::parse_placement_mode("tp-in") == qwen::PlacementMode::TensorParallelInput);

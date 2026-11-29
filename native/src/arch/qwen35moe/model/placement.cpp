@@ -162,16 +162,16 @@ SpanLayout span_layout(const TensorSplit& split, int span) {
 }
 
 std::optional<PlacementMode> parse_placement_mode(std::string_view text) {
-  // Empty means "choose from the topology": tensor parallel, because it is faster at every depth measured on a
-  // matching pair (supra, 2026-11-28: 166.4 / 158.5 / 118.7 tok/s at 1k / 32k / 258048 against ep's 158.5 / 144.7
-  // / 104.4) and the exchange is no longer the cost it was. It is the mixed layout: the dense planes keep the
-  // input axis, and the routed experts take the output axis so their verify round gathers disjoint rows. EP stays
-  // reachable with QWEN35MOE_SPLIT_MODE=ep for an unequal pair, a narrow link (one card behind a PCH at x4), or
-  // VRAM too asymmetric to halve every tensor; `tp-in` pins every plane to the input axis as the A/B against it.
-  if (text.empty() || text == "tp" || text == "tp-mixed" || text == "mixed")
-    return PlacementMode::TensorParallelMixed;
+  // Empty means "choose from the topology", and the choice is the expert split. Measured on supra at 251,658
+  // (2026-11-29, K8V8): prefill 106.4 ms a chunk against the mixed layout's 283.2, plain decode 149-161 tok/s at
+  // 32k against 118-122, and the speculative loop 224.0 against 232.0 — 3.5% the other way, on the one axis where
+  // the dense balance pays. Prefill is the user's TTFT at long context, so it wins the default. The tensor-parallel
+  // layouts stay reachable: `tp`/`tp-mixed` for the loop, `tp-in` for every plane on the input axis, `tp-output` for
+  // the older output-axis split. A narrow link or an unequal pair changes the arithmetic and wants its own
+  // measurement; ep's hop is the one cost that a slower slot inflates.
+  if (text.empty() || text == "ep" || text == "expert") return PlacementMode::ExpertParallel;
+  if (text == "tp" || text == "tp-mixed" || text == "mixed") return PlacementMode::TensorParallelMixed;
   if (text == "tp-in" || text == "tp-input" || text == "input") return PlacementMode::TensorParallelInput;
-  if (text == "ep" || text == "expert") return PlacementMode::ExpertParallel;
   if (text == "tp-output" || text == "output") return PlacementMode::TensorParallelOutput;
   return std::nullopt;
 }

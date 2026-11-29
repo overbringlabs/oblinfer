@@ -270,3 +270,20 @@ the 105 s prefill to ~86 s, against llama.cpp's 80 s with the drafter loaded.
 So the prefill gap is now attributed: not split count, not KV bytes, not chunk width, not occupancy, not tile
 depth, not fragment assembly. It is the dense work sitting on one card (blocked by a bug) plus the attention
 instruction mix, and neither has a knob left.
+
+## 11. The default split is ep, on both hosts
+
+Ruled 2026-11-30 (A). `parse_placement_mode("")` now returns `ExpertParallel`; `tp`/`tp-mixed`, `tp-in` and
+`tp-output` stay reachable by name.
+
+| host | layout | prefill 32k | prefill 131k | decode 32k | decode 131k |
+|---|---|---:|---:|---:|---:|
+| supra | ep | 16.4 s | 62 s | 149 | — |
+| supra | mixed | — | 278.7 s at 251k | — | — |
+| turbo | ep | **16.7 s (130.8 ms/block)** | **90.4 s (176.5 ms/block)** | **84.7** | **72.3** |
+| turbo | tp-in, tp | **OOM at decoder init** | — | — | — |
+
+On turbo the tensor-parallel layouts do not fit at all: they mirror the dense planes and halve the experts, which
+needs more than the 32 GB pair holds once the desktop's share is counted. ep is not merely the faster default
+there, it is the only layout that runs. That settles the topology question for the current hardware: one rule for
+both hosts.
