@@ -107,4 +107,5 @@ and had no depth axis. These do.
   drafter + mmproj were copied to `/mnt/nvme/llm/huggingface/hub/models--LibertAIDAI--…/snapshots/5d65e041…`
   before the run. `turbo/Qwen3.6-35B-A3B-vision` now boots.
 
-Raw records: `/tmp/agentic_turbo.jsonl` (23 turns + 4 probes). Supra's run file was overwritten by the retry.
+Raw records: `20261129_llamacpp-turbo-turns.jsonl` (23 turns + 4 probes, this directory). Supra's run file
+was overwritten by the retry; its surviving records are the table in section 2. Driver: `/tmp/agentic_ctx_bench.py`.
