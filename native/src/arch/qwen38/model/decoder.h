@@ -56,6 +56,12 @@ class Decoder {
   // staged kernel's reduction tree); the 4-B gate measures what that costs on real ids.
   bool step_batch(const int* ids, int n, int pos, int* next, std::string* error);
 
+  // Phase 5 P0: ingest a prompt of `len` teacher-forced ids at positions pos..pos+len-1 in chunks of
+  // kBatchMax rows (the driver of step_batch, prefill.cu). `next` is the greedy continuation of the
+  // prompt's last row. Eager, like step_batch; the graph path is untouched and builds lazily on the
+  // first step() after the prompt.
+  bool prefill(const int* ids, int len, int pos, int* next, std::string* error);
+
   // ---- the graph hooks of decode_graph.h (the capture module drives enqueue on one card's stream;
   // everything else here is the pack's own business) ----
   // The trunk residual row of span d after the last step (the MTP chain's h_0 input source).

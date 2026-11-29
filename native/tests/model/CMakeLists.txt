@@ -164,3 +164,11 @@ ingine_add_test(NAME model_qwen38_mtp_fp8_quality SOURCES test_qwen38_mtp_fp8_qu
 target_link_libraries(model_qwen35moe_decoder PRIVATE qwen35moe_mtp qwen35moe_mtp_kernels)
 target_link_libraries(model_qwen35moe_bench PRIVATE qwen35moe_mtp qwen35moe_mtp_kernels)
 target_link_libraries(model_qwen35moe_step_batch PRIVATE qwen35moe_mtp qwen35moe_mtp_kernels)
+
+# Phase 5 P0 gate: chunked prompt ingestion (Decoder::prefill over step_batch, chunk 8) against the
+# per-token step() ingest on a real greedy stream: next-id and 16-token continuation parity at
+# L in {512, 1003 (ragged tail), 1024, 4096}, plus the per-token and chunked ingest rates.
+ingine_add_test(NAME model_qwen38_prefill SOURCES test_qwen38_prefill.cpp
+  LIBS qwen38_decoder qwen38_batch qwen38_uploader qwen38_collective qwen38_attn qwen38_placement qwen38_names
+       ingine_core ingine_kernels_gdn ingine_kernels_quant ingine_kernels_dense_ops CUDA::cudart
+  GPU MODEL TIMEOUT 3600)

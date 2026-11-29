@@ -66,7 +66,7 @@ target_link_libraries(qwen38_batch PUBLIC qwen38_attn ingine_kernels_gdn ingine_
 # matmul reduction from the exchange ring above. The Phase-3 graph unit captures each card's step as
 # one CUDA graph and patches the per-replay token/position (decode_graph.h). The Phase-4 drafter is the
 # MTP block replay with its own KV planes; its chain head rides the batch unit above.
-add_library(qwen38_decoder OBJECT model/decoder.cu model/decode_graph.cu model/mtp.cu)
+add_library(qwen38_decoder OBJECT model/decoder.cu model/decode_graph.cu model/mtp.cu model/prefill.cu)
 ingine_cuda_target(qwen38_decoder)
 target_include_directories(qwen38_decoder PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(qwen38_decoder PUBLIC qwen38_uploader qwen38_collective qwen38_attn qwen38_batch
