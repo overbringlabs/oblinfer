@@ -324,15 +324,45 @@ bool MtpDrafter::fill_cache_batch(const int* tokens, const float* hidden, int n,
         dec.use(d);
         dec.round(d, span_[d].fx, tile * S::HIDDEN);  // the fc's pair sum, same round the chain runs
       }
-      // input norm, then k/v/q at tile width through the trunk's own batched matmul call.
+      // input norm, then k/v/q at tile width. NOT dec.gb(): that helper branches nvfp4-vs-fp8 (the trunk's
+      // plane formats), while the MTP matrices are bf16 when QWEN38_MTP_FP8=0 — reading bf16 bytes through
+      // the fp8 path garbled every cache row (LSB probe, 2026-11-30). Mirror mtp_gemv's three-way format
+      // choice at batch width, with the same span shift and local-input semantics.
       for (int d = 0; d < 2; ++d) {
         PerSpan& sp = span_[d];
         dec.use(d);
         const cudaStream_t st = dec.stream(d);
         check(kernels::rms_norm_rows(sp.fx, t.input_norm[d], sp.fn, tile, S::HIDDEN, EPS, st), "mtp fill norm");
-        dec.gb(d, t.q_proj, sp.fn, S::HIDDEN, sp.fq, WQ, Q_PROJ_ROWS, tile);
-        dec.gb(d, t.k_proj, sp.fn, S::HIDDEN, sp.fq + Q_PROJ_ROWS, WQ, S::KV_DIM, tile);
-        dec.gb(d, t.v_proj, sp.fn, S::HIDDEN, sp.fq + Q_PROJ_ROWS + S::KV_DIM, WQ, S::KV_DIM, tile);
+        auto mbatch = [&](const Decoder::TpMatmul& m, float* y, int yoff, int rows) {
+          const float* xr = sp.fn + m.span_begin[d];
+          if (dec.mtp_fp8_) {
+            kernels::Fp8GemvBatchArgs g;
+            g.w = m.w[d];
+            g.scale = m.scale;
+            g.x = xr;
+            g.y = y + yoff;
+            g.rows = rows;
+            g.cols = m.span_cols;
+            g.n = tile;
+            g.x_stride = S::HIDDEN;
+            g.y_stride = WQ;
+            check(kernels::fp8_gemv_batch(g, st), "mtp fill qkv fp8");
+          } else {
+            kernels::Bf16GemvBatchArgs g;
+            g.w = reinterpret_cast<const __nv_bfloat16*>(m.w[d]);
+            g.x = xr;
+            g.y = y + yoff;
+            g.rows = rows;
+            g.cols = m.span_cols;
+            g.n = tile;
+            g.x_stride = S::HIDDEN;
+            g.y_stride = WQ;
+            check(kernels::bf16_gemv_batch(g, st), "mtp fill qkv bf16");
+          }
+        };
+        mbatch(t.q_proj, sp.fq, 0, Q_PROJ_ROWS);
+        mbatch(t.k_proj, sp.fq, Q_PROJ_ROWS, S::KV_DIM);
+        mbatch(t.v_proj, sp.fq, Q_PROJ_ROWS + S::KV_DIM, S::KV_DIM);
       }
       for (int d = 0; d < 2; ++d) {
         dec.use(d);
