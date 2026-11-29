@@ -1,5 +1,7 @@
 #include "arch/qwen38/model/mtp.h"
 
+#include <algorithm>
+#include <cstdlib>
 #include <exception>
 
 #include "arch/qwen38/kernels/batch/batch_gemv.h"
@@ -272,8 +274,15 @@ bool MtpDrafter::fill_cache_batch(const int* tokens, const float* hidden, int n,
   const Decoder::TpLayer& t = dec.layers_[S::LAYERS];
   const int WQ = Q_PROJ_ROWS + 2 * S::KV_DIM;
   try {
-    for (int done = 0; done < n; done += kMtpFill) {
-      const int tile = std::min(kMtpFill, n - done);
+    // Diagnostic knob: QWEN38_FILL_TILE=1 forces scalar-width tiles, isolating batched-kernel stride
+    // effects from the per-row math (localization for the prefill11 plane gate).
+    int fill_tile = kMtpFill;
+    if (const char* e = std::getenv("QWEN38_FILL_TILE")) {
+      const int v = std::atoi(e);
+      if (v >= 1 && v <= kMtpFill) fill_tile = v;
+    }
+    for (int done = 0; done < n; done += fill_tile) {
+      const int tile = std::min(fill_tile, n - done);
       // fc inputs, per span: card 0 pre-norms the embedding rows, card 1 the shifted trunk residuals
       // (hidden row i = the residual at pos+done+i-1, exactly what enter_card would feed row i's hidden
       // half). Both land in the span's fe rows, so the fc call below is one shape.

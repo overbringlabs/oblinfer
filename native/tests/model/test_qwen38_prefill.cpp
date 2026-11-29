@@ -300,6 +300,7 @@ int main(int argc, char** argv) {
     // ~one block step). Per element: |a*sa - b*sb| vs the row's own step scale; rows count BAD only if
     // the move exceeds 3 block steps, which no input-rounding path can produce.
     int first_bad = -1, big = 0, stepflips = 0;
+    int bigK[2] = {0, 0}, bigV[2] = {0, 0};  // per-plane, per-card attribution (prefill11 localization)
     double worst_abs = 0.0;
     int worst_row = -1, worst_card = -1, worst_plane = -1;
     // Worst-element dossier (the drafts matched 8/8 while rows flag big — find out WHAT differs).
@@ -381,7 +382,12 @@ int main(int argc, char** argv) {
                 we_n8 += ed > 8.0 * stp;
               }
             }
-            if (rowmax > 3.0 * rowstep) { ++big; if (first_bad < 0) first_bad = r; }
+            if (rowmax > 3.0 * rowstep) {
+              ++big;
+              if (plane == 0) ++bigK[d];
+              else ++bigV[d];
+              if (first_bad < 0) first_bad = r;
+            }
             else ++stepflips;  // 1.5..3 steps: scale-shift neighborhood noise, still rounding class
           }
         }
@@ -389,8 +395,8 @@ int main(int argc, char** argv) {
       cmp(fK.data(), wK[d].data(), vrk, nkb, nkb, 0);
       cmp(fV.data(), wV[d].data(), vrv, nvb, nvb, 1);
     }
-    std::printf("INFO plane dequant: big(>3steps)=%d stepflips=%d worst=%.4f@row%d card%d plane%d\n",
-                big, stepflips, worst_abs, worst_row, worst_card, worst_plane);
+    std::printf("INFO plane dequant: big(>3steps)=%d [K: c0=%d c1=%d | V: c0=%d c1=%d] stepflips=%d worst=%.4f@row%d card%d plane%d\n",
+                big, bigK[0], bigK[1], bigV[0], bigV[1], stepflips, worst_abs, worst_row, worst_card, worst_plane);
     std::printf("INFO worst element: row%d blk%d plane%d a=%ld*%.4f=%.3f b=%ld*%.4f=%.3f delta=%.3f | "
                 "worst-row population: %d/%d elems >0.5 step, %d >2, %d >8\n",
                 we_row, we_blk, we_plane, we_a, we_sa, double(we_a) * we_sa, we_b, we_sb,
