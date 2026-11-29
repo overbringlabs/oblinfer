@@ -1383,6 +1383,12 @@ bool mma_shape(const BatchAttnArgs& args) {
          args.head_count % kGroup == 0 && args.pos0 + args.n >= kVerifyMmaDepth;
 }
 
+}  // namespace
+
+bool batch_verify_wants_mma(const BatchAttnArgs& args) { return mma_shape(args); }
+
+namespace {
+
 // The n rows of the block, one block per (position, KV head slot of the cache).
 cudaError_t store_rows(const BatchAttnArgs& args, cudaStream_t stream) {
   switch (args.kv_type_k) {

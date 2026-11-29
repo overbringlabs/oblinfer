@@ -237,7 +237,7 @@ class Decoder {
     float* gateup = nullptr; // [8, 2*INTERMEDIATE]
     float* inter = nullptr;  // [8, INTERMEDIATE]
     float* logits = nullptr; // [8, VOCAB/2]
-    kernels::BatchSplitState* bpartial = nullptr;  // [ATTN_HEADS/2, attn_splits_] — pin-sized, see decoder.cu
+    kernels::BatchSplitState* bpartial = nullptr;  // [ATTN_HEADS/2, max(attn_splits_, attn_splits_deep_)]
     float* gsnaps = nullptr;   // [NUM_LINEAR_LAYERS][kBatchMax][heads,kd,vd] 4-D row snapshots
     float* csnaps = nullptr;   // [NUM_LINEAR_LAYERS][kBatchMax][(CONV_K-1)*conv_dim]
     int* ids = nullptr;      // [8] staged token ids
@@ -300,8 +300,13 @@ class Decoder {
   // costs 3 blocks (HPAIR=4 pairing), so the column count is SMs/3 — fixed for the whole context, which
   // keeps one graph bucket and a constant partial size. QWEN38_SPLITS pins it for A/B measurement.
   int splits_at(int /*pos*/) const { return attn_splits_; }
+  // Verify splits for the mma regime (deep prefixes): that shape runs 2 grid-x blocks per card, so its
+  // column wave wants ~one block pair per SM, not sm/3. Raising the n=1 count instead REGRESSED 1k spec
+  // by 5% (pin A/B 2026-11-29: 69.98 vs 73.66), so the counts are separate: decode stays sm/3, the deep
+  // verify launches use this. QWEN38_SPLITS pins both.
   int sm_count_ = 0;
   int attn_splits_ = 1;
+  int attn_splits_deep_ = 1;
   int capture_layer_ = -1;   // Phase 2 seam; -1 = no capture
   bool capture_hit_ = false;
   LayerCapture capture_;

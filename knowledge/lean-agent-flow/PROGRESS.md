@@ -18,6 +18,16 @@ get here".
 
 ## Last completed
 
+- 2026-11-29 (evening): `qwen38` **MMA verify landed and baked; headline 73.80 @1k ids-exact; depth +13.2%;
+  prefill P0 exact**. Chain: mma verify kernel `f99e5b2` (24 (head,query) rows/block, staged f16, m16n8k16;
+  supra unit 76/76, mma/pair 0.65-0.77 all depths, 0.52 @tuned splits) -> ids-at-depth ALL PASS -> wave rule
+  baked per-shape (`attn_splits_deep_ = sm` for mma verifies, decode stays sm/3: global bump regressed 1k 5%)
+  -> rows 73.80@1k-fp8 (new best), 44.66@131k-fake (was 39.45) -> memcheck clean (34 pre-existing teardown
+  API errors filed T-20261129-03). Phase 5 P0 prefill `f8020b7`: chunk-8 driver, parity EXACT at {512,1003,
+  1024,4096}, ingest 40.2 -> 121 tok/s. bpartial alloc straddle found by the pin A/B and fixed `d324839`
+  (L-20261129-03). Checkpoint: DaisyRose re-downloaded after the /DATA wipe + two supra reboots (row 3d).
+  Plan status table fully current; board held for P1/P3 next.
+
 - 2026-11-29: `qwen38` llama.cpp gap — every queued gate closed, spec now **73.66 tok/s @1k ids-identical**
   (was 64.69). Hygiene row: 70.20, round 15.5 -> 14.2 ms; fp8 MTP planes row: 73.66, quality at the e4m3
   format bound (0.035711 vs 16/448); load re-gate green (anchor ids exact); nvfp4_gemv2 ruling: **shared

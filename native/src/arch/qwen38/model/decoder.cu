@@ -350,6 +350,7 @@ bool Decoder::init(const TextArena& arena, int max_pos, std::string* error) {
       // The pin escapes the wave rule entirely: A/B measurements need counts far above it (the
       // natural count sits at ~1 block/SM and the kernel is latency-bound there).
       attn_splits_ = std::max(1, pin > 0 ? pin : std::min(columns, kernels::kMaxSplits));
+      attn_splits_deep_ = std::max(1, pin > 0 ? pin : sm_count_);
     }
     for (int d = 0; d < 2; ++d) {
       Acts& a = acts_[d];
@@ -949,7 +950,8 @@ bool Decoder::ensure_batch_scratch(std::string* error) {
       // allocation in the 2026-11-29 A/B and the ids gates still passed — silent heap straddle). The
       // SplitState alloc in init already follows this rule; this one must too.
       check(cudaMalloc(reinterpret_cast<void**>(&b.bpartial),
-                       std::size_t(S::HEADS / 2) * std::size_t(attn_splits_) * sizeof(attn::BatchSplitState)),
+                       std::size_t(S::HEADS / 2) * std::size_t(std::max(attn_splits_, attn_splits_deep_)) *
+                           sizeof(attn::BatchSplitState)),
             "batch partial alloc");
       owned_.emplace_back(dev, static_cast<void*>(b.bpartial));
       // 4-D row snapshots: state after each verify row, per linear layer, sized to the rollback
@@ -1174,8 +1176,10 @@ bool Decoder::step_batch(const int* ids, int n, int pos, int* next, std::string*
           ba.kv_heads = 2;
           ba.kv_head_base = d * 2;
           ba.partial = b.bpartial;
-          ba.splits = attn_splits_;
           ba.n = n;
+          // Deep (mma-shaped) verifies stream ~3x fewer grid-x blocks, so their column wave uses the deep
+          // count; everything else keeps the decode wave. The predicate is the kernel's own (batch_attn.h).
+          ba.splits = kernels::batch_verify_wants_mma(ba) ? attn_splits_deep_ : attn_splits_;
           // Store of the n rows, the split-K verify and its combine, one call (batch_attn.cu).
           check(kernels::batch_attention(ba, st), "b attention");
           attn::OutputGateArgs og;

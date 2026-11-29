@@ -98,6 +98,9 @@ cudaError_t batch_attention_pair(const BatchAttnArgs& args, cudaStream_t stream)
 // f16 KV tiles. Same store, same partials, same combine; operands are f16, so the sums carry the mma accuracy
 // bound (2.4e-4 class), not the FFMA paths' 1e-5.
 cudaError_t batch_attention_mma(const BatchAttnArgs& args, cudaStream_t stream);
+// Host-side predicate: will batch_attention dispatch this block to the mma verify shape? The driver sizes and
+// picks splits with the SAME rule as the kernel, so a splits bump always tracks the shape that needs it.
+bool batch_verify_wants_mma(const BatchAttnArgs& args);
 cudaError_t batch_attention_combine(const BatchAttnArgs& args, cudaStream_t stream);
 cudaError_t batch_attention_band_states(const BatchAttnArgs& args, cudaStream_t stream);
 
