@@ -260,9 +260,12 @@ the 105 s prefill to ~86 s, against llama.cpp's 80 s with the drafter loaded.
   at 251k. Worse. The 256-row chunk stands, consistent with the recorded 128-row result.
 * **Dense balance (`QWEN35MOE_SPLIT_MODE=tp`, the mixed layout).** This is the one that should pay: with the
   expert split every dense stage (linear-in, linear-out, full-proj, shared, GDN, router — 21 ms of the 106 ms
-  block) runs on card 0 while card 1 carries only its experts. It **fails at 262144**: `tp embedding: invalid
-  argument` on a 251k chunk. The mixed layout has only ever been exercised at 32k, and its depth bug blocks the
-  experiment worth an estimated 8-10% of prefill.
+  block) runs on card 0 while card 1 carries only its experts. It **failed at every depth**: `tp batch down
+  shared: invalid argument`, a static e2m1 table in `tp_batch_down_kernel` making the device's full dynamic
+  shared opt-in illegal. Fixed by asking for the maximum minus the kernel's static usage (`decoder.cu`,
+  `ensure_tp_batch`). With it fixed, tp runs and the answer is **no**: prefill at 251,658 is **283.2 ms/block
+  against ep's 106.4** (2.7x worse), so the dense balance costs far more in the shard round than it saves on the
+  dense stages. The 8-10% estimate is retired.
 
 So the prefill gap is now attributed: not split count, not KV bytes, not chunk width, not occupancy, not tile
 depth, not fragment assembly. It is the dense work sitting on one card (blocked by a bug) plus the attention
