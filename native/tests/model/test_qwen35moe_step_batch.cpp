@@ -86,6 +86,9 @@ int main(int argc, char** argv) {
 
   const int iters = env_int("QWEN35MOE_STEP_BATCH_ITERS", 8);
   const bool skip_timing = std::getenv("QWEN35MOE_STEP_BATCH_SKIP_TIMING") != nullptr;
+  // Term-isolation runs (the verify step's cost split by QWEN35MOE_SKIP_MOE / QWEN35MOE_SKIP_ATTN) cannot pass
+  // the id gate, so this mode runs the prefill and the timing table only.
+  const bool timing_only = std::getenv("QWEN35MOE_STEP_BATCH_TIMING_ONLY") != nullptr;
   std::vector<int> depths;
   if (const char* d = std::getenv("QWEN35MOE_STEP_BATCH_DEPTHS")) {
     std::string text = d;
@@ -138,6 +141,7 @@ int main(int argc, char** argv) {
   }
 
   // One checkpoint of the trunk state after the prefill; every comparison below starts from it.
+  if (!timing_only) {
   if (!decoder.checkpoint_gdn(&error)) {
     std::printf("FAIL checkpoint: %s\n", error.c_str());
     return 1;
@@ -320,6 +324,8 @@ int main(int argc, char** argv) {
       ok &= same;
     }
   }
+
+  }  // !timing_only
 
   // ---- 3. cost ----
   unsetenv("QWEN35MOE_BATCH_AT_ONE");

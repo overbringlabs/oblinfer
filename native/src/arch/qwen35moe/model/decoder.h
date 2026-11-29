@@ -992,8 +992,19 @@ class Decoder {
     float* router_logits = nullptr;  // [n, ROUTER_EXPERTS]
     kernels::BatchSplitState* partial = nullptr;  // [HEADS, kMaxSplits], this span's KV heads
     int* dev_ids = nullptr;    // [n], this span's embedding rows
+    // The dedup plan of the routed experts at verify width. The union of the block's n * TOP_K (token, expert)
+    // pairs is built on the device in first-seen order, so one read of an expert's plane serves every token
+    // that selected it (kernels/batch/batch_moe.h's plan shape).
+    int* plan_unique = nullptr;   // [BATCH_PAIRS], first-seen order
+    int* plan_count = nullptr;    // one int
+    int* plan_pair_of = nullptr;  // [BATCH_PAIRS * BATCH_MAX] -> pair (t * TOP_K + k), -1 when unused
+    int* plan_rows = nullptr;     // [BATCH_PAIRS] pairs the unique expert holds
   };
   TpBatchActs tb_[2];
+  // One contiguous staging per card so a layer's independent projections cross in one ring round instead of
+  // one per projection: `qkv` then `z` for a linear layer, `q`, `k` then `v` for a full one. The sub-blocks
+  // stay contiguous at their own row widths, so the consumers above read them unchanged.
+  float* tp_fused_[2] = {nullptr, nullptr};
   // The two fused groups' per-row blocks, `BATCH_MAX * width` floats each: [1] is the MoE gate/up block
   // (routed gate, routed up, shared gate, shared up = 9216 a row) and [0] the down block (routed down then
   // shared down = 4096 a row).

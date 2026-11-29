@@ -340,6 +340,214 @@ __global__ __launch_bounds__(kExpertThreads) void split_down_rows_kernel(SplitRo
   }
 }
 
+// ---- the verify block's deduplicated expert passes ----
+//
+// The block's n * TOP_K (token, expert) pairs share experts: neighbouring drafts keep most of the router's
+// eight, so the union is well under 8n (measured 19.8 of 32 at n = 4 on code). These are the split kernels
+// above with the per-token loop replaced by the plan's per-expert row group, so one read of an expert's plane
+// serves every token that selected it. The plan is built on the device from the routed ids in first-seen
+// order, exactly as kernels/batch/batch_moe.cu builds it for the expert-parallel block; n = 1 gives every
+// unique expert a group of one and the gate/up arithmetic is the single-token path's own.
+struct TpMoePlan {
+  int* unique_ids = nullptr;   // [BATCH_PAIRS], first-seen order
+  int* unique_count = nullptr;  // one int
+  int* pair_of = nullptr;      // [BATCH_PAIRS * BATCH_MAX] -> pair (t * TOP_K + k), -1 when unused
+  int* rows = nullptr;         // [BATCH_PAIRS] pairs the unique expert holds
+};
+
+__global__ __launch_bounds__(kExpertThreads) void tp_moe_plan_kernel(const TpMoePlan plan, const int* ids, int n) {
+  __shared__ int slot_of[EXPERTS];
+  for (int e = threadIdx.x; e < EXPERTS; e += blockDim.x) slot_of[e] = -1;
+  for (int i = threadIdx.x; i < kernels::BATCH_PAIRS * kernels::BATCH_MAX; i += blockDim.x) plan.pair_of[i] = -1;
+  for (int i = threadIdx.x; i < kernels::BATCH_PAIRS; i += blockDim.x) plan.rows[i] = 0;
+  __syncthreads();
+  if (threadIdx.x != 0) return;
+  const int total = n * TOP_K;
+  int unique = 0;
+  for (int d = 0; d < total; ++d) {
+    const int eid = ids[d];
+    int u = slot_of[eid];
+    if (u < 0) {
+      u = unique++;
+      slot_of[eid] = u;
+      plan.unique_ids[u] = eid;
+    }
+    plan.pair_of[u * kernels::BATCH_MAX + plan.rows[u]++] = d;
+  }
+  *plan.unique_count = unique;
+}
+
+// gate/up for one unique expert, at most kGateUpGroup rows of the expert's group per pass: the plane's rows are
+// read and decoded once per column step and dotted against the pass's rows, so one weight read serves up to
+// kGateUpGroup tokens. Two rows a pass keep the register count at the per-token kernel's occupancy (the whole
+// group in registers cost two blocks an SM and lost 1.5 ms), while covering the groups a draft chain makes —
+// most hold one or two tokens, so the read count approaches the union.
+constexpr int kGateUpGroup = 2;
+
+__global__ __launch_bounds__(kExpertThreads, 6) void tp_batch_gate_up_kernel(SplitRowsArgs a, const TpMoePlan plan) {
+  INGINE_BATCH_E2M1_TABLE(s_lut, kExpertThreads);
+  (void)lut;
+  const int groups = (a.row_count + kGateUpRowsPerBlock - 1) / kGateUpRowsPerBlock;
+  const int u = blockIdx.x / groups;
+  if (u >= *plan.unique_count) return;
+  const int rows = plan.rows[u];
+  if (rows == 0) return;
+  const int eid = plan.unique_ids[u];
+  const int row0 = a.row_begin + (blockIdx.x % groups) * kGateUpRowsPerBlock;
+  const int lane = threadIdx.x & 31;
+  const int rowg = row0 + (threadIdx.x >> 5) * kGateUpRowsPerWarp;
+
+  const std::uint8_t* wb = a.w_base + std::int64_t(eid) * a.stride;
+  const std::uint8_t* gw = wb + a.gate_w;
+  const std::uint8_t* uw = wb + a.up_w;
+  const std::uint8_t* gs = wb + a.gate_s;
+  const std::uint8_t* us = wb + a.up_s;
+  const float s2g = a.scale2[eid * 3];
+  const float s2u = a.scale2[eid * 3 + 1];
+
+  constexpr int QG = kGateUpGroup;
+  for (int j0 = 0; j0 < rows; j0 += QG) {
+    const int qn = min(QG, rows - j0);
+    float part_g[kGateUpRowsPerWarp][QG], part_u[kGateUpRowsPerWarp][QG];
+#pragma unroll
+    for (int r = 0; r < kGateUpRowsPerWarp; ++r)
+#pragma unroll
+      for (int q = 0; q < QG; ++q) part_g[r][q] = part_u[r][q] = 0.0f;
+
+    for (int base = 0; base < a.cols; base += kExpertWarpCols) {
+      const int c = base + lane * kExpertColChunk;
+      if (c >= a.cols) continue;
+      float2 xv[QG][kExpertColChunk / 2];
+#pragma unroll
+      for (int q = 0; q < QG; ++q) {
+        if (q >= qn) {
+#pragma unroll
+          for (int p = 0; p < kExpertColChunk / 2; ++p) xv[q][p] = make_float2(0.0f, 0.0f);
+          continue;
+        }
+        const int pair = plan.pair_of[u * kernels::BATCH_MAX + j0 + q];
+        const int t = pair / TOP_K;
+        const float2* xp = reinterpret_cast<const float2*>(a.x + std::size_t(t) * a.x_stride + c);
+#pragma unroll
+        for (int p = 0; p < kExpertColChunk / 2; ++p) xv[q][p] = xp[p];
+      }
+#pragma unroll
+      for (int r = 0; r < kGateUpRowsPerWarp; ++r) {
+        const int row = rowg + r;
+        if (row >= a.row_begin + a.row_count) continue;
+        const int lrow = row - a.row_begin;
+        const std::uint32_t gc =
+            *reinterpret_cast<const std::uint32_t*>(gw + std::int64_t(lrow) * (a.cols / 2) + c / 2);
+        const std::uint32_t uc =
+            *reinterpret_cast<const std::uint32_t*>(uw + std::int64_t(lrow) * (a.cols / 2) + c / 2);
+        const float2 gsc = bd::e4m3x2_decode(
+            reinterpret_cast<const std::uint16_t*>(gs + std::int64_t(lrow) * (a.cols / 16))[c / 32]);
+        const float2 usc = bd::e4m3x2_decode(
+            reinterpret_cast<const std::uint16_t*>(us + std::int64_t(lrow) * (a.cols / 16))[c / 32]);
+        std::uint32_t gv[4], uv[4];
+        bd::deq4w(gc, lut, gv);
+        bd::deq4w(uc, lut, uv);
+        float pg[QG], pu[QG];
+#pragma unroll
+        for (int q = 0; q < QG; ++q) pg[q] = pu[q] = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          const float2 gvv = bd::halves(gv[i]);
+          const float2 uvv = bd::halves(uv[i]);
+#pragma unroll
+          for (int q = 0; q < QG; ++q) {
+            pg[q] += gvv.x * xv[q][i].x + gvv.y * xv[q][i].y;
+            pu[q] += uvv.x * xv[q][i].x + uvv.y * xv[q][i].y;
+          }
+        }
+#pragma unroll
+        for (int q = 0; q < QG; ++q) {
+          part_g[r][q] += pg[q] * ((c / 16) & 1 ? gsc.y : gsc.x);
+          part_u[r][q] += pu[q] * ((c / 16) & 1 ? usc.y : usc.x);
+        }
+      }
+    }
+#pragma unroll
+    for (int r = 0; r < kGateUpRowsPerWarp; ++r) {
+      const int row = rowg + r;
+      if (row >= a.row_begin + a.row_count) continue;
+#pragma unroll
+      for (int q = 0; q < QG; ++q) {
+        if (q >= qn) break;
+        const int pair = plan.pair_of[u * kernels::BATCH_MAX + j0 + q];
+        const int t = pair / TOP_K;
+        const int k = pair - t * TOP_K;
+        const float ag = bd::warp_sum(part_g[r][q]) * s2g;
+        const float au = bd::warp_sum(part_u[r][q]) * s2u;
+        if (lane == 0) {
+          float* gate = a.gate + std::size_t(t) * a.gate_stride;
+          const std::size_t at = std::size_t(k) * std::size_t(a.row_count) + std::size_t(row - a.row_begin);
+          gate[at] = ag;
+          gate[TOP_K * a.row_count + at] = au;
+        }
+      }
+    }
+  }
+}
+
+// down for one unique expert: the weight row is read and decoded once per column step and dotted against the
+// group's silu rows, the router weight folded in here. Each token keeps its own running sum in registers, so a
+// token's eight contributions still meet in one warp reduction exactly as the per-token kernel's do.
+__global__ __launch_bounds__(kExpertThreads, 6) void tp_batch_down_kernel(SplitRowsArgs a, const TpMoePlan plan) {
+  INGINE_BATCH_E2M1_TABLE(s_lut, kExpertThreads);
+  (void)lut;
+  const int row = blockIdx.x * kDownRowsPerBlock + (threadIdx.x >> 5);
+  if (row >= a.down_count) return;
+  const int lane = threadIdx.x & 31;
+  constexpr int kN = kernels::BATCH_MAX;
+  float total[kN];
+#pragma unroll
+  for (int t = 0; t < kN; ++t) total[t] = 0.0f;
+
+  const int unique = *plan.unique_count;
+  for (int u = 0; u < unique; ++u) {
+    const int rows = plan.rows[u];
+    if (rows == 0) continue;
+    const int eid = plan.unique_ids[u];
+    const std::uint8_t* w = a.w_base + std::int64_t(eid) * a.stride + a.down_w;
+    const std::uint8_t* s = a.w_base + std::int64_t(eid) * a.stride + a.down_s;
+    const float s2 = a.scale2[eid * 3 + 2];
+    for (int base = 0; base < a.cols; base += kExpertWarpCols) {
+      const int c = base + lane * kExpertColChunk;
+      if (c >= a.cols) continue;
+      const std::uint32_t code =
+          *reinterpret_cast<const std::uint32_t*>(w + std::int64_t(row) * (a.cols / 2) + c / 2);
+      const float2 sc =
+          bd::e4m3x2_decode(reinterpret_cast<const std::uint16_t*>(s + std::int64_t(row) * (a.cols / 16))[c / 32]);
+      std::uint32_t gv[4];
+      bd::deq4w(code, lut, gv);
+      const float block = (c / 16) & 1 ? sc.y : sc.x;
+#pragma unroll
+      for (int j = 0; j < kN; ++j) {
+        if (j >= rows) break;
+        const int pair = plan.pair_of[u * kN + j];
+        const int t = pair / TOP_K;
+        const int k = pair - t * TOP_K;
+        const float2* hp = reinterpret_cast<const float2*>(
+            a.h + std::size_t(t) * a.gate_stride + std::size_t(k) * MOE_INTER + a.h_begin + c);
+        float d = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          const float2 g = bd::halves(gv[i]);
+          d += g.x * hp[i].x + g.y * hp[i].y;
+        }
+        total[t] += block * s2 * a.weights[pair] * d;
+      }
+    }
+  }
+#pragma unroll
+  for (int t = 0; t < kN; ++t) {
+    if (t >= a.n) break;
+    const float out = bd::warp_sum(total[t]);
+    if (lane == 0) a.down[std::size_t(t) * a.down_stride + row] = out;
+  }
+}
+
 __global__ __launch_bounds__(256) void tp_silu_rows_kernel(float* g, const float* u, int width, int stride) {
   const int t = blockIdx.y;
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -6058,12 +6266,20 @@ void Decoder::ensure_tp_batch() {
     t.attn = rows(Q_DIM);
     t.k = rows(KV_DIM);
     t.v = rows(KV_DIM);
+    // The fused round's staging, one block per card. Wide enough for a linear layer's [qkv | z]; a full
+    // layer's [q | k | v] is narrower. The layer points qkv/z (or qgate/k/v) at runtime-n offsets inside it.
+    tp_fused_[d] = rows(LIN_CONV_DIM + LIN_VALUE_DIM_TOT);
     t.moe = rows(HIDDEN);
     t.shared = rows(HIDDEN);
     t.router_logits = rows(attn::ROUTER_EXPERTS);
     t.weights = rows(attn::ROUTER_TOP_K);
     t.ids = static_cast<int*>(alloc(std::size_t(n) * attn::ROUTER_TOP_K * 4));
     t.dev_ids = static_cast<int*>(alloc(std::size_t(n) * 4));
+    t.plan_unique = static_cast<int*>(alloc(std::size_t(kernels::BATCH_PAIRS) * 4));
+    t.plan_count = static_cast<int*>(alloc(std::size_t(kernels::BATCH_PAIRS) * 4));
+    t.plan_pair_of = static_cast<int*>(
+        alloc(std::size_t(kernels::BATCH_PAIRS) * kernels::BATCH_MAX * 4));
+    t.plan_rows = static_cast<int*>(alloc(std::size_t(kernels::BATCH_PAIRS) * 4));
     t.partial = static_cast<kernels::BatchSplitState*>(
         alloc(std::size_t(HEADS) * kernels::kMaxSplits * sizeof(kernels::BatchSplitState)));
     tp_bstage_[d][0] = rows(2 * HIDDEN);                                  // routed down + shared down
@@ -6142,20 +6358,33 @@ void Decoder::tp_batch_broadcast(float* const block[2], int floats) {
 
 void Decoder::tp_batch_linear_layer(int l, int n) {
   const TpLayer& t = tp_layers_[l];
+  // The two independent projections cross in one round over [qkv | z], unless the A/B flag restores one round
+  // each. The staging offsets follow the runtime n, so a block of any width stays two contiguous sub-blocks.
+  const bool fused = std::getenv("QWEN35MOE_VERIFY_FUSED") == nullptr;
+  float* fused_block[2] = {tp_fused_[0], tp_fused_[1]};
   float* qkv[2] = {tb_[0].qkv, tb_[1].qkv};
   float* z[2] = {tb_[0].z, tb_[1].z};
+  if (fused) {
+    for (int d = 0; d < 2; ++d) {
+      tb_[d].qkv = tp_fused_[d];
+      tb_[d].z = tp_fused_[d] + std::size_t(n) * LIN_CONV_DIM;
+      qkv[d] = tb_[d].qkv;
+      z[d] = tb_[d].z;
+    }
+  }
   float* y[2] = {tb_[0].y, tb_[1].y};
 
   for (int d = 0; d < 2; ++d) {
     check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "tp batch device");
     tp_batch_gemv(d, t.in_qkv, tb_[d].h, HIDDEN, tb_[d].qkv, LIN_CONV_DIM, n);
-  }
-  tp_batch_round(qkv, n * LIN_CONV_DIM);
-  for (int d = 0; d < 2; ++d) {
-    check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "tp batch device");
     tp_batch_gemv(d, t.in_z, tb_[d].h, HIDDEN, tb_[d].z, LIN_VALUE_DIM_TOT, n);
   }
-  tp_batch_round(z, n * LIN_VALUE_DIM_TOT);
+  if (fused) {
+    tp_batch_round(fused_block, n * (LIN_CONV_DIM + LIN_VALUE_DIM_TOT));
+  } else {
+    tp_batch_round(qkv, n * LIN_CONV_DIM);
+    tp_batch_round(z, n * LIN_VALUE_DIM_TOT);
+  }
 
   int slot = 0;
   for (int i = 0; i < l; ++i) slot += is_full_layer(i) ? 0 : 1;
@@ -6246,9 +6475,21 @@ void Decoder::tp_batch_linear_layer(int l, int n) {
 
 void Decoder::tp_batch_full_layer(int l, int pos, int n) {
   const TpLayer& t = tp_layers_[l];
+  const bool fused = std::getenv("QWEN35MOE_VERIFY_FUSED") == nullptr;
+  float* fused_block[2] = {tp_fused_[0], tp_fused_[1]};
   float* qgate[2] = {tb_[0].qgate, tb_[1].qgate};
   float* knew[2] = {tb_[0].k, tb_[1].k};
   float* vnew[2] = {tb_[0].v, tb_[1].v};
+  if (fused) {
+    for (int d = 0; d < 2; ++d) {
+      tb_[d].qgate = tp_fused_[d];
+      tb_[d].k = tp_fused_[d] + std::size_t(n) * Q_PROJ_ROWS;
+      tb_[d].v = tp_fused_[d] + std::size_t(n) * (Q_PROJ_ROWS + KV_DIM);
+      qgate[d] = tb_[d].qgate;
+      knew[d] = tb_[d].k;
+      vnew[d] = tb_[d].v;
+    }
+  }
   float* y[2] = {tb_[0].y, tb_[1].y};
   const int splits = splits_at(pos + n - 1);
   const KvBands& bands = kv_bands_[l / FULL_ATTENTION_INTERVAL];
@@ -6256,18 +6497,18 @@ void Decoder::tp_batch_full_layer(int l, int pos, int n) {
   for (int d = 0; d < 2; ++d) {
     check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "tp batch device");
     tp_batch_gemv(d, t.q_proj, tb_[d].h, HIDDEN, tb_[d].qgate, Q_PROJ_ROWS, n);
-  }
-  tp_batch_round(qgate, n * Q_PROJ_ROWS);
-  for (int d = 0; d < 2; ++d) {
-    check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "tp batch device");
     tp_batch_gemv(d, t.k_proj, tb_[d].h, HIDDEN, tb_[d].k, KV_DIM, n);
-  }
-  tp_batch_round(knew, n * KV_DIM);
-  for (int d = 0; d < 2; ++d) {
-    check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "tp batch device");
     tp_batch_gemv(d, t.v_proj, tb_[d].h, HIDDEN, tb_[d].v, KV_DIM, n);
   }
-  tp_batch_round(vnew, n * KV_DIM);
+  // The three attention projections read the same normed row and do not depend on each other, so they cross in
+  // one round over the fused [q | k | v] block.
+  if (fused) {
+    tp_batch_round(fused_block, n * (Q_PROJ_ROWS + 2 * KV_DIM));
+  } else {
+    tp_batch_round(qgate, n * Q_PROJ_ROWS);
+    tp_batch_round(knew, n * KV_DIM);
+    tp_batch_round(vnew, n * KV_DIM);
+  }
 
   // Each card holds the whole summed q/k/v block, so the rope, the mixer and the gate are local passes. The
   // head plan gives each card its own KV head over its own cache and its own query heads, so nothing crosses;
@@ -6390,9 +6631,15 @@ void Decoder::tp_batch_moe(int l, int n) {
   constexpr int kStage = 2 * TOP_K * MOE_INTER + 2 * SHARED_INTER;
   float* stage[2] = {tp_bstage_[0][1], tp_bstage_[1][1]};
   float* mid[2] = {tp_bstage_[0][0], tp_bstage_[1][0]};
+  // The routed experts are read once per unique expert across the block's rows, unless the A/B flags restore
+  // the per-token loop for one of the two stages.
+  const bool dedup = std::getenv("QWEN35MOE_VERIFY_DEDUP") == nullptr;
+  const bool dedup_up = dedup && std::getenv("QWEN35MOE_NO_DEDUP_UP") == nullptr;
+  const bool dedup_down = dedup && std::getenv("QWEN35MOE_NO_DEDUP_DOWN") == nullptr;
 
-  // Group A: the router over the block, the eight routed experts' gate/up looped over its rows, and the shared
-  // expert's gate/up. One round of n rows sums all four planes.
+  // Group A: the router over the block, the block's (token, expert) pairs compacted to their union, the routed
+  // experts' gate/up once per unique expert over its whole group, and the shared expert's gate/up. One round of
+  // n rows sums all four planes.
   for (int d = 0; d < 2; ++d) {
     check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "tp batch moe");
     const cudaStream_t st = d == 0 ? s_ : s1_;
@@ -6407,6 +6654,22 @@ void Decoder::tp_batch_moe(int l, int n) {
     router.n = n;
     check(kernels::route_rows(router, st), "tp batch router");
     if (d == 0) log_route(l, last_pos_ - n + 1, n, a.ids, a.router_logits);
+
+    TpMoePlan plan;
+    plan.unique_ids = a.plan_unique;
+    plan.unique_count = a.plan_count;
+    plan.pair_of = a.plan_pair_of;
+    plan.rows = a.plan_rows;
+    if (dedup) {
+      tp_moe_plan_kernel<<<1, kExpertThreads, 0, st>>>(plan, a.ids, n);
+      check(cudaGetLastError(), "tp batch expert plan");
+      if (d == 0 && l == 0 && std::getenv("QWEN35MOE_VERIFY_PLAN_DEBUG")) {
+        int uc = 0;
+        check(cudaMemcpy(&uc, a.plan_count, sizeof(int), cudaMemcpyDeviceToHost), "plan debug");
+        std::fprintf(stderr, "[qwen35moe] verify block n=%d: %d unique of %d pairs\n", n, uc, n * TOP_K);
+        std::fflush(stderr);
+      }
+    }
 
     SplitRowsArgs ea;
     ea.w_base = b.base;
@@ -6427,7 +6690,13 @@ void Decoder::tp_batch_moe(int l, int n) {
     ea.row_count = b.row_count;
     ea.n = n;
     const int groups = (b.row_count + kGateUpRowsPerBlock - 1) / kGateUpRowsPerBlock;
-    split_gate_up_rows_kernel<<<TOP_K * groups, kExpertThreads, 0, st>>>(ea);
+    if (dedup_up) {
+      // The union is at most n * TOP_K, so the grid covers every expert it can hold; blocks past the device's
+      // unique count return immediately.
+      tp_batch_gate_up_kernel<<<n * TOP_K * groups, kExpertThreads, 0, st>>>(ea, plan);
+    } else {
+      split_gate_up_rows_kernel<<<TOP_K * groups, kExpertThreads, 0, st>>>(ea);
+    }
     check(cudaGetLastError(), "tp batch expert gate/up");
 
     tp_batch_gemv(d, t.shared_gate, a.h2, HIDDEN, stage[d] + 2 * TOP_K * MOE_INTER, kStage, n);
@@ -6435,13 +6704,18 @@ void Decoder::tp_batch_moe(int l, int n) {
   }
   tp_batch_round(stage, n * kStage);
 
-  // Group B: the SiLU products over the assembled gate/up, the routed experts' down looped over the rows, the
-  // shared expert's down, one round of n rows.
+  // Group B: the SiLU products over the assembled gate/up, the routed experts' down once per unique expert over
+  // its whole group, the shared expert's down, one round of n rows.
   for (int d = 0; d < 2; ++d) {
     check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "tp batch moe");
     const cudaStream_t st = d == 0 ? s_ : s1_;
     TpBatchActs& a = tb_[d];
     const TpExpertBlock& b = t.experts[d];
+    TpMoePlan plan;
+    plan.unique_ids = a.plan_unique;
+    plan.unique_count = a.plan_count;
+    plan.pair_of = a.plan_pair_of;
+    plan.rows = a.plan_rows;
     tp_silu_rows_kernel<<<dim3((TOP_K * MOE_INTER + 255) / 256, n), 256, 0, st>>>(
         stage[d], stage[d] + TOP_K * MOE_INTER, TOP_K * MOE_INTER, kStage);
     tp_silu_rows_kernel<<<dim3((SHARED_INTER + 255) / 256, n), 256, 0, st>>>(
@@ -6466,8 +6740,13 @@ void Decoder::tp_batch_moe(int l, int n) {
     da.down_count = b.down_row_count;
     da.cols = b.down_cols;
     da.n = n;
-    split_down_rows_kernel<<<b.down_row_count / kDownRowsPerBlock, kExpertThreads, 0, st>>>(da);
-    check(cudaGetLastError(), "tp batch expert down");
+    if (dedup_down) {
+      tp_batch_down_kernel<<<b.down_row_count / kDownRowsPerBlock, kExpertThreads, 0, st>>>(da, plan);
+      check(cudaGetLastError(), "tp batch expert down");
+    } else {
+      split_down_rows_kernel<<<b.down_row_count / kDownRowsPerBlock, kExpertThreads, 0, st>>>(da);
+      check(cudaGetLastError(), "tp batch expert down");
+    }
 
     tp_batch_gemv(d, t.shared_down, stage[d] + 2 * TOP_K * MOE_INTER, kStage, mid[d] + HIDDEN, 2 * HIDDEN, n);
   }
