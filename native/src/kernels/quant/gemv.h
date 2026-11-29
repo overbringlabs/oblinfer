@@ -42,6 +42,37 @@ cudaError_t nvfp4_gemv(const Nvfp4GemvArgs& args, cudaStream_t stream);
 void fp8_gemv_cpu(const Fp8GemvArgs& args);
 void nvfp4_gemv_cpu(const Nvfp4GemvArgs& args);
 
+// The vocabulary GEMV when only the greedy token is wanted: each block owns a run of `chunk_rows` output rows,
+// folds them into one (value, index) candidate as it computes them, and a second pass over the `chunks`
+// candidates picks the winner. The logits array of a 248320-row head is 1 MB a row, so writing it and scanning
+// it again costs a cache pass over the one tensor that is already bandwidth-bound; the fused form writes the
+// same weights once and nothing else when `logits` is null.
+//
+// A row is the batch kernel's arithmetic (an eight-column lane, the fp32 products summed inside the warp, the
+// block scale and then the per-tensor scale): the value written to `logits` is the value the fused index was
+// chosen from, and ties go to the lower row, so the token equals argmax() over that row. `n` rows (1..8) share
+// one read of the weights.
+struct Nvfp4ArgmaxArgs {
+  const std::uint8_t* w = nullptr;       // [rows, cols / 2]
+  const std::uint8_t* scales = nullptr;  // [rows, cols / 16]
+  float scale = 1.0f;
+  const float* x = nullptr;              // [n, cols] at stride `x_stride`
+  int rows = 0;
+  int cols = 0;
+  int n = 0;
+  int x_stride = 0;                      // 0 means cols
+  int chunk_rows = 0;                    // output rows one block owns; a multiple of 8, 0 means the default
+  int chunks = 0;                        // rows / chunk_rows: the grid width, and part_*'s first extent
+  float* logits = nullptr;               // optional [n, rows]; null keeps the logits on the blocks
+  float* part_val = nullptr;             // [chunks, n] scratch
+  int* part_idx = nullptr;               // [chunks, n] scratch
+  int* tokens = nullptr;                 // [n] device ids
+};
+
+// The block width one call will use, so a caller can size part_val / part_idx before it launches.
+int nvfp4_argmax_chunks(int rows, int chunk_rows = 0);
+cudaError_t nvfp4_gemv_argmax(const Nvfp4ArgmaxArgs& args, cudaStream_t stream);
+
 // Scalar decoders shared by the CPU references and tests. e4m3 is the fn variant (max 448, 0x7F NaN -> 0).
 float fp8_e4m3_to_float(std::uint8_t code);
 float e2m1_to_float(std::uint8_t code);

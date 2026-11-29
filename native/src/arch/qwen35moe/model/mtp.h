@@ -113,6 +113,16 @@ class MtpDrafter {
   bool init(const std::filesystem::path& snapshot_dir, const MtpTrunkHead& trunk, int max_pos, MtpKvType kv_type,
             int cuda_device, std::string* error);
 
+  // The same block when the trunk arena already holds it: upload_text_model(..., include_mtp=true, ...) places
+  // the 19 tensors in the last layer's dense and expert slots, which the expert-parallel layout reserves in span
+  // 0 whether or not it fills them. The drafter then borrows those bytes instead of its own 1.69 GB, which is
+  // what lets the accept loop run under `ep` at 262144: card 0 has no free 1.69 GB beside its expert half, and
+  // moving the drafter to card 1 is not an option (it reads card 0's embedding table, lm_head and hidden rows,
+  // and the pair has no peer access). Only the cache and the activations are allocated here; the run must stay on
+  // the arena's first device.
+  bool init_from_arena(const TextArena& arena, const MtpTrunkHead& trunk, int max_pos, MtpKvType kv_type,
+                       std::string* error);
+
   // One draft: appends the cache row of `token` seen from the trunk hidden state `hidden` (a device row of
   // HIDDEN BF16 values, pre-final-norm) at `pos`, runs the block, and writes the greedy token. `pos` must be in
   // [0, max_pos) and the cache rows below it belong to the caller's position history, as in the trunk: replaying
@@ -139,9 +149,12 @@ class MtpDrafter {
 
   // A self-feeding chain, which is what a speculative round needs: draft 0 consumes `seed` at `pos` and draft i
   // consumes the token draft i-1 proposed. The head of draft i must run before draft i+1's forward, because that
-  // forward embeds the token, so this is one batched-head pass a draft instead of the one pass a teacher-forced
-  // chain pays. `hidden` is the trunk residual row before `pos`, FP32 on the device (the trunk keeps its
-  // residual in FP32; the BF16 row draft() takes is converted here, as it is between drafts).
+  // forward embeds the token, so this is one row of the vocabulary GEMV a draft instead of the one pass a
+  // teacher-forced chain pays. The token stays on the device (kernels/quant/gemv.h's fused argmax writes it and
+  // the next forward's embedding reads it), so the whole chain runs on one stream and the call synchronises once,
+  // when the n ids are read back. `hidden` is the trunk residual row before `pos`, FP32 on the device (the trunk
+  // keeps its residual in FP32; the BF16 row draft() takes is converted here, as it is between drafts).
+  // chain_logits() is not written: a self-feeding draft needs the argmax, not the row.
   bool draft_auto(int seed, const float* hidden, int n, int pos, int* out_tokens, std::string* error,
                   MtpChainTiming* timing = nullptr);
 
@@ -168,7 +181,8 @@ class MtpDrafter {
   const void* v_cache() const { return v_cache_; }
   MtpKvType kv_type() const { return kv_type_; }
   int max_pos() const { return max_pos_; }
-  // Base of the contiguous weight block and the inventory inside it, in load order.
+  // Base of the weight block and the inventory inside it, in load order; a borrowed block (init_from_arena) has
+  // its tensors in two runs of the trunk arena, so the offsets are relative to the first of them.
   const void* weights() const { return weights_; }
   const std::vector<MtpTensors>& tensors() const { return tensors_; }
 
@@ -211,9 +225,11 @@ class MtpDrafter {
 
   // One MTP forward at `pos`: everything up to and including mtp.norm, whose HIDDEN values land in out_row.
   // Draft i of a chain is this with out_row = chain_hidden_ + i * HIDDEN. With `timed`, the six phase boundaries
-  // are recorded on events_[0..6] and stage_times() reads them once the stream has completed.
-  bool forward(int token, const __nv_bfloat16* hidden, int pos, float* out_row, bool timed,
-               std::string* error);
+  // are recorded on events_[0..6] and stage_times() reads them once the stream has completed. A non-null
+  // `token_dev` overrides `token` with a device id, which is how draft_auto embeds the token the previous
+  // draft's fused argmax left on the device.
+  bool forward(int token, const __nv_bfloat16* hidden, int pos, float* out_row, bool timed, std::string* error,
+               const int* token_dev = nullptr);
 
   // The six phase times of the last timed forward: dense before the cache store, attention, dense after the
   // merge, routed experts, shared expert with the residual adds, mtp.norm. Requires the recording stream to have
@@ -221,8 +237,9 @@ class MtpDrafter {
   void stage_times(float stages[6]);
 
   // The trunk's NVFP4 head over rows `first .. first + n - 1` of chain_hidden_: one pass over the 286 MB of
-  // weights per chunk of kernels::BATCH_MAX rows, then one argmax per row (a few microseconds each, against a
-  // weight pass that is not repeated). `first` is nonzero only for draft_auto's one-row-per-draft form.
+  // weights for all n rows, with each row's greedy index folded into that pass (kernels/quant/gemv.h's
+  // nvfp4_gemv_argmax) and its logits written for the callers that expose them. `first` is nonzero only for
+  // draft_auto's one-row-per-draft form.
   bool chain_head_rows(int first, int n, std::string* error);
   bool chain_head(int n, std::string* error) { return chain_head_rows(0, n, error); }
 
@@ -240,6 +257,7 @@ class MtpDrafter {
 
   void* weights_ = nullptr;
   std::uint64_t weight_bytes_ = 0;
+  bool owns_weights_ = true;  // false when the trunk arena holds them (init_from_arena)
   std::uint64_t scratch_bytes_ = 0;
   std::vector<MtpTensors> tensors_;
   Weights w_;
@@ -273,6 +291,9 @@ class MtpDrafter {
   int* ids_ = nullptr;        // [TOP_K]
   float* weights_r_ = nullptr;     // [TOP_K] router weights
   int* argmax_ = nullptr;
+  float* argmax_part_val_ = nullptr;  // [argmax_chunks_ * kMtpChainMax]: the vocab chunks' fused candidates
+  int* argmax_part_idx_ = nullptr;
+  int argmax_chunks_ = 0;
   kernels::SplitState* partial_ = nullptr;  // [ATTN_HEADS * kMaxSplits]
 
   // The chain's per-draft rows: h' of draft i at chain_hidden_ + i * HIDDEN, its logits at chain_logits_ +

@@ -2,6 +2,7 @@
 
 #include <cuda_fp16.h>
 
+#include <climits>
 #include <cmath>
 #include <cstddef>
 
@@ -93,7 +94,167 @@ __global__ __launch_bounds__(kThreads) void nvfp4_gemv_kernel(Nvfp4GemvArgs args
   if (lane == 0) args.y[row] = acc * args.scale;
 }
 
+// ---- the vocabulary GEMV with a fused argmax ----
+//
+// Shape of the batch kernels (eight columns a lane, two rows a warp, four warps a block): one weight read
+// serves N activation rows and the eight values a lane decodes line up with the four float2 of every row. A
+// chunk is a run of rows one block owns; the block keeps a running best per row as it goes, so no logits array
+// is written unless the caller asks for one.
+constexpr int kArgmaxThreads = 128;
+constexpr int kArgmaxWarps = kArgmaxThreads / 32;
+constexpr int kArgmaxRowsPerWarp = 2;
+constexpr int kArgmaxRowsPerBlock = kArgmaxWarps * kArgmaxRowsPerWarp;
+constexpr int kArgmaxColsPerLane = 8;
+constexpr int kArgmaxWarpCols = 32 * kArgmaxColsPerLane;
+constexpr int kArgmaxChunkRows = 128;
+constexpr int kCombineThreads = 256;
+
+__device__ __forceinline__ void take_best(float value, int index, float* best, int* best_i) {
+  if (value > *best || (value == *best && index < *best_i)) {
+    *best = value;
+    *best_i = index;
+  }
+}
+
+template <int N, bool ALIGNED>
+__global__ __launch_bounds__(kArgmaxThreads) void nvfp4_gemv_argmax_kernel(Nvfp4ArgmaxArgs args) {
+  const int lane = threadIdx.x & 31;
+  const int warp = threadIdx.x >> 5;
+  const int cols = args.cols;
+  const int xs = args.x_stride ? args.x_stride : cols;
+  const int c0 = lane * kArgmaxColsPerLane;
+  const int chunk_begin = blockIdx.x * args.chunk_rows;
+  const int chunk_end = min(args.rows, chunk_begin + args.chunk_rows);
+
+  float best[N];
+  int best_i[N];
+#pragma unroll
+  for (int t = 0; t < N; ++t) {
+    best[t] = -INFINITY;
+    best_i[t] = args.rows;
+  }
+
+  for (int base = chunk_begin; base < chunk_end; base += kArgmaxRowsPerBlock) {
+    const int row0 = base + warp * kArgmaxRowsPerWarp;
+    const std::uint8_t* w[kArgmaxRowsPerWarp];
+    const std::uint8_t* s[kArgmaxRowsPerWarp];
+#pragma unroll
+    for (int r = 0; r < kArgmaxRowsPerWarp; ++r) {
+      w[r] = args.w + std::size_t(row0 + r) * (cols / 2);
+      s[r] = args.scales + std::size_t(row0 + r) * (cols / 16);
+    }
+    float acc[kArgmaxRowsPerWarp][N];
+#pragma unroll
+    for (int r = 0; r < kArgmaxRowsPerWarp; ++r)
+#pragma unroll
+      for (int t = 0; t < N; ++t) acc[r][t] = 0.0f;
+
+    for (int step = 0; step < cols / kArgmaxWarpCols; ++step) {
+      const int c = c0 + step * kArgmaxWarpCols;
+      float2 xv[N][kArgmaxColsPerLane / 2];
+#pragma unroll
+      for (int t = 0; t < N; ++t) {
+        const float2* xp = reinterpret_cast<const float2*>(args.x + std::size_t(t) * xs + c);
+#pragma unroll
+        for (int p = 0; p < kArgmaxColsPerLane / 2; ++p) xv[t][p] = xp[p];
+      }
+#pragma unroll
+      for (int r = 0; r < kArgmaxRowsPerWarp; ++r) {
+        std::uint32_t word;
+        if constexpr (ALIGNED) {
+          word = *reinterpret_cast<const std::uint32_t*>(w[r] + c / 2);
+        } else {
+          const std::uint8_t* wb = w[r] + c / 2;
+          word = std::uint32_t(wb[0]) | (std::uint32_t(wb[1]) << 8) | (std::uint32_t(wb[2]) << 16) |
+                 (std::uint32_t(wb[3]) << 24);
+        }
+        // Eight columns never straddle a 16-column block, so one block scale covers the lane's whole step.
+        const float block = e4m3_to_float(s[r][c / 16]);
+        float part[N];
+#pragma unroll
+        for (int t = 0; t < N; ++t) part[t] = 0.0f;
+#pragma unroll
+        for (int p = 0; p < kArgmaxColsPerLane / 2; ++p) {
+          const float2 wv = halves(f16x2_from_e2m1x2(std::uint8_t(word >> (8 * p))));
+#pragma unroll
+          for (int t = 0; t < N; ++t) part[t] += wv.x * xv[t][p].x + wv.y * xv[t][p].y;
+        }
+#pragma unroll
+        for (int t = 0; t < N; ++t) acc[r][t] += block * part[t];
+      }
+    }
+#pragma unroll
+    for (int r = 0; r < kArgmaxRowsPerWarp; ++r) {
+#pragma unroll
+      for (int t = 0; t < N; ++t) {
+        const float total = warp_sum(acc[r][t]) * args.scale;
+        if (lane == 0) {
+          if (args.logits) args.logits[std::size_t(t) * args.rows + row0 + r] = total;
+          take_best(total, row0 + r, &best[t], &best_i[t]);
+        }
+      }
+    }
+  }
+
+  __shared__ float warp_best[N][kArgmaxWarps];
+  __shared__ int warp_index[N][kArgmaxWarps];
+  if (lane == 0) {
+#pragma unroll
+    for (int t = 0; t < N; ++t) {
+      warp_best[t][warp] = best[t];
+      warp_index[t][warp] = best_i[t];
+    }
+  }
+  __syncthreads();
+  if (threadIdx.x < unsigned(N)) {
+    const int t = threadIdx.x;
+    float top = warp_best[t][0];
+    int top_i = warp_index[t][0];
+    for (int w = 1; w < kArgmaxWarps; ++w) take_best(warp_best[t][w], warp_index[t][w], &top, &top_i);
+    args.part_val[std::size_t(blockIdx.x) * args.n + t] = top;
+    args.part_idx[std::size_t(blockIdx.x) * args.n + t] = top_i;
+  }
+}
+
+// One block a row over the chunks' candidates: the block is the grid's x and `chunks` is under 2k, so this is
+// a few microseconds against the weight pass.
+__global__ __launch_bounds__(kCombineThreads) void nvfp4_argmax_combine_kernel(const float* val, const int* idx,
+                                                                              int chunks, int n, int* tokens) {
+  const int t = blockIdx.x;
+  const int lane = threadIdx.x & 31;
+  __shared__ float warp_values[kCombineThreads / 32];
+  __shared__ int warp_indices[kCombineThreads / 32];
+
+  float best = -INFINITY;
+  int best_i = INT_MAX;
+  for (int c = threadIdx.x; c < chunks; c += kCombineThreads) {
+    take_best(val[std::size_t(c) * n + t], idx[std::size_t(c) * n + t], &best, &best_i);
+  }
+  for (int off = 16; off > 0; off >>= 1) {
+    const float other = __shfl_down_sync(0xffffffffu, best, off);
+    const int other_i = __shfl_down_sync(0xffffffffu, best_i, off);
+    take_best(other, other_i, &best, &best_i);
+  }
+  if (lane == 0) {
+    warp_values[threadIdx.x >> 5] = best;
+    warp_indices[threadIdx.x >> 5] = best_i;
+  }
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    float top = warp_values[0];
+    int top_i = warp_indices[0];
+    for (int w = 1; w < kCombineThreads / 32; ++w) take_best(warp_values[w], warp_indices[w], &top, &top_i);
+    tokens[t] = top_i;
+  }
+}
+
 }  // namespace
+
+int nvfp4_argmax_chunks(int rows, int chunk_rows) {
+  const int chunk = chunk_rows > 0 ? chunk_rows : kArgmaxChunkRows;
+  if (rows <= 0 || chunk % kArgmaxRowsPerBlock != 0 || rows % chunk != 0) return 0;
+  return rows / chunk;
+}
 
 float fp8_e4m3_to_float(std::uint8_t code) { return e4m3_to_float(code); }
 float e2m1_to_float(std::uint8_t code) { return e2m1_code_to_float(code); }
@@ -135,6 +296,54 @@ void nvfp4_gemv_cpu(const Nvfp4GemvArgs& args) {
     }
     args.y[r] = float(acc * double(args.scale));
   }
+}
+
+cudaError_t nvfp4_gemv_argmax(const Nvfp4ArgmaxArgs& args, cudaStream_t stream) {
+  if (!args.w || !args.scales || !args.x || !args.part_val || !args.part_idx || !args.tokens) {
+    return cudaErrorInvalidValue;
+  }
+  if (args.n < 1 || args.n > 8 || args.cols <= 0 || args.cols % kArgmaxWarpCols) return cudaErrorInvalidValue;
+  const int chunks = nvfp4_argmax_chunks(args.rows, args.chunk_rows);
+  if (chunks == 0 || args.chunks != chunks) return cudaErrorInvalidValue;
+  // The kernels read the width, not the 0 a caller may leave there; the resolved values go in one copy.
+  Nvfp4ArgmaxArgs kernel_args = args;
+  kernel_args.chunk_rows = args.chunk_rows > 0 ? args.chunk_rows : kArgmaxChunkRows;
+  kernel_args.chunks = chunks;
+  const bool aligned = (reinterpret_cast<std::uintptr_t>(args.w) & 3u) == 0;
+  // Every width is its own instantiation: a wider one would read activation rows the caller does not own.
+#define INGINE_ARGMAX_CASE(k, flag) \
+  case k:                           \
+    nvfp4_gemv_argmax_kernel<k, flag><<<chunks, kArgmaxThreads, 0, stream>>>(kernel_args); \
+    break;
+  if (aligned) {
+    switch (args.n) {
+      INGINE_ARGMAX_CASE(1, true)
+      INGINE_ARGMAX_CASE(2, true)
+      INGINE_ARGMAX_CASE(3, true)
+      INGINE_ARGMAX_CASE(4, true)
+      INGINE_ARGMAX_CASE(5, true)
+      INGINE_ARGMAX_CASE(6, true)
+      INGINE_ARGMAX_CASE(7, true)
+      default: INGINE_ARGMAX_CASE(8, true)
+    }
+  } else {
+    switch (args.n) {
+      INGINE_ARGMAX_CASE(1, false)
+      INGINE_ARGMAX_CASE(2, false)
+      INGINE_ARGMAX_CASE(3, false)
+      INGINE_ARGMAX_CASE(4, false)
+      INGINE_ARGMAX_CASE(5, false)
+      INGINE_ARGMAX_CASE(6, false)
+      INGINE_ARGMAX_CASE(7, false)
+      default: INGINE_ARGMAX_CASE(8, false)
+    }
+  }
+#undef INGINE_ARGMAX_CASE
+  cudaError_t status = cudaGetLastError();
+  if (status != cudaSuccess) return status;
+  nvfp4_argmax_combine_kernel<<<args.n, kCombineThreads, 0, stream>>>(args.part_val, args.part_idx, chunks, args.n,
+                                                                    args.tokens);
+  return cudaGetLastError();
 }
 
 }  // namespace ingine::kernels::quant

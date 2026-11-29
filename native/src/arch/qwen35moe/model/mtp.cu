@@ -105,6 +105,112 @@ int splits_at(int pos) {
   return std::max(1, std::min(attn::kMaxSplits, (pos + kSplitPositions) / kSplitPositions));
 }
 
+// ---- the routed experts of the head, at 8-byte weight loads ----
+//
+// kernels/mtp/mtp_experts.h is the same two kernels, and it states its row loads as uint4. That needs a 16-byte
+// block base, which a borrowed block does not always have: the expert-parallel arena lays its layers out back to
+// back from the model area's end, and that end is not 16-byte aligned, so the MTP experts land on an 8-byte
+// boundary (compute-sanitizer: `gate_up_kernel` reads 16 bytes at an address that is 8 mod 16). Eight bytes is
+// what the reads here are, and they are the same eight values per lane in the same order, so the sums are the
+// shipped kernel's to the bit; the cost is the load instruction count on a 50 MB term.
+constexpr int kMoeGateThreads = 128;
+constexpr int kMoeGateWarps = kMoeGateThreads / 32;
+constexpr int kMoeLaneCols = 8;
+constexpr int kMoeWarpCols = kMoeLaneCols * 32;
+constexpr int kMoeGateSteps = kernels::MOE_HIDDEN / kMoeWarpCols;
+constexpr int kMoeGateRowBlocks = kernels::MOE_INTER / kMoeGateWarps;
+constexpr int kMoeDownThreads = 256;
+constexpr int kMoeDownWarps = kMoeDownThreads / 32;
+constexpr int kMoeDownSteps = kernels::MOE_INTER / kMoeWarpCols;
+constexpr int kMoeDownBlocks = kernels::MOE_HIDDEN / kMoeDownWarps;
+
+__device__ __forceinline__ float mtp_warp_sum(float v) {
+  for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffffu, v, off);
+  return v;
+}
+
+__device__ __forceinline__ void mtp_bf16x4(const uint2& w, float* v) {
+  const std::uint32_t words[2] = {w.x, w.y};
+#pragma unroll
+  for (int i = 0; i < 2; ++i) {
+    v[2 * i] = __bfloat162float(__ushort_as_bfloat16(std::uint16_t(words[i] & 0xFFFFu)));
+    v[2 * i + 1] = __bfloat162float(__ushort_as_bfloat16(std::uint16_t(words[i] >> 16)));
+  }
+}
+
+// h[slot * MOE_INTER + row] = silu(gate_row . x) * (up_row . x), one warp per row, both projections of the row
+// in the same warp so the intermediate never touches memory.
+__global__ __launch_bounds__(kMoeGateThreads) void mtp_gate_up_kernel(const kernels::Bf16MoeArgs args) {
+  const int slot = blockIdx.x / kMoeGateRowBlocks;
+  const int row = (blockIdx.x % kMoeGateRowBlocks) * kMoeGateWarps + (threadIdx.x >> 5);
+  const int lane = threadIdx.x & 31;
+  const int expert = args.ids[slot];
+  const __nv_bfloat16* g =
+      args.gate_up + (std::size_t(expert) * 2 * kernels::MOE_INTER + row) * kernels::MOE_HIDDEN;
+  const __nv_bfloat16* u = g + std::size_t(kernels::MOE_INTER) * kernels::MOE_HIDDEN;
+
+  float ag = 0.0f, au = 0.0f;
+#pragma unroll
+  for (int step = 0; step < kMoeGateSteps; ++step) {
+    const int c = lane * kMoeLaneCols + step * kMoeWarpCols;
+    float gv[kMoeLaneCols], uv[kMoeLaneCols];
+    mtp_bf16x4(*reinterpret_cast<const uint2*>(g + c), gv);
+    mtp_bf16x4(*reinterpret_cast<const uint2*>(g + c + 4), gv + 4);
+    mtp_bf16x4(*reinterpret_cast<const uint2*>(u + c), uv);
+    mtp_bf16x4(*reinterpret_cast<const uint2*>(u + c + 4), uv + 4);
+    const float4 x0 = *reinterpret_cast<const float4*>(args.x + c);
+    const float4 x1 = *reinterpret_cast<const float4*>(args.x + c + 4);
+    const float xv[kMoeLaneCols] = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w};
+#pragma unroll
+    for (int i = 0; i < kMoeLaneCols; ++i) {
+      ag = fmaf(gv[i], xv[i], ag);
+      au = fmaf(uv[i], xv[i], au);
+    }
+  }
+  ag = mtp_warp_sum(ag);
+  au = mtp_warp_sum(au);
+  if (lane == 0) args.scratch_h[slot * kernels::MOE_INTER + row] = (ag / (1.0f + __expf(-ag))) * au;
+}
+
+// y[row] = sum_slot w_slot * (down_slot_row . h_slot). One warp owns one output row and walks all eight slots
+// itself: every row the block owns is written, the reduction order is fixed, and the eight warps of a block read
+// the same h_slot.
+__global__ __launch_bounds__(kMoeDownThreads) void mtp_down_kernel(const kernels::Bf16MoeArgs args) {
+  const int warp = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int row = blockIdx.x * kMoeDownWarps + warp;
+
+  float total = 0.0f;
+#pragma unroll
+  for (int slot = 0; slot < kernels::MOE_TOP_K; ++slot) {
+    const float* h = args.scratch_h + std::size_t(slot) * kernels::MOE_INTER;
+    const __nv_bfloat16* d =
+        args.down + (std::size_t(args.ids[slot]) * kernels::MOE_HIDDEN + row) * kernels::MOE_INTER;
+    float acc = 0.0f;
+#pragma unroll
+    for (int step = 0; step < kMoeDownSteps; ++step) {
+      const int c = lane * kMoeLaneCols + step * kMoeWarpCols;
+      const float4 h0 = *reinterpret_cast<const float4*>(h + c);
+      const float4 h1 = *reinterpret_cast<const float4*>(h + c + 4);
+      const float hv[kMoeLaneCols] = {h0.x, h0.y, h0.z, h0.w, h1.x, h1.y, h1.z, h1.w};
+      float dv[kMoeLaneCols];
+      mtp_bf16x4(*reinterpret_cast<const uint2*>(d + c), dv);
+      mtp_bf16x4(*reinterpret_cast<const uint2*>(d + c + 4), dv + 4);
+#pragma unroll
+      for (int i = 0; i < kMoeLaneCols; ++i) acc = fmaf(dv[i], hv[i], acc);
+    }
+    total += mtp_warp_sum(acc) * args.weights[slot];
+  }
+  if (lane == 0) args.y[row] = total;
+}
+
+void mtp_moe_apply(const kernels::Bf16MoeArgs& args, cudaStream_t stream) {
+  mtp_gate_up_kernel<<<kernels::MOE_TOP_K * kMoeGateRowBlocks, kMoeGateThreads, 0, stream>>>(args);
+  check(cudaGetLastError(), "mtp gate up");
+  mtp_down_kernel<<<kMoeDownBlocks, kMoeDownThreads, 0, stream>>>(args);
+  check(cudaGetLastError(), "mtp down");
+}
+
 }  // namespace
 
 MtpDrafter::MtpDrafter() = default;
@@ -121,8 +227,9 @@ void MtpDrafter::release() {
   }
   for (float* p : norm_storage_) cudaFree(p);
   norm_storage_.clear();
-  if (weights_) cudaFree(weights_);
+  if (weights_ && owns_weights_) cudaFree(weights_);
   weights_ = nullptr;
+  owns_weights_ = true;
   float** const floats[] = {&e_,  &hf_,  &cat_, &x_,    &h_,    &qgate_,       &q_,          &gate_,
                             &k_,  &v_,   &attn_, &y_,   &h2_,   &moe_,         &shared_,     &sh_,
                             &su_, &expert_h_, &out_, &logits_, &router_logits_, &weights_r_};
@@ -134,6 +241,10 @@ void MtpDrafter::release() {
   ids_ = nullptr;
   if (argmax_) cudaFree(argmax_);
   argmax_ = nullptr;
+  if (argmax_part_val_) cudaFree(argmax_part_val_);
+  argmax_part_val_ = nullptr;
+  if (argmax_part_idx_) cudaFree(argmax_part_idx_);
+  argmax_part_idx_ = nullptr;
   if (partial_) cudaFree(partial_);
   partial_ = nullptr;
   if (chain_hidden_) cudaFree(chain_hidden_);
@@ -289,6 +400,16 @@ bool MtpDrafter::allocate(int max_pos, MtpKvType kv_type, std::string* error) {
   ids_ = static_cast<int*>(alloc(std::size_t(TOP_K) * sizeof(int)));
   argmax_ = static_cast<int*>(alloc(sizeof(int)));
   scratch_bytes_ += std::size_t(TOP_K) * sizeof(int) + sizeof(int);
+  // The vocabulary GEMV's fused argmax: one (value, index) pair a chunk a row, and the head runs at most
+  // kMtpChainMax rows at a time.
+  argmax_chunks_ = quant::nvfp4_argmax_chunks(VOCAB);
+  if (argmax_chunks_ <= 0) {
+    *error = "the vocabulary does not split into argmax chunks";
+    return false;
+  }
+  argmax_part_val_ = static_cast<float*>(alloc(std::size_t(argmax_chunks_) * kMtpChainMax * sizeof(float)));
+  argmax_part_idx_ = static_cast<int*>(alloc(std::size_t(argmax_chunks_) * kMtpChainMax * sizeof(int)));
+  scratch_bytes_ += std::size_t(argmax_chunks_) * kMtpChainMax * (sizeof(float) + sizeof(int));
   partial_ = static_cast<attn::SplitState*>(
       alloc(std::size_t(attn::ATTN_HEADS) * attn::kMaxSplits * sizeof(attn::SplitState)));
   scratch_bytes_ += std::size_t(attn::ATTN_HEADS) * attn::kMaxSplits * sizeof(attn::SplitState);
@@ -335,8 +456,122 @@ bool MtpDrafter::init(const std::filesystem::path& snapshot_dir, const MtpTrunkH
   }
 }
 
+bool MtpDrafter::init_from_arena(const TextArena& arena, const MtpTrunkHead& trunk, int max_pos,
+                                 MtpKvType kv_type, std::string* error) {
+  if (weights_ || stream_) {
+    *error = "already initialised";
+    return false;
+  }
+  if (!trunk.embed_tokens || !trunk.head_w || !trunk.head_scales) {
+    *error = "the trunk's embedding table and lm_head are required";
+    return false;
+  }
+  if (max_pos <= 0) {
+    *error = "max_pos must be positive";
+    return false;
+  }
+  if (arena.spans.empty() || !arena.spans[0].device) {
+    *error = "the arena holds no device span";
+    return false;
+  }
+  device_ = arena.spans[0].cuda_device;
+  try {
+    check(cudaSetDevice(device_), "set device");
+    check(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking), "stream");
+    for (cudaEvent_t& ev : events_) check(cudaEventCreate(&ev), "event");
+    auto* const base = static_cast<std::byte*>(arena.spans[0].device);
+    auto placed_on = [&](const char* name) -> const PlacedTensor* {
+      for (const PlacedTensor& p : arena.placed) {
+        if (p.span == 0 && p.name == name) return &p;
+      }
+      return nullptr;
+    };
+    // The block is not one run in the arena: the glue (`mtp.fc` and the norms) sits in the model area, the layer's
+    // projections and experts in the last layer's slots. `weights()` reports the first tensor and the total bytes;
+    // the per-tensor offsets are relative to it and are what the kernels are resolved from.
+    std::uint64_t first = UINT64_MAX, bytes = 0;
+    for (const Inventory& t : inventory()) {
+      const PlacedTensor* hit = placed_on(t.name);
+      if (!hit) {
+        *error = std::string("the arena does not hold ") + t.name;
+        return false;
+      }
+      std::uint64_t want = 2;
+      for (std::int64_t d : t.shape) want *= std::uint64_t(d);
+      if (hit->bytes != want) {
+        *error = std::string(t.name) + " is " + std::to_string(hit->bytes) + " bytes in the arena, expected " +
+                 std::to_string(want);
+        return false;
+      }
+      first = std::min(first, hit->offset);
+      bytes += hit->bytes;
+      tensors_.push_back(MtpTensors{t.name, t.shape, hit->bytes, 0});
+    }
+    weights_ = base + first;
+    weight_bytes_ = bytes;
+    owns_weights_ = false;
+    for (MtpTensors& t : tensors_) t.offset = placed_on(t.name.c_str())->offset - first;
+    auto at = [&](const char* name) -> const __nv_bfloat16* {
+      const PlacedTensor* hit = placed_on(name);
+      if (!hit) throw std::runtime_error(std::string("unresolved tensor: ") + name);
+      return reinterpret_cast<const __nv_bfloat16*>(base + hit->offset);
+    };
+    w_.fc = at("mtp.fc.weight");
+    w_.q_proj = at("mtp.layers.0.self_attn.q_proj.weight");
+    w_.k_proj = at("mtp.layers.0.self_attn.k_proj.weight");
+    w_.v_proj = at("mtp.layers.0.self_attn.v_proj.weight");
+    w_.o_proj = at("mtp.layers.0.self_attn.o_proj.weight");
+    w_.router = at("mtp.layers.0.mlp.gate.weight");
+    w_.gate_up = at("mtp.layers.0.mlp.experts.gate_up_proj");
+    w_.down = at("mtp.layers.0.mlp.experts.down_proj");
+    w_.shared_gate = at("mtp.layers.0.mlp.shared_expert.gate_proj.weight");
+    w_.shared_up = at("mtp.layers.0.mlp.shared_expert.up_proj.weight");
+    w_.shared_down = at("mtp.layers.0.mlp.shared_expert.down_proj.weight");
+    w_.shared_gate_scalar = at("mtp.layers.0.mlp.shared_expert_gate.weight");
+    // The seven norms are BF16 in the arena and FP32 here, as init()'s conversion leaves them.
+    std::vector<float*> storage;
+    for (const NormEntry& entry : kNorms) {
+      const PlacedTensor* hit = placed_on(entry.name);
+      if (!hit || hit->bytes != std::size_t(entry.count) * 2) {
+        *error = std::string("bad arena entry for ") + entry.name;
+        for (float* p : storage) cudaFree(p);
+        return false;
+      }
+      std::vector<__nv_bfloat16> bf(std::size_t(entry.count));
+      check(cudaMemcpy(bf.data(), base + hit->offset, bf.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost),
+            "norm read");
+      std::vector<float> host(std::size_t(entry.count));
+      for (int i = 0; i < entry.count; ++i) host[std::size_t(i)] = __bfloat162float(bf[std::size_t(i)]) + 1.0f;
+      float* device = static_cast<float*>(alloc(host.size() * sizeof(float)));
+      storage.push_back(device);
+      check(cudaMemcpyAsync(device, host.data(), host.size() * sizeof(float), cudaMemcpyHostToDevice, stream_),
+            "norm upload");
+    }
+    check(cudaStreamSynchronize(stream_), "norm upload");
+    norm_storage_ = storage;
+    n_.embed = norm_storage_[0];
+    n_.hidden = norm_storage_[1];
+    n_.input = norm_storage_[2];
+    n_.post = norm_storage_[3];
+    n_.q = norm_storage_[4];
+    n_.k = norm_storage_[5];
+    n_.final = norm_storage_[6];
+    if (!allocate(max_pos, kv_type, error)) return false;
+    embed_tokens_ = trunk.embed_tokens;
+    head_w_ = trunk.head_w;
+    head_scales_ = trunk.head_scales;
+    head_scale_ = trunk.head_scale;
+    check(cudaStreamSynchronize(stream_), "init");
+    return true;
+  } catch (const std::exception& e) {
+    *error = e.what();
+    release();
+    return false;
+  }
+}
+
 bool MtpDrafter::forward(int token, const __nv_bfloat16* hidden, int pos, float* out_row, bool timed,
-                         std::string* error) {
+                         std::string* error, const int* token_dev) {
   const cudaStream_t s = stream_;
   auto mark = [&](int index) {
     if (timed) check(cudaEventRecord(events_[index], s), "event record");
@@ -345,7 +580,11 @@ bool MtpDrafter::forward(int token, const __nv_bfloat16* hidden, int pos, float*
     mark(0);
 
     // ---- dense, up to the cache store: embedding, both pre-fc norms, fc, the attention projections ----
-    check(dense::embedding_row(embed_tokens_, token, e_, HIDDEN, s), "embedding");
+    if (token_dev) {
+      check(kernels::embedding_rows(embed_tokens_, token_dev, e_, 1, HIDDEN, s), "embedding (device id)");
+    } else {
+      check(dense::embedding_row(embed_tokens_, token, e_, HIDDEN, s), "embedding");
+    }
     check(dense::rms_norm(e_, n_.embed, cat_, HIDDEN, EPS, s), "embedding norm");
     bf16_row_to_f32_kernel<<<HIDDEN / 256, 256, 0, s>>>(hidden, hf_, HIDDEN);
     check(cudaGetLastError(), "hidden to f32");
@@ -427,7 +666,7 @@ bool MtpDrafter::forward(int token, const __nv_bfloat16* hidden, int pos, float*
     moe.weights = weights_r_;
     moe.y = moe_;
     moe.scratch_h = expert_h_;
-    check(kernels::bf16_moe_apply(moe, s), "routed experts");
+    mtp_moe_apply(moe, s);
     mark(4);
 
     // ---- shared expert, then the two residual adds that close the MoE block ----
@@ -474,17 +713,21 @@ bool MtpDrafter::draft(int token, const __nv_bfloat16* hidden, int pos, int* nex
     check(cudaSetDevice(device_), "set device");
     if (!forward(token, hidden, pos, out_, timing != nullptr, error)) return false;
 
-    // ---- the trunk's NVFP4 head, one row ----
-    quant::Nvfp4GemvArgs head;
+    // ---- the trunk's NVFP4 head, one row, its argmax folded into the weight pass ----
+    quant::Nvfp4ArgmaxArgs head;
     head.w = head_w_;
     head.scales = head_scales_;
     head.scale = head_scale_;
     head.x = out_;
-    head.y = logits_;
     head.rows = VOCAB;
     head.cols = HIDDEN;
-    check(quant::nvfp4_gemv(head, s), "lm_head");
-    check(dense::argmax(logits_, VOCAB, argmax_, nullptr, s), "argmax");
+    head.n = 1;
+    head.chunks = argmax_chunks_;
+    head.logits = logits_;
+    head.part_val = argmax_part_val_;
+    head.part_idx = argmax_part_idx_;
+    head.tokens = argmax_;
+    check(quant::nvfp4_gemv_argmax(head, s), "lm_head");
     if (timing) check(cudaEventRecord(events_[7], s), "event record");
     check(cudaMemcpyAsync(next_token, argmax_, sizeof(int), cudaMemcpyDeviceToHost, s), "argmax readback");
     check(cudaStreamSynchronize(s), "draft");
@@ -513,25 +756,22 @@ void MtpDrafter::stage_times(float stages[6]) {
 bool MtpDrafter::chain_head_rows(int first, int n, std::string* error) {
   const cudaStream_t s = stream_;
   try {
-    // kernels::BATCH_MAX rows per pass over the weights: a seven-draft chain is two passes, not seven.
-    for (int at = 0; at < n; at += kernels::BATCH_MAX) {
-      const int rows = std::min(kernels::BATCH_MAX, n - at);
-      kernels::Nvfp4GemvBatchArgs head;
-      head.w = head_w_;
-      head.scales = head_scales_;
-      head.scale = head_scale_;
-      head.x = chain_hidden_ + std::size_t(first + at) * HIDDEN;
-      head.y = chain_logits_ + std::size_t(first + at) * VOCAB;
-      head.rows = VOCAB;
-      head.cols = HIDDEN;
-      head.n = rows;
-      check(kernels::nvfp4_gemv_batch(head, s), "lm_head batch");
-      for (int r = 0; r < rows; ++r) {
-        check(dense::argmax(chain_logits_ + std::size_t(first + at + r) * VOCAB, VOCAB,
-                            chain_ids_ + first + at + r, nullptr, s),
-              "argmax row");
-      }
-    }
+    // One pass over the 286 MB for all n rows, with each row's greedy index folded into the same pass: the
+    // vocabulary-sized logits rows are written only because this call's caller (draft_chain) exposes them.
+    quant::Nvfp4ArgmaxArgs head;
+    head.w = head_w_;
+    head.scales = head_scales_;
+    head.scale = head_scale_;
+    head.x = chain_hidden_ + std::size_t(first) * HIDDEN;
+    head.rows = VOCAB;
+    head.cols = HIDDEN;
+    head.n = n;
+    head.chunks = argmax_chunks_;
+    head.logits = chain_logits_ + std::size_t(first) * VOCAB;
+    head.part_val = argmax_part_val_;
+    head.part_idx = argmax_part_idx_;
+    head.tokens = chain_ids_ + first;
+    check(quant::nvfp4_gemv_argmax(head, s), "lm_head argmax");
     return true;
   } catch (const std::exception& e) {
     *error = e.what();
@@ -645,13 +885,11 @@ bool MtpDrafter::draft_auto(int seed, const float* hidden, int n, int pos, int* 
         f32_row_to_bf16_kernel<<<HIDDEN / 256, 256, 0, s>>>(hidden, chain_bf16_, HIDDEN);
         check(cudaGetLastError(), "trunk hidden row to bf16");
       }
-      const int token = i == 0 ? seed : out_tokens[i - 1];
-      if (token < 0 || token >= VOCAB) {
-        *error = "draft " + std::to_string(i) + " produced " + std::to_string(token) + ", outside the vocabulary";
-        return false;
-      }
-      if (!forward(token, chain_bf16_, pos + i, chain_hidden_ + std::size_t(i) * HIDDEN, timing != nullptr,
-                   error)) {
+      // Draft 0 consumes the seed, which the caller validated; draft i consumes chain_ids_[i - 1], which the
+      // previous draft's fused argmax wrote and no host ever saw. Every index the head produces is inside the
+      // vocabulary by construction, so there is nothing to validate here.
+      if (!forward(i == 0 ? seed : 0, chain_bf16_, pos + i, chain_hidden_ + std::size_t(i) * HIDDEN,
+                   timing != nullptr, error, i == 0 ? nullptr : chain_ids_ + i - 1)) {
         return false;
       }
       if (timing) {
@@ -660,23 +898,37 @@ bool MtpDrafter::draft_auto(int seed, const float* hidden, int n, int pos, int* 
         stage_times(one);
         for (int k = 0; k < 6; ++k) stages[k] += one[k];
       }
-      // The next forward embeds this draft's token, so its head cannot be deferred into a batched pass.
-      if (!chain_head_rows(i, 1, error)) return false;
-      check(cudaMemcpyAsync(out_tokens + i, chain_ids_ + i, sizeof(int), cudaMemcpyDeviceToHost, s),
-            "draft token readback");
-      check(cudaStreamSynchronize(s), "draft token");
+      // The next forward embeds this draft's token, so its head cannot be deferred into a wider pass; what it
+      // can do is leave the token on the device, which is why this row writes no logits and reads nothing back.
+      quant::Nvfp4ArgmaxArgs head;
+      head.w = head_w_;
+      head.scales = head_scales_;
+      head.scale = head_scale_;
+      head.x = chain_hidden_ + std::size_t(i) * HIDDEN;
+      head.rows = VOCAB;
+      head.cols = HIDDEN;
+      head.n = 1;
+      head.chunks = argmax_chunks_;
+      head.part_val = argmax_part_val_;
+      head.part_idx = argmax_part_idx_;
+      head.tokens = chain_ids_ + i;
+      check(quant::nvfp4_gemv_argmax(head, s), "lm_head argmax");
       if (i + 1 < n) {
         f32_row_to_bf16_kernel<<<HIDDEN / 256, 256, 0, s>>>(chain_hidden_ + std::size_t(i) * HIDDEN, chain_bf16_,
                                                             HIDDEN);
         check(cudaGetLastError(), "hidden row to bf16");
       }
     }
+    // The one synchronisation of the chain: the n ids the next verify needs, after every draft has run.
+    check(cudaMemcpyAsync(out_tokens, chain_ids_, std::size_t(n) * sizeof(int), cudaMemcpyDeviceToHost, s),
+          "draft chain readback");
+    check(cudaStreamSynchronize(s), "draft chain");
     if (timing) {
       timing->dense_ms = stages[0] + stages[2];
       timing->attn_ms = stages[1];
       timing->routed_ms = stages[3];
       timing->shared_ms = stages[4] + stages[5];
-      timing->head_ms = 0.0f;  // one pass a draft, timed by the caller's wall clock, not by chain events
+      timing->head_ms = 0.0f;  // one weight pass a draft, timed by the caller's wall clock, not by chain events
       timing->forward_ms = timing->dense_ms + timing->attn_ms + timing->routed_ms + timing->shared_ms;
     }
     return true;
