@@ -923,6 +923,7 @@ bool Decoder::ensure_batch_scratch(std::string* error) {
       const int WQKV = S::LIN_CONV_DIM + S::LIN_VALUE_DIM_TOT;
       const int WQGATE = Q_PROJ_ROWS + 2 * S::KV_DIM;
       a(&b.x, std::size_t(K) * S::HIDDEN);
+      a(&b.hshift, (std::size_t(K) + 1) * S::HIDDEN);
       a(&b.h, std::size_t(K) * S::HIDDEN);
       a(&b.h2, std::size_t(K) * S::HIDDEN);
       a(&b.y, std::size_t(K) * S::HIDDEN);

@@ -37,7 +37,8 @@ void MtpDrafter::release() {
   for (int d = 0; d < 2; ++d) {
     check(cudaSetDevice(devs[d]), "drafter free device");
     void* ps[] = {span_[d].hrows, span_[d].logits, span_[d].ids, span_[d].vals, span_[d].kv_k,
-                  span_[d].kv_v, span_[d].snap_k, span_[d].snap_v};
+                  span_[d].kv_v, span_[d].snap_k, span_[d].snap_v,
+                  span_[d].fe, span_[d].fx, span_[d].fn, span_[d].fq};
     for (void* p : ps) {
       if (p) cudaFree(p);
     }
@@ -89,6 +90,11 @@ bool MtpDrafter::init(Decoder& dec, int max_pos, std::string* error) {
       sp.voff[1] = sp.vrow[1] * std::size_t(max_pos);
       sp.snap_k = static_cast<unsigned char*>(alloc_on(dev, std::size_t(kChainMax) * (sp.vrow[0] + 32)));
       sp.snap_v = static_cast<unsigned char*>(alloc_on(dev, std::size_t(kChainMax) * (sp.vrow[1] + 32)));
+      // P1 fill scratch: four tile-row buffers, sized by the fill width.
+      sp.fe = static_cast<float*>(alloc_on(dev, std::size_t(kMtpFill) * S::HIDDEN * 4));
+      sp.fx = static_cast<float*>(alloc_on(dev, std::size_t(kMtpFill) * S::HIDDEN * 4));
+      sp.fn = static_cast<float*>(alloc_on(dev, std::size_t(kMtpFill) * S::HIDDEN * 4));
+      sp.fq = static_cast<float*>(alloc_on(dev, std::size_t(kMtpFill) * (Q_PROJ_ROWS + 2 * S::KV_DIM) * 4));
     }
     check(cudaSetDevice(dec.dev0_), "drafter pinned device");
     check(cudaMallocHost((void**)&ids_pinned_, 2 * kChainMax * sizeof(int)), "drafter pinned ids");
@@ -242,6 +248,152 @@ void MtpDrafter::close_card(int d, int i) {
 // Row-window snapshot/restore per plane: values rows [pos, pos+n) at the plane base, their scale
 // rows at voff + pos*32 — two compact D2D copies each, ~2 KB total. snap_pos binds the window to a
 // round; a restore for a different round is a no-op.
+bool MtpDrafter::fill_cache_batch(const int* tokens, const float* hidden, int n, int pos,
+                                  std::string* error) {
+  if (!dec_) {
+    *error = "MtpDrafter: not initialised";
+    return false;
+  }
+  if (!tokens || !hidden || n < 1 || n > kMtpFill * 64) {
+    *error = "MtpDrafter: bad fill call";
+    return false;
+  }
+  if (pos < 0 || pos + n > max_pos_) {
+    *error = "MtpDrafter: positions outside the drafter cache";
+    return false;
+  }
+  for (int i = 0; i < n; ++i) {
+    if (tokens[i] < 0 || tokens[i] >= VOCAB) {
+      *error = "MtpDrafter: fill token outside the vocabulary";
+      return false;
+    }
+  }
+  Decoder& dec = *dec_;
+  const Decoder::TpLayer& t = dec.layers_[S::LAYERS];
+  const int WQ = Q_PROJ_ROWS + 2 * S::KV_DIM;
+  try {
+    for (int done = 0; done < n; done += kMtpFill) {
+      const int tile = std::min(kMtpFill, n - done);
+      // fc inputs, per span: card 0 pre-norms the embedding rows, card 1 the shifted trunk residuals
+      // (hidden row i = the residual at pos+done+i-1, exactly what enter_card would feed row i's hidden
+      // half). Both land in the span's fe rows, so the fc call below is one shape.
+      for (int d = 0; d < 2; ++d) {
+        PerSpan& sp = span_[d];
+        dec.use(d);
+        const cudaStream_t st = dec.stream(d);
+        if (d == 0) {
+          for (int i = 0; i < tile; ++i)
+            check(dense::embedding_row(dec.embed_[0], tokens[done + i], sp.fe + std::size_t(i) * S::HIDDEN,
+                                       S::HIDDEN, st),
+                  "mtp fill embed");
+          check(kernels::rms_norm_rows(sp.fe, dec.mtp_.pre_fc_embedding[0], sp.fe, tile, S::HIDDEN, EPS, st),
+                "mtp fill pre-norm e");
+        } else {
+          check(kernels::rms_norm_rows(hidden + std::size_t(done) * S::HIDDEN, dec.mtp_.pre_fc_hidden[1], sp.fe,
+                                      tile, S::HIDDEN, EPS, st),
+                "mtp fill pre-norm h");
+        }
+        // fc at tile width, the same formats mtp_gemv picks per row (fp8 planes when QWEN38_MTP_FP8=1,
+        // bf16 otherwise); local inputs, so no span shift: fe rows are already the span's half.
+        if (dec.mtp_fp8_) {
+          kernels::Fp8GemvBatchArgs g;
+          g.w = dec.mtp_.fc.w[d];
+          g.scale = dec.mtp_.fc.scale;
+          g.x = sp.fe;
+          g.y = sp.fx;
+          g.rows = S::HIDDEN;
+          g.cols = dec.mtp_.fc.span_cols;
+          g.n = tile;
+          g.x_stride = S::HIDDEN;
+          g.y_stride = S::HIDDEN;
+          check(kernels::fp8_gemv_batch(g, st), "mtp fill fc fp8");
+        } else {
+          kernels::Bf16GemvBatchArgs g;
+          g.w = reinterpret_cast<const __nv_bfloat16*>(dec.mtp_.fc.w[d]);
+          g.x = sp.fe;
+          g.y = sp.fx;
+          g.rows = S::HIDDEN;
+          g.cols = dec.mtp_.fc.span_cols;
+          g.n = tile;
+          g.x_stride = S::HIDDEN;
+          g.y_stride = S::HIDDEN;
+          check(kernels::bf16_gemv_batch(g, st), "mtp fill fc bf16");
+        }
+      }
+      for (int d = 0; d < 2; ++d) {
+        dec.use(d);
+        dec.round(d, span_[d].fx, tile * S::HIDDEN);  // the fc's pair sum, same round the chain runs
+      }
+      // input norm, then k/v/q at tile width through the trunk's own batched matmul call.
+      for (int d = 0; d < 2; ++d) {
+        PerSpan& sp = span_[d];
+        dec.use(d);
+        const cudaStream_t st = dec.stream(d);
+        check(kernels::rms_norm_rows(sp.fx, t.input_norm[d], sp.fn, tile, S::HIDDEN, EPS, st), "mtp fill norm");
+        dec.gb(d, t.q_proj, sp.fn, S::HIDDEN, sp.fq, WQ, Q_PROJ_ROWS, tile);
+        dec.gb(d, t.k_proj, sp.fn, S::HIDDEN, sp.fq + Q_PROJ_ROWS, WQ, S::KV_DIM, tile);
+        dec.gb(d, t.v_proj, sp.fn, S::HIDDEN, sp.fq + Q_PROJ_ROWS + S::KV_DIM, WQ, S::KV_DIM, tile);
+      }
+      for (int d = 0; d < 2; ++d) {
+        dec.use(d);
+        dec.round(d, span_[d].fq, tile * WQ);
+      }
+      // Per row the store is the chain's own path minus everything the cache rows don't read: the
+      // q/gate split and norm+rope on the row's qgate, then the plane store. No attention, no MLP,
+      // no head: those outputs feed nothing for a prompt row.
+      for (int d = 0; d < 2; ++d) {
+        PerSpan& sp = span_[d];
+        dec.use(d);
+        Decoder::Acts& a = dec.acts_[d];
+        const cudaStream_t st = dec.stream(d);
+        for (int i = 0; i < tile; ++i) {
+          attn::SplitQGateArgs sq;
+          sq.qgate = sp.fq + std::size_t(i) * WQ;
+          sq.q = a.q;
+          sq.gate = a.gate;
+          sq.heads = S::HEADS;
+          sq.head_dim = HEAD_DIM;
+          check(attn::split_q_gate(sq, st), "mtp fill split");
+          attn::NormRopeArgs rp;
+          rp.q = a.q;
+          rp.k = sp.fq + std::size_t(i) * WQ + Q_PROJ_ROWS;
+          rp.q_weight = t.q_norm[d];
+          rp.k_weight = t.k_norm[d];
+          rp.pos = pos + done + i;
+          rp.eps = EPS;
+          check(attn::qk_norm_rope(rp, st), "mtp fill rope");
+          attn::DecodeAttnArgs da;
+          da.q = a.q;
+          da.k_new = sp.fq + std::size_t(i) * WQ + Q_PROJ_ROWS;
+          da.v_new = sp.fq + std::size_t(i) * WQ + Q_PROJ_ROWS + S::KV_DIM;
+          da.k_cache = sp.kv_k;
+          da.v_cache = sp.kv_v;
+          da.kv_type_k = attn::KvType::Q8_0;
+          da.kv_type_v = attn::KvType::Q4_0;
+          da.out = a.attn;
+          da.pos = pos + done + i;
+          da.max_pos = max_pos_;
+          da.head_begin = d * (S::HEADS / 2);
+          da.head_count = S::HEADS / 2;
+          da.kv_heads = 2;
+          da.kv_head_base = d * 2;
+          da.partial = nullptr;
+          da.splits = 0;
+          check(attn::decode_kv_store(da, st), "mtp fill store");
+        }
+      }
+    }
+    for (int d = 0; d < 2; ++d) {
+      dec.use(d);
+      check(cudaStreamSynchronize(dec.stream(d)), "mtp fill drain");
+    }
+    return true;
+  } catch (const std::exception& e) {
+    *error = e.what();
+    return false;
+  }
+}
+
 void MtpDrafter::snapshot_rows(int pos, int n) {
   if (!dec_ || n < 1 || n > kChainMax) return;
   for (int d = 0; d < 2; ++d) {

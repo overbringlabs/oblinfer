@@ -28,6 +28,8 @@
 
 namespace ingine::arch::qwen38 {
 
+class MtpDrafter;  // model/mtp.h — the pack's Phase-4 module; prefill's optional drafter argument
+
 class Decoder {
  public:
   friend class MtpDrafter;  // model/mtp.h — the pack's own Phase-4 module; shares the step's tables
@@ -59,9 +61,10 @@ class Decoder {
   // Phase 5 P0: ingest a prompt of `len` teacher-forced ids at positions pos..pos+len-1 in chunks of
   // kBatchMax rows (the driver of step_batch, prefill.cu). `next` is the greedy continuation of the
   // prompt's last row. Eager, like step_batch; the graph path is untouched and builds lazily on the
-  // first step() after the prompt.
+  // first step() after the prompt. With a drafter (P1), each chunk additionally fills the drafter's
+  // cache rows from the chunk's own residual tile — the same rows draft_chain would have stored.
   bool prefill(const int* ids, int len, int pos, int* next, std::string* error);
-
+  bool prefill(const int* ids, int len, int pos, int* next, MtpDrafter* drafter, std::string* error);
   // ---- the graph hooks of decode_graph.h (the capture module drives enqueue on one card's stream;
   // everything else here is the pack's own business) ----
   // The trunk residual row of span d after the last step (the MTP chain's h_0 input source).
@@ -215,6 +218,8 @@ class Decoder {
   static constexpr int kSnapWin = 4;   // 4-D snapshot rows per layer; deeper rejects replay
   struct BatchActs {
     float* x = nullptr;      // [8, HIDDEN] residual
+    float* hshift = nullptr; // [kBatchMax + 1, HIDDEN] prefill's shifted fc-hidden tile; row kBatchMax
+                             // is the carried residual of the previous chunk (P1, prefill.cu)
     float* h = nullptr;      // [8, HIDDEN]
     float* h2 = nullptr;     // [8, HIDDEN]
     float* y = nullptr;      // [8, HIDDEN]

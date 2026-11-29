@@ -34,6 +34,7 @@ class MtpDrafter {
  public:
   // The verify-width bound of the batched head kernels (kernels/batch/batch_gemv.h BATCH_MAX).
   static constexpr int kChainMax = 8;
+  static constexpr int kMtpFill = 8;  // tile width of fill_cache_batch (the trunk chunk width)
 
   MtpDrafter() = default;
   ~MtpDrafter();
@@ -53,6 +54,15 @@ class MtpDrafter {
   // the host array `out_tokens`. Round calls land in the decoder's rounds() like the step's.
   bool draft_chain(const int* tokens, const float* const* hidden0, int n, int pos, int* out_tokens,
                    std::string* error);
+
+  // Phase 5 P1: fill the drafter's own cache for `n` PROMPT rows without running its attention, MLP or head.
+  // Each row's fc consumes (embed(token_i), hidden[i]) — hidden is a device [n, HIDDEN] array holding the
+  // TRUNK hidden of the position BEFORE each row, i.e. shifted by one from step_batch's per-row outputs —
+  // and the pass writes only the k/v cache rows. The four weight reads (fc per span half, k, v) run at
+  // tile width so the plane traffic falls with the tile; the chain's sequential rounds/residuals that only
+  // attention outputs need are skipped entirely. Positions may be any monotonic ingest order; the plane is
+  // indexed by position. Returns the tile loop's first failure. (kMtpFillRows = 8: the trunk's chunk width.)
+  bool fill_cache_batch(const int* tokens, const float* hidden, int n, int pos, std::string* error);
 
   // The chain's row-0 h' buffer per span: after a draft_chain call, reading these device pointers
   // (in sync order) yields the last row's mtp.norm output — the hidden input the next self-fed
@@ -89,6 +99,13 @@ class MtpDrafter {
     void* kv_v = nullptr;      // Q4_0 — the drafter must not be the BF16 memory hog at 258k)
     unsigned char* snap_k = nullptr;   // [kChainMax] row windows: values rows then scale rows
     unsigned char* snap_v = nullptr;
+    // fill_cache_batch scratch (P1): tile rows of exactly the activations the cache path reads. Span 0's
+    // fe holds pre-normed embedding rows, span 1's the shifted trunk residuals; the trunk's own batch
+    // buffers are never touched. Nothing outside fill_cache_batch reads or writes these.
+    float* fe = nullptr;   // [kMtpFill, HIDDEN] fc input rows
+    float* fx = nullptr;   // [kMtpFill, HIDDEN] fc output partial rows (the round sums the pair)
+    float* fn = nullptr;   // [kMtpFill, HIDDEN] input-layernorm rows
+    float* fq = nullptr;   // [kMtpFill, Q_PROJ_ROWS + 2 * KV_DIM] q/k/v rows, the WQGATE layout
     std::size_t kb_bytes = 0, vb_bytes = 0;   // full plane sizes (alloc + clear only)
     std::size_t vrow[2] = {0, 0};             // bytes per position in the values array, K then V
     std::size_t voff[2] = {0, 0};             // offset where each plane's scale array begins

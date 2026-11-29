@@ -175,3 +175,10 @@ ingine_add_test(NAME kernels_qwen38_nvfp4_gemv2 SOURCES test_qwen38_nvfp4_gemv2.
 # One card.
 ingine_add_test(NAME kernels_qwen38_batch_attn4 SOURCES test_qwen38_batch_attn4.cpp
                 LIBS qwen38_batch ingine_kernels_quant CUDA::cudart ORACLE GPU TIMEOUT 900)
+
+# Bitwise gate for the batched GEMVs against the scalar kernels the batched paths must reproduce:
+# kernels::bf16_gemv_batch vs dense::gemv_bf16, kernels::fp8_gemv_batch vs quant::fp8_gemv, n = 1..8 over
+# three shapes. The verify/prefill/fill paths swap these under the same weights; an ulp between the pair
+# puts ulps in every batched row (Phase-5 P1 draft parity chased exactly this). One card.
+ingine_add_test(NAME kernels_qwen38_batch_gemv_bits SOURCES test_qwen38_batch_gemv_bits.cpp
+                LIBS qwen38_batch ingine_kernels_dense_ops ingine_kernels_quant CUDA::cudart GPU TIMEOUT 600)

@@ -1,20 +1,24 @@
-// Phase 5 P0 gate for the qwen38 pack: chunked prompt ingestion (Decoder::prefill, model/prefill.cu)
-// against the per-token step() ingest, on a real greedy stream.
+// Phase 5 P0+P1 gate for the qwen38 pack: chunked prompt ingestion (Decoder::prefill, model/prefill.cu)
+// against the per-token step() ingest on a real greedy stream, plus P1 drafter-cache parity: the chain
+// fed by prefill(..., &drafter) must draft exactly what the warm chain (draft_chain per prompt row)
+// drafts at the same positions.
 //
 //   - Build one coherent sequence: the MoE pack's anchor prompt, then greedy step() continuation out to
 //     kN ids. Every suffix of a greedy stream is its own continuation, so the baseline answer at any
-//     length L is ids[L..] from the pass that generated them.
+//     length L is ids[L..] from the pass that generated them. While p < kWarm, the pass also runs the
+//     warm n=1 chain (the drafter's row-by-row cache fill) and records an 8-chain draft probe at 512
+//     and 1024 for the P1 comparison.
 //   - Prefill a fresh decoder with ids[0..L) for L in {512, 1003, 1024, 4096}: prefill's `next` must equal
 //     ids[L], and the 16 greedy tokens from the prefill state must reproduce ids[L..L+16). 1003 is the
 //     ragged tail (125 chunks of 8 + 3).
-//   - Rates: per-token ingest over kN, chunked ingest at 1024 and 4096. The step_batch rounding contract
-//     (fp32-equal GDN scan, not bitwise) is exactly what the id gates measure against a router-free pack:
-//     any mismatch here is a defect to root-cause, not a regime to accept.
+//   - P1: a third decoder prefills with the drafter hook, probes the same two chains, compares.
+//   - Rates: per-token ingest over kN, chunked ingest at 1024 and 4096, and chunked+fill at 1024.
 // Run through /tmp/gpu-run.sh on supra (one model per box; the lock serializes).
 #include "common/test_util.h"
 
 #include "arch/qwen38/model/collective.h"
 #include "arch/qwen38/model/decoder.h"
+#include "arch/qwen38/model/mtp.h"
 #include "arch/qwen38/model/uploader.h"
 #include "core/safetensors.h"
 
@@ -36,6 +40,7 @@ namespace {
 
 constexpr int kN = 4200;   // the sequence the generation pass builds (prompt + greedy continuation)
 constexpr int kCont = 16;  // continuation tokens compared per length
+constexpr int kWarm = 1032;  // P1: rows the warm chain covers; the probe at kWarm needs tokens past it
 
 bool ok_all = true;
 
@@ -89,8 +94,23 @@ int main(int argc, char** argv) {
   }
 
   // ---- pass 1: the per-token baseline. Teacher-forced anchor prompt, greedy from there, timed.
+  // While p < kWarm the warm n=1 chain runs too (the drafter's row-by-row fill), and an 8-row draft
+  // chain probe at position kWarm becomes the P1 baseline. The chain touches only drafter planes and
+  // buffers the next step recomputes, so it cannot perturb the trunk stream.
   std::vector<int> ids = {1879, 314, 3377, 13, 271, 71093, 3237, 198};
   const int max_pos = kN + kCont + 16;
+  std::vector<int> warmProbe;  // the 8 draft tokens from the baseline chain probe at kWarm
+  float* stash[2] = {nullptr, nullptr};  // the trunk residual row at kWarm-1, per card, for the probe's hidden0
+  cudaSetDevice(0);
+  if (cudaMalloc((void**)&stash[0], std::size_t(qwen::HIDDEN) * 4) != cudaSuccess) {
+    std::printf("FAIL stash alloc\n");
+    return 1;
+  }
+  cudaSetDevice(1);
+  if (cudaMalloc((void**)&stash[1], std::size_t(qwen::HIDDEN) * 4) != cudaSuccess) {
+    std::printf("FAIL stash alloc\n");
+    return 1;
+  }
   double token_ingest_s = 0.0;
   {
     qwen::Decoder dec;
@@ -98,7 +118,13 @@ int main(int argc, char** argv) {
       std::printf("FAIL gen decoder init: %s\n", error.c_str());
       return 1;
     }
+    qwen::MtpDrafter dr;
+    if (!dr.init(dec, max_pos, &error)) {
+      std::printf("FAIL gen drafter init: %s\n", error.c_str());
+      return 1;
+    }
     int tok = ids[0];
+    int warmtmp = -1;
     const auto t0 = std::chrono::steady_clock::now();
     for (int i = 0; i < kN; ++i) {
       int next = -1;
@@ -111,11 +137,42 @@ int main(int argc, char** argv) {
         tok = next;
         ids.push_back(next);
       }
+      if (i + 1 == kWarm) {
+        // The residual row h(kWarm-1) the probe's chain needs; the loop overwrites acts.x after this, so
+        // take the copy now, per card.
+        cudaSetDevice(0);
+        cudaMemcpy(stash[0], dec.residual(0), std::size_t(qwen::HIDDEN) * 4, cudaMemcpyDeviceToDevice);
+        cudaSetDevice(1);
+        cudaMemcpy(stash[1], dec.residual(1), std::size_t(qwen::HIDDEN) * 4, cudaMemcpyDeviceToDevice);
+        cudaSetDevice(0);
+      }
+      if (i + 1 < kWarm) {  // the warm chain for row i+1, fed by the residual the step just left
+        std::vector<const float*> h = {dec.residual(0), dec.residual(1)};
+        int t = ids[size_t(i) + 1];
+        if (!dr.draft_chain(&t, h.data(), 1, i + 1, &warmtmp, &error)) {
+          std::printf("FAIL gen warm chain %d: %s\n", i, error.c_str());
+          return 1;
+        }
+      }
     }
     token_ingest_s = secs(t0, std::chrono::steady_clock::now());
-    std::printf("INFO per-token ingest: %zu ids in %.1f s = %.1f tok/s\n", ids.size(), token_ingest_s,
-                double(ids.size()) / token_ingest_s);
+    std::printf("INFO per-token ingest (+warm to %d): %zu ids in %.1f s = %.1f tok/s\n", kWarm, ids.size(),
+                token_ingest_s, double(ids.size()) / token_ingest_s);
+    // The P1 baseline probe, outside the timed loop: 8-row chain at kWarm over the now-existing tokens,
+    // seeded from the stashed residual. Rows 1..kWarm-1 of the drafter cache are warm-filled; rows past
+    // the frontier are filled by the chain itself, exactly like a speculative round would.
+    {
+      std::vector<int> ptok(ids.begin() + kWarm, ids.begin() + kWarm + 8);
+      std::vector<const float*> h = {stash[0], stash[1]};
+      std::vector<int> out(8, -1);
+      if (!dr.draft_chain(ptok.data(), h.data(), 8, kWarm, out.data(), &error)) {
+        std::printf("FAIL gen probe chain: %s\n", error.c_str());
+        return 1;
+      }
+      warmProbe = out;
+    }
     std::fflush(stdout);
+    dr.release();
   }
 
   // ---- pass 2: chunked ingest at several lengths, continuations against the self-generated stream.
@@ -156,6 +213,72 @@ int main(int argc, char** argv) {
       std::fflush(stdout);
     }
   }
+
+  // ---- pass 3: P1 parity. prefill + drafter fill at kWarm rows, then the same probe chain: the eight
+  // drafts must be identical to the warm chain's, because the fill path must leave the same k/v rows.
+  if (warmProbe.empty()) {
+    std::printf("FAIL warm probe never ran (ids too short)\n");
+    return 1;
+  }
+  {
+    qwen::Decoder dec;
+    if (!dec.init(arena, max_pos, &error)) {
+      std::printf("FAIL fill decoder init: %s\n", error.c_str());
+      return 1;
+    }
+    qwen::MtpDrafter dr;
+    if (!dr.init(dec, max_pos, &error)) {
+      std::printf("FAIL fill drafter init: %s\n", error.c_str());
+      return 1;
+    }
+    int nx = -1;
+    const auto t2 = std::chrono::steady_clock::now();
+    if (!dec.prefill(ids.data(), kWarm, 0, &nx, &dr, &error)) {
+      std::printf("FAIL prefill+fill: %s\n", error.c_str());
+      return 1;
+    }
+    const double fill_s = secs(t2, std::chrono::steady_clock::now());
+    std::printf("INFO prefill+fill L=%d in %.2f s = %.1f tok/s\n", kWarm, fill_s, double(kWarm) / fill_s);
+    std::vector<int> ptok(ids.begin() + kWarm, ids.begin() + kWarm + 8);
+    std::vector<int> outA(8, -1), outB(8, -1);
+    // (a) the P1 claim proper: with the SAME hidden0 the warm pass used (the stash buffers), the eight
+    // drafts must be identical — that isolates the fill's k/v cache rows, nothing else differs.
+    std::vector<const float*> hstash = {stash[0], stash[1]};
+    if (!dr.draft_chain(ptok.data(), hstash.data(), 8, kWarm, outA.data(), &error)) {
+      std::printf("FAIL fill probe (stash): %s\n", error.c_str());
+      return 1;
+    }
+    int bad = -1;
+    for (int j = 0; j < 8; ++j) {
+      if (outA[size_t(j)] != warmProbe[size_t(j)] && bad < 0) bad = j;
+    }
+    std::printf("INFO probes: warm=[%d %d %d %d %d %d %d %d] fill=[%d %d %d %d %d %d %d %d]\n",
+                warmProbe[0], warmProbe[1], warmProbe[2], warmProbe[3], warmProbe[4], warmProbe[5],
+                warmProbe[6], warmProbe[7], outA[0], outA[1], outA[2], outA[3], outA[4], outA[5], outA[6],
+                outA[7]);
+    check(bad < 0, "P1 cache parity: fill vs warm drafts, identical hidden0 (first divergence: " +
+                       (bad < 0 ? std::string("none") : std::to_string(bad)) + ")");
+    // (b) the serving-flow probe: hidden0 taken from the batched residual row, which differs from the
+    // step() residual by step_batch's documented fp32 GDN rounding. Divergence here is acceptance noise
+    // (spec decode keeps output ids-identical by construction); reported, not gated.
+    const int lrow = (kWarm - 1) % 8;
+    std::vector<const float*> hbatch = {dec.batch_hidden(0) + std::size_t(lrow) * qwen::HIDDEN,
+                                        dec.batch_hidden(1) + std::size_t(lrow) * qwen::HIDDEN};
+    if (!dr.draft_chain(ptok.data(), hbatch.data(), 8, kWarm, outB.data(), &error)) {
+      std::printf("FAIL fill probe (batched h): %s\n", error.c_str());
+      return 1;
+    }
+    int flips = 0;
+    for (int j = 0; j < 8; ++j) flips += outB[size_t(j)] != warmProbe[size_t(j)];
+    std::printf("INFO serving-flow probe: %d/8 drafts differ under batched-row hidden0 (reported, "
+                "spec-output parity is gated separately)\n", flips);
+    std::fflush(stdout);
+    dr.release();
+  }
+  cudaSetDevice(0);
+  cudaFree(stash[0]);
+  cudaSetDevice(1);
+  cudaFree(stash[1]);
 
   std::printf(ok_all ? "ALL PASS\n" : "FAILURES\n");
   return ok_all ? 0 : 1;

@@ -11,12 +11,18 @@
 // the qwen35moe P0 audit there is no discrete-flip escape hatch to blame: a mismatch is a defect to
 // root-cause against the committed states, not a rounding regime to accept.
 #include "arch/qwen38/model/decoder.h"
+#include "arch/qwen38/model/mtp.h"
 
 #include <algorithm>
 
 namespace ingine::arch::qwen38 {
 
 bool Decoder::prefill(const int* ids, int len, int pos, int* next, std::string* error) {
+  return prefill(ids, len, pos, next, nullptr, error);
+}
+
+bool Decoder::prefill(const int* ids, int len, int pos, int* next, MtpDrafter* drafter,
+                      std::string* error) {
   if (!ids || !next) {
     if (error) *error = "prefill: null argument";
     return false;
@@ -31,9 +37,52 @@ bool Decoder::prefill(const int* ids, int len, int pos, int* next, std::string* 
   }
   int scratch[kBatchMax];
   int last = 0;  // the row of the final chunk that carries the prompt's last token
+  if (drafter) {
+    // P1: the carried fc-hidden for the very first chunk. Position pos-1's residual is unknown to a
+    // cold fill (the warm chain never runs at p=0 either), so row 0 of chunk 0 gets zeros; every
+    // later chunk carries the true residual of its predecessor's last row. The batch scratch is
+    // lazily created by step_batch and hshift lives in it, so make sure it exists before touching it.
+    if (!ensure_batch_scratch(error)) return false;
+    use(1);
+    if (cudaMemsetAsync(batch_[1].hshift + std::size_t(kBatchMax) * Qwen38Shape::HIDDEN, 0,
+                        sizeof(float) * Qwen38Shape::HIDDEN, stream(1)) != cudaSuccess) {
+      if (error) *error = "prefill: carried residual clear failed";
+      return false;
+    }
+  }
   for (int p = 0; p < len;) {
     const int n = std::min(len - p, kBatchMax);
     if (!step_batch(ids + p, n, pos + p, scratch, error)) return false;
+    if (drafter) {
+      use(1);
+      const cudaStream_t st = stream(1);
+      float* hs = batch_[1].hshift;
+      const float* carry = hs + std::size_t(kBatchMax) * Qwen38Shape::HIDDEN;
+      const float* res = batch_hidden(1);  // valid until the next step_batch
+      if (cudaMemcpyAsync(hs, carry, sizeof(float) * Qwen38Shape::HIDDEN, cudaMemcpyDeviceToDevice, st) !=
+          cudaSuccess) {
+        if (error) *error = "prefill: shift copy failed";
+        return false;
+      }
+      if (n > 1 && cudaMemcpyAsync(hs + Qwen38Shape::HIDDEN, res,
+                                   sizeof(float) * Qwen38Shape::HIDDEN * (n - 1), cudaMemcpyDeviceToDevice,
+                                   st) != cudaSuccess) {
+        if (error) *error = "prefill: shift copy failed";
+        return false;
+      }
+      if (cudaMemcpyAsync(const_cast<float*>(carry), res + std::size_t(n - 1) * Qwen38Shape::HIDDEN,
+                          sizeof(float) * Qwen38Shape::HIDDEN, cudaMemcpyDeviceToDevice, st) != cudaSuccess) {
+        if (error) *error = "prefill: carry copy failed";
+        return false;
+      }
+      // P1 parity rule: position 0 is never in the drafter's cache — the warm chain starts its loop at
+      // row 1, so the plane's row 0 holds zeros in the established flow. Match that: skip row 0 of the
+      // first chunk (its fc-hidden half would have no defined predecessor anyway).
+      const int fstart = (pos + p == 0) ? 1 : 0;
+      if (n > fstart && !drafter->fill_cache_batch(ids + p + fstart, hs + fstart * Qwen38Shape::HIDDEN,
+                                                   n - fstart, pos + p + fstart, error))
+        return false;
+    }
     p += n;
     last = n - 1;
   }
