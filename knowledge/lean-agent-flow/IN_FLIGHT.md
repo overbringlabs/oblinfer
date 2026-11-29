@@ -6,15 +6,13 @@ A claim older than ~15 minutes with no matching fresh write is stale — delete 
 This file is a whiteboard, not a ledger.
 
 ```
-## agent: qwen35moe-verify-moe   since: 2026-11-29T15:10Z
-writing: native/src/arch/qwen35moe/model/decoder.{h,cu}  native/src/arch/qwen35moe/kernels/batch/*
-         native/src/arch/qwen35moe/model/uploader.{h,cpp}
-         native/tests/model/test_qwen35moe_step_batch.cpp  native/tests/kernels/test_qwen35moe_batch.cpp
-         native/tests/*/CMakeLists.txt (append-only)
-tree:    /home/tisaak/work/ob-xp on supra (rsynced from this checkout); no other ob-* touched
-next:    attribute verify's routed-expert 6.33 ms (gate/up 2-row pass, down, plan, shared, 2 rounds) with
-         env-gated events in tp_batch_moe; fix the term; ep arena align_up(cursor,256) first.
-steps:   baseline build, attribution run, fix, n table + loop both modes, gates a-f. Lock per run.
+## agent: qwen38-parity   since: 2026-11-29T13:55Z
+writing: native/src/arch/qwen38/kernels/batch/batch_attn.{cu,h}  native/tests/kernels/test_qwen38_batch_attn4.cpp
+         native/tests/kernels/CMakeLists.txt (append-only if a new target)  knowledge ledgers (this step's rows)
+next:    MMA verify attention (T-20261129-01): port qwen35moe attn_mma primitives into a batch_verify mma
+         shape (16 (head,query) rows per m16 tile, staged f16 KV, fp64-bound 2.4e-4), build + unit locally
+         on the 5060 Ti, then one supra row for the 262144 rate + ids-at-depth gate.
+rulings: D-20261129-01 taken (wire parked behind this row; counters = differential A/B).
 ```
 
 ## Coordination note — GPU lock discipline (from the qwen35moe session)

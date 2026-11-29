@@ -1,9 +1,10 @@
 ---
 id: T-20261128-02
 date: 2026-11-28
-status: awaiting-decision
-trigger: Owner ruling. Unparks when Phase 4 lands and n=1 parity-vs-speed is re-weighed, or when the
-  DMA-staged port turns out insufficient and the 4.3 ms exchange term still hurts.
+status: parked
+trigger: Ruled 2026-11-29 (D-20261129-01, delegation): park behind the MMA verify row. Unparks when
+  T-20261129-01 lands and the exchange term is still the biggest non-weight cost in the round; then
+  flag + flip-rate report, decide on data.
 areas: [gpu, qwen38]
 question: >
   Should the exchange wire move from fp32 to bf16? It halves the byte-bound exchange term (~4.3 → ~2.2

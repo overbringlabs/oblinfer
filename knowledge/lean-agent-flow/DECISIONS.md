@@ -39,3 +39,4 @@ question: What this ruling decides
 | **DSpark on the eager step** (2026-11-24, standing) | serving, gpu | Isaak A: spec verifies eagerly across the two devices; dual graphs later. Prefill one token per step under EP. | `decisions/20261124_ep-spec-eager.md` |
 | **PCIe EP, not PP** (2026-11-24, superseded by D-20261124-04) | serving, gpu | Same-day: PP is back on the table. | `decisions/20261124_pcie-ep-not-pp.md` |
 | **Target checkpoint set** (2026-11-25, standing) | scope, serving | These specific NVFP4 checkpoints define support per pack; Qwen3.5-9B/4B stay shapes only. | `decisions/20261125_target-checkpoints.md` |
+| **Speed rulings delegated** (2026-11-29, standing) | qwen38, process | Owner delegated the remaining speed-vs-parity calls; gates stay exact; wire parked behind MMA, counters via differential A/B. | `decisions/20261129_speed-rulings-delegated.md` |
