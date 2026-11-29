@@ -55,6 +55,7 @@ constexpr int kWindow = 4096;          // rows the full-depth oracle looks at
 constexpr int kShallow = 16384;        // rows whose q8_0 K + q4_0 V planes fit an L2 (16 MB of cache rows)
 constexpr int kBatch = 4;              // the four-query shape's width
 constexpr int kIters = 50;             // rate: launches per path per width
+constexpr int kSplitMax = 92;          // widest splits arm (the mma shape wants more blocks than 23 x 2)
 
 bool ok_all = true;
 long checks_run = 0;
@@ -202,24 +203,27 @@ std::vector<double> oracle(const Planes& p, const std::vector<float>& q, int n, 
 // and it against rms(ref): the pack's house metric, and the one that separates an arithmetic difference from a
 // structural one. The other 12 heads of every row are another card's output and are never read here.
 struct Diff {
-  double max_abs = 0.0, ref_rms = 0.0, ratio = 0.0;
+  double max_abs = 0.0, ref_rms = 0.0, ratio = 0.0, err_rms = 0.0;
 };
 
 template <class REF>
 Diff diff_window(const std::vector<float>& got, const REF& ref, int n) {
   Diff res;
-  double sq = 0.0;
+  double sq = 0.0, esq = 0.0;
   long count = 0;
   for (int t = 0; t < n; ++t) {
     for (int hh = 0; hh < kHeadsPerCard; ++hh) {
       for (int k = 0; k < D; ++k) {
         const std::size_t i = (std::size_t(t) * H + hh) * D + k;
         sq += double(ref[i]) * double(ref[i]);
+        const double e = double(got[i]) - double(ref[i]);
+        esq += e * e;
         ++count;
       }
     }
   }
   res.ref_rms = std::sqrt(sq / double(count));
+  res.err_rms = std::sqrt(esq / double(count));
   for (int t = 0; t < n; ++t) {
     for (int hh = 0; hh < kHeadsPerCard; ++hh) {
       for (int k = 0; k < D; ++k) {
@@ -232,11 +236,24 @@ Diff diff_window(const std::vector<float>& got, const REF& ref, int n) {
   return res;
 }
 
+// The tensor-core gate the house already uses for mma attention (qwen35moe prefill_attn): staged f16 operands
+// put the rms error at the 2.6e-4..3.9e-4 floor and the worst element an order higher, so the two statistics
+// are bounded separately — rms <= 1e-3 of ref rms, max <= 2e-2 of it. A localised fault cannot hide under the
+// average; a drifting average cannot hide under the tail.
+void check_mma(const Diff& d, const std::string& tag) {
+  const double er = d.ref_rms > 0.0 ? d.err_rms / d.ref_rms : d.err_rms;
+  std::printf("  %s: rms=%.3e max=%.3e\n", tag.c_str(), er, d.ratio);
+  std::fflush(stdout);
+  check(er <= 1e-3, tag + " mma rms bound: rms=" + std::to_string(er));
+  check(d.ratio <= 2e-2, tag + " mma max bound: max=" + std::to_string(d.ratio));
+}
+
 // One card's verify block: q / k_new / v_new, the two cache planes, the split states and the output.
 struct Fixture {
   Planes planes;                    // host images, as uploaded
   std::vector<float> hq, hk, hv;    // q [n, H, D], k_new / v_new [n, KV, D]
-  float *dq = nullptr, *dk = nullptr, *dv = nullptr, *dout = nullptr, *dout_pair = nullptr;
+  float *dq = nullptr, *dk = nullptr, *dv = nullptr, *dout = nullptr, *dout_pair = nullptr,
+        *dout_mma = nullptr;
   void *kc = nullptr, *vc = nullptr;
   bk::BatchSplitState* partial = nullptr;
 
@@ -254,9 +271,11 @@ struct Fixture {
     INGINE_TEST_CUDA(cudaMalloc(&dv, hv.size() * sizeof(float)));
     INGINE_TEST_CUDA(cudaMalloc(&dout, hq.size() * sizeof(float)));
     INGINE_TEST_CUDA(cudaMalloc(&dout_pair, hq.size() * sizeof(float)));
+    INGINE_TEST_CUDA(cudaMalloc(&dout_mma, hq.size() * sizeof(float)));
     INGINE_TEST_CUDA(cudaMalloc(&kc, planes.k.size()));
     INGINE_TEST_CUDA(cudaMalloc(&vc, planes.v.size()));
-    INGINE_TEST_CUDA(cudaMalloc(&partial, sizeof(bk::BatchSplitState) * kHeadsPerCard * kSplits));
+    INGINE_TEST_CUDA(
+        cudaMalloc(&partial, sizeof(bk::BatchSplitState) * kHeadsPerCard * kSplitMax));
     INGINE_TEST_CUDA(cudaMemcpy(dq, hq.data(), hq.size() * sizeof(float), cudaMemcpyHostToDevice));
     INGINE_TEST_CUDA(cudaMemcpy(dk, hk.data(), hk.size() * sizeof(float), cudaMemcpyHostToDevice));
     INGINE_TEST_CUDA(cudaMemcpy(dv, hv.data(), hv.size() * sizeof(float), cudaMemcpyHostToDevice));
@@ -270,10 +289,11 @@ struct Fixture {
     cudaFree(dv);
     cudaFree(dout);
     cudaFree(dout_pair);
+    cudaFree(dout_mma);
     cudaFree(kc);
     cudaFree(vc);
     cudaFree(partial);
-    dq = dk = dv = dout = dout_pair = nullptr;
+    dq = dk = dv = dout = dout_pair = dout_mma = nullptr;
     kc = vc = nullptr;
     partial = nullptr;
   }
@@ -301,11 +321,15 @@ struct Fixture {
     return a;
   }
 
-  std::vector<float> run(int n, int pos0, int splits, bool pair_path) const {
+  // path 0 = the dispatched entry (batch_attention: mma / four / pair by the shapes' rules),
+  // path 1 = the pair shape forced, path 2 = the mma shape forced.
+  std::vector<float> run(int n, int pos0, int splits, int path) const {
     bk::BatchAttnArgs a = args(n, pos0, splits);
-    a.out = pair_path ? dout_pair : dout;
+    a.out = path == 1 ? dout_pair : (path == 2 ? dout_mma : dout);
     INGINE_TEST_CUDA(cudaMemset(a.out, 0, std::size_t(kBatch) * H * D * sizeof(float)));
-    const cudaError_t err = pair_path ? bk::batch_attention_pair(a, nullptr) : bk::batch_attention(a, nullptr);
+    const cudaError_t err = path == 1   ? bk::batch_attention_pair(a, nullptr)
+                            : path == 2 ? bk::batch_attention_mma(a, nullptr)
+                                        : bk::batch_attention(a, nullptr);
     INGINE_CHECK(err == cudaSuccess);
     INGINE_TEST_CUDA(cudaDeviceSynchronize());
     std::vector<float> got(std::size_t(n) * H * D);
@@ -350,13 +374,19 @@ void correctness_small() {
       f.upload(p, 0x5DEECE66Dull);
       for (int n = 1; n <= kBatch; ++n) {
         const int pos0 = kSmall - n;
-        const std::vector<float> four = f.run(n, pos0, splits, false);
+        const std::vector<float> four = f.run(n, pos0, splits, 0);
         const Planes stored = f.read_back();  // the bytes this width left: the store writes its own rows
         const std::vector<double> ref = oracle(stored, f.hq, n, pos0, kSmall);
         const Diff d = diff_window(four, ref, n);
         check(d.ratio <= 5e-3, "four n=" + std::to_string(n) + " kv=" + name(p.tk) + "/" + name(p.tv) +
                                    " splits=" + std::to_string(splits) + " vs fp64: ratio=" +
                                    std::to_string(d.ratio) + " max_abs=" + std::to_string(d.max_abs));
+        // The mma arm is forced through the dedicated entry (dispatch picks pair at this depth). Gate is the
+        // house tensor-core pair of bounds: rms <= 1e-3 and worst element <= 2e-2, against the fp64 reference.
+        const std::vector<float> mma = f.run(n, pos0, splits, 2);
+        const Diff dm = diff_window(mma, ref, n);
+        check_mma(dm, "mma n=" + std::to_string(n) + " kv=" + name(p.tk) + "/" + name(p.tv) +
+                          " splits=" + std::to_string(splits) + " vs fp64");
       }
       f.release();
     }
@@ -377,11 +407,14 @@ void correctness_tail() {
   f.upload(p, 0xA5A5A5A5ull);
   for (int n = 1; n <= kBatch; ++n) {
     const int pos0 = p.rows - n;
-    const std::vector<float> four = f.run(n, pos0, 1, false);
+    const std::vector<float> four = f.run(n, pos0, 1, 0);
     const Planes stored = f.read_back();
     const std::vector<double> ref = oracle(stored, f.hq, n, pos0, p.rows);
     const Diff d = diff_window(four, ref, n);
     check(d.ratio <= 5e-3, "four n=" + std::to_string(n) + " tail column vs fp64: ratio=" + std::to_string(d.ratio));
+    const std::vector<float> mma = f.run(n, pos0, 1, 2);
+    const Diff dm = diff_window(mma, ref, n);
+    check_mma(dm, "mma n=" + std::to_string(n) + " tail column vs fp64");
   }
   f.release();
 }
@@ -403,13 +436,17 @@ void depth_exactness_and_flip() {
     f.upload(p, 0xBADC0DEull);
     for (int n : {3, 4}) {
       const int pos0 = kDepth - n;
-      const std::vector<float> four = f.run(n, pos0, kSplits, false);
+      // At this depth the dispatch itself picks the mma shape (kVerifyMmaDepth = 131072), so the dispatched
+      // arm carries the tensor-core bounds; the four-query shape's own depth gate is the one landed with
+      // 375cc4c (the pair-forced arm here is the structural reference either way).
+      const std::vector<float> four = f.run(n, pos0, kSplits, 0);
       const Planes stored = f.read_back();
       const std::vector<double> ref = oracle(stored, f.hq, n, pos0, kWindow);
       const Diff d = diff_window(four, ref, n);
-      check(d.ratio <= 5e-3, "four n=" + std::to_string(n) + " depth " + std::to_string(kDepth) +
-                                 " (last " + std::to_string(kWindow) + " rows + exact zero-row mass): ratio=" +
-                                 std::to_string(d.ratio) + " max_abs=" + std::to_string(d.max_abs));
+      check_mma(d, "disp n=" + std::to_string(n) + " depth " + std::to_string(kDepth) + " vs fp64");
+      const std::vector<float> mma = f.run(n, pos0, kSplits, 2);
+      const Diff dm = diff_window(mma, ref, n);
+      check_mma(dm, "mma n=" + std::to_string(n) + " depth " + std::to_string(kDepth) + " vs fp64");
     }
     f.release();
   }
@@ -428,15 +465,20 @@ void depth_exactness_and_flip() {
     f.upload(p, 0x0BADF00Dull);
     for (int n : {3, 4}) {
       const int pos0 = kDepth - n;
-      const std::vector<float> four = f.run(n, pos0, kSplits, false);
-      const std::vector<float> pair = f.run(n, pos0, kSplits, true);
+      const std::vector<float> four = f.run(n, pos0, kSplits, 0);
+      const std::vector<float> pair = f.run(n, pos0, kSplits, 1);
       const Diff d = diff_window(four, pair, n);
-      std::printf("flip risk n=%d: max |four - pair| = %.3e, over rms(pair) = %.3e, ratio %.3e\n", n, d.max_abs,
+      // At this depth the dispatched arm IS the mma shape (ladder), so the difference against the pair
+      // reference is the tensor-core tail, bounded by the house pair of statistics. The FFMA four-vs-pair
+      // 1e-4 flip gate landed with 375cc4c; this file has no four-forced entry any more.
+      std::printf("flip risk n=%d: max |disp - pair| = %.3e, over rms(pair) = %.3e, ratio %.3e\n", n, d.max_abs,
                   d.ref_rms, d.ratio);
-      // Not a bit-exactness gate: the two shapes group their sums differently on purpose. This catches a
-      // structural difference (a wrong row, a wrong column cut, a wrong head map), which is orders larger.
-      check(d.ratio <= 1e-4, "four vs pair n=" + std::to_string(n) + " at depth " + std::to_string(kDepth) +
-                                 ": ratio=" + std::to_string(d.ratio));
+      check_mma(d, "disp vs pair n=" + std::to_string(n) + " at depth " + std::to_string(kDepth));
+      const std::vector<float> mma = f.run(n, pos0, kSplits, 2);
+      const Diff dm = diff_window(mma, pair, n);
+      std::printf("flip risk n=%d: max |mma - pair| = %.3e, over rms(pair) = %.3e, ratio %.3e\n", n, dm.max_abs,
+                  dm.ref_rms, dm.ratio);
+      check_mma(dm, "mma vs pair n=" + std::to_string(n) + " at depth " + std::to_string(kDepth));
     }
     f.release();
   }
@@ -461,14 +503,18 @@ void rate_at(int depth, const char* what) {
   cudaEvent_t t0, t1;
   cudaEventCreate(&t0);
   cudaEventCreate(&t1);
-  auto time_path = [&](int n, bool pair_path) {
+  auto time_path = [&](int n, int path) {
     bk::BatchAttnArgs hot = f.args(n, depth - n, kSplits);
-    hot.out = pair_path ? f.dout_pair : f.dout;
-    (pair_path ? bk::batch_attention_pair(hot, nullptr) : bk::batch_attention(hot, nullptr));
+    hot.out = path == 1 ? f.dout_pair : (path == 2 ? f.dout_mma : f.dout);
+    (path == 1   ? bk::batch_attention_pair(hot, nullptr)
+     : path == 2 ? bk::batch_attention_mma(hot, nullptr)
+                 : bk::batch_attention(hot, nullptr));
     cudaDeviceSynchronize();
     cudaEventRecord(t0);
     for (int i = 0; i < kIters; ++i) {
-      (pair_path ? bk::batch_attention_pair(hot, nullptr) : bk::batch_attention(hot, nullptr));
+      (path == 1   ? bk::batch_attention_pair(hot, nullptr)
+       : path == 2 ? bk::batch_attention_mma(hot, nullptr)
+                   : bk::batch_attention(hot, nullptr));
     }
     cudaEventRecord(t1);
     cudaEventSynchronize(t1);
@@ -484,19 +530,55 @@ void rate_at(int depth, const char* what) {
   const double dim_bytes = 1.0 + 0.5 + 2.0 / bk::KV_BLOCK + 2.0 / bk::KV_BLOCK;
   const double pair_heads = double(kHeadsPerCard) / 2.0;
 
-  std::printf("%-2s %-9s %-9s %-9s %-8s %-11s %-11s\n", "n", "pair ms", "four ms", "ratio", "per query",
-              "pair GB/s", "four GB/s");
+  std::printf("%-2s %-9s %-9s %-9s %-9s %-9s %-8s %-11s %-11s %-11s\n", "n", "pair ms", "four ms", "ratio",
+              "mma ms", "mma ratio", "per query", "pair GB/s", "four GB/s", "mma GB/s");
   for (int n = 1; n <= kBatch; ++n) {
-    const double old_ms = time_path(n, true);
-    const double new_ms = time_path(n, false);
+    const double old_ms = time_path(n, 1);
+    const double new_ms = time_path(n, 0);
+    const double mma_ms = time_path(n, 2);
     const int pair_blocks = n > 1 ? (n + 1) / 2 : 1;
     const double old_bytes = pair_blocks * pair_heads * depth * D * dim_bytes;
     const double new_bytes = pair_heads * depth * D * dim_bytes;
-    std::printf("%-2d %-9.4f %-9.4f %-9.3f %-8.4f %-11.1f %-11.1f\n", n, old_ms, new_ms, new_ms / old_ms,
-                new_ms / n, old_bytes / (old_ms * 1e6), new_bytes / (new_ms * 1e6));
+    std::printf("%-2d %-9.4f %-9.4f %-9.3f %-9.4f %-9.3f %-8.4f %-11.1f %-11.1f %-11.1f\n", n, old_ms, new_ms,
+                new_ms / old_ms, mma_ms, mma_ms / old_ms, new_ms / n, old_bytes / (old_ms * 1e6),
+                new_bytes / (new_ms * 1e6), new_bytes / (mma_ms * 1e6));
     std::fflush(stdout);
   }
   std::printf("(per query = the four-query shape's ms divided by n; GB/s counts the rows the blocks ask for)\n");
+  cudaEventDestroy(t0);
+  cudaEventDestroy(t1);
+  f.release();
+}
+
+// The mma shape runs head_count / 6 blocks in x, a third of the pair shape's, so the splits carry the block
+// count that fills the card. This finds the splits the mma dispatch should ask the decoder for.
+void rate_mma_splits() {
+  std::printf("\n-- mma splits sweep at %d rows, n = 4, q8_0 K / q4_0 V\n", kDepth);
+  Planes p;
+  p.tk = bk::KvType::Q8_0;
+  p.tv = bk::KvType::Q4_0;
+  p.rows = kDepth;
+  p.k = make_plane(p.tk, p.rows, 0, 0xFEEDFACEull);
+  p.v = make_plane(p.tv, p.rows, 0, 0xCAFEBABEull);
+  Fixture f;
+  f.upload(p, 0x13579BDFull);
+  cudaEvent_t t0, t1;
+  cudaEventCreate(&t0);
+  cudaEventCreate(&t1);
+  for (const int s : {23, 46, 70, 92}) {
+    bk::BatchAttnArgs hot = f.args(kBatch, kDepth - kBatch, s);
+    hot.out = f.dout_mma;
+    bk::batch_attention_mma(hot, nullptr);
+    cudaDeviceSynchronize();
+    cudaEventRecord(t0);
+    for (int i = 0; i < kIters; ++i) bk::batch_attention_mma(hot, nullptr);
+    cudaEventRecord(t1);
+    cudaEventSynchronize(t1);
+    float ms = 0.0f;
+    cudaEventElapsedTime(&ms, t0, t1);
+    std::printf("splits=%-3d n=4 mma %.4f ms\n", s, double(ms) / kIters);
+    std::fflush(stdout);
+  }
   cudaEventDestroy(t0);
   cudaEventDestroy(t1);
   f.release();
@@ -508,6 +590,7 @@ void rate() {
   // The dispatch depth constant needs the crossover: where saving the second column pass stops being worth
   // the halved resident warps. The two fixed rows bracket it; these find where the ratio crosses 1.0.
   for (const int d : {32768, 65536, 131072}) rate_at(d, "crossover sweep");
+  rate_mma_splits();
 }
 
 }  // namespace

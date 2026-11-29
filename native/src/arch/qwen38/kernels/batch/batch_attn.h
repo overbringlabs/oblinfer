@@ -94,6 +94,10 @@ cudaError_t batch_attention_split(const BatchAttnArgs& args, cudaStream_t stream
 // The pair shape end to end, whatever the width: the two-queries-per-block kernel the n > 4 blocks take, and the
 // path the four-query shape (n <= 4) is measured and diffed against. Same store, same partials, same combine.
 cudaError_t batch_attention_pair(const BatchAttnArgs& args, cudaStream_t stream);
+// The mma shape end to end: one KV group's 6 heads x n queries as 24 tensor-core rows per block over staged
+// f16 KV tiles. Same store, same partials, same combine; operands are f16, so the sums carry the mma accuracy
+// bound (2.4e-4 class), not the FFMA paths' 1e-5.
+cudaError_t batch_attention_mma(const BatchAttnArgs& args, cudaStream_t stream);
 cudaError_t batch_attention_combine(const BatchAttnArgs& args, cudaStream_t stream);
 cudaError_t batch_attention_band_states(const BatchAttnArgs& args, cudaStream_t stream);
 
