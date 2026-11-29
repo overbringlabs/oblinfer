@@ -487,17 +487,24 @@ qwen::MtpTrunkHead trunk_head_of(const qwen::TextArena& arena) {
   return head;
 }
 
-// Ingests `prompt` through the chunked prefill block and fills the drafter's cache row by row from the residuals
-// the chunk left. A draft at position q attends over rows 0..q-1, so a run that starts mid-context needs those
-// rows: row q is (token q, trunk residual q-1), which is exactly what a chain writes, so only the head is skipped
-// here. The first dispatch of the loop is a plain step, so the prefill's first generated token is all it needs.
+// Ingests `prompt` through the chunked prefill block and fills the drafter's cache from the residuals the chunk
+// left. A draft at position q attends over rows 0..q-1, so a run that starts mid-context needs those rows: row q
+// is (token q, trunk residual q-1), which is exactly what a chain writes, so only the head is skipped here. The
+// first dispatch of the loop is a plain step, so the prefill's first generated token is all it needs.
+//
+// `batched` picks the cache fill: MtpDrafter::fill_cache_batch over a whole chunk's rows, or fill_cache one row at
+// a time (the reference the batch is held to). It changes nothing but the wall clock, which is what the A/B is.
 bool ingest_with_drafter(qwen::Decoder& decoder, qwen::MtpDrafter& drafter, const std::vector<int>& prompt,
-                         std::vector<float>* last_logits, const float** last_hidden, double* fill_ms,
+                         bool batched, std::vector<float>* last_logits, const float** last_hidden, double* fill_ms,
                          double* prefill_ms, std::string* error) {
   const int depth = int(prompt.size());
   float* prev = nullptr;
   INGINE_TEST_CUDA(cudaSetDevice(0));
   INGINE_TEST_CUDA(cudaMalloc(reinterpret_cast<void**>(&prev), std::size_t(HIDDEN) * 4));
+  auto fill = [&](const int* tokens, const float* hidden, int rows, int at) {
+    return batched ? drafter.fill_cache_batch(tokens, hidden, rows, at, error)
+                   : drafter.fill_cache(tokens, hidden, rows, at, error);
+  };
   const auto t0 = std::chrono::steady_clock::now();
   double filled = 0.0;
   for (int start = 0; start < depth; start += qwen::kPrefillChunk) {
@@ -522,17 +529,17 @@ bool ingest_with_drafter(qwen::Decoder& decoder, qwen::MtpDrafter& drafter, cons
     // Row `start` reads the residual before it: row 0 is the measurement's unscored seed (token 0 with its own
     // residual), every later chunk's first row reads the previous chunk's last residual.
     if (start == 0) {
-      if (!drafter.fill_cache(prompt.data(), residuals, 1, 0, error)) {
+      if (!fill(prompt.data(), residuals, 1, 0)) {
         cudaFree(prev);
         return false;
       }
     } else {
-      if (!drafter.fill_cache(prompt.data() + start, prev, 1, start, error)) {
+      if (!fill(prompt.data() + start, prev, 1, start)) {
         cudaFree(prev);
         return false;
       }
     }
-    if (rows > 1 && !drafter.fill_cache(prompt.data() + start + 1, residuals, rows - 1, start + 1, error)) {
+    if (rows > 1 && !fill(prompt.data() + start + 1, residuals, rows - 1, start + 1)) {
       cudaFree(prev);
       return false;
     }
@@ -589,8 +596,12 @@ bool spec_depth_case(qwen::Decoder& decoder, qwen::MtpDrafter& drafter, const st
   const int depth = int(prompt.size());
   std::vector<float> last_logits;
   const float* start_hidden = nullptr;
+  // The ingest A/B: the batched cache fill against the per-row reference, same prompt, same residual rows.
+  const char* fill_mode = std::getenv("QWEN35MOE_SPEC_FILL");
+  const bool batched_fill = !fill_mode || std::string(fill_mode) != "row";
   double ingest_ms = 0.0, prefill_ms = 0.0;
-  if (!ingest_with_drafter(decoder, drafter, prompt, &last_logits, &start_hidden, &ingest_ms, &prefill_ms, error)) {
+  if (!ingest_with_drafter(decoder, drafter, prompt, batched_fill, &last_logits, &start_hidden, &ingest_ms,
+                           &prefill_ms, error)) {
     return false;
   }
   const int seed = argmax_host(last_logits);
@@ -648,14 +659,18 @@ bool spec_depth_case(qwen::Decoder& decoder, qwen::MtpDrafter& drafter, const st
   {
     const auto t0 = std::chrono::steady_clock::now();
     int next = seed;
+    double first_step = 0.0;  // the step that produces the first generated token: what a client waits for
     for (int j = 0; j + 1 < gen; ++j) {
+      const auto ts = std::chrono::steady_clock::now();
       if (!decoder.step(next, depth + j, &next, error)) return false;
+      if (j == 0) first_step = wall_ms(ts);
       plain.push_back(next);
     }
     const double ms = wall_ms(t0);
-    std::printf("  depth %-7d ingest %.0f ms (trunk prefill %.0f, drafter cache %.0f) | loop off %5.2f tok/s "
-                "(%.2f ms/token)\n",
-                depth, ingest_ms, prefill_ms, ingest_ms - prefill_ms, gen / (ms / 1000.0), ms / gen);
+    std::printf("  depth %-7d ingest %.0f ms (trunk prefill %.0f, drafter cache %.0f, %s) | TTFT %.0f ms | loop off "
+                "%5.2f tok/s (%.2f ms/token)\n",
+                depth, ingest_ms, prefill_ms, ingest_ms - prefill_ms, batched_fill ? "batched fill" : "per-row fill",
+                ingest_ms + first_step, gen / (ms / 1000.0), ms / gen);
   }
 
   // ---- loop on ----
@@ -733,8 +748,108 @@ bool spec_depth_case(qwen::Decoder& decoder, qwen::MtpDrafter& drafter, const st
   return true;
 }
 
+// ---------------------------------------------------------------- the batched fill's byte gate (mode `fill`)
+//
+// The drafter's cache after a batched fill has to be the per-row fill's to the byte: both write the same Q4_0
+// rows from the same k/v, so a wrong row, a store that misses a tile, or a moved reduction shows up as a changed
+// byte and not as a changed metric. The trunk ingests `prompt` once and its residual rows are kept on the host;
+// both fills are then handed exactly those rows. Row q reads the residual of position q - 1 and row 0 reads its
+// own, so the batch is two calls — row 0, then rows 1..n-1 — which is also how the prefill driver hands them over.
+bool fill_gate_case(qwen::Decoder& decoder, qwen::MtpDrafter& drafter, const std::vector<int>& prompt,
+                    std::string* error) {
+  const int depth = int(prompt.size());
+  std::vector<float> rows(std::size_t(depth) * HIDDEN);
+  double trunk_ms = 0.0;
+  for (int start = 0; start < depth; start += qwen::kPrefillChunk) {
+    const int n = std::min<int>(qwen::kPrefillChunk, depth - start);
+    const auto t0 = std::chrono::steady_clock::now();
+    if (!decoder.step_chunk_ingest(prompt.data() + start, n, start, nullptr, 0, nullptr, error)) return false;
+    INGINE_TEST_CUDA(cudaDeviceSynchronize());
+    trunk_ms += ms_since(t0);
+    const float* residuals = decoder.chunk_residual_dev(0);
+    if (!residuals) {
+      *error = "the chunk left no residual rows";
+      return false;
+    }
+    INGINE_TEST_CUDA(cudaMemcpy(&rows[std::size_t(start) * HIDDEN], residuals, std::size_t(n) * HIDDEN * 4,
+                                cudaMemcpyDeviceToHost));
+  }
+
+  // One chunk of hidden rows at a time: at 258048 the whole prompt is 2.1 GB of residuals, and the card has no such
+  // block to spare beside the trunk. Stage row 0 is the hidden of the chunk's first cache row, stages 1.. are the
+  // rows the rest of the chunk reads, so both fills get their rows in the order the driver hands them over.
+  float* stage = nullptr;
+  INGINE_TEST_CUDA(cudaMalloc(reinterpret_cast<void**>(&stage), std::size_t(qwen::kPrefillChunk) * HIDDEN * 4));
+  auto upload_chunk = [&](int start, int n) {
+    const float* first = start > 0 ? &rows[std::size_t(start - 1) * HIDDEN] : &rows[0];
+    INGINE_TEST_CUDA(cudaMemcpy(stage, first, std::size_t(HIDDEN) * 4, cudaMemcpyHostToDevice));
+    if (n > 1) {
+      INGINE_TEST_CUDA(cudaMemcpy(stage + HIDDEN, &rows[std::size_t(start) * HIDDEN],
+                                  std::size_t(n - 1) * HIDDEN * 4, cudaMemcpyHostToDevice));
+    }
+  };
+
+  // One side's bytes, as cache_bytes() counts both.
+  const std::uint64_t side = drafter.cache_bytes() / 2;
+  std::vector<std::uint8_t> batched(2 * std::size_t(side)), per_row(2 * std::size_t(side));
+  auto snapshot = [&](std::vector<std::uint8_t>* out) {
+    INGINE_TEST_CUDA(cudaMemcpy(out->data(), drafter.k_cache(), std::size_t(side), cudaMemcpyDeviceToHost));
+    INGINE_TEST_CUDA(cudaMemcpy(out->data() + side, drafter.v_cache(), std::size_t(side), cudaMemcpyDeviceToHost));
+  };
+  auto clear = [&]() {
+    INGINE_TEST_CUDA(cudaMemset(const_cast<void*>(drafter.k_cache()), 0, std::size_t(side)));
+    INGINE_TEST_CUDA(cudaMemset(const_cast<void*>(drafter.v_cache()), 0, std::size_t(side)));
+    INGINE_TEST_CUDA(cudaDeviceSynchronize());
+  };
+
+  clear();
+  const auto t_batch = std::chrono::steady_clock::now();
+  for (int start = 0; start < depth; start += qwen::kPrefillChunk) {
+    const int n = std::min<int>(qwen::kPrefillChunk, depth - start);
+    upload_chunk(start, n);
+    if (!drafter.fill_cache_batch(prompt.data() + start, stage, 1, start, error)) return false;
+    if (n > 1 && !drafter.fill_cache_batch(prompt.data() + start + 1, stage + HIDDEN, n - 1, start + 1, error)) {
+      return false;
+    }
+  }
+  INGINE_TEST_CUDA(cudaDeviceSynchronize());
+  const double batch_ms = ms_since(t_batch);
+  snapshot(&batched);
+
+  clear();
+  const auto t_row = std::chrono::steady_clock::now();
+  for (int start = 0; start < depth; start += qwen::kPrefillChunk) {
+    const int n = std::min<int>(qwen::kPrefillChunk, depth - start);
+    upload_chunk(start, n);
+    for (int j = 0; j < n; ++j) {
+      if (!drafter.fill_cache(&prompt[std::size_t(start + j)], stage + std::size_t(j) * HIDDEN, 1, start + j,
+                              error)) {
+        return false;
+      }
+    }
+  }
+  INGINE_TEST_CUDA(cudaDeviceSynchronize());
+  const double row_ms = ms_since(t_row);
+  snapshot(&per_row);
+  INGINE_TEST_CUDA(cudaFree(stage));
+
+  std::size_t at = 0;
+  while (at < batched.size() && batched[at] == per_row[at]) ++at;
+  const bool same = at == batched.size();
+  std::printf("  fill gate at %-7d trunk %.0f ms | batched %.1f ms, per-row %.1f ms (%.1fx) | %zu cache bytes: "
+              "%s\n",
+              depth, trunk_ms, batch_ms, row_ms, row_ms / std::max(batch_ms, 1e-9), batched.size(),
+              same ? "PASS byte for byte" : "FAIL");
+  std::fflush(stdout);
+  if (!same) {
+    *error = "the batched fill's cache differs from the per-row fill's at byte " + std::to_string(at);
+    return false;
+  }
+  return true;
+}
+
 bool run_spec_mode(const std::filesystem::path& dir, int gen, const std::vector<int>& depths, bool sweep,
-                   bool adaptive) {
+                   bool adaptive, bool gate) {
   const int deepest = *std::max_element(depths.begin(), depths.end());
   const char* maxpos_env = std::getenv("QWEN35MOE_MTP_ACCEPT_MAXPOS");
   const int max_pos = std::max(maxpos_env ? std::atoi(maxpos_env) : 0, deepest + gen + 16);
@@ -781,6 +896,25 @@ bool run_spec_mode(const std::filesystem::path& dir, int gen, const std::vector<
               qwen::kernels::mtp_kv_type_name(drafter.kv_type()), double(drafter.weight_bytes()) / 1e9,
               expert_parallel ? "borrowed from the arena" : "loaded from the snapshot",
               double(drafter.cache_bytes()) / 1e9, max_pos);
+
+  // The batched fill's byte gate needs no loop and no head: the trunk ingests each depth once and the two fills
+  // are compared on the cache bytes alone.
+  if (gate) {
+    bool ok = true;
+    for (int depth : depths) {
+      if (depth + 1 > max_pos) {
+        std::printf("depth %d skipped: needs max_pos %d, have %d\n", depth, depth + 1, max_pos);
+        continue;
+      }
+      if (!fill_gate_case(decoder, drafter, spec_prompt(depth), &error)) {
+        std::printf("FAIL depth %d: %s\n", depth, error.c_str());
+        ok = false;
+        break;
+      }
+    }
+    qwen::free_text_arena(&arena);
+    return ok;
+  }
 
   // A named prompt from the acceptance table's set, for the loop's numbers on real text: the depth rotation is a
   // 20-token cycle, which the drafter finds far easier than prose, so its acceptance is the optimistic end.
@@ -831,10 +965,11 @@ int main() {
 
   // QWEN35MOE_MTP_ACCEPT_MODE=spec runs the accept loop instead of the teacher-forced chain table: the same
   // prompts through the chunked prefill, then plain decode and the loop from one checkpoint, id-compared, with
-  // the fixed-k curve the adaptive rule is read from. `alpha` (the default) is the K0 measurement below.
+  // the fixed-k curve the adaptive rule is read from. `fill` runs only the batched cache fill's byte gate over
+  // the same depths. `alpha` (the default) is the K0 measurement below.
   const std::string mode = std::getenv("QWEN35MOE_MTP_ACCEPT_MODE") ? std::getenv("QWEN35MOE_MTP_ACCEPT_MODE")
                                                                     : "alpha";
-  if (mode == "spec") {
+  if (mode == "spec" || mode == "fill") {
     const int gen = std::getenv("QWEN35MOE_SPEC_GEN") ? std::atoi(std::getenv("QWEN35MOE_SPEC_GEN")) : kGenerate;
     std::vector<int> depths;
     if (const char* list = std::getenv("QWEN35MOE_SPEC_DEPTHS")) {
@@ -851,8 +986,8 @@ int main() {
     }
     const bool sweep = std::getenv("QWEN35MOE_SPEC_SWEEP") != nullptr;
     const bool adaptive = std::getenv("QWEN35MOE_SPEC_FIXED") == nullptr;
-    const bool ok = run_spec_mode(dir, gen, depths, sweep, adaptive);
-    std::printf("\n%s accept loop\n", ok ? "ALL PASS" : "FAIL");
+    const bool ok = run_spec_mode(dir, gen, depths, sweep, adaptive, mode == "fill");
+    std::printf("\n%s %s\n", ok ? "ALL PASS" : "FAIL", mode == "fill" ? "fill gate" : "accept loop");
     return ok ? 0 : 1;
   }
 

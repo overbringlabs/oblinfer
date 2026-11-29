@@ -78,6 +78,11 @@ struct MtpTiming {
 // carrying, and every row of the batched head needs a row of logits.
 inline constexpr int kMtpChainMax = 8;
 
+// Positions one pass over the batched fill's weights covers. fill_cache_batch walks its n rows in tiles of this
+// width, so the projections' weight read falls by this factor against the per-row fill; the tile's accumulators
+// are the register cost, and 32 of them a lane still leave the block fully resident.
+inline constexpr int kFillTokens = 32;
+
 // Device time of one draft_chain(), summed over its n forwards plus the single batched head that closes the
 // chain. mtp.norm is per position inside a chain, so it is charged to `shared_ms` here; draft() charges it to
 // `head_ms`, which is where it sits in that call's launch order.
@@ -163,6 +168,16 @@ class MtpDrafter {
   // (token, trunk hidden) pairs a chain would have written. `hidden` is [n, HIDDEN] FP32 device rows, row i
   // being the trunk residual of position pos + i - 1.
   bool fill_cache(const int* tokens, const float* hidden, int n, int pos, std::string* error);
+
+  // The batched form of fill_cache: the same rows, the same bytes, one pass over the projections' weights per
+  // kFillTokens positions instead of one per position. It is the reference's arithmetic to the bit — a Q4_0
+  // cache turns a moved reduction into moved nibbles, so every kernel under it carries the per-row kernel's
+  // order — and it is not the reference's work: the cache holds the layer's pre-attention K/V, which depends on
+  // (token, trunk residual) alone, so the batch has no causal dependency between its rows and the attention, the
+  // experts and the head that follow the store are not run at all. A prompt tile therefore reads `fc`, `k_proj`
+  // and `v_proj` once for all of its rows and nothing else. `tokens` and `hidden` have fill_cache's layout, and
+  // most callers hand a whole prefill chunk over at once.
+  bool fill_cache_batch(const int* tokens, const float* hidden, int n, int pos, std::string* error);
 
   // The logits row the last draft's argmax came from, on the device [VOCAB].
   const float* logits() const { return logits_; }
@@ -302,6 +317,19 @@ class MtpDrafter {
   float* chain_logits_ = nullptr;      // [kMtpChainMax * VOCAB]
   __nv_bfloat16* chain_bf16_ = nullptr;  // [HIDDEN]
   int* chain_ids_ = nullptr;           // [kMtpChainMax]
+
+  // The batched fill's tile scratch: kFillTokens rows of every activation the cache path reads. The per-row fill
+  // and every draft path keep their own one-row buffers; nothing here is touched outside fill_cache_batch.
+  struct FillScratch {
+    int* ids = nullptr;    // [kFillTokens] the tile's token ids, uploaded a tile at a time
+    float* e = nullptr;    // [kFillTokens, HIDDEN] embedding rows
+    float* cat = nullptr;  // [kFillTokens, 2 * HIDDEN] embedding half first, then the trunk hidden half
+    float* x = nullptr;    // [kFillTokens, HIDDEN] fc output, the layer's input
+    float* h = nullptr;    // [kFillTokens, HIDDEN] input-layernorm output
+    float* k = nullptr;    // [kFillTokens, KV_DIM] k_proj, normalised and rotated in place
+    float* v = nullptr;    // [kFillTokens, KV_DIM]
+  };
+  FillScratch fill_;
 };
 
 // ------------------------------------------------------------------------------------------------ accept loop

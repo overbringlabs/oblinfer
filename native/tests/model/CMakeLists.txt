@@ -158,3 +158,7 @@ ingine_add_test(NAME model_qwen38_mtp SOURCES test_qwen38_mtp.cpp
 # eight big matrices at init-like weight scales. Host only: no GPU, no model files.
 ingine_add_test(NAME model_qwen38_mtp_fp8_quality SOURCES test_qwen38_mtp_fp8_quality.cpp
                 LIBS qwen38_data TIMEOUT 120)
+
+# model/prefill.cu feeds the drafter's prompt-cache rows (MtpDrafter::fill_cache_batch) in the same pass that
+# ingests them when its `drafter` argument is set, so a consumer of the prefill driver links the MTP module too.
+target_link_libraries(model_qwen35moe_decoder PRIVATE qwen35moe_mtp qwen35moe_mtp_kernels)

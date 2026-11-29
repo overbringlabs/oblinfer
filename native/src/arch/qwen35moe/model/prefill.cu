@@ -3,11 +3,13 @@
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <stdexcept>
 
 #include "arch/qwen35moe/kernels/batch/batch_gemv.h"
 #include "arch/qwen35moe/model/decoder.h"
 #include "arch/qwen35moe/model/model_data.h"
+#include "arch/qwen35moe/model/mtp.h"
 
 namespace ingine::arch::qwen35moe {
 
@@ -21,10 +23,25 @@ int chunk_rows() {
   return std::clamp(rows, kernels::BATCH_MAX, Decoder::kPrefillRows);
 }
 
+// The drafter's cache rows a chunk makes fillable. Row q is (token q, trunk residual q - 1), so the chunk that
+// ingested position q holds every row's hidden state but its first: chunk row j is the residual of position
+// pos + start + j, which is what row pos + start + j + 1 reads. The first row of the chunk (and row 0 of a
+// prompt) reads the residual the pass already holds — the previous chunk's last, or, at the very start, its own
+// row, which is the unscored seed the acceptance harness has always used.
+bool fill_drafter_chunk(MtpDrafter& drafter, const int* ids, int start, int rows, int pos, const float* prev,
+                        const float* residuals, std::string* error) {
+  const float* first = prev ? prev : residuals;
+  if (!drafter.fill_cache_batch(ids + start, first, 1, pos + start, error)) return false;
+  if (rows > 1 && !drafter.fill_cache_batch(ids + start + 1, residuals, rows - 1, pos + start + 1, error)) {
+    return false;
+  }
+  return true;
+}
+
 }  // namespace
 
 bool prefill(Decoder& decoder, const int* ids, int n, int pos, const std::vector<int>& logit_rows,
-             std::vector<float>* logits, std::string* error) {
+             std::vector<float>* logits, std::string* error, MtpDrafter* drafter) {
   try {
     if (!logits) throw std::runtime_error("prefill: null logits");
     if (n < 0) throw std::runtime_error("prefill: negative length");
@@ -37,6 +54,30 @@ bool prefill(Decoder& decoder, const int* ids, int n, int pos, const std::vector
     }
     logits->assign(logit_rows.size() * std::size_t(VOCAB), 0.0f);
     const int chunk = chunk_rows();
+
+    // The drafter feed's device rows: the previous chunk's last residual (one row, reused) and the eight the
+    // token path keeps while it steps, which are what the batch needs after it.
+    auto free_row = [](float* p) {
+      if (p) cudaFree(p);
+    };
+    std::unique_ptr<float, decltype(free_row)> prev_row(nullptr, free_row);
+    std::unique_ptr<float, decltype(free_row)> token_rows(nullptr, free_row);
+    if (drafter) {
+      float* p = nullptr;
+      if (cudaMalloc(reinterpret_cast<void**>(&p),
+                     std::size_t(kernels::BATCH_MAX) * HIDDEN * sizeof(float)) != cudaSuccess) {
+        throw std::runtime_error("prefill: drafter feed row allocation");
+      }
+      token_rows.reset(p);
+      p = nullptr;
+      if (cudaMalloc(reinterpret_cast<void**>(&p), std::size_t(HIDDEN) * sizeof(float)) != cudaSuccess) {
+        throw std::runtime_error("prefill: drafter feed previous-row allocation");
+      }
+      prev_row.reset(p);
+    }
+    float* const prev = prev_row.get();
+    const float* first = nullptr;  // the residual of the position before the chunk, once a chunk has run
+
     std::vector<int> local;
     std::vector<int> slot;
     std::vector<float> staged;
@@ -54,6 +95,24 @@ bool prefill(Decoder& decoder, const int* ids, int n, int pos, const std::vector
                           std::size_t(VOCAB) * sizeof(float));
             }
           }
+          if (drafter) {
+            if (cudaMemcpy(token_rows.get() + std::size_t(t) * HIDDEN, decoder.residual_dev(),
+                           std::size_t(HIDDEN) * sizeof(float), cudaMemcpyDeviceToDevice) != cudaSuccess) {
+              throw std::runtime_error("prefill: drafter feed residual copy");
+            }
+          }
+        }
+        if (drafter) {
+          // Row 0 reads the first position's own residual; rows 1..7 read residuals 0..6, one call.
+          if (!drafter->fill_cache_batch(ids, token_rows.get(), 1, pos, error)) return false;
+          if (!drafter->fill_cache_batch(ids + 1, token_rows.get(), kernels::BATCH_MAX - 1, pos + 1, error)) {
+            return false;
+          }
+          if (cudaMemcpy(prev, token_rows.get() + std::size_t(kernels::BATCH_MAX - 1) * HIDDEN,
+                         std::size_t(HIDDEN) * sizeof(float), cudaMemcpyDeviceToDevice) != cudaSuccess) {
+            throw std::runtime_error("prefill: drafter feed previous-row copy");
+          }
+          first = prev;
         }
         start = kernels::BATCH_MAX;
         continue;
@@ -80,6 +139,19 @@ bool prefill(Decoder& decoder, const int* ids, int n, int pos, const std::vector
         std::memcpy(&(*logits)[std::size_t(slot[j]) * VOCAB], &staged[std::size_t(j) * VOCAB],
                     std::size_t(VOCAB) * sizeof(float));
       }
+      if (drafter) {
+        // The chunk's residuals live on the decoder's stream and the fill runs on the drafter's; one device-wide
+        // sync is the boundary, and it is also what keeps the next chunk from overwriting them mid-fill.
+        if (cudaDeviceSynchronize() != cudaSuccess) throw std::runtime_error("prefill: drafter feed sync");
+        const float* residuals = decoder.chunk_residual_dev(0);
+        if (!residuals) throw std::runtime_error("prefill: the chunk left no residual rows");
+        if (!fill_drafter_chunk(*drafter, ids, start, rows, pos, first, residuals, error)) return false;
+        if (cudaMemcpy(prev, residuals + std::size_t(rows - 1) * HIDDEN, std::size_t(HIDDEN) * sizeof(float),
+                       cudaMemcpyDeviceToDevice) != cudaSuccess) {
+          throw std::runtime_error("prefill: drafter feed previous-row copy");
+        }
+        first = prev;
+      }
       start += rows;
     }
     return true;
@@ -90,13 +162,13 @@ bool prefill(Decoder& decoder, const int* ids, int n, int pos, const std::vector
 }
 
 bool prefill_last(Decoder& decoder, const int* ids, int n, int pos, std::vector<float>* logits,
-                  std::string* error) {
+                  std::string* error, MtpDrafter* drafter) {
   if (n <= 0) {
     if (error) *error = "prefill_last: empty prompt";
     return false;
   }
   const std::vector<int> last{n - 1};
-  return prefill(decoder, ids, n, pos, last, logits, error);
+  return prefill(decoder, ids, n, pos, last, logits, error, drafter);
 }
 
 }  // namespace ingine::arch::qwen35moe

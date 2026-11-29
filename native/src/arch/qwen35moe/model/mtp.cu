@@ -211,6 +211,213 @@ void mtp_moe_apply(const kernels::Bf16MoeArgs& args, cudaStream_t stream) {
   check(cudaGetLastError(), "mtp down");
 }
 
+// ---- the batched cache fill's row kernels ----
+//
+// A cache row is k/v of the layer's *input*: forward() stores them before the layer attends, so row i's bytes
+// are a function of (token i, trunk residual of i - 1) and of nothing else. No row reads a row below it, and the
+// layer's attention, its MoE and its head never reach the cache, so a batched fill needs no causal mask — there
+// is no edge to order — and it does not run the layer past the store. What it does need is the per-row
+// arithmetic to the bit: the cache is Q4_0, and a different reduction order moves nibbles. Every kernel here
+// carries the order of the per-row one it stands in for: dense::gemv_bf16's lane-strided column sum with the
+// 32-lane butterfly, dense::rms_norm's 256-thread block over one row, and qk_norm_rope's per-head block.
+
+constexpr int kFillWarps = 16;  // weight rows one block's warps cover, one row a warp
+constexpr int kFillThreads = 32 * kFillWarps;
+constexpr int kFillNormThreads = 256;  // dense::rms_norm and qk_norm_rope run 256 threads a row (or a head)
+
+// t = blockIdx.y: one row's id, looked up in the trunk's table exactly as dense::embedding_row does.
+__global__ void mtp_embed_rows_kernel(const __nv_bfloat16* table, const int* ids, float* x, int width) {
+  const int r = blockIdx.y;
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= width) return;
+  x[std::size_t(r) * width + i] = __bfloat162float(table[std::size_t(ids[r]) * width + i]);
+}
+
+// y[row] = x[row] * rsqrt(mean(x[row]^2) + eps) * weight, one block a row, with dense::rms_norm's reduction:
+// a 256-thread stride, a 32-lane sum, the eight warp sums added in order by thread 0. `y_stride` lets the two
+// pre-fc norms write the two halves of one [rows, 2 * HIDDEN] buffer.
+__global__ __launch_bounds__(kFillNormThreads) void mtp_norm_rows_kernel(const float* x, const float* weight,
+                                                                         float* y, int width, int y_stride,
+                                                                         float eps) {
+  const float* xr = x + std::size_t(blockIdx.x) * width;
+  float* yr = y + std::size_t(blockIdx.x) * y_stride;
+  __shared__ float warp_sums[kFillNormThreads / 32];
+  __shared__ float inv;
+  const int lane = threadIdx.x & 31;
+  float sum = 0.0f;
+  for (int i = threadIdx.x; i < width; i += kFillNormThreads) sum += xr[i] * xr[i];
+  for (int off = 16; off > 0; off >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, off);
+  if (lane == 0) warp_sums[threadIdx.x >> 5] = sum;
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    float total = 0.0f;
+    for (int w = 0; w < kFillNormThreads / 32; ++w) total += warp_sums[w];
+    inv = rsqrtf(total / float(width) + eps);
+  }
+  __syncthreads();
+  for (int i = threadIdx.x; i < width; i += kFillNormThreads) yr[i] = xr[i] * inv * weight[i];
+}
+
+// The same norm over a trunk row, at the precision the per-row fill hands the layer: fill_cache rounds the FP32
+// residual row to BF16 (f32_row_to_bf16_kernel) and forward() widens it back (bf16_row_to_f32_kernel), so the row
+// the norm sees is the BF16 rounding of the trunk's. Both conversions are exact after the rounding, so rounding
+// in the register here is the same two steps and writes the same FP32 bytes.
+__global__ __launch_bounds__(kFillNormThreads) void mtp_norm_rows_rounded_kernel(const float* x,
+                                                                                 const float* weight, float* y,
+                                                                                 int width, int y_stride,
+                                                                                 float eps) {
+  const float* xr = x + std::size_t(blockIdx.x) * width;
+  float* yr = y + std::size_t(blockIdx.x) * y_stride;
+  __shared__ float warp_sums[kFillNormThreads / 32];
+  __shared__ float inv;
+  const int lane = threadIdx.x & 31;
+  float sum = 0.0f;
+  for (int i = threadIdx.x; i < width; i += kFillNormThreads) {
+    const float v = __bfloat162float(__float2bfloat16(xr[i]));
+    sum += v * v;
+  }
+  for (int off = 16; off > 0; off >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, off);
+  if (lane == 0) warp_sums[threadIdx.x >> 5] = sum;
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    float total = 0.0f;
+    for (int w = 0; w < kFillNormThreads / 32; ++w) total += warp_sums[w];
+    inv = rsqrtf(total / float(width) + eps);
+  }
+  __syncthreads();
+  for (int i = threadIdx.x; i < width; i += kFillNormThreads) {
+    yr[i] = __bfloat162float(__float2bfloat16(xr[i])) * inv * weight[i];
+  }
+}
+
+// y[t, row] = w[row] . x[t], one warp a weight row over the tile's T tokens: the weight element is loaded once
+// and folded into T accumulators, and every accumulator sums the columns lane, lane + 32, ... in ascending
+// order before the butterfly, which is dense::gemv_bf16's order. MASK guards a tile whose row count `n` is below
+// T, so a ragged tail reads no row it does not own.
+template <int T, bool MASK>
+__global__ __launch_bounds__(kFillThreads) void mtp_gemv_rows_kernel(const __nv_bfloat16* w, const float* x,
+                                                                    float* y, int rows, int cols, int x_stride,
+                                                                    int y_stride, int n) {
+  const int lane = threadIdx.x & 31;
+  const int row = blockIdx.x * kFillWarps + (threadIdx.x >> 5);
+  if (row >= rows) return;
+  const int used = MASK ? (T < n ? T : n) : T;
+  const __nv_bfloat16* wrow = w + std::size_t(row) * cols;
+  float acc[T];
+#pragma unroll
+  for (int t = 0; t < T; ++t) acc[t] = 0.0f;
+  for (int c = lane; c < cols; c += 32) {
+    const float wv = __bfloat162float(wrow[c]);
+#pragma unroll
+    for (int t = 0; t < T; ++t) {
+      if (!MASK || t < used) acc[t] += wv * x[std::size_t(t) * x_stride + c];
+    }
+  }
+#pragma unroll
+  for (int t = 0; t < T; ++t) {
+    float v = acc[t];
+    for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffffu, v, off);
+    if (lane == 0 && (!MASK || t < used)) y[std::size_t(t) * y_stride + row] = v;
+  }
+}
+
+// qk_norm_rope's k half, one block a (row, kv head), at position pos0 + row: the same per-head RMSNorm, the same
+// partial rotary on the leading 64 of 256 dims, and the same angle expression, so a row is the row.
+__global__ __launch_bounds__(HEAD_DIM) void mtp_k_norm_rope_kernel(float* k, const float* weight, int pos0,
+                                                                   float eps) {
+  const int r = blockIdx.x;
+  const int h = blockIdx.y;
+  float* x = k + (std::size_t(r) * KV_HEADS + h) * HEAD_DIM;
+  const int d = threadIdx.x;
+  __shared__ float warp_sums[HEAD_DIM / 32];
+  __shared__ float inv;
+  const int lane = threadIdx.x & 31;
+
+  const float v = x[d];
+  float sum = v * v;
+  for (int off = 16; off > 0; off >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, off);
+  if (lane == 0) warp_sums[threadIdx.x >> 5] = sum;
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    float total = 0.0f;
+    for (int w = 0; w < HEAD_DIM / 32; ++w) total += warp_sums[w];
+    inv = rsqrtf(total / float(HEAD_DIM) + eps);
+  }
+  __syncthreads();
+  x[d] = v * inv * weight[d];
+  __syncthreads();
+
+  if (d < attn::ROTARY_DIM / 2) {
+    const int pos = pos0 + r;
+    const float angle = float(pos) * powf(attn::ROTARY_THETA, -2.0f * float(d) / float(attn::ROTARY_DIM));
+    const float c = cosf(angle), s = sinf(angle);
+    const float x0 = x[d];
+    const float x1 = x[d + attn::ROTARY_DIM / 2];
+    x[d] = x0 * c - x1 * s;
+    x[d + attn::ROTARY_DIM / 2] = x0 * s + x1 * c;
+  }
+}
+
+// mtp_kv_store_q4's encoding, one block a (row, kv head) with 512 threads (the first half K, the second V), at
+// position pos0 + row: the block max over the 32 values a warp owns, scale = max / 8 (1 when the row is zero),
+// the nibble is round-to-nearest-even of value / scale plus 8.
+__global__ __launch_bounds__(2 * HEAD_DIM) void mtp_kv_store_rows_kernel(const float* k, const float* v,
+                                                                         void* k_cache, void* v_cache, int pos0,
+                                                                         int max_pos) {
+  const int kv_heads = kernels::ATTN_KV_HEADS;
+  const int dim = kernels::ATTN_HEAD_DIM;
+  const int half = threadIdx.x / dim;
+  const int t = threadIdx.x % dim;
+  const int r = blockIdx.x / kv_heads;
+  const int h = blockIdx.x % kv_heads;
+  const int warp = t >> 5;
+  const int lane = t & 31;
+  if (warp >= dim / kernels::MTP_KV_BLOCK) return;
+  const float* src = half == 0 ? k : v;
+  void* dst = half == 0 ? k_cache : v_cache;
+
+  const int base_d = warp * kernels::MTP_KV_BLOCK;
+  const int pos = pos0 + r;
+  const std::size_t row = (std::size_t(pos) * kv_heads + h) * dim + base_d;
+  const float* at = src + (std::size_t(r) * kv_heads + h) * dim + base_d;
+
+  const bool owns = lane < kernels::MTP_KV_BLOCK / 2;
+  const float v0 = owns ? at[2 * lane] : 0.0f;
+  const float v1 = owns ? at[2 * lane + 1] : 0.0f;
+  float amax = fmaxf(fabsf(v0), fabsf(v1));
+  for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_down_sync(0xffffffffu, amax, off));
+  amax = __shfl_sync(0xffffffffu, amax, 0);
+  const float d = amax > 0.0f ? amax / 8.0f : 1.0f;
+
+  if (owns) {
+    const int n0 = max(0, min(15, __float2int_rn(v0 / d) + 8));
+    const int n1 = max(0, min(15, __float2int_rn(v1 / d) + 8));
+    kernels::mtp_q4_values(dst)[row / 2 + lane] = std::uint8_t(n0 | (n1 << 4));
+  }
+  if (lane == 0) {
+    const std::uint64_t values = std::uint64_t(max_pos) * kv_heads * dim;
+    const_cast<__half*>(kernels::mtp_q4_scales(dst, values))[row / kernels::MTP_KV_BLOCK] = __float2half(d);
+  }
+}
+
+// One tile's GEMV: a full tile takes the unmasked instantiation, a tail of eight rows or fewer the T = 8 one and
+// anything between the masked kFillTokens one, so a ragged tail (and a one-row boundary call) reads only its own
+// rows.
+void mtp_gemv_rows(const __nv_bfloat16* w, const float* x, float* y, int rows, int cols, int x_stride,
+                   int y_stride, int n, cudaStream_t stream) {
+  const dim3 grid((rows + kFillWarps - 1) / kFillWarps, 1, 1);
+  if (n >= kFillTokens) {
+    mtp_gemv_rows_kernel<kFillTokens, false><<<grid, kFillThreads, 0, stream>>>(w, x, y, rows, cols, x_stride,
+                                                                               y_stride, n);
+  } else if (n <= 8) {
+    mtp_gemv_rows_kernel<8, true><<<grid, kFillThreads, 0, stream>>>(w, x, y, rows, cols, x_stride, y_stride, n);
+  } else {
+    mtp_gemv_rows_kernel<kFillTokens, true><<<grid, kFillThreads, 0, stream>>>(w, x, y, rows, cols, x_stride,
+                                                                              y_stride, n);
+  }
+  check(cudaGetLastError(), "mtp fill gemv");
+}
+
 }  // namespace
 
 MtpDrafter::MtpDrafter() = default;
@@ -247,6 +454,12 @@ void MtpDrafter::release() {
   argmax_part_idx_ = nullptr;
   if (partial_) cudaFree(partial_);
   partial_ = nullptr;
+  if (fill_.ids) cudaFree(fill_.ids);
+  float** const fill_floats[] = {&fill_.e, &fill_.cat, &fill_.x, &fill_.h, &fill_.k, &fill_.v};
+  for (float** p : fill_floats) {
+    if (*p) cudaFree(*p);
+  }
+  fill_ = FillScratch{};
   if (chain_hidden_) cudaFree(chain_hidden_);
   chain_hidden_ = nullptr;
   if (chain_logits_) cudaFree(chain_logits_);
@@ -418,6 +631,17 @@ bool MtpDrafter::allocate(int max_pos, MtpKvType kv_type, std::string* error) {
   chain_bf16_ = static_cast<__nv_bfloat16*>(alloc(std::size_t(HIDDEN) * sizeof(__nv_bfloat16)));
   chain_ids_ = static_cast<int*>(alloc(std::size_t(kMtpChainMax) * sizeof(int)));
   scratch_bytes_ += std::size_t(HIDDEN) * sizeof(__nv_bfloat16) + std::size_t(kMtpChainMax) * sizeof(int);
+
+  // The batched fill's tile scratch. A tile is kFillTokens rows, never more, so this is a fixed 1.2 MB whatever
+  // the context; the id upload is the only host-side traffic the fill has.
+  fill_.ids = static_cast<int*>(alloc(std::size_t(kFillTokens) * sizeof(int)));
+  scratch_bytes_ += std::size_t(kFillTokens) * sizeof(int);
+  take(&fill_.e, std::size_t(kFillTokens) * HIDDEN);
+  take(&fill_.cat, std::size_t(kFillTokens) * 2 * HIDDEN);
+  take(&fill_.x, std::size_t(kFillTokens) * HIDDEN);
+  take(&fill_.h, std::size_t(kFillTokens) * HIDDEN);
+  take(&fill_.k, std::size_t(kFillTokens) * KV_DIM);
+  take(&fill_.v, std::size_t(kFillTokens) * KV_DIM);
   return true;
 }
 
@@ -972,6 +1196,81 @@ bool MtpDrafter::fill_cache(const int* tokens, const float* hidden, int n, int p
       if (!forward(token, chain_bf16_, pos + i, out_, false, error)) return false;
     }
     check(cudaStreamSynchronize(s), "cache fill");
+    return true;
+  } catch (const std::exception& e) {
+    *error = e.what();
+    return false;
+  }
+}
+
+bool MtpDrafter::fill_cache_batch(const int* tokens, const float* hidden, int n, int pos, std::string* error) {
+  if (!weights_ || !stream_) {
+    *error = "not initialised";
+    return false;
+  }
+  if (!tokens || !hidden) {
+    *error = "tokens and hidden rows are required";
+    return false;
+  }
+  if (n < 1) {
+    *error = "fill_cache_batch: n must be positive";
+    return false;
+  }
+  if (kv_type_ != MtpKvType::Q4_0) {
+    *error = "fill_cache_batch: only the Q4_0 cache has a batched store";
+    return false;
+  }
+  if (pos < 0 || std::int64_t(pos) + n > max_pos_) {
+    *error = "fill_cache_batch: positions " + std::to_string(pos) + ".." + std::to_string(pos + n - 1) +
+             " outside [0, " + std::to_string(max_pos_) + ")";
+    return false;
+  }
+  for (int i = 0; i < n; ++i) {
+    if (tokens[i] < 0 || tokens[i] >= VOCAB) {
+      *error = "fill_cache_batch: token " + std::to_string(tokens[i]) + " at row " + std::to_string(i) +
+               " outside the vocabulary";
+      return false;
+    }
+  }
+  const cudaStream_t s = stream_;
+  const dim3 embed_grid((HIDDEN + 255) / 256, 1, 1);
+  try {
+    check(cudaSetDevice(device_), "set device");
+    for (int t0 = 0; t0 < n; t0 += kFillTokens) {
+      const int rows = std::min(kFillTokens, n - t0);
+      check(cudaMemcpyAsync(fill_.ids, tokens + t0, std::size_t(rows) * sizeof(int), cudaMemcpyHostToDevice, s),
+            "fill ids");
+
+      // The two pre-fc norms, straight into the halves of one [rows, 2 * HIDDEN] buffer: `e_n` and `h_n` of the
+      // forward, from the token's embedding row and the trunk's FP32 residual row.
+      dim3 grid(embed_grid.x, unsigned(rows));
+      mtp_embed_rows_kernel<<<grid, 256, 0, s>>>(embed_tokens_, fill_.ids, fill_.e, HIDDEN);
+      check(cudaGetLastError(), "fill embedding");
+      mtp_norm_rows_kernel<<<rows, kFillNormThreads, 0, s>>>(fill_.e, n_.embed, fill_.cat, HIDDEN, 2 * HIDDEN, EPS);
+      check(cudaGetLastError(), "fill embedding norm");
+      mtp_norm_rows_rounded_kernel<<<rows, kFillNormThreads, 0, s>>>(hidden + std::size_t(t0) * HIDDEN,
+                                                                     n_.hidden, fill_.cat + HIDDEN, HIDDEN,
+                                                                     2 * HIDDEN, EPS);
+      check(cudaGetLastError(), "fill hidden norm");
+
+      // x = fc . cat, then the layer's input: the only two stages whose result the cache holds. Everything after
+      // the store — q_proj, the attention, the gate, o_proj, the router, the experts, the shared expert and
+      // mtp.norm — changes h' and neither the row's K nor its V, so the fill does not run it.
+      mtp_gemv_rows(w_.fc, fill_.cat, fill_.x, HIDDEN, 2 * HIDDEN, 2 * HIDDEN, HIDDEN, rows, s);
+      mtp_norm_rows_kernel<<<rows, kFillNormThreads, 0, s>>>(fill_.x, n_.input, fill_.h, HIDDEN, HIDDEN, EPS);
+      check(cudaGetLastError(), "fill input norm");
+
+      mtp_gemv_rows(w_.k_proj, fill_.h, fill_.k, KV_DIM, HIDDEN, HIDDEN, KV_DIM, rows, s);
+      mtp_gemv_rows(w_.v_proj, fill_.h, fill_.v, KV_DIM, HIDDEN, HIDDEN, KV_DIM, rows, s);
+
+      dim3 k_grid(unsigned(rows), KV_HEADS);
+      mtp_k_norm_rope_kernel<<<k_grid, HEAD_DIM, 0, s>>>(fill_.k, n_.k, pos + t0, EPS);
+      check(cudaGetLastError(), "fill k norm rope");
+      mtp_kv_store_rows_kernel<<<rows * kernels::ATTN_KV_HEADS, 2 * HEAD_DIM, 0, s>>>(
+          fill_.k, fill_.v, k_cache_, v_cache_, pos + t0, max_pos_);
+      check(cudaGetLastError(), "fill kv store");
+    }
+    check(cudaStreamSynchronize(s), "cache fill batch");
     return true;
   } catch (const std::exception& e) {
     *error = e.what();
