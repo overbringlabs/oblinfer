@@ -14,29 +14,40 @@ Everything below is one model, one prompt family, measured at depth with llama.c
   **full re-prefill** runs with `cache_prompt=false` and `max_tokens=1`; that is the clean depth curve.
 * `tg` is `timings.predicted_per_second`, i.e. speculative decode included. `draft acc` is
   `draft_n_accepted / draft_n`.
-* Seats: `supra/Qwen3.6-35B-A3B-Q8mix-vision` (2× RTX 5070 Ti, PCIe 5.0 x8/x8, q8_0 K/V, `-sm tensor`, MTP n=2)
+* Seats: `supra/Qwen3.6-35B-A3B-vision` (2× RTX 5070 Ti, PCIe 5.0 x8/x8, q8_0 K/V, `-sm tensor`, MTP n=2)
   and `turbo/Qwen3.6-35B-A3B-vision` (2× RTX 5060 Ti, PCIe 4.0 x16 + x4, K8V4, `-ts 0.50,0.50`, MTP n=2).
-  Both are the same LibertAIDAI Q8mix GGUF + external MTP drafter, 262,144 ctx.
+  Both are the same LibertAIDAI Q8mix GGUF + external MTP drafter, 262,144 ctx. The supra entry was renamed
+  from `…-Q8mix-vision` to `…-vision` during the outage; same files, same flags.
 
-## 2. Supra — partial, host left the network at 197,706 tokens
+## 2. Supra — complete to 189,406 tokens
 
-Run finished turn 18, then `192.168.88.14` stopped answering ARP (gateway and internet fine). Numbers are from
-that run; the transcript file was lost with the retry, the records below are the ones printed.
+Two independent runs agree within 1–2% (probe at ~50k: 5,237 vs 5,293; at ~120k: 4,238 vs 4,237;
+tg at ~190k: 171.4 vs 176.6), so the curve is reproducible. This table is the clean single run.
 
-| depth (tok) | tg tok/s | draft acc |
-|---:|---:|---:|
-| 5,636 | 268.6 | 0.82 |
-| 10,655 | 276.2 | 0.90 |
-| 63,794 | 247.6 | 0.98 |
-| 118,827 | 207.3 | 0.98 |
-| 127,698 | 203.4 | 0.99 |
-| 139,625 | 197.4 | 0.99 |
-| 153,641 | 187.9 | 0.97 |
-| 169,117 | 180.6 | 0.99 |
-| 184,523 | 176.2 | 0.99 |
-| 197,706 | 171.4 | 0.99 |
+| depth (tok) | tg tok/s | incremental pp | draft acc |
+|---:|---:|---:|---:|
+| 5,031 | 269.9 | 4,182 | 0.80 |
+| 10,529 | 287.6 | 5,396 | 0.93 |
+| 18,031 | 282.6 | 5,367 | 0.93 |
+| 31,194 | 279.4 | 5,226 | 0.96 |
+| 37,364 | 276.3 | 4,479 | 0.97 |
+| 51,379 | 263.5 | 4,565 | 0.98 |
+| 65,634 | 251.4 | 4,248 | 0.99 |
+| 74,811 | 240.1 | 3,840 | 0.97 |
+| 90,347 | 226.7 | 3,730 | 0.95 |
+| 103,450 | 221.1 | 3,475 | 0.98 |
+| 112,490 | 216.2 | 3,141 | 0.99 |
+| 124,976 | 206.1 | 3,095 | 0.97 |
+| 135,058 | 202.7 | 2,867 | 0.99 |
+| 149,820 | 193.7 | 2,825 | 0.98 |
+| 157,329 | 168.2 | 2,691 | 0.83 |
+| 173,435 | 183.0 | 2,639 | 0.99 |
+| 189,406 | 176.6 | 2,485 | 1.00 |
 
-Full re-prefill (cache off): **5,237 tok/s at 50,067** (9.6 s), **4,238 tok/s at 118,826** (28.0 s).
+Full re-prefill (cache off): **5,293 tok/s at 51,378** (9.7 s), **4,237 tok/s at 124,975** (29.6 s).
+
+The 189k–262k band is missing: supra shut down at 21:05 EET, 7 minutes after the previous turn. The host is
+losing power mid-run (dead UPS batteries), so this band needs a stable window.
 
 ## 3. Turbo — complete to 253,309 tokens
 
@@ -75,37 +86,42 @@ Full re-prefill (cache off):
 | 181,752 | 2,050 | 88.8 |
 | 253,308 | 1,642 | 154.5 |
 
-## 4. Reading the two curves
+## 4. Reading the curves
 
-* **Bandwidth, not topology, explains the gap.** 5070 Ti 896 GB/s vs 5060 Ti 448 GB/s = 2.0×; the measured
+* **Bandwidth, not topology, explains the host gap.** 5070 Ti 896 GB/s vs 5060 Ti 448 GB/s = 2.0×; the measured
   decode ratio is 2.2× at 50k and 2.5× at 115k, so the x4 slot costs a further 10–25% at depth.
-* **Prefill falls ~3.2× from 50k to 253k** on turbo (3,768 → 1,642); supra falls 5,237 → 4,238 between 50k and
-  119k (−19%). Attention cost at depth, not the matmuls.
+* **Prefill falls 3.2× from 49k to 253k** on turbo (3,768 → 1,642). Supra falls 5,293 → 4,237 between 51k and
+  125k (−20%). Attention cost at depth, not the matmuls.
+* **Prefill and decode decay at different rates.** Supra loses 19% of pp but 40% of tg over the same span
+  (5.2k→4.2k, 264→177), because decode is latency-bound on one token's weights.
 * **Draft acceptance is inflated by the session shape.** Late turns re-emit a near-identical file, so α → 0.99.
-  Early, varied turns sit at 0.80–0.90. Any tg comparison against our engine's 0.85–0.88 must account for this:
-  at n=2 and α=0.99 the decoder nearly doubles its tokens per step, at α=0.85 it gains ~40%.
+  Varied turns sit at 0.80–0.93 (turbo turn 1: 0.80; supra turn 15, the one that wrote a new module: 0.83).
+  At n=2, α=0.99 nearly doubles tokens per step; α=0.85 gains ~40%. Compare against our 0.85–0.88 with that in
+  mind.
 
 ## 5. Against our engine's committed numbers
 
-| axis | ours | llama.cpp | note |
+| axis | ours | llama.cpp | ratio |
 |---|---|---|---|
-| prefill 4k (ep) | 4,849 | — | their nearest full-prefill point is 5,237 at 50k |
-| prefill 16k | 4,589 | 4,238 at 119k | their curve decays slower per depth |
-| decode 32k, MTP loop | 233.3 | ~260 (interp.) | α 0.88 vs ~0.95 |
-| decode 197k | — | 171.4 | we have no loop number at depth |
-| TTFT 258k | 111 s | ~72 s (extrapolated) | deep prefill is our widest gap |
+| prefill 4k (ep) | 4,849 | — | their nearest full-prefill point is 5,293 at 51k |
+| prefill 16k | 4,589 | 4,237 at 125k | their curve holds up better per depth |
+| decode 31k, MTP loop | 233.3 | 279.4 | 0.835 (α 0.88 vs 0.96) |
+| decode 189k, MTP | — | 176.6 | we have no loop number at depth |
+| TTFT 258k | 111 s | ~75 s (extrapolated from 4,237 at 125k) | deep prefill is our widest gap |
 
 The old `0.77 / 0.69 / 0.80` ratios in `20261129_plan-to-beat-llamacpp.md` came from a different seat (NVFP4-Fast)
 and had no depth axis. These do.
 
 ## 6. Caveats
 
-* Supra is incomplete (197k) and its host is off the network; the 200k–262k band must be re-run when it returns.
+* Supra is missing 189k–262k (host powered off mid-run). Everything below 190k is measured twice and reproduces.
 * Tool results are synthetic (real files, generated shell/test output). Token counts and depth are exact; content
   realism is approximate.
 * Turbo's seat was booting from a config whose GGUF path existed only on supra; the 25.4 GB Q8mix +
   drafter + mmproj were copied to `/mnt/nvme/llm/huggingface/hub/models--LibertAIDAI--…/snapshots/5d65e041…`
   before the run. `turbo/Qwen3.6-35B-A3B-vision` now boots.
+* Both runs used the GPU lock; the qwen38 session's `model_qwen38_mtp` held 11.5 GB per card at 20:46 and was
+  waited out, not killed.
 
-Raw records: `20261129_llamacpp-turbo-turns.jsonl` (23 turns + 4 probes, this directory). Supra's run file
-was overwritten by the retry; its surviving records are the table in section 2. Driver: `/tmp/agentic_ctx_bench.py`.
+Raw records: `20261129_llamacpp-turbo-turns.jsonl` and `20261129_llamacpp-supra-turns.jsonl` (this directory).
+Driver: `/tmp/agentic_ctx_bench.py`.
