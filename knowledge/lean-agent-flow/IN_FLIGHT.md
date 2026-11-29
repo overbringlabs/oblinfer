@@ -6,19 +6,6 @@ A claim older than ~15 minutes with no matching fresh write is stale — delete 
 This file is a whiteboard, not a ledger.
 
 ```
-## agent: qwen38-parity   since: 2026-11-29T13:05Z
-writing: native/src/arch/qwen38/**  native/tests/kernels/**  knowledge ledgers (this step's rows)
-         (inherited the parked D diff: batch_attn.cu/.h + test_qwen38_batch_attn4.cpp — under review now)
-next:    supra queue, one gpu-run.sh row each, in this order:
-         (1) attn4 rate gate on 5070 Ti (decides D dispatch default) — single card;
-         (2) hygiene ids+rate gate  (expect 64.9 -> ~68);
-         (3) fp8 MTP-plane alpha check (QWEN38_MTP_FP8=1, expect ~71);
-         (4) load re-gate post-a8c0050 (test_qwen38_load 16/16 anchor);
-         (5) nvfp4_gemv2 unit on supra (V4 selector rate, closes the nvfp4-lut handoff);
-         (6) ncu x-traffic profile on nvfp4_gemv_kernel (feeds the x-staged GEMV brief).
-         If the colleague returns mid-queue: their row outranks mine, wait, never kill.
-released: stale blocks of the ended qwen38-handoff + nvfp4-lut subagent deleted (their work is committed
-          a8c0050/05f936b, the parked diff is now mine by custody); two TO: notes stay (prefill-p3, board).
 ## agent: qwen35moe-verify-moe   since: 2026-11-29T15:10Z
 writing: native/src/arch/qwen35moe/model/decoder.{h,cu}  native/src/arch/qwen35moe/kernels/batch/*
          native/src/arch/qwen35moe/model/uploader.{h,cpp}

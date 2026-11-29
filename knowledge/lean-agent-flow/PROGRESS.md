@@ -13,8 +13,24 @@ get here".
 
 - `qwen35moe` tp step through ExchangeRing: per-card post_sum, slots/streams, tp-output gather, ep/tp table
   (agent tp-ring, claim live on the board)
+- `qwen38` parity: all six 2026-11-29 gate rows closed; next ready steps are T-20261129-01 (MMA verify)
+  and T-20261129-02 (Phase 5 prefill); the x-staged GEMV row waits on an owner call about GPU counters
 
 ## Last completed
+
+- 2026-11-29: `qwen38` llama.cpp gap — every queued gate closed, spec now **73.66 tok/s @1k ids-identical**
+  (was 64.69). Hygiene row: 70.20, round 15.5 -> 14.2 ms; fp8 MTP planes row: 73.66, quality at the e4m3
+  format bound (0.035711 vs 16/448); load re-gate green (anchor ids exact); nvfp4_gemv2 ruling: **shared
+  kernel stays** — V4's local 1.13x is 0.82-1.0x on the 5070 Ti, the LUT gain did not transfer. Scout D's
+  four-query verify landed `375cc4c` with the review's depth gate: crossover measured on supra
+  (n=4 ratio 1.148@16k / 1.024@65k / 0.967@131k / **0.926@262k**) -> dispatch only at prefix >= 131072
+  (the win lives above the 48 MB L2); unit 24/24 + teacher-forced 0/64 flips + spec≡greedy at 131k.
+  The depth row's first FAIL was the coherent-text alpha precondition asserted on fake-fill — guarded,
+  re-gated green, not a kernel defect. Briefs written with measured targets: `todo/20261129_mma-verify-kernel.md`
+  (port qwen35moe `attn_mma.cuh`, head-dim 256 ready; <=0.5x pair at 262144; the term FFMA cannot touch) and
+  `todo/20261129_qwen38-prefill-phase5.md` (pp vs llama.cpp 779 + honest depth alpha; dense halves of
+  qwen35moe 70d1145/6570722). ncu blocked: ERR_NVGPUCTRPERM workstation, absent on supra — owner call in
+  plan row 4. Status table: `plans/20261129_qwen38-vs-llamacpp_gap-synthesis.md`.
 
 - 2026-11-28 (later): `qwen38` **4-C speed wall resolved by measurement, spec decode at 46.70 tok/s
   ids-exact.** Root cause of the E-collapse (live draft1 1/60 vs harness 0.84): rounds seeded from
@@ -77,17 +93,13 @@ get here".
   splits, the router fix (95 us/launch -> 2.3), the bandwidth-derived expert split, Q4_0 KV, the MTP drafter
   with alpha to 8 measured (0.758..0.900 on generated text), `step_batch` to n=4, and the trunk head through
   the batched kernel. Speculative decoding is wired except the accept loop, which waits on TODO 01.
-- 2026-11-25: dual-16 GB Blackwell serving on supra (5070 Ti + 5060 Ti, no P2P). Live llama-swap
-  `inkling-2-mini-ingine`: prefix cache to ~237k, prefill ~1.1–2.8k tok/s, decode **108–122 tok/s**
-  at that depth with DSpark (real chat). Bar 100–120 at 256k is met at ~237k. Installer and README
-  match EP 64/64 + KV-split + `--no-vision --park-mb 0`. Timings on the last SSE chunk.
-- 2026-11-24–25: two-GPU engine (second device, hop, EP decode, chunked prefill, KV-split 5/3,
-  64/64 experts, child-graph splice, CS=8 cluster fallback).
 
 ## Needs a decision
 
-- `qwen38` Phase 1 go: the ~20 GB checkpoint download (DaisyRose preferred per plan §6), then load + parity
-  against llama.cpp on supra.
+- `qwen38` bf16 exchange wire (T-20261128-02): parity-vs-speed call, +5-6 tok/s at verify width; surfaced
+  2026-11-29 with the parity report.
+- GPU performance counters for the x-staged GEMV row: enable perms (workstation) or install ncu (supra),
+  or accept differential measurement. Plan row 4.
 - Second 5070 Ti when it lands: re-measure; even split stays honest. No code required for the bar.
 
 ## In-flight claims
