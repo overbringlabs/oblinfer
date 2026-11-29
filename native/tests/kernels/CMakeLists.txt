@@ -164,3 +164,11 @@ ingine_add_test(NAME kernels_qwen38_batch_gdn SOURCES test_qwen38_batch_gdn.cpp
 # kernel, once over matched weight bytes and once over matched columns.
 ingine_add_test(NAME kernels_qwen38_nvfp4_gemv2 SOURCES test_qwen38_nvfp4_gemv2.cpp
                 LIBS qwen38_nvfp4_gemv2 ingine_kernels_quant CUDA::cudart GPU TIMEOUT 300)
+
+# The four-query verify block (kernels/batch/batch_attn.cu, batch_verify4_kernel): n = 3..4 in one z block, eight
+# lanes per query, so a cache row is fetched once for the whole block instead of once per query pair. Eight lanes
+# per dot means the sums are not bit-identical to the single-row or pair kernels, so the gate here is numeric: an
+# fp64 oracle over the same cache bytes at 8192 rows (whole prefix) and at 262144 (a zeroed prefix, which makes
+# the 4096-row window exact), the flip risk against the pair shape at depth, and the 262144-row rate. One card.
+ingine_add_test(NAME kernels_qwen38_batch_attn4 SOURCES test_qwen38_batch_attn4.cpp
+                LIBS qwen38_batch ingine_kernels_quant CUDA::cudart ORACLE GPU TIMEOUT 900)

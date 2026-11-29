@@ -10,7 +10,11 @@
 // lane instead, which cost n x (8 accumulators + 8 q) registers and still paid the row decode once per query.
 //
 // Split-K is kept: grid (head pair, position split, query pair), one BatchSplitState per (head, split) holding
-// n online softmax states, and a combine kernel that merges the splits per (head, query).
+// n online softmax states, and a combine kernel that merges the splits per (head, query). At n = 3..4 over a
+// prefix deeper than one card's L2 the query pairs are carried by one block instead — eight lanes per query,
+// four query streams per warp — so a cache row is fetched once for the whole verify block; that shape reduces
+// each dot over eight lanes instead of sixteen, so its sums are not bit-identical to the pair shape's (see the
+// disclosure in batch_attn.cu).
 //
 // Causality for a verify block at absolute positions pos0..pos0+n-1: query t attends 0..pos0+t, so the last
 // n-1 cache rows are masked out for the earlier queries. Only those rows need the predicate: the loop over the
@@ -87,6 +91,9 @@ cudaError_t batch_attention(const BatchAttnArgs& args, cudaStream_t stream);
 // them (batch_attention_band_states), and the host joins the bands' states with one more combine over the
 // `band_states` array at `band_stride` splits.
 cudaError_t batch_attention_split(const BatchAttnArgs& args, cudaStream_t stream);
+// The pair shape end to end, whatever the width: the two-queries-per-block kernel the n > 4 blocks take, and the
+// path the four-query shape (n <= 4) is measured and diffed against. Same store, same partials, same combine.
+cudaError_t batch_attention_pair(const BatchAttnArgs& args, cudaStream_t stream);
 cudaError_t batch_attention_combine(const BatchAttnArgs& args, cudaStream_t stream);
 cudaError_t batch_attention_band_states(const BatchAttnArgs& args, cudaStream_t stream);
 
