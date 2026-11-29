@@ -1,0 +1,290 @@
+// Phase 5 P2: honest speculative decode at real depth.
+//
+// The prompt is a saved session transcript (the corpus builder's ids file — real instructions and real
+// model answers, e.g. the Elixir KV-store session), ingested through prefill() + the P1 drafter fill in
+// one pass; then the 4-D spec loop runs for QWEN38_MTP_GEN tokens — the same loop the mtp test gates at
+// 1k: self-fed draft chain, trunk-rooted seeds, step_batch verify (mma/four/pair ladder inside), row
+// rollback via snapshot/restore. A second sequential decoder prefills the same ids and continues
+// greedily: the streams must be IDENTICAL token for token — the ids-unchanged invariant at depth — and
+// the spec tok/s is the number the parity claim carries against llama.cpp's 79-82 on the same ids file.
+//
+//   QWEN38_MTP_IDS   ids file (int32 LE, from model_qwen38_corpus)
+//   QWEN38_MTP_GEN   generation length (default 64)
+//   QWEN38_MTP_CHAIN draft window k (default 4)
+//
+// Memory: the two passes run sequentially — two live decoders at 131k ctx do not fit one 16 GB card.
+#include "common/test_util.h"
+
+#include "arch/qwen38/model/collective.h"
+#include "arch/qwen38/model/decoder.h"
+#include "arch/qwen38/model/mtp.h"
+#include "arch/qwen38/model/uploader.h"
+#include "core/safetensors.h"
+
+#include <cuda_runtime.h>
+
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <string>
+#include <vector>
+
+using namespace ingine;
+using namespace ingine::test;
+
+namespace qwen = ingine::arch::qwen38;
+using S = qwen::Qwen38Shape;
+
+namespace {
+
+bool ok_all = true;
+
+void check(bool cond, const std::string& what) {
+  std::printf("%s %s\n", cond ? "PASS" : "FAIL", what.c_str());
+  std::fflush(stdout);
+  ok_all = ok_all && cond;
+}
+
+bool have_two_cards() {
+  int n = 0;
+  if (cudaGetDeviceCount(&n) != cudaSuccess || n < 2) return false;
+  for (int d = 0; d < 2; ++d) {
+    cudaDeviceProp p{};
+    if (cudaGetDeviceProperties(&p, d) != cudaSuccess) return false;
+    if (p.major != 12) return false;
+  }
+  return true;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  setenv("CUDA_MODULE_LOADING", "EAGER", 1);
+  if (!have_two_cards()) {
+    std::printf("skip: needs two sm_120 cards\n");
+    return kSkip;
+  }
+  const char* ids_path = std::getenv("QWEN38_MTP_IDS");
+  if (argc > 1) ids_path = argv[1];
+  if (!ids_path) {
+    std::printf("skip: set QWEN38_MTP_IDS (session ids file)\n");
+    return kSkip;
+  }
+  std::vector<int> ids;
+  {
+    FILE* f = std::fopen(ids_path, "rb");
+    if (!f) {
+      std::printf("FAIL ids file unreadable: %s\n", ids_path);
+      return 1;
+    }
+    std::fseek(f, 0, SEEK_END);
+    const long bytes = std::ftell(f);
+    std::rewind(f);
+    ids.resize(std::size_t(bytes) / sizeof(int));
+    if (ids.size() < 64 || std::fread(ids.data(), 4, ids.size(), f) != ids.size()) {
+      std::printf("FAIL ids file too short or unreadable\n");
+      return 1;
+    }
+    std::fclose(f);
+  }
+  int gen = 64, chain = 4;
+  if (const char* e = std::getenv("QWEN38_MTP_GEN")) gen = std::atoi(e);
+  if (const char* e = std::getenv("QWEN38_MTP_CHAIN")) chain = std::atoi(e);
+  const int L = int(ids.size());
+  const int max_pos = L + gen + 16;
+  const char* snapshot = std::getenv("QWEN38_SNAPSHOT");
+  std::string fallback;
+  if (!snapshot) {
+    fallback = std::string("/DATA/llm/huggingface/hub/models--RadixArk--DaisyRose-27B-NVFP4/snapshots/"
+                           "d7a485994f1cc0c756efb9f157a9842b2df703fc");
+    if (std::filesystem::exists(fallback)) snapshot = fallback.c_str();
+  }
+  if (!snapshot) {
+    std::printf("skip: set QWEN38_SNAPSHOT\n");
+    return kSkip;
+  }
+  std::printf("INFO spec-depth: ids=%d gen=%d chain=%d file=%s\n", L, gen, chain, ids_path);
+  std::fflush(stdout);
+
+  qwen::TextArena arena;
+  std::string error;
+  if (!qwen::upload_text_model(snapshot, &arena, &error)) {
+    std::printf("FAIL upload: %s\n", error.c_str());
+    return 1;
+  }
+
+  std::vector<int> specStream;  // element i = token at position L+i
+  double spec_s = 0.0;
+  int spec_rounds = 0, e_hits = 0;
+  {
+    qwen::Decoder dec;
+    if (!dec.init(arena, max_pos, &error)) {
+      std::printf("FAIL spec decoder init: %s\n", error.c_str());
+      return 1;
+    }
+    qwen::MtpDrafter dr;
+    if (!dr.init(dec, max_pos, &error)) {
+      std::printf("FAIL spec drafter init: %s\n", error.c_str());
+      return 1;
+    }
+    int seed = -1;
+    const auto tp = std::chrono::steady_clock::now();
+    if (!dec.prefill(ids.data(), L, 0, &seed, &dr, &error)) {
+      std::printf("FAIL spec prefill: %s\n", error.c_str());
+      return 1;
+    }
+    std::printf("INFO spec prefill+fill: %d ids in %.1f s\n", L,
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - tp).count());
+    std::fflush(stdout);
+
+    float* stash[2] = {nullptr, nullptr};
+    const auto srow = [](int pos) { return pos & 63; };
+    for (int d = 0; d < 2; ++d) {
+      cudaSetDevice(d == 0 ? arena.spans[0].cuda_device : arena.spans[1].cuda_device);
+      if (cudaMalloc((void**)&stash[d], std::size_t(64) * S::HIDDEN * 4) != cudaSuccess) {
+        std::printf("FAIL stash alloc\n");
+        return 1;
+      }
+    }
+    const int lrow = (L - 1) & 7;  // the final chunk's row holding position L-1's residual
+    for (int d = 0; d < 2; ++d) {
+      cudaSetDevice(d == 0 ? arena.spans[0].cuda_device : arena.spans[1].cuda_device);
+      cudaMemcpy(stash[d] + std::size_t(srow(L - 1)) * S::HIDDEN,
+                 dec.batch_hidden(d) + std::size_t(lrow) * S::HIDDEN, std::size_t(S::HIDDEN) * 4,
+                 cudaMemcpyDeviceToDevice);
+    }
+    int t = seed;
+    int p = L;
+    std::vector<const float*> h = {stash[0] + std::size_t(srow(L - 1)) * S::HIDDEN,
+                                   stash[1] + std::size_t(srow(L - 1)) * S::HIDDEN};
+    {  // bootstrap the h' chain exactly like the 1k gate: one throwaway draft at L-1
+      int warm = -1;
+      const int ptok = ids[size_t(L - 1)];
+      if (!dr.draft_chain(&ptok, h.data(), 1, L - 1, &warm, &error)) {
+        std::printf("FAIL spec warm draft: %s\n", error.c_str());
+        return 1;
+      }
+      h = {dr.chain_hidden(0), dr.chain_hidden(1)};
+    }
+    const int k = chain;
+    specStream.push_back(seed);  // position L
+    const auto t0 = std::chrono::steady_clock::now();
+    while (int(specStream.size()) - 1 < gen) {
+      dr.snapshot_rows(p, k);
+      std::vector<int> W = {t};
+      std::vector<const float*> hid = h;
+      for (int j = 1; j < k && int(specStream.size()) + j - 1 < gen; ++j) {
+        int one = -1;
+        const int tok_in = W.back();
+        if (!dr.draft_chain(&tok_in, hid.data(), 1, p + j - 1, &one, &error)) {
+          std::printf("FAIL spec draft round %d: %s\n", spec_rounds, error.c_str());
+          return 1;
+        }
+        W.push_back(one);
+        hid = {dr.chain_hidden(0), dr.chain_hidden(1)};
+      }
+      const int w = int(W.size());
+      const bool ckpt_needed = w > 5;
+      if (ckpt_needed) {
+        if (!dec.ensure_checkpoint(&error)) {
+          std::printf("FAIL checkpoint: %s\n", error.c_str());
+          return 1;
+        }
+        dec.checkpoint_gdn();
+      }
+      std::vector<int> m(std::size_t(w), -1);
+      if (!dec.step_batch(W.data(), w, p, m.data(), &error)) {
+        std::printf("FAIL spec verify: %s\n", error.c_str());
+        return 1;
+      }
+      int a = 0;
+      while (a + 1 < w && W[size_t(a + 1)] == m[size_t(a)]) ++a;
+      e_hits += a + 1;
+      for (int j = 0; j <= a && int(specStream.size()) - 1 < gen; ++j) specStream.push_back(W[size_t(j)]);
+      if (a + 1 < w) {
+        dr.restore_rows(p, w);
+        if (!dec.restore_gdn_row(a)) {
+          dec.restore_gdn();
+          std::vector<int> sub(W.begin(), W.begin() + a + 1);
+          std::vector<int> msub(std::size_t(a + 1), -1);
+          if (!dec.step_batch(sub.data(), a + 1, p, msub.data(), &error)) {
+            std::printf("FAIL spec replay: %s\n", error.c_str());
+            return 1;
+          }
+          m[a] = msub[size_t(a)];
+        }
+      }
+      t = m[size_t(a)];
+      const int newp = p + a + 1;
+      for (int d = 0; d < 2; ++d) {
+        cudaSetDevice(d == 0 ? arena.spans[0].cuda_device : arena.spans[1].cuda_device);
+        cudaMemcpyAsync(stash[d] + std::size_t(srow(newp)) * S::HIDDEN,
+                        dec.batch_hidden(d) + std::size_t(a) * S::HIDDEN, std::size_t(S::HIDDEN) * 4,
+                        cudaMemcpyDeviceToDevice, dec.graph_stream(d));
+      }
+      cudaDeviceSynchronize();
+      h = {stash[0] + std::size_t(srow(newp)) * S::HIDDEN, stash[1] + std::size_t(srow(newp)) * S::HIDDEN};
+      p = newp;
+      ++spec_rounds;
+      if (spec_rounds <= 3) {
+        std::printf("  R%d accept %d of %d\n", spec_rounds, a, w - 1);
+        std::fflush(stdout);
+      }
+      if (p >= max_pos - k) break;
+    }
+    spec_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    for (int d = 0; d < 2; ++d) cudaFree(stash[d]);
+    cudaDeviceSynchronize();
+  }  // decoder A frees its caches here
+
+  std::vector<int> greedy;
+  double greedy_s = 0.0;
+  {
+    qwen::Decoder dec;
+    if (!dec.init(arena, max_pos, &error)) {
+      std::printf("FAIL greedy decoder init: %s\n", error.c_str());
+      return 1;
+    }
+    int seed = -1;
+    if (!dec.prefill(ids.data(), L, 0, &seed, &error)) {
+      std::printf("FAIL greedy prefill: %s\n", error.c_str());
+      return 1;
+    }
+    greedy.push_back(seed);
+    const auto t1 = std::chrono::steady_clock::now();
+    int tok = seed;
+    for (int i = 0; i < gen; ++i) {
+      int next = -1;
+      if (!dec.step(tok, L + i + 1, &next, &error)) {
+        std::printf("FAIL greedy step %d: %s\n", i, error.c_str());
+        return 1;
+      }
+      greedy.push_back(next);
+      tok = next;
+    }
+    greedy_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count();
+    std::printf("INFO greedy: %d tokens in %.2f s = %.2f tok/s at depth %d\n", gen + 1, greedy_s,
+                double(gen + 1) / greedy_s, L);
+    std::fflush(stdout);
+    cudaDeviceSynchronize();
+  }
+
+  check(int(specStream.size()) == gen + 1,
+        "spec produced " + std::to_string(specStream.size()) + " of " + std::to_string(gen + 1));
+  int bad = -1;
+  for (std::size_t i = 0; i < specStream.size() && i < greedy.size(); ++i) {
+    if (specStream[i] != greedy[i]) {
+      bad = int(i);
+      break;
+    }
+  }
+  std::printf("INFO spec: %d tokens in %d rounds, %.2f tok/s at depth %d (E=%.2f)\n", gen, spec_rounds,
+              double(gen + 1) / (spec_s > 0 ? spec_s : 1.0), L,
+              spec_rounds ? double(e_hits) / spec_rounds : 0.0);
+  check(bad < 0, "spec stream identical to greedy at depth (first diverge: " + std::to_string(bad) + ")");
+  std::printf(ok_all ? "ALL PASS\n" : "FAILURES\n");
+  qwen::free_text_arena(&arena);
+  return ok_all ? 0 : 1;
+}

@@ -180,3 +180,10 @@ ingine_add_test(NAME model_qwen38_corpus SOURCES test_qwen38_corpus.cpp
   LIBS qwen38_decoder qwen38_batch qwen38_uploader qwen38_collective qwen38_attn qwen38_placement qwen38_names
        ingine_core ingine_kernels_gdn ingine_kernels_quant ingine_kernels_dense_ops CUDA::cudart
   GPU MODEL TIMEOUT 7200)
+
+# Phase 5 P2: speculative decode measured on a REAL long prompt (the session corpus ids file), with the
+# ids-identical-to-greedy invariant re-asserted at depth. Sequential double-decoder passes (memory).
+ingine_add_test(NAME model_qwen38_spec_depth SOURCES test_qwen38_spec_depth.cpp
+  LIBS qwen38_decoder qwen38_batch qwen38_uploader qwen38_collective qwen38_attn qwen38_placement qwen38_names
+       ingine_core ingine_kernels_gdn ingine_kernels_quant ingine_kernels_dense_ops CUDA::cudart
+  GPU MODEL TIMEOUT 7200)
