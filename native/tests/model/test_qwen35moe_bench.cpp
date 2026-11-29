@@ -492,7 +492,13 @@ void report_routes(const std::vector<int>& per_token, const std::vector<int>& ch
 bool state_diag(qwen::Decoder& decoder, int depth, bool tp, std::string* error) {
   const std::vector<int> prompt = prompt_ids(depth);
   const int spans = tp ? 2 : 1;
-  const int row = (depth - 1) % qwen::kPrefillChunk;
+  // The driver ingests a prompt's first BATCH_MAX rows one token at a time and then takes kPrefillChunk rows a
+  // block, so the last block's first position is not a multiple of the chunk: the row to read is the prompt's last
+  // position inside that block (247 of a 256-row block at 4096, not 255).
+  const char* chunk_env = std::getenv("QWEN35MOE_PREFILL_CHUNK");
+  const int chunk = chunk_env ? std::atoi(chunk_env) : qwen::kPrefillChunk;
+  const int after = depth > qwen::kernels::BATCH_MAX ? depth - qwen::kernels::BATCH_MAX : 0;
+  const int row = after > 0 ? after - 1 - chunk * ((after - 1) / chunk) : depth - 1;
   std::printf("\nstate attribution: %d tokens, %s, chunk %d, last block row %d\n", depth, tp ? "tp" : "ep",
               qwen::kPrefillChunk, row);
 

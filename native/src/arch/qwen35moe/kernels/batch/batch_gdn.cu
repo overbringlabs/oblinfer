@@ -328,6 +328,16 @@ __global__ __launch_bounds__(4 * (CG / DV)) void gdn_chunk_vec_kernel(const GdnS
 // This is llama.cpp's `gdn_single` schedule (ggml-cuda/gated-delta-net-mma.cu), with our fp32 inputs and the
 // in-kernel q/k normalisation: one block per (value head, 32-value slice), state in registers across the whole
 // call, C=16 tokens a step, 8 warps.
+//
+// Fragments and the shared layout. Every operand sits in shared memory as two bf16 planes under an XOR swizzle
+// and is read with `ldmatrix` — `x4` for an A operand and `x2.trans` for a B operand stored [k][n] — so a 16x16
+// block of an operand is one instruction and the 16 rows of that block land in 16 different banks. The swizzle
+// phase follows the row pitch: eight 16-byte phases for the 128-column operands, four for the 32-column ones,
+// two for the 16-column ones, so every pitch is conflict free for both the ldmatrix read and the 4-byte
+// staging store. Where a B operand serves two products it is loaded once (the state for both projections), and
+// the state update's four key tiles share one B fragment because a warp owns a single value slice. Before this
+// the kernel assembled each fragment from scalar shared reads — the transposed form alone cost two 16-bit loads,
+// two conversions and a pack per word — and that assembly plus its barriers was 59% of the kernel's time.
 
 constexpr int kWyC = 16;   // tokens one WY block solves together
 constexpr int kWyV = 32;   // value columns one block owns
@@ -337,6 +347,98 @@ constexpr int kWyThreads = kWyWarps * 32;
 
 using bf16 = __nv_bfloat16;
 
+// bf16x2 pairs per row of each staged matrix, which is also the swizzle's phase count.
+constexpr int kPitchD = kWyD / 2;  // 64 pairs, 256-byte rows: q, k
+constexpr int kPitchV = kWyV / 2;  // 16 pairs,  64-byte rows: state, delta, solution
+constexpr int kPitchC = kWyC / 2;  //  8 pairs,  32-byte rows: P, inverse
+
+// Element offset of pair `cpair` of row `r`. The XOR moves a whole 16-byte chunk, so a lane reading eight
+// consecutive pairs (an ldmatrix row) and a thread storing one pair agree on where that chunk lives.
+template <int P>
+__device__ __forceinline__ int wy_index(int r, int cpair) {
+  int q = r * P + cpair;
+  constexpr int bytes = P * 4;
+  if constexpr (bytes % 128 == 0) {
+    q ^= (r & 7) << 2;
+  } else if constexpr (bytes % 64 == 0) {
+    q ^= ((r >> 1) & 3) << 2;
+  } else if constexpr (bytes % 32 == 0) {
+    q ^= ((r >> 2) & 1) << 2;
+  }
+  return 2 * q;
+}
+
+// x, y as hi = bf16(x), lo = bf16(x - hi): the two-term operand the products below consume.
+template <int P>
+__device__ __forceinline__ void wy_store2(bf16* hi, bf16* lo, int r, int c, float x, float y) {
+  const int i = wy_index<P>(r, c >> 1);
+  const __nv_bfloat162 h = __floats2bfloat162_rn(x, y);
+  const float2 rounded = __bfloat1622float2(h);
+  *reinterpret_cast<__nv_bfloat162*>(hi + i) = h;
+  *reinterpret_cast<__nv_bfloat162*>(lo + i) = __floats2bfloat162_rn(x - rounded.x, y - rounded.y);
+}
+
+template <int P>
+__device__ __forceinline__ void wy_store1(bf16* hi, bf16* lo, int r, int c, float x) {
+  const int i = wy_index<P>(r, c >> 1) + (c & 1);
+  const bf16 h = bf16(x);
+  hi[i] = h;
+  lo[i] = bf16(x - __bfloat162float(h));
+}
+
+template <int P>
+__device__ __forceinline__ float wy_load_sum(const bf16* hi, const bf16* lo, int r, int c) {
+  const int i = wy_index<P>(r, c >> 1) + (c & 1);
+  return __bfloat162float(hi[i]) + __bfloat162float(lo[i]);
+}
+
+__device__ __forceinline__ unsigned wy_saddr(const bf16* p) {
+  return static_cast<unsigned>(__cvta_generic_to_shared(p));
+}
+
+// The A fragment of a [m][k] matrix: four 8x8 blocks, lanes 0-15 giving the 16 m rows and lanes 16-31 the
+// upper k half. a[0..3] are PTX's (m 0-7|8-15) x (k 0-7|8-15).
+template <int P>
+__device__ __forceinline__ void wy_ld_a(std::uint32_t (&a)[4], const bf16* m, int r0, int k0) {
+  const int lane = threadIdx.x & 31;
+  const unsigned s = wy_saddr(m + wy_index<P>(r0 + (lane & 15), (k0 >> 1) + ((lane >> 4) << 2)));
+  asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];"
+               : "=r"(a[0]), "=r"(a[1]), "=r"(a[2]), "=r"(a[3])
+               : "r"(s));
+}
+
+// The A fragment of a [k][m] matrix — the state update's K^T, which the staging already holds transposed.
+template <int P>
+__device__ __forceinline__ void wy_ld_at(std::uint32_t (&a)[4], const bf16* m, int k0, int r0) {
+  const int lane = threadIdx.x & 31;
+  const int r = k0 + (((lane >> 4) & 1) << 3) + (lane & 7);
+  const int c = r0 + (((lane >> 3) & 1) << 3);
+  const unsigned s = wy_saddr(m + wy_index<P>(r, c >> 1));
+  asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0, %1, %2, %3}, [%4];"
+               : "=r"(a[0]), "=r"(a[1]), "=r"(a[2]), "=r"(a[3])
+               : "r"(s));
+}
+
+// The B fragment of a [k][n] matrix (the state, delta and the solution): lanes 0-15 walk the 16 k rows.
+template <int P>
+__device__ __forceinline__ void wy_ld_bt(std::uint32_t (&b)[2], const bf16* m, int k0, int n0) {
+  const int lane = threadIdx.x & 31;
+  const unsigned s = wy_saddr(m + wy_index<P>(k0 + (lane & 15), n0 >> 1));
+  asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0, %1}, [%2];"
+               : "=r"(b[0]), "=r"(b[1])
+               : "r"(s));
+}
+
+// The B fragment of an [n][k] matrix (the Gram and P's K operand): lanes 0-7 give n, 8-15 the upper k half.
+template <int P>
+__device__ __forceinline__ void wy_ld_b(std::uint32_t (&b)[2], const bf16* m, int n0, int k0) {
+  const int lane = threadIdx.x & 31;
+  const unsigned s = wy_saddr(m + wy_index<P>(n0 + (lane & 7), (k0 >> 1) + (((lane >> 3) & 1) << 2)));
+  asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0, %1}, [%2];"
+               : "=r"(b[0]), "=r"(b[1])
+               : "r"(s));
+}
+
 __device__ __forceinline__ void mma_bf16(float (&d)[4], const std::uint32_t (&a)[4], const std::uint32_t (&b)[2]) {
   asm volatile(
       "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
@@ -345,101 +447,33 @@ __device__ __forceinline__ void mma_bf16(float (&d)[4], const std::uint32_t (&a)
       : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
 }
 
-// Two adjacent bf16 at (r, c), c even: one 32-bit shared read, the fragment word the mma wants.
-__device__ __forceinline__ std::uint32_t bf2_at(const bf16* base, int stride, int r, int c) {
-  return *reinterpret_cast<const std::uint32_t*>(base + r * stride + c);
-}
-
-// Two bf16 a row apart at the same column, packed low = row r: the transposed operand's k pair.
-__device__ __forceinline__ std::uint32_t bf2_rows(const bf16* base, int stride, int r, int c) {
-  const __nv_bfloat162 h = __floats2bfloat162_rn(__bfloat162float(base[r * stride + c]),
-                                                 __bfloat162float(base[(r + 1) * stride + c]));
-  return *reinterpret_cast<const std::uint32_t*>(&h);
-}
-
-// x as hi = bf16(x), lo = bf16(x - hi): the two-term operand the products above consume.
-__device__ __forceinline__ void store2_bf16(bf16* hi, bf16* lo, float x, float y) {
-  const __nv_bfloat162 h = __floats2bfloat162_rn(x, y);
-  const float2 rounded = __bfloat1622float2(h);
-  *reinterpret_cast<__nv_bfloat162*>(hi) = h;
-  *reinterpret_cast<__nv_bfloat162*>(lo) = __floats2bfloat162_rn(x - rounded.x, y - rounded.y);
-}
-
-__device__ __forceinline__ void store1_bf16(bf16* hi, bf16* lo, float x) {
-  const bf16 h = bf16(x);
-  *hi = h;
-  *lo = bf16(x - __bfloat162float(h));
-}
-
-// d += A * B over K steps of 16. AT selects A stored as [k][m] (A's transpose), BT selects B stored as [k][n]
-// (B's transpose); otherwise the stored matrix is [m][k] / [n][k] row-major. Every product carries both bf16
-// residual terms.
-template <bool AT, bool BT, int K>
-__device__ __forceinline__ void wy_product(float (&d)[4], const bf16* ah, const bf16* al, int astride,
-                                           const bf16* bh, const bf16* bl, int bstride, int row, int col) {
-  const int lane = threadIdx.x & 31;
-  const int g = lane >> 2, t = lane & 3;
-  for (int k = 0; k < K; k += 16) {
-    std::uint32_t a_hi[4], a_lo[4], b_hi[2], b_lo[2];
-    if constexpr (AT) {
-      const int c0 = row + g, c1 = row + g + 8, r0 = k + 2 * t, r1 = k + 8 + 2 * t;
-      a_hi[0] = bf2_rows(ah, astride, r0, c0);
-      a_hi[1] = bf2_rows(ah, astride, r0, c1);
-      a_hi[2] = bf2_rows(ah, astride, r1, c0);
-      a_hi[3] = bf2_rows(ah, astride, r1, c1);
-      a_lo[0] = bf2_rows(al, astride, r0, c0);
-      a_lo[1] = bf2_rows(al, astride, r0, c1);
-      a_lo[2] = bf2_rows(al, astride, r1, c0);
-      a_lo[3] = bf2_rows(al, astride, r1, c1);
-    } else {
-      const int r0 = row + g, r1 = row + g + 8, c0 = k + 2 * t, c1 = k + 8 + 2 * t;
-      a_hi[0] = bf2_at(ah, astride, r0, c0);
-      a_hi[1] = bf2_at(ah, astride, r1, c0);
-      a_hi[2] = bf2_at(ah, astride, r0, c1);
-      a_hi[3] = bf2_at(ah, astride, r1, c1);
-      a_lo[0] = bf2_at(al, astride, r0, c0);
-      a_lo[1] = bf2_at(al, astride, r1, c0);
-      a_lo[2] = bf2_at(al, astride, r0, c1);
-      a_lo[3] = bf2_at(al, astride, r1, c1);
-    }
-    if constexpr (BT) {
-      const int c0 = col + g, r0 = k + 2 * t, r1 = k + 8 + 2 * t;
-      b_hi[0] = bf2_rows(bh, bstride, r0, c0);
-      b_hi[1] = bf2_rows(bh, bstride, r1, c0);
-      b_lo[0] = bf2_rows(bl, bstride, r0, c0);
-      b_lo[1] = bf2_rows(bl, bstride, r1, c0);
-    } else {
-      const int r0 = col + g, c0 = k + 2 * t, c1 = k + 8 + 2 * t;
-      b_hi[0] = bf2_at(bh, bstride, r0, c0);
-      b_hi[1] = bf2_at(bh, bstride, r0, c1);
-      b_lo[0] = bf2_at(bl, bstride, r0, c0);
-      b_lo[1] = bf2_at(bl, bstride, r0, c1);
-    }
-    mma_bf16(d, a_lo, b_hi);
-    mma_bf16(d, a_hi, b_lo);
-    mma_bf16(d, a_hi, b_hi);
-  }
+// One 16x8 tile of both bf16 terms: d += (ah + al) (bh + bl), the cross terms first so the accumulator's
+// order is the same on every path.
+__device__ __forceinline__ void wy_tile(float (&d)[4], const std::uint32_t (&ah)[4], const std::uint32_t (&al)[4],
+                                        const std::uint32_t (&bh)[2], const std::uint32_t (&bl)[2]) {
+  mma_bf16(d, al, bh);
+  mma_bf16(d, ah, bl);
+  mma_bf16(d, ah, bh);
 }
 
 // Where one lane's four accumulator values sit in a 16x8 tile (PTX m16n8k16 D fragment).
 __device__ __host__ constexpr int acc_row(int i) { return (i & 2) ? 8 : 0; }
 __device__ __host__ constexpr int acc_col(int i) { return i & 1; }
 
-__global__ __launch_bounds__(kWyThreads) void gdn_wy_kernel(const GdnStepsArgs args) {
+__global__ __launch_bounds__(kWyThreads, 2) void gdn_wy_kernel(const GdnStepsArgs args) {
   constexpr int C = kWyC, V = kWyV, D = kWyD, N = 8;
   constexpr int SLICES = D / V;                          // 4 blocks a head
   constexpr int STATE_TILES = (D / 16) * (V / N);        // 16x8 tiles of the state
   constexpr int PER_WARP = STATE_TILES / kWyWarps;       // 4
   static_assert(STATE_TILES % kWyWarps == 0, "the state must divide across the warps");
 
-  // 16-byte aligned so the fragment loads' 32-bit reads of adjacent bf16 are naturally aligned.
-  __shared__ __align__(16) bf16 sq_hi[C][D], sq_lo[C][D];
-  __shared__ __align__(16) bf16 sk_hi[C][D], sk_lo[C][D];
-  __shared__ __align__(16) bf16 sst_hi[D][V], sst_lo[D][V];
-  __shared__ __align__(16) bf16 sd_hi[C][V], sd_lo[C][V];  // delta, then the decayed solution
-  __shared__ __align__(16) bf16 sp_hi[C][C], sp_lo[C][C];
-  __shared__ __align__(16) bf16 sinv_hi[C][C], sinv_lo[C][C];
-  __shared__ __align__(16) bf16 ssol_hi[C][V], ssol_lo[C][V];
+  __shared__ __align__(16) bf16 sq_hi[C * D], sq_lo[C * D];
+  __shared__ __align__(16) bf16 sk_hi[C * D], sk_lo[C * D];
+  __shared__ __align__(16) bf16 sst_hi[D * V], sst_lo[D * V];
+  __shared__ __align__(16) bf16 sd_hi[C * V], sd_lo[C * V];  // delta, then the decayed solution
+  __shared__ __align__(16) bf16 sp_hi[C * C], sp_lo[C * C];
+  __shared__ __align__(16) bf16 sinv_hi[C * C], sinv_lo[C * C];
+  __shared__ __align__(16) bf16 ssol_hi[C * V], ssol_lo[C * V];
   __shared__ float slower[C][C];
   __shared__ float sprefix[C], sbeta[C];
 
@@ -492,19 +526,19 @@ __global__ __launch_bounds__(kWyThreads) void gdn_wy_kernel(const GdnStepsArgs a
       sk = __shfl_sync(0xffffffffu, sk, 0);
       const float qsc = rsqrtf(sq + 1e-6f) * kQScale;
       const float ksc = rsqrtf(sk + 1e-6f);
-      store2_bf16(&sq_hi[tt][d0], &sq_lo[tt][d0], q4.x * qsc, q4.y * qsc);
-      store2_bf16(&sq_hi[tt][d0 + 2], &sq_lo[tt][d0 + 2], q4.z * qsc, q4.w * qsc);
-      store2_bf16(&sk_hi[tt][d0], &sk_lo[tt][d0], k4.x * ksc, k4.y * ksc);
-      store2_bf16(&sk_hi[tt][d0 + 2], &sk_lo[tt][d0 + 2], k4.z * ksc, k4.w * ksc);
+      wy_store2<kPitchD>(sq_hi, sq_lo, tt, d0, q4.x * qsc, q4.y * qsc);
+      wy_store2<kPitchD>(sq_hi, sq_lo, tt, d0 + 2, q4.z * qsc, q4.w * qsc);
+      wy_store2<kPitchD>(sk_hi, sk_lo, tt, d0, k4.x * ksc, k4.y * ksc);
+      wy_store2<kPitchD>(sk_hi, sk_lo, tt, d0 + 2, k4.z * ksc, k4.w * ksc);
     }
 
-    // The state into shared, two bf16 terms, so the projections read it as an operand.
+    // The state into shared, two bf16 terms, so the projections read it as a B operand.
 #pragma unroll
     for (int j = 0; j < PER_WARP; ++j) {
       const int ti = warp + j * kWyWarps;
       const int r = (ti / (V / N)) * 16, c = (ti % (V / N)) * N;
-      store2_bf16(&sst_hi[r + g][c + 2 * t], &sst_lo[r + g][c + 2 * t], acc[j][0], acc[j][1]);
-      store2_bf16(&sst_hi[r + g + 8][c + 2 * t], &sst_lo[r + g + 8][c + 2 * t], acc[j][2], acc[j][3]);
+      wy_store2<kPitchV>(sst_hi, sst_lo, r + g, c + 2 * t, acc[j][0], acc[j][1]);
+      wy_store2<kPitchV>(sst_hi, sst_lo, r + g + 8, c + 2 * t, acc[j][2], acc[j][3]);
     }
 
     // The gates: prefix[t] = sum of g up to t, and beta, all valid rows.
@@ -526,13 +560,23 @@ __global__ __launch_bounds__(kWyThreads) void gdn_wy_kernel(const GdnStepsArgs a
 
     // Projection (warps 0-3, one 16x8 value tile each) and the Gram matrix (warps 4-7) run together:
     // delta = beta * (v - decay * K S) with the base output decay * Q S kept in registers for the output pass.
+    // The two projections share their B operand, so the state is loaded and fragmented once per k step.
     float base[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     if (warp < 4) {
       const int c = warp * N;
       float qs[4] = {0.0f, 0.0f, 0.0f, 0.0f};
       float ks[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-      wy_product<false, true, D>(qs, &sq_hi[0][0], &sq_lo[0][0], D, &sst_hi[0][0], &sst_lo[0][0], V, 0, c);
-      wy_product<false, true, D>(ks, &sk_hi[0][0], &sk_lo[0][0], D, &sst_hi[0][0], &sst_lo[0][0], V, 0, c);
+      for (int k = 0; k < D; k += 16) {
+        std::uint32_t bh[2], bl[2], ah[4], al[4];
+        wy_ld_bt<kPitchV>(bh, sst_hi, k, c);
+        wy_ld_bt<kPitchV>(bl, sst_lo, k, c);
+        wy_ld_a<kPitchD>(ah, sq_hi, 0, k);
+        wy_ld_a<kPitchD>(al, sq_lo, 0, k);
+        wy_tile(qs, ah, al, bh, bl);
+        wy_ld_a<kPitchD>(ah, sk_hi, 0, k);
+        wy_ld_a<kPitchD>(al, sk_lo, 0, k);
+        wy_tile(ks, ah, al, bh, bl);
+      }
 #pragma unroll
       for (int i = 0; i < 4; i += 2) {  // i, i+1 are one row's adjacent columns: one two-term store
         const int tt = g + acc_row(i), vv = c + 2 * t;
@@ -545,17 +589,25 @@ __global__ __launch_bounds__(kWyThreads) void gdn_wy_kernel(const GdnStepsArgs a
           base[i] = decay * qs[i];
           base[i + 1] = decay * qs[i + 1];
         }
-        store2_bf16(&sd_hi[tt][vv], &sd_lo[tt][vv], d0, d1);
+        wy_store2<kPitchV>(sd_hi, sd_lo, tt, vv, d0, d1);
       }
     } else {
       const int w = warp - 4;
       const bool gram = w < 2;
       const int c = (w % 2) * N;
       float x[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-      if (gram) {
-        wy_product<false, false, D>(x, &sk_hi[0][0], &sk_lo[0][0], D, &sk_hi[0][0], &sk_lo[0][0], D, 0, c);
-      } else {
-        wy_product<false, false, D>(x, &sq_hi[0][0], &sq_lo[0][0], D, &sk_hi[0][0], &sk_lo[0][0], D, 0, c);
+      for (int k = 0; k < D; k += 16) {
+        std::uint32_t bh[2], bl[2], ah[4], al[4];
+        wy_ld_b<kPitchD>(bh, sk_hi, c, k);
+        wy_ld_b<kPitchD>(bl, sk_lo, c, k);
+        if (gram) {
+          wy_ld_a<kPitchD>(ah, sk_hi, 0, k);
+          wy_ld_a<kPitchD>(al, sk_lo, 0, k);
+        } else {
+          wy_ld_a<kPitchD>(ah, sq_hi, 0, k);
+          wy_ld_a<kPitchD>(al, sq_lo, 0, k);
+        }
+        wy_tile(x, ah, al, bh, bl);
       }
 #pragma unroll
       for (int i = 0; i < 4; i += 2) {
@@ -569,7 +621,7 @@ __global__ __launch_bounds__(kWyThreads) void gdn_wy_kernel(const GdnStepsArgs a
           if (cc < rr) slower[rr][cc] = v0 * sbeta[rr];
           if (cc + 1 < rr) slower[rr][cc + 1] = v1 * sbeta[rr];
         } else {
-          store2_bf16(&sp_hi[rr][cc], &sp_lo[rr][cc], v0, v1);
+          wy_store2<kPitchC>(sp_hi, sp_lo, rr, cc, v0, v1);
         }
       }
     }
@@ -582,28 +634,39 @@ __global__ __launch_bounds__(kWyThreads) void gdn_wy_kernel(const GdnStepsArgs a
         const float xp = __shfl_sync(0xffffffffu, x, pivot);
         if (lane < pivot) x -= xp * slower[pivot][lane];
       }
-      if (lane < C) store1_bf16(&sinv_hi[row][lane], &sinv_lo[row][lane], x);
+      if (lane < C) wy_store1<kPitchC>(sinv_hi, sinv_lo, row, lane, x);
     }
     __syncthreads();
 
     // solved = (I + A)^-1 delta
     if (warp < 4) {
       const int c = warp * N;
+      std::uint32_t bh[2], bl[2], ah[4], al[4];
       float x[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-      wy_product<false, true, C>(x, &sinv_hi[0][0], &sinv_lo[0][0], C, &sd_hi[0][0], &sd_lo[0][0], V, 0, c);
+      wy_ld_bt<kPitchV>(bh, sd_hi, 0, c);
+      wy_ld_bt<kPitchV>(bl, sd_lo, 0, c);
+      wy_ld_a<kPitchC>(ah, sinv_hi, 0, 0);
+      wy_ld_a<kPitchC>(al, sinv_lo, 0, 0);
+      wy_tile(x, ah, al, bh, bl);
 #pragma unroll
       for (int i = 0; i < 4; i += 2) {
         const int tt = g + acc_row(i), vv = c + 2 * t;
-        store2_bf16(&ssol_hi[tt][vv], &ssol_lo[tt][vv], x[i], x[i + 1]);
+        wy_store2<kPitchV>(ssol_hi, ssol_lo, tt, vv, x[i], x[i + 1]);
       }
     }
     __syncthreads();
 
-    // out = base + P solved
+    // out = base + P solved, on the same warps that hold the base; the other four scale the solution to the
+    // end of the block for the state update, which needs no second barrier.
     if (warp < 4) {
       const int c = warp * N;
+      std::uint32_t bh[2], bl[2], ah[4], al[4];
       float o[4] = {base[0], base[1], base[2], base[3]};
-      wy_product<false, true, C>(o, &sp_hi[0][0], &sp_lo[0][0], C, &ssol_hi[0][0], &ssol_lo[0][0], V, 0, c);
+      wy_ld_bt<kPitchV>(bh, ssol_hi, 0, c);
+      wy_ld_bt<kPitchV>(bl, ssol_lo, 0, c);
+      wy_ld_a<kPitchC>(ah, sp_hi, 0, 0);
+      wy_ld_a<kPitchC>(al, sp_lo, 0, 0);
+      wy_tile(o, ah, al, bh, bl);
 #pragma unroll
       for (int i = 0; i < 4; ++i) {
         const int tt = g + acc_row(i), vv = c + 2 * t + acc_col(i);
@@ -611,24 +674,32 @@ __global__ __launch_bounds__(kWyThreads) void gdn_wy_kernel(const GdnStepsArgs a
           args.out[(std::size_t(t0 + tt) * args.v_heads + h) * kV + v0 + vv] = o[i];
         }
       }
-    }
-
-    // The state's share of this block: each solved row scaled to the end of the block, then S = decay S + K^T d.
-    for (int i = threadIdx.y * 32 + lane; i < C * V; i += kWyThreads) {
-      const int tt = i / V, vv = i % V;
-      const float x = __bfloat162float(ssol_hi[tt][vv]) + __bfloat162float(ssol_lo[tt][vv]);
-      store1_bf16(&sd_hi[tt][vv], &sd_lo[tt][vv], x * expf(sprefix[valid - 1] - sprefix[tt]));
+    } else {
+      // The state's share of this block: each solved row scaled to the end of the block, then S = decay S + K^T d.
+      for (int i = (warp - 4) * 32 + lane; i < C * V; i += 4 * 32) {
+        const int tt = i / V, vv = i % V;
+        const float x = wy_load_sum<kPitchV>(ssol_hi, ssol_lo, tt, vv);
+        wy_store1<kPitchV>(sd_hi, sd_lo, tt, vv, x * expf(sprefix[valid - 1] - sprefix[tt]));
+      }
     }
     __syncthreads();
 
+    // S = decay C S + K^T d: a warp owns one value slice, so its four key tiles share the one B fragment.
     const float decay_end = expf(sprefix[valid - 1]);
+    {
+      const int c = (warp % (V / N)) * N;
+      std::uint32_t bh[2], bl[2], ah[4], al[4];
+      wy_ld_bt<kPitchV>(bh, sd_hi, 0, c);
+      wy_ld_bt<kPitchV>(bl, sd_lo, 0, c);
 #pragma unroll
-    for (int j = 0; j < PER_WARP; ++j) {
-      const int ti = warp + j * kWyWarps;
-      const int r = (ti / (V / N)) * 16, c = (ti % (V / N)) * N;
+      for (int j = 0; j < PER_WARP; ++j) {
+        const int r = ((warp + j * kWyWarps) / (V / N)) * 16;
 #pragma unroll
-      for (int i = 0; i < 4; ++i) acc[j][i] *= decay_end;
-      wy_product<true, true, C>(acc[j], &sk_hi[0][0], &sk_lo[0][0], D, &sd_hi[0][0], &sd_lo[0][0], V, r, c);
+        for (int i = 0; i < 4; ++i) acc[j][i] *= decay_end;
+        wy_ld_at<kPitchD>(ah, sk_hi, 0, r);
+        wy_ld_at<kPitchD>(al, sk_lo, 0, r);
+        wy_tile(acc[j], ah, al, bh, bl);
+      }
     }
     __syncthreads();
   }
@@ -761,17 +832,24 @@ int gdn_tile_choice() {
   return v >= 0 && v < kGdnTileCount ? v : 3;
 }
 
-// The WY form is selected at the width llama.cpp selects theirs: 64 tokens, where a 16-token triangular solve
-// has enough rows to pay for the extra Gram work. QWEN35MOE_GDN_WY=0 pins the fp32 scan (the A/B and the
-// bitwise gate's form).
-// Neutral by measurement: 7.33 against 7.30 ms a chunk, because the WY form does 3.2x the MACs (two-term bf16 is
-// three mmas plus a 16x16 Gram and a triangular solve) and is instruction-bound on fragment assembly rather than
-// arithmetic. It stays compiled and testable; QWEN35MOE_GDN_WY=1 selects it.
-constexpr int kGdnWyMinRows = 1 << 30;
+// Which form the chunk call runs. QWEN35MOE_GDN_WY=0 pins the fp32 scan (the bitwise gate's and the A/B's form),
+// QWEN35MOE_GDN_WY=1 forces the WY solve at every width — that is what the kernel test and the bench measure, so
+// a run of either is never silently the other form — and unset takes the default below.
+//
+// The default is 64 because that is where the measurement puts the crossover, one card, one layer, 30 iterations:
+// the scan's best tile (16x4) is 0.0442 / 0.0864 / 0.1712 / 0.3418 ms at 64 / 128 / 256 / 512 rows against the WY
+// form's 0.0296 / 0.0558 / 0.1090 / 0.2155 — 1.49x to 1.59x, and the gap widens with width, so every prefill chunk
+// (128 rows a card, 256 rows a card unbalanced) takes it. Both forms are tested: the scan bitwise against
+// gdn_recurrent_steps, the WY form against the FP64 reference at its stated bound.
+constexpr int kGdnWyMinRows = 64;
 
-bool gdn_wy_enabled() {
+enum GdnWyMode { kWyDefault, kWyForce, kWyOff };
+
+GdnWyMode gdn_wy_mode() {
   const char* env = std::getenv("QWEN35MOE_GDN_WY");
-  return !(env && std::atoi(env) == 0);
+  if (!env) return kWyDefault;
+  const int v = std::atoi(env);
+  return v == 0 ? kWyOff : (v > 0 ? kWyForce : kWyDefault);
 }
 
 }  // namespace
@@ -793,9 +871,10 @@ cudaError_t gdn_recurrent_chunk(const GdnStepsArgs& args, cudaStream_t stream) {
   }
   if (args.n < 1 || args.n > GDN_CHUNK_MAX) return cudaErrorInvalidValue;
   if (args.v_heads != 32) return cudaErrorInvalidValue;  // this pack's linear_value_num_heads
-  // At 64 rows and up the chunk pays for a tensor-core triangular solve; below it the scan is cheaper, and it
+  // At the default width the chunk pays for a tensor-core triangular solve; below it the scan is cheaper, and it
   // is the form the bitwise gate pins.
-  if (args.n >= kGdnWyMinRows && gdn_wy_enabled()) {
+  const GdnWyMode wy = gdn_wy_mode();
+  if (wy == kWyForce || (wy == kWyDefault && args.n >= kGdnWyMinRows)) {
     const dim3 grid(args.v_heads * (kV / kWyV));
     gdn_wy_kernel<<<grid, dim3(32, kWyWarps), 0, stream>>>(args);
     return cudaGetLastError();

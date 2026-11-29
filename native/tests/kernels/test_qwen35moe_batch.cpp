@@ -1355,6 +1355,9 @@ void bench_gdn_chunk(int rows, int iters) {
   std::printf("\ngdn chunk bench, one layer, one card, %d rows, %d iterations\n", rows, iters);
   std::printf("%-8s %-10s %-12s\n", "form", "ms", "TFLOP/s");
   std::printf("%-8s %-10.4f %-12.2f\n", "steps", steps_ms, flop / (steps_ms * 1e9));
+  // The tile rows are the scan's, so the pin is what keeps them the scan at every width (64 and up now default to
+  // the WY solve).
+  setenv("QWEN35MOE_GDN_WY", "0", 1);
   for (int tile = 0; tile < 7; ++tile) {
     setenv("QWEN35MOE_GDN_TILE", std::to_string(tile).c_str(), 1);
     const double ms = time_it([&] {

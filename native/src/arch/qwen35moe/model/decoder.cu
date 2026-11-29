@@ -2237,7 +2237,16 @@ bool Decoder::reset_linear_state(std::string* error) {
   try {
     const std::size_t state = std::size_t(NUM_LINEAR_LAYERS) * LIN_VALUE_HEADS * LIN_KEY_DIM * LIN_VALUE_DIM * 4;
     const std::size_t conv = std::size_t(NUM_LINEAR_LAYERS) * (CONV_K - 1) * LIN_CONV_DIM * 4;
-    for (int d = 0; d < (tp_ ? 2 : 1); ++d) {
+    // Which buffers hold the trunk's recurrence depends on the layout: ep keeps it in `gdn_state_`/`conv_state_`
+    // on card 0 and the verify path's `acts_` pair is never allocated there, while tp runs the trunk on both
+    // cards' batch buffers.
+    if (!tp_) {
+      check(cudaSetDevice(dev0_), "reset device");
+      check(cudaMemset(gdn_state_, 0, state), "reset gdn");
+      check(cudaMemset(conv_state_, 0, conv), "reset conv");
+      return true;
+    }
+    for (int d = 0; d < 2; ++d) {
       check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "reset device");
       check(cudaMemset(acts_[d].gdn_state, 0, state), "reset gdn");
       check(cudaMemset(acts_[d].conv_state, 0, conv), "reset conv");
@@ -2258,8 +2267,10 @@ bool Decoder::read_linear_state(int span, std::vector<float>* out, std::string* 
     const std::size_t conv = std::size_t(NUM_LINEAR_LAYERS) * (CONV_K - 1) * LIN_CONV_DIM;
     out->assign(state + conv, 0.0f);
     check(cudaSetDevice(span == 0 ? dev0_ : dev1_), "read state device");
-    check(cudaMemcpy(out->data(), acts_[span].gdn_state, state * 4, cudaMemcpyDeviceToHost), "read gdn state");
-    check(cudaMemcpy(out->data() + state, acts_[span].conv_state, conv * 4, cudaMemcpyDeviceToHost),
+    const float* from_state = tp_ ? acts_[span].gdn_state : gdn_state_;
+    const float* from_conv = tp_ ? acts_[span].conv_state : conv_state_;
+    check(cudaMemcpy(out->data(), from_state, state * 4, cudaMemcpyDeviceToHost), "read gdn state");
+    check(cudaMemcpy(out->data() + state, from_conv, conv * 4, cudaMemcpyDeviceToHost),
           "read conv history");
     check(cudaSetDevice(dev0_), "read state device");
     return true;
