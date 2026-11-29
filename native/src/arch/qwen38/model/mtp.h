@@ -69,6 +69,12 @@ class MtpDrafter {
   // draft takes. Span d's pointer is a device pointer on that card.
   float* chain_hidden(int d) { return span_[d].hrows; }
 
+  // Test-only plane visibility for the P1 fill-vs-warm byte comparison (no production caller).
+  const void* kv_k_test(int d) const { return span_[d].kv_k; }
+  const void* kv_v_test(int d) const { return span_[d].kv_v; }
+  std::size_t vrow_test(int d, int which) const { return span_[d].vrow[which]; }  // value bytes per position
+  std::size_t voff_test(int d, int which) const { return span_[d].voff[which]; }  // where scales start
+
   // The drafter cache needs the same rollback discipline as GDN state: a rejected round leaves
   // wrong-token rows at positions the NEXT round's window attends (proved in spec5: R2's garbage
   // row poisoned R3's clean-seeded draft). Snapshot covers the widest possible write window of a

@@ -25,6 +25,7 @@
 #include <cuda_runtime.h>
 
 #include <chrono>
+#include <cstdlib>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -59,6 +60,19 @@ bool have_two_cards() {
     if (p.major != 12) return false;
   }
   return true;
+}
+
+// Drafter-plane row capture for the P1 byte comparison: positions [0, rows) of one span's k (or v)
+// plane — the values window is contiguous, the scale window follows at voff — returned host-side.
+std::vector<unsigned char> grab_rows(int dev, const void* plane, std::size_t vrow, std::size_t voff,
+                                     int rows) {
+  std::vector<unsigned char> out(std::size_t(rows) * (vrow + 32));
+  const auto* base = static_cast<const unsigned char*>(plane);
+  cudaSetDevice(dev);
+  cudaMemcpy(out.data(), base, std::size_t(rows) * vrow, cudaMemcpyDeviceToHost);
+  cudaMemcpy(out.data() + std::size_t(rows) * vrow, base + voff, std::size_t(rows) * 32,
+             cudaMemcpyDeviceToHost);
+  return out;
 }
 
 double secs(std::chrono::steady_clock::time_point a, std::chrono::steady_clock::time_point b) {
@@ -100,6 +114,7 @@ int main(int argc, char** argv) {
   std::vector<int> ids = {1879, 314, 3377, 13, 271, 71093, 3237, 198};
   const int max_pos = kN + kCont + 16;
   std::vector<int> warmProbe;  // the 8 draft tokens from the baseline chain probe at kWarm
+  std::vector<unsigned char> wK[2], wV[2];  // warm drafter planes for the P1 byte comparison
   float* stash[2] = {nullptr, nullptr};  // the trunk residual row at kWarm-1, per card, for the probe's hidden0
   cudaSetDevice(0);
   if (cudaMalloc((void**)&stash[0], std::size_t(qwen::HIDDEN) * 4) != cudaSuccess) {
@@ -172,6 +187,12 @@ int main(int argc, char** argv) {
       warmProbe = out;
     }
     std::fflush(stdout);
+    // P1 byte comparison input: the warm-filled drafter planes for rows [0, kWarm+8), both cards, k and v.
+    for (int d = 0; d < 2; ++d) {
+      wK[d] = grab_rows(d, dr.kv_k_test(d), dr.vrow_test(d, 0), dr.voff_test(d, 0), kWarm + 8);
+      wV[d] = grab_rows(d, dr.kv_v_test(d), dr.vrow_test(d, 1), dr.voff_test(d, 1), kWarm + 8);
+    }
+    cudaSetDevice(0);
     dr.release();
   }
 
@@ -272,6 +293,41 @@ int main(int argc, char** argv) {
     for (int j = 0; j < 8; ++j) flips += outB[size_t(j)] != warmProbe[size_t(j)];
     std::printf("INFO serving-flow probe: %d/8 drafts differ under batched-row hidden0 (reported, "
                 "spec-output parity is gated separately)\n", flips);
+    // Byte-level verdict on the fill, in LSB units (the honest metric for quantized planes): a 1e-3-class
+    // input delta moves stored q8 values by at most a step or two; a functional fault (shifted position,
+    // wrong head, wrong norm) throws whole-row garbage. Report worst row + the >2LSB population.
+    int first_bad = -1, lsb1 = 0, lsb2 = 0, lsb_big = 0, worst_row = -1, worst_lsb = 0;
+    unsigned long diff_bytes = 0;
+    for (int d = 0; d < 2; ++d) {
+      const std::size_t vrk = dr.vrow_test(d, 0), vrv = dr.vrow_test(d, 1);
+      auto fK = grab_rows(d, dr.kv_k_test(d), vrk, dr.voff_test(d, 0), kWarm + 8);
+      auto fV = grab_rows(d, dr.kv_v_test(d), vrv, dr.voff_test(d, 1), kWarm + 8);
+      for (int r = 1; r < kWarm; ++r) {
+        int rowmax = 0;
+        for (std::size_t b = 0; b < vrk; ++b) {
+          const int a0 = signed(fK[size_t(r) * vrk + b]), b0 = signed(wK[d][size_t(r) * vrk + b]);
+          rowmax = rowmax > std::abs(a0 - b0) ? rowmax : std::abs(a0 - b0);
+        }
+        for (std::size_t b = 0; b < vrv; ++b) {  // q4 nibbles: low half first
+          const int xa = (fV[size_t(r) * vrv + b / 2] >> (4 * (b & 1))) & 15;
+          const int xb = (wV[d][size_t(r) * vrv + b / 2] >> (4 * (b & 1))) & 15;
+          const int dd = std::abs(xa - xb);
+          rowmax = rowmax > dd ? rowmax : dd;
+        }
+        if (rowmax == 0) ++lsb1;
+        else if (rowmax <= 2) ++lsb2;
+        else {
+          ++lsb_big;
+          if (first_bad < 0) first_bad = r;
+        }
+        if (rowmax > worst_lsb) { worst_lsb = rowmax; worst_row = r; }
+      }
+      for (std::size_t i = 0; i < fK.size(); ++i) diff_bytes += fK[i] != wK[d][i];
+    }
+    std::printf("INFO plane LSB: exact=%d within2LSB=%d big=%d worst=%d@row%d (of %d rows), %lu bytes differ\n",
+                lsb1, lsb2, lsb_big, worst_lsb, worst_row, 2 * (kWarm - 1), diff_bytes);
+    check(lsb_big == 0, "P1 plane deltas within quantization rounding (big rows=" +
+                            std::to_string(lsb_big) + ", first " + std::to_string(first_bad) + ")");
     std::fflush(stdout);
     dr.release();
   }
