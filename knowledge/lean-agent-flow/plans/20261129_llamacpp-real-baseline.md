@@ -287,3 +287,27 @@ On turbo the tensor-parallel layouts do not fit at all: they mirror the dense pl
 needs more than the 32 GB pair holds once the desktop's share is counted. ep is not merely the faster default
 there, it is the only layout that runs. That settles the topology question for the current hardware: one rule for
 both hosts.
+
+## 12. Layer (pipeline) parallelism: the placement half is in
+
+Ruled by Isaak 2026-11-30: on turbo's PCIe 4.0 x16 + x4 pair, tensor parallelism is a no-go and a layer split is
+the shape that keeps the link out of the step. Placement and upload now support it (`QWEN35MOE_SPLIT_MODE=layer`):
+the trunk's layers are cut contiguously (0-19 on span 0, 20-39 plus the head on span 1), the embedding and vision
+tower on span 0, the MTP block and head on span 1. Nothing inside a layer is split, so there is no per-layer round.
+
+Measured on turbo with both cards free: **10,285 + 11,198 MiB of weights**, 124,135 planes, 22.51 GB, 4.2 s. With
+five full-attention layers per card (1.34 GB of K8V8 cache at 262k, 0.67 at K8V4) plus the 512 MiB workspace, a
+span lands near 12 GB — inside turbo's 14.5/15.9 GiB free, where the tensor-parallel layout could not fit at all.
+
+Decoder init refuses it today, correctly: `layer 0 keeps expert 15 whole; the expert planes must be split`. The tp
+executor assumes both spans run every layer. The execution half is what remains:
+
+1. per-layer device ownership in `step` and the batch/chunk loops (a whole layer on one span, the existing
+   single-card shape per layer);
+2. one handoff per token at the layer boundary (8 KB in pinned staging) instead of 40 rounds;
+3. KV owned per layer: a full cache on the owning card instead of the head-split band;
+4. a two-stage chunk pipeline for prefill, which is where the layer split turns into throughput: without it a
+   token still walks both halves in sequence.
+
+Expected shape once it runs: decode as ep minus the hop (turbo ep is 84.7 tok/s at 32k, hop ~16% of prefill), and
+prefill up to ~1.8x from the pipeline overlap, bounded by the slower half.

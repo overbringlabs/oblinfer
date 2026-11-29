@@ -89,7 +89,22 @@ enum class PlacementMode : std::uint8_t {
   TensorParallelInput,
   TensorParallelOutput,
   TensorParallelMixed,
+  // The trunk's layers are cut contiguously: the first half of the layers lives whole on span 0, the second half
+  // plus the head on span 1, and a token crosses cards once where the halves meet. Nothing is split inside a
+  // layer, so there is no per-layer round at all. On a narrow link (PCIe 4.0 x4) that is the only way to keep
+  // the interconnect out of the step; the price is that the two halves run in sequence per token, so a prefill
+  // has to pipeline chunks across them to use both cards at once.
+  LayerParallel,
 };
+
+// Which span owns the layer a tensor belongs to under the layer split. Model-level tensors have fixed homes: the
+// embedding and the vision tower on the first span, the head and the MTP block on the last, which is the end the
+// pipeline hands off to.
+[[nodiscard]] inline int layer_parallel_owner(bool embedding_or_vision, bool head_or_mtp, int layer) noexcept {
+  if (embedding_or_vision) return 0;
+  if (head_or_mtp) return 1;
+  return layer >= LAYERS / 2 ? 1 : 0;
+}
 
 // Do the routed experts' planes hold whole output rows (a gather) or a column slice (a sum)? True under the
 // output-axis and the mixed layouts; the decoder's expert passes and their round both key on it.

@@ -84,6 +84,14 @@ TensorSplit whole_tensor(const TensorSize& tensor) {
 // what a sum would. Every other tensor, the shared expert and the MTP block included, keeps the input axis.
 TensorSplit plan_tensor_split(const TensorSize& tensor, const TensorName& parsed, PlacementMode mode) {
   TensorSplit split = whole_tensor(tensor);
+  if (mode == PlacementMode::LayerParallel) {
+    const int owner = layer_parallel_owner(parsed.role == Role::Embedding || parsed.role == Role::Vision,
+                                           parsed.role == Role::Head || parsed.mtp || parsed.layer == LAYERS,
+                                           parsed.layer);
+    split.bytes[std::size_t(owner)] = tensor.bytes;
+    split.bytes[std::size_t(1 - owner)] = 0;
+    return split;
+  }
   if (tensor.shape.size() < 2 || tensor.shape.size() > 3) return split;
   if (parsed.role == Role::Norm || parsed.role == Role::GdnParam || parsed.role == Role::Router ||
       parsed.role == Role::Embedding || parsed.role == Role::Head) {
@@ -120,6 +128,7 @@ TensorSplit plan_tensor_split(const TensorSize& tensor, const TensorName& parsed
 // no axis and stays whole on both spans, which is what its one value means.
 TensorSplit plan_artifact_split(const TensorSize& tensor, const TensorName& parsed, const TensorSplit* weight,
                                 PlacementMode mode) {
+  if (mode == PlacementMode::LayerParallel) return plan_tensor_split(tensor, parsed, mode);
   if (weight == nullptr) return plan_tensor_split(tensor, parsed, mode);
   const TensorSplit& it_value = *weight;
   TensorSplit split = whole_tensor(tensor);
@@ -170,6 +179,7 @@ std::optional<PlacementMode> parse_placement_mode(std::string_view text) {
   // the older output-axis split. A narrow link or an unequal pair changes the arithmetic and wants its own
   // measurement; ep's hop is the one cost that a slower slot inflates.
   if (text.empty() || text == "ep" || text == "expert") return PlacementMode::ExpertParallel;
+  if (text == "layer" || text == "pipeline" || text == "pp") return PlacementMode::LayerParallel;
   if (text == "tp" || text == "tp-mixed" || text == "mixed") return PlacementMode::TensorParallelMixed;
   if (text == "tp-in" || text == "tp-input" || text == "input") return PlacementMode::TensorParallelInput;
   if (text == "tp-output" || text == "output") return PlacementMode::TensorParallelOutput;

@@ -384,7 +384,7 @@ bool upload_text_model(const std::filesystem::path& snapshot_dir, bool include_m
   PlacementMode mode = PlacementMode::TensorParallelMixed;
   if (const char* text = std::getenv("QWEN35MOE_SPLIT_MODE")) {
     const std::optional<PlacementMode> parsed = parse_placement_mode(text);
-    if (!parsed) return fail("QWEN35MOE_SPLIT_MODE: expected ep, tp, tp-in or tp-output, got " + std::string(text));
+    if (!parsed) return fail("QWEN35MOE_SPLIT_MODE: expected ep, tp, tp-in, tp-output or layer, got " + std::string(text));
     mode = *parsed;
   }
 

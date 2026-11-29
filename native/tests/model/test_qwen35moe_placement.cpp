@@ -422,6 +422,7 @@ int mode_parse_case() {
   CHECK(qwen::parse_placement_mode("ep") == qwen::PlacementMode::ExpertParallel);
   CHECK(qwen::parse_placement_mode("tp") == qwen::PlacementMode::TensorParallelMixed);
   CHECK(qwen::parse_placement_mode("tp-in") == qwen::PlacementMode::TensorParallelInput);
+  CHECK(qwen::parse_placement_mode("layer") == qwen::PlacementMode::LayerParallel);
   CHECK(qwen::parse_placement_mode("tp-output") == qwen::PlacementMode::TensorParallelOutput);
   CHECK(!qwen::parse_placement_mode("tensor").has_value());
   CHECK(!qwen::parse_placement_mode("Ep").has_value());
