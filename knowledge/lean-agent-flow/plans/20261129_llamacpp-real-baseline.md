@@ -226,3 +226,26 @@ Three fixes that the numbers refused:
 What is left, then, is MMA efficiency in the chunk attention: 2,580 TFLOP of causal attention at 251k in ~55 s
 is ~47 TFLOP/s across the two cards against a ~88 TFLOP/s fp16 peak, i.e. ~53%. That, and the same efficiency
 question in the verify round, is kernel work; no configuration knob moves it.
+
+## 9. The chunk attention is capped by its own instruction mix, not by traffic, occupancy or tiling
+
+`cuobjdump -res-usage` on `prefill_flash_mma_kernel`: **128 registers, 34,816 B static shared, 512 threads**.
+128 x 512 is exactly the register file, so one block per SM and no room for a deeper tile:
+
+* `kMmaPos` is already 16, the mma K, and a tile of 32 positions needs eight more score and probability
+  registers per lane, i.e. a spill. The K-tile depth is not available as a lever.
+* Halving the block to four heads (`kMmaHeads = kGroup / 2`) puts two blocks on an SM at the same per-lane shape:
+  256 threads, 128 registers, 42 KB shared each. Measured on supra at 251,658, same build flags:
+  **107.00 ms/block against 107.14** — 0.1%, inside noise, with decode 110.3 against 114.1. Reverted; the change
+  doubles the cache traffic per chunk for nothing.
+
+That closes every structural knob on the kernel: traffic (K8V4 -25% of the bytes: no change), split count (8 vs
+35: worse), tile depth (register-bound), occupancy (2 blocks/SM: no change). What is left is the per-instruction
+overhead the header already names: every mma operand is assembled from plain shared reads (`half2_at`, no
+`ldmatrix`), and each head's score is split across two warps and round-tripped through shared behind two
+block-wide barriers per 16-position tile. The fix is one warp owning a head's whole score, probabilities kept in
+registers as the value pass's A fragment, and `ldmatrix.x4` for the operand loads. That is a new kernel, not a
+constant.
+
+At 47 of ~88 TFLOP/s (53% of fp16 peak), closing to 80% would take the 55 s of attention at 251k to ~36 s and
+the 105 s prefill to ~86 s, against llama.cpp's 80 s with the drafter loaded.
