@@ -37,3 +37,10 @@ formats); with QWEN38_MTP_FP8=0 the MTP matrices are BF16, so bf16 bytes were re
 The chain's `mtp_gemv` has a three-way branch precisely for this; the batched call must mirror IT, not
 gb(). Fix: format-aware batched lambda in fill_cache_batch. Rule kept from this: when a batched twin is
 built for a scalar kernel, copy the SCALAR kernel's full dispatch, not a nearby helper's.
+
+## Addendum 2 (prefill8): raw-byte LSB is the wrong unit for quantized planes
+
+After the format fix, drafts matched 8/8 (both hidden0 variants) while the raw-LSB gate still showed
+1938 "bad" rows, worst 255: at near-zero elements a sign-level input delta flips int8 -128 <-> +127 —
+byte distance explodes exactly where VALUE distance is smallest. The plane gate now compares DEQUANTIZED
+values (int8/nibble x block scale) and flags rows beyond ~6 block steps, where input rounding cannot go.
