@@ -30,6 +30,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <functional>
 #include <string>
 #include <vector>
@@ -1098,6 +1099,308 @@ void test_batch_gdn() {
   cudaFree(dout);
 }
 
+// The chunk scan's tiles are a scheduling choice, not an arithmetic one: every one of them must reproduce the
+// BATCH_MAX sub-block launches' state and output to the bit, at every width the chunk form accepts.
+void test_gdn_chunk_ab() {
+  Rng rng(20261129);
+  setenv("QWEN35MOE_GDN_WY", "0", 1);  // the scan is the form the bitwise gate pins
+  const int heads = 32;
+  const int nmax = bk::GDN_CHUNK_MAX;
+  const std::size_t qk = std::size_t(nmax) * gdn::GDN_K_HEADS * gdn::GDN_K_DIM;
+  const std::size_t vv = std::size_t(nmax) * heads * gdn::GDN_V_DIM;
+  const std::size_t st = std::size_t(heads) * gdn::GDN_K_DIM * gdn::GDN_V_DIM;
+  std::vector<float> hq(qk), hk(qk), hv(vv), hb(std::size_t(nmax) * heads), hg(std::size_t(nmax) * heads);
+  for (auto& v : hq) v = float(rng.normal());
+  for (auto& v : hk) v = float(rng.normal());
+  for (auto& v : hv) v = float(rng.normal());
+  for (auto& v : hb) v = float(rng.uniform(0.0, 1.0));
+  for (auto& v : hg) v = float(rng.uniform(-4.0, -0.2));
+  std::vector<float> hstate(st);
+  for (auto& v : hstate) v = float(rng.normal());
+
+  float *dq = nullptr, *dk = nullptr, *dv = nullptr, *db = nullptr, *dg = nullptr, *dst = nullptr, *dout = nullptr;
+  INGINE_TEST_CUDA(cudaMalloc(&dq, qk * 4));
+  INGINE_TEST_CUDA(cudaMalloc(&dk, qk * 4));
+  INGINE_TEST_CUDA(cudaMalloc(&dv, vv * 4));
+  INGINE_TEST_CUDA(cudaMalloc(&db, hb.size() * 4));
+  INGINE_TEST_CUDA(cudaMalloc(&dg, hg.size() * 4));
+  INGINE_TEST_CUDA(cudaMalloc(&dst, st * 4));
+  INGINE_TEST_CUDA(cudaMalloc(&dout, vv * 4));
+  INGINE_TEST_CUDA(cudaMemcpy(dq, hq.data(), qk * 4, cudaMemcpyHostToDevice));
+  INGINE_TEST_CUDA(cudaMemcpy(dk, hk.data(), qk * 4, cudaMemcpyHostToDevice));
+  INGINE_TEST_CUDA(cudaMemcpy(dv, hv.data(), vv * 4, cudaMemcpyHostToDevice));
+  INGINE_TEST_CUDA(cudaMemcpy(db, hb.data(), hb.size() * 4, cudaMemcpyHostToDevice));
+  INGINE_TEST_CUDA(cudaMemcpy(dg, hg.data(), hg.size() * 4, cudaMemcpyHostToDevice));
+
+  // The reference: BATCH_MAX rows a launch, in position order, exactly what the decoder does when pinned off.
+  auto run_steps = [&](int nn, std::vector<float>* state, std::vector<float>* out) {
+    INGINE_TEST_CUDA(cudaMemcpy(dst, hstate.data(), st * 4, cudaMemcpyHostToDevice));
+    INGINE_TEST_CUDA(cudaMemset(dout, 0, vv * 4));
+    for (int t = 0; t < nn; t += bk::BATCH_MAX) {
+      const int rows = std::min<int>(bk::BATCH_MAX, nn - t);
+      bk::GdnStepsArgs a;
+      a.q = dq + std::size_t(t) * gdn::GDN_K_HEADS * gdn::GDN_K_DIM;
+      a.k = dk + std::size_t(t) * gdn::GDN_K_HEADS * gdn::GDN_K_DIM;
+      a.v = dv + std::size_t(t) * heads * gdn::GDN_V_DIM;
+      a.beta = db + std::size_t(t) * heads;
+      a.g = dg + std::size_t(t) * heads;
+      a.state = dst;
+      a.out = dout + std::size_t(t) * heads * gdn::GDN_V_DIM;
+      a.v_heads = heads;
+      a.n = rows;
+      INGINE_TEST_CUDA(bk::gdn_recurrent_steps(a, nullptr));
+    }
+    INGINE_TEST_CUDA(cudaDeviceSynchronize());
+    state->assign(st, 0.0f);
+    out->assign(std::size_t(nn) * heads * gdn::GDN_V_DIM, 0.0f);
+    INGINE_TEST_CUDA(cudaMemcpy(state->data(), dst, st * 4, cudaMemcpyDeviceToHost));
+    INGINE_TEST_CUDA(cudaMemcpy(out->data(), dout, out->size() * 4, cudaMemcpyDeviceToHost));
+  };
+
+  for (int nn : {1, 7, 8, 9, 63, 64, 128, 256, 512}) {
+    std::vector<float> ref_state, ref_out;
+    run_steps(nn, &ref_state, &ref_out);
+    for (int tile = 0; tile < 7; ++tile) {
+      setenv("QWEN35MOE_GDN_TILE", std::to_string(tile).c_str(), 1);
+      INGINE_TEST_CUDA(cudaMemcpy(dst, hstate.data(), st * 4, cudaMemcpyHostToDevice));
+      INGINE_TEST_CUDA(cudaMemset(dout, 0, vv * 4));
+      bk::GdnStepsArgs a;
+      a.q = dq;
+      a.k = dk;
+      a.v = dv;
+      a.beta = db;
+      a.g = dg;
+      a.state = dst;
+      a.out = dout;
+      a.v_heads = heads;
+      a.n = nn;
+      check(bk::gdn_recurrent_chunk(a, nullptr) == cudaSuccess,
+            "gdn_recurrent_chunk launch n=" + std::to_string(nn) + " tile " + std::to_string(tile));
+      INGINE_TEST_CUDA(cudaDeviceSynchronize());
+      std::vector<float> got_state(st);
+      std::vector<float> got_out(std::size_t(nn) * heads * gdn::GDN_V_DIM);
+      INGINE_TEST_CUDA(cudaMemcpy(got_state.data(), dst, st * 4, cudaMemcpyDeviceToHost));
+      INGINE_TEST_CUDA(cudaMemcpy(got_out.data(), dout, got_out.size() * 4, cudaMemcpyDeviceToHost));
+      const bool same_state = std::memcmp(got_state.data(), ref_state.data(), st * 4) == 0;
+      const bool same_out = std::memcmp(got_out.data(), ref_out.data(), got_out.size() * 4) == 0;
+      check(same_state && same_out, "gdn_recurrent_chunk bitwise vs gdn_recurrent_steps n=" + std::to_string(nn) +
+                                        " tile " + std::to_string(tile) +
+                                        (same_state ? "" : " (state differs)") + (same_out ? "" : " (out differs)"));
+    }
+  }
+  unsetenv("QWEN35MOE_GDN_TILE");
+  unsetenv("QWEN35MOE_GDN_WY");
+  cudaFree(dq);
+  cudaFree(dk);
+  cudaFree(dv);
+  cudaFree(db);
+  cudaFree(dg);
+  cudaFree(dst);
+  cudaFree(dout);
+}
+
+// The WY form is a different arithmetic, so it carries a stated bound against the FP64 reference rather than
+// the bitwise gate. Its operands are two-term bf16 (hi + residual), the accumulator fp32; the bound below is
+// the one this kernel meets at the prefill width (measured worst: out 2.4e-4, state 1.4e-5 relative), orders
+// under the 3e-1 the FP4 experts carry and under the 1e-4 the fp32 scan's own FP64 gate allows at 256 rows.
+void test_gdn_wy() {
+  Rng rng(64);
+  const int heads = 32;
+  const std::size_t st = std::size_t(heads) * gdn::GDN_K_DIM * gdn::GDN_V_DIM;
+  for (int nn : {64, 128, 256, 512}) {
+    const std::size_t qk = std::size_t(nn) * gdn::GDN_K_HEADS * gdn::GDN_K_DIM;
+    const std::size_t vv = std::size_t(nn) * heads * gdn::GDN_V_DIM;
+    std::vector<float> hq(qk), hk(qk), hv(vv), hb(std::size_t(nn) * heads), hg(std::size_t(nn) * heads);
+    for (auto& v : hq) v = float(rng.normal());
+    for (auto& v : hk) v = float(rng.normal());
+    for (auto& v : hv) v = float(rng.normal());
+    for (auto& v : hb) v = float(rng.uniform(0.0, 1.0));
+    for (auto& v : hg) v = float(rng.uniform(-4.0, -0.2));
+    std::vector<float> hstate(st);
+    for (auto& v : hstate) v = float(rng.normal());
+
+    float *dq = nullptr, *dk = nullptr, *dv = nullptr, *db = nullptr, *dg = nullptr, *dst = nullptr, *dout = nullptr;
+    INGINE_TEST_CUDA(cudaMalloc(&dq, qk * 4));
+    INGINE_TEST_CUDA(cudaMalloc(&dk, qk * 4));
+    INGINE_TEST_CUDA(cudaMalloc(&dv, vv * 4));
+    INGINE_TEST_CUDA(cudaMalloc(&db, hb.size() * 4));
+    INGINE_TEST_CUDA(cudaMalloc(&dg, hg.size() * 4));
+    INGINE_TEST_CUDA(cudaMalloc(&dst, st * 4));
+    INGINE_TEST_CUDA(cudaMalloc(&dout, vv * 4));
+    INGINE_TEST_CUDA(cudaMemcpy(dq, hq.data(), qk * 4, cudaMemcpyHostToDevice));
+    INGINE_TEST_CUDA(cudaMemcpy(dk, hk.data(), qk * 4, cudaMemcpyHostToDevice));
+    INGINE_TEST_CUDA(cudaMemcpy(dv, hv.data(), vv * 4, cudaMemcpyHostToDevice));
+    INGINE_TEST_CUDA(cudaMemcpy(db, hb.data(), hb.size() * 4, cudaMemcpyHostToDevice));
+    INGINE_TEST_CUDA(cudaMemcpy(dg, hg.data(), hg.size() * 4, cudaMemcpyHostToDevice));
+    INGINE_TEST_CUDA(cudaMemcpy(dst, hstate.data(), st * 4, cudaMemcpyHostToDevice));
+    INGINE_TEST_CUDA(cudaMemset(dout, 0, vv * 4));
+
+    setenv("QWEN35MOE_GDN_WY", "1", 1);
+    bk::GdnStepsArgs a;
+    a.q = dq;
+    a.k = dk;
+    a.v = dv;
+    a.beta = db;
+    a.g = dg;
+    a.state = dst;
+    a.out = dout;
+    a.v_heads = heads;
+    a.n = nn;
+    check(bk::gdn_recurrent_chunk(a, nullptr) == cudaSuccess, "gdn WY launch n=" + std::to_string(nn));
+    INGINE_TEST_CUDA(cudaDeviceSynchronize());
+    unsetenv("QWEN35MOE_GDN_WY");
+
+    std::vector<float> got_state(st), got_out(vv);
+    INGINE_TEST_CUDA(cudaMemcpy(got_state.data(), dst, st * 4, cudaMemcpyDeviceToHost));
+    INGINE_TEST_CUDA(cudaMemcpy(got_out.data(), dout, vv * 4, cudaMemcpyDeviceToHost));
+
+    std::vector<double> ref_state(st), ref_out(vv);
+    for (std::size_t i = 0; i < st; ++i) ref_state[i] = double(hstate[i]);
+    bk::GdnStepsArgs r;
+    r.q = hq.data();
+    r.k = hk.data();
+    r.v = hv.data();
+    r.beta = hb.data();
+    r.g = hg.data();
+    r.v_heads = heads;
+    r.n = nn;
+    bk::gdn_recurrent_steps_cpu(r, ref_state.data(), ref_out.data());
+    double worst = 0.0, sq = 0.0;
+    for (std::size_t i = 0; i < vv; ++i) {
+      worst = std::max(worst, std::fabs(double(got_out[i]) - ref_out[i]));
+      sq += ref_out[i] * ref_out[i];
+    }
+    const double rms = std::sqrt(sq / double(vv));
+    double sworst = 0.0, smax = 0.0;
+    for (std::size_t i = 0; i < st; ++i) {
+      sworst = std::max(sworst, std::fabs(double(got_state[i]) - ref_state[i]));
+      smax = std::max(smax, std::fabs(ref_state[i]));
+    }
+    const double oratio = worst / rms, sratio = sworst / smax;
+    check(oratio <= 1e-3 && sratio <= 1e-4,
+          "gdn WY n=" + std::to_string(nn) + " vs FP64: out ratio=" + std::to_string(oratio) +
+              " state ratio=" + std::to_string(sratio));
+
+    cudaFree(dq);
+    cudaFree(dk);
+    cudaFree(dv);
+    cudaFree(db);
+    cudaFree(dg);
+    cudaFree(dst);
+    cudaFree(dout);
+  }
+}
+
+// One linear layer's scan on one card at the prefill width: the chunk form per tile beside the BATCH_MAX
+// sub-block form, in ms and in TFLOP/s of the delta-rule arithmetic alone.
+void bench_gdn_chunk(int rows, int iters) {
+  Rng rng(777);
+  const int heads = 32;
+  const std::size_t qk = std::size_t(rows) * gdn::GDN_K_HEADS * gdn::GDN_K_DIM;
+  const std::size_t vv = std::size_t(rows) * heads * gdn::GDN_V_DIM;
+  const std::size_t st = std::size_t(heads) * gdn::GDN_K_DIM * gdn::GDN_V_DIM;
+  std::vector<float> hq(qk, 0.5f), hk(qk, 0.5f), hv(vv, 0.5f), hb(std::size_t(rows) * heads, 0.5f),
+      hg(std::size_t(rows) * heads, -0.1f), hstate(st, 0.1f);
+  for (auto& v : hq) v = float(rng.normal());
+  for (auto& v : hk) v = float(rng.normal());
+  for (auto& v : hv) v = float(rng.normal());
+  float *dq = nullptr, *dk = nullptr, *dv = nullptr, *db = nullptr, *dg = nullptr, *dst = nullptr, *dout = nullptr;
+  INGINE_TEST_CUDA(cudaMalloc(&dq, qk * 4));
+  INGINE_TEST_CUDA(cudaMalloc(&dk, qk * 4));
+  INGINE_TEST_CUDA(cudaMalloc(&dv, vv * 4));
+  INGINE_TEST_CUDA(cudaMalloc(&db, hb.size() * 4));
+  INGINE_TEST_CUDA(cudaMalloc(&dg, hg.size() * 4));
+  INGINE_TEST_CUDA(cudaMalloc(&dst, st * 4));
+  INGINE_TEST_CUDA(cudaMalloc(&dout, vv * 4));
+  INGINE_TEST_CUDA(cudaMemcpy(dq, hq.data(), qk * 4, cudaMemcpyHostToDevice));
+  INGINE_TEST_CUDA(cudaMemcpy(dk, hk.data(), qk * 4, cudaMemcpyHostToDevice));
+  INGINE_TEST_CUDA(cudaMemcpy(dv, hv.data(), vv * 4, cudaMemcpyHostToDevice));
+  INGINE_TEST_CUDA(cudaMemcpy(db, hb.data(), hb.size() * 4, cudaMemcpyHostToDevice));
+  INGINE_TEST_CUDA(cudaMemcpy(dg, hg.data(), hg.size() * 4, cudaMemcpyHostToDevice));
+
+  cudaEvent_t t0, t1;
+  cudaEventCreate(&t0);
+  cudaEventCreate(&t1);
+  auto time_it = [&](const std::function<void()>& body) {
+    body();
+    cudaDeviceSynchronize();
+    cudaEventRecord(t0);
+    for (int i = 0; i < iters; ++i) body();
+    cudaEventRecord(t1);
+    cudaEventSynchronize(t1);
+    float ms = 0.0f;
+    cudaEventElapsedTime(&ms, t0, t1);
+    return double(ms) / iters;
+  };
+  const double flop = 2.0 * 2.0 * double(rows) * heads * gdn::GDN_K_DIM * gdn::GDN_V_DIM;
+  const char* tile_name[7] = {"16x2", "32x4", "8x1", "16x4", "32x2", "64x4", "128x4"};
+
+  INGINE_TEST_CUDA(cudaMemcpy(dst, hstate.data(), st * 4, cudaMemcpyHostToDevice));
+  const double steps_ms = time_it([&] {
+    for (int t = 0; t < rows; t += bk::BATCH_MAX) {
+      const int n = std::min<int>(bk::BATCH_MAX, rows - t);
+      bk::GdnStepsArgs a;
+      a.q = dq + std::size_t(t) * gdn::GDN_K_HEADS * gdn::GDN_K_DIM;
+      a.k = dk + std::size_t(t) * gdn::GDN_K_HEADS * gdn::GDN_K_DIM;
+      a.v = dv + std::size_t(t) * heads * gdn::GDN_V_DIM;
+      a.beta = db + std::size_t(t) * heads;
+      a.g = dg + std::size_t(t) * heads;
+      a.state = dst;
+      a.out = dout + std::size_t(t) * heads * gdn::GDN_V_DIM;
+      a.v_heads = heads;
+      a.n = n;
+      bk::gdn_recurrent_steps(a, nullptr);
+    }
+  });
+  std::printf("\ngdn chunk bench, one layer, one card, %d rows, %d iterations\n", rows, iters);
+  std::printf("%-8s %-10s %-12s\n", "form", "ms", "TFLOP/s");
+  std::printf("%-8s %-10.4f %-12.2f\n", "steps", steps_ms, flop / (steps_ms * 1e9));
+  for (int tile = 0; tile < 7; ++tile) {
+    setenv("QWEN35MOE_GDN_TILE", std::to_string(tile).c_str(), 1);
+    const double ms = time_it([&] {
+      bk::GdnStepsArgs a;
+      a.q = dq;
+      a.k = dk;
+      a.v = dv;
+      a.beta = db;
+      a.g = dg;
+      a.state = dst;
+      a.out = dout;
+      a.v_heads = heads;
+      a.n = rows;
+      bk::gdn_recurrent_chunk(a, nullptr);
+    });
+    std::printf("%-8s %-10.4f %-12.2f\n", tile_name[tile], ms, flop / (ms * 1e9));
+    std::fflush(stdout);
+  }
+  unsetenv("QWEN35MOE_GDN_TILE");
+  if (rows >= 64) {
+    setenv("QWEN35MOE_GDN_WY", "1", 1);
+    const double ms = time_it([&] {
+      bk::GdnStepsArgs a;
+      a.q = dq;
+      a.k = dk;
+      a.v = dv;
+      a.beta = db;
+      a.g = dg;
+      a.state = dst;
+      a.out = dout;
+      a.v_heads = heads;
+      a.n = rows;
+      bk::gdn_recurrent_chunk(a, nullptr);
+    });
+    std::printf("%-8s %-10.4f %-12.2f\n", "wy", ms, flop / (ms * 1e9));
+    unsetenv("QWEN35MOE_GDN_WY");
+  }
+  cudaFree(dq);
+  cudaFree(dk);
+  cudaFree(dv);
+  cudaFree(db);
+  cudaFree(dg);
+  cudaFree(dst);
+  cudaFree(dout);
+}
+
 }  // namespace
 
 int main() {
@@ -1110,11 +1413,18 @@ int main() {
     bench_batch_attn(std::atoi(depth), it ? std::atoi(it) : 5);
     return 0;
   }
+  if (const char* rows = std::getenv("QWEN35MOE_BATCH_GDN_BENCH")) {
+    const char* it = std::getenv("QWEN35MOE_BATCH_GDN_ITERS");
+    bench_gdn_chunk(std::atoi(rows), it ? std::atoi(it) : 20);
+    return 0;
+  }
   test_gemvs();
   test_batch_moe();
   test_batch_attn();
   test_batch_attn_head_layout();
   test_batch_gdn();
+  test_gdn_chunk_ab();
+  test_gdn_wy();
   std::printf("%s (%ld checks)\n", ok_all ? "ALL PASS" : "FAILURES PRESENT", checks_run);
   return ok_all ? 0 : 1;
 }

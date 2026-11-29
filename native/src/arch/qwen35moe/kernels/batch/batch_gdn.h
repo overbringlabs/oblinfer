@@ -39,12 +39,16 @@ struct GdnStepsArgs {
 // synchronises nothing.
 cudaError_t gdn_recurrent_steps(const GdnStepsArgs& args, cudaStream_t stream);
 
-// The chunk form of the same scan: one launch advances the state across up to GDN_CHUNK_MAX positions. The block
-// mapping is transposed so a four-lane segment of a warp owns one value dim with the key dims shared between its
-// lanes, which folds both reductions into shuffles and leaves the position loop without a barrier; the sums are
-// gdn_recurrent_steps', in its order, so the state and the output are bitwise what BATCH_MAX-row launches
-// produce. What changes is one state round trip instead of n / BATCH_MAX, and one launch instead of that many.
-// A prefill chunk (model/decoder.h) is 128 rows.
+// The chunk form of the same scan: one launch advances the state across up to GDN_CHUNK_MAX positions. Two forms
+// sit behind this call. At n >= 64 the 16-token WY solve runs (tensor cores, two-term bf16 operands, fp32
+// accumulator; QWEN35MOE_GDN_WY=0 pins the scan), and it is held to a stated bound against the FP64 reference,
+// not to bitwise equality. Below 64 rows — and with the pin — the fp32 scan runs: the block mapping is
+// transposed so a four-lane segment of a warp owns a group of adjacent value dims with the key dims shared
+// between its lanes, which folds both reductions into shuffles and leaves the position loop without a barrier;
+// its sums are gdn_recurrent_steps', in its order, so the state and the output are bitwise what BATCH_MAX-row
+// launches produce. What changes is one state round trip instead of n / BATCH_MAX, one launch instead of that
+// many, and a lane that advances several value dims at once (`QWEN35MOE_GDN_TILE` picks the tile; every tile is
+// bitwise equal). A prefill chunk (model/decoder.h) is 128 rows.
 inline constexpr int GDN_CHUNK_MAX = 512;
 cudaError_t gdn_recurrent_chunk(const GdnStepsArgs& args, cudaStream_t stream);
 

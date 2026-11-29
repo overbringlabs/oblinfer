@@ -718,6 +718,12 @@ int main() {
       qwen::free_text_arena(&arena);
       return 1;
     }
+    // The diag restarts both paths from the rollback copy, so it has to exist; the timed path below takes it too.
+    if (!decoder.checkpoint_gdn(&error)) {
+      std::printf("FAIL state attribution: checkpoint: %s\n", error.c_str());
+      qwen::free_text_arena(&arena);
+      return 1;
+    }
     const bool diag_ok = state_diag(decoder, depth, arena.mode != qwen::PlacementMode::ExpertParallel, &error);
     if (!diag_ok) std::printf("FAIL state attribution: %s\n", error.c_str());
     qwen::free_text_arena(&arena);

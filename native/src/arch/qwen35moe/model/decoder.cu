@@ -3274,6 +3274,10 @@ void Decoder::chunk_gdn_steps(int l, int n, float* state, const float* q, const 
   (void)l;
   // The recurrence is serial in position, so the chunk form is one launch that walks the chunk's rows in
   // registers: the state is read and written once per layer instead of once per BATCH_MAX-row sub-block.
+  // Which form runs is the kernel's rule, keyed on the width it is handed: n >= 64 takes the 16-token WY solve
+  // (tensor cores, two-term bf16 operands, bounded against the fp32 scan), below it the fp32 scan, which is
+  // also what QWEN35MOE_GDN_WY=0 pins (the bitwise A/B's form). The two agree on the state's meaning, not its
+  // bits; the bench's SKIP_MOE id gate and the kernel's FP64 bound are what hold that.
   if (chunk_gdn_scan_ && n <= kernels::GDN_CHUNK_MAX) {
     kernels::GdnStepsArgs step;
     step.q = q;
