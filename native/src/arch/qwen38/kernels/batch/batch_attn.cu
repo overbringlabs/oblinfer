@@ -1370,9 +1370,13 @@ bool four_query_shape(const BatchAttnArgs& args) {
 }
 
 // The mma shape wants whole KV groups in its head range (its rows are a group's heads x the queries) and
-// starts where the FFMA verify went traffic-dominated. The depth constant is provisional until the mma
-// crossover rows land in the test's rate table; below it the pair/four shapes stay.
-constexpr int kVerifyMmaDepth = 131072;
+// starts where its rate advantage begins. Measured on the serving card (test_qwen38_batch_attn4, n=4
+// mma/pair, 23 splits): 0.652 @16384, 0.675 @32768, 0.774 @65536, 0.762 @131072, 0.762 @262144 — the win
+// holds at every depth, L2-resident included, unlike the four-query shape's. The constant therefore sits
+// at the lowest measured row; below it the pair/four shapes stay on their measured ground. The splits
+// sweep (0.912 ms at 70 vs 1.336 at 23) says the model-side wave rule should follow the SM count once
+// the ids-at-depth gate can run again (A/B via QWEN38_SPLITS, then bake into attn_splits_).
+constexpr int kVerifyMmaDepth = 16384;
 
 bool mma_shape(const BatchAttnArgs& args) {
   return args.n >= kVerify4Min && args.n <= kVerify4Max && args.head_begin % kGroup == 0 &&

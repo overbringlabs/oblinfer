@@ -6,13 +6,26 @@ A claim older than ~15 minutes with no matching fresh write is stale — delete 
 This file is a whiteboard, not a ledger.
 
 ```
-## agent: qwen38-parity   since: 2026-11-29T13:55Z
-writing: native/src/arch/qwen38/kernels/batch/batch_attn.{cu,h}  native/tests/kernels/test_qwen38_batch_attn4.cpp
-         native/tests/kernels/CMakeLists.txt (append-only if a new target)  knowledge ledgers (this step's rows)
-next:    MMA verify attention (T-20261129-01): port qwen35moe attn_mma primitives into a batch_verify mma
-         shape (16 (head,query) rows per m16 tile, staged f16 KV, fp64-bound 2.4e-4), build + unit locally
-         on the 5060 Ti, then one supra row for the 262144 rate + ids-at-depth gate.
-rulings: D-20261129-01 taken (wire parked behind this row; counters = differential A/B).
+## agent: qwen38-parity   since: 2026-11-29T13:55Z (updated 15:25Z)
+writing: native/src/arch/qwen38/**  native/tests/kernels/**  native/tests/model/test_qwen38_{mtp,prefill}.cpp
+         native/tests/{kernels,model}/CMakeLists.txt (append-only)  knowledge ledgers
+landed:  mma verify f99e5b2 + SUPRA unit green (76 checks; kVerifyMmaDepth=16384 from the serving table,
+         splits 70 -> 0.517x), Phase 5 P0 f8020b7, lesson L-20261129-02 (skip-returns-0 rows).
+blocked: ids-at-depth mma gate + prefill parity + wave-rule A/B — the 27B safetensors exports vanished
+         from supra's /DATA cache mid-session (rows `mmadepth`/`prefill` skipped green); owner call filed.
+next:    on checkpoint restore: rerun both model rows (grep ALL PASS per L-20261129-02), then the
+         QWEN38_SPLITS A/B and attn_splits_ wave rule; then P1 drafter fill.
+```
+
+```
+## agent: qwen35moe-verify   since: 2026-11-29T15:40Z
+writing: native/src/arch/qwen35moe/model/{decoder.{h,cu},collective.{h,cu},placement.{h,cpp},uploader.cpp}
+         knowledge/lean-agent-flow/IN_FLIGHT.md (this block only)
+step:    the verify's two remaining MoE terms — output-axis routed experts (one gather+sum round instead of two
+         full-width sums) and the prefill tile's activation staging on the down pass.
+runs:    /home/tisaak/work/ob-gat only; GPU lock per run through /tmp/gpu-run.sh. A llama-server on the box has
+         the cards several times an hour; runs wait for it (never kill it).
+note:    /home/tisaak/work/ob-gat-base is a pristine HEAD build kept for the before/after numbers; it is mine.
 ```
 
 ## Coordination note — GPU lock discipline (from the qwen35moe session)
