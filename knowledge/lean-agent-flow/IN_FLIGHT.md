@@ -6,11 +6,15 @@ A claim older than ~15 minutes with no matching fresh write is stale — delete 
 This file is a whiteboard, not a ledger.
 
 ```
-## agent: qwen38-parity   since: 2026-11-29T13:55Z (updated 16:50Z)
-writing: native/src/arch/qwen38/**  native/tests/{kernels,model}/test_qwen38_*  native/tests/{kernels,model}/CMakeLists.txt (append)  knowledge ledgers
-landed:  mma verify + baked wave rule (rows: 73.80@1k fp8 best, 44.66@131k, memcheck bounds-clean), P0 prefill
-         exact parity, bpartial fix d324839, checkpoint restored, lesson L-03 + todo T-20261129-03.
-next:    P1 drafter fill port (spec after real prompts) -> P2 honest depth rows -> P3 GEMM widths (pp 779 route).
+## agent: qwen38-parity   since: 2026-11-29T13:55Z (updated 00:40Z)
+writing: native/src/arch/qwen38/**  native/tests/{kernels,model}/**  tests CMakeLists (append)  knowledge ledgers
+landed:  mma verify + baked wave (73.80@1k fp8 best; 44.66@131k +13.2%), P0 prefill exact, P1 fill_cache_batch
+         40edcf1 (fill ~free, 120.4 tok/s), batch-vs-scalar gemv contract unit (never bits, maxabs 1.2e-4;
+         L-20261129-04), bpartial fix d324839 (L-03), checkpoint restored.
+waiting: supra rows queued behind the ob-half line: prefill6 (dual-probe P1) + gemvbits canary, logs ~/qwen38-par/.
+next:    on verdicts: P2 honest-depth spec rows, then P3 GEMM widths (pp 779 route).
+note:    supra rebooted 3x today (~20:41, ~21:11, ~23:21) killing detached chains; logs now on /home,
+         gpu-run.sh re-restored after each wipe.
 ```
 
 ```
