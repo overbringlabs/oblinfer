@@ -43,11 +43,27 @@ tg at ~190k: 171.4 vs 176.6), so the curve is reproducible. This table is the cl
 | 157,329 | 168.2 | 2,691 | 0.83 |
 | 173,435 | 183.0 | 2,639 | 0.99 |
 | 189,406 | 176.6 | 2,485 | 1.00 |
+| 205,377 | 169.6 | 3,489 | 1.00 |
+| 218,816 | 163.5 | 2,202 | 0.99 |
+| 235,341 | 157.4 | 2,156 | 0.99 |
+| 250,658 | 151.5 | 2,084 | 0.99 |
+| **251,672 (varied)** | **137.4** | 469 | **0.86** |
 
-Full re-prefill (cache off): **5,293 tok/s at 51,378** (9.7 s), **4,237 tok/s at 124,975** (29.6 s).
+The last row is the one to trust for a coding session: a fresh ask ("write a new CLI module, do not restate the
+existing files") so the draft head cannot ride on repetition. Same depth as the row above, 9% lower.
 
-The 189k–262k band is missing: supra shut down at 21:05 EET, 7 minutes after the previous turn. The host is
-losing power mid-run (dead UPS batteries), so this band needs a stable window.
+Full re-prefill (cache off):
+
+| depth | pp tok/s | wall s |
+|---:|---:|---:|
+| 51,378 | 5,293 | 9.7 |
+| 124,975 | 4,237 | 29.6 |
+| 205,376 | 3,462 | 59.5 |
+| 250,657 | 3,132 | 80.2 |
+| 251,671 | 3,126 | 80.7 |
+
+Prefill halves from 51k to 251k on supra (5,293 → 3,126). The 189k–205k hand-off came from a resumed run; the
+host shut down again at 22:00 EET, minutes after the engine measurement below.
 
 ## 3. Turbo — complete to 253,309 tokens
 
@@ -99,22 +115,32 @@ Full re-prefill (cache off):
   At n=2, α=0.99 nearly doubles tokens per step; α=0.85 gains ~40%. Compare against our 0.85–0.88 with that in
   mind.
 
-## 5. Against our engine's committed numbers
+## 5. Against our engine at the same depth
 
-| axis | ours | llama.cpp | ratio |
-|---|---|---|---|
-| prefill 4k (ep) | 4,849 | — | their nearest full-prefill point is 5,293 at 51k |
-| prefill 16k | 4,589 | 4,237 at 125k | their curve holds up better per depth |
-| decode 31k, MTP loop | 233.3 | 279.4 | 0.835 (α 0.88 vs 0.96) |
-| decode 189k, MTP | — | 176.6 | we have no loop number at depth |
-| TTFT 258k | 111 s | ~75 s (extrapolated from 4,237 at 125k) | deep prefill is our widest gap |
+Our side is `/home/tisaak/work/ob-gat-base` (pristine `d328f83`), ep, K8V8, 251,658 positions,
+`QWEN35MOE_MTP_ACCEPT_MODE=spec`, 32 greedy tokens, measured 2026-11-29 22:1x EET.
+
+| axis | ours (251.7k) | llama.cpp (251.7k) | ratio |
+|---|---:|---:|---:|
+| TTFT / full prefill | 106.7 s (2,359 tok/s) | 80.7 s (3,126 tok/s) | 0.76 |
+| decode, MTP loop | 133.4 tok/s | 137.4 (varied, α 0.86) · 151.5 (α 0.99) | 0.97 · 0.88 |
+| decode, no spec | 114.9 tok/s | ~72 (derived from their spec gain) | **1.6** |
+| spec gain over plain | **1.16×** | ~1.9× | 0.61 |
+
+Read it this way: at depth our raw decode is far faster, and their speculation is far more effective, so the two
+cancel and the loop lands within 3% on a realistic sample. Our α on this run was ~1.0 by construction (a repeated
+synthetic prompt), so 133.4 is our best case; at α 0.86 it would be lower still. The lever is the verify round,
+not the weights.
+
+At 31k the same pair reads 233.3 (ours, α 0.88) against 279.4 (theirs, α 0.96) = 0.835.
 
 The old `0.77 / 0.69 / 0.80` ratios in `20261129_plan-to-beat-llamacpp.md` came from a different seat (NVFP4-Fast)
 and had no depth axis. These do.
 
 ## 6. Caveats
 
-* Supra is missing 189k–262k (host powered off mid-run). Everything below 190k is measured twice and reproduces.
+* Supra reached 251.7k across two runs (a clean run to 189k, then a resumed run from the saved transcript). The
+  host powers off every 20–60 minutes on dead UPS batteries; the last shutdown came at 22:00 EET.
 * Tool results are synthetic (real files, generated shell/test output). Token counts and depth are exact; content
   realism is approximate.
 * Turbo's seat was booting from a config whose GGUF path existed only on supra; the 25.4 GB Q8mix +
