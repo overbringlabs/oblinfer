@@ -151,3 +151,45 @@ and had no depth axis. These do.
 
 Raw records: `20261129_llamacpp-turbo-turns.jsonl` and `20261129_llamacpp-supra-turns.jsonl` (this directory).
 Driver: `/tmp/agentic_ctx_bench.py`.
+
+## 7. Anatomy: the two gaps are the same gap
+
+Two measurements taken after the depth curves, both at ~251k.
+
+**llama.cpp with speculation off** (same Q8mix file, no `-md`, port 10099, full 250,688-token prefill):
+
+| axis | spec off | spec on (`-md`, n=2) |
+|---|---:|---:|
+| prefill | 3,888 tok/s (64.5 s) | 3,126 tok/s (80.2 s) |
+| decode | 71.3 tok/s (13.94 ms/token) | 137.4 tok/s |
+
+So the drafter costs them 20% of prefill, and their speculation buys 1.93×. Our speculative gain is 1.16×,
+but our plain decode is 1.61× theirs (114.9 vs 71.3). Net at 251k: 133.4 vs 137.4.
+
+**Round economics.** Their round is 19.8 ms for 2.72 tokens = 1.42 plain steps. Ours is 40.0 ms for 5.33
+tokens = 4.60 plain steps. Marginal cost of one extra drafted row: theirs 0.21 steps, ours 0.72.
+
+**Our chunk profile at 251,658** (`QWEN35MOE_CHUNK_PROF=1`, ep, 984 blocks, 107.1 ms/block; the profiler sums both
+cards' streams, so halve the numbers for a per-card share):
+
+| stage | ms/block | share |
+|---|---:|---:|
+| attn | 112.4 | ~52% |
+| moe-xpert | 11.4 | 5.3% |
+| linear-in | 9.3 | 4.3% |
+| shared | 4.8 | 2.2% |
+| gdn | 4.4 | 2.1% |
+| linear-out | 4.3 | 2.0% |
+| moe-merge | 3.3 | 1.5% |
+| full-proj | 2.8 | 1.3% |
+| moe-hop | 1.9 | 0.9% |
+| router | 1.8 | 0.8% |
+
+Attention is more than half the prefill at depth; every other stage is small. At 16k attention was 27% of the
+chunk (`20261129_plan-to-beat-llamacpp.md` §2). That is the whole story of the depth decay.
+
+**The shared cause.** Our verify attention carries two queries per cache pass, so a 6-row verify reads the KV
+three times where a plain step reads it once (`kernels/batch/batch_attn.cu`, `kStreams = 2`). The KV is 1.43 GB
+per card at 262k, so that is the largest per-row term. llama.cpp's flash attention puts the whole verify batch
+against one K/V tile. One fix — multi-query KV sharing in the verify path — attacks the spec gap; the same
+sharing at a larger query tile attacks the prefill gap.
