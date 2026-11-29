@@ -172,3 +172,11 @@ ingine_add_test(NAME model_qwen38_prefill SOURCES test_qwen38_prefill.cpp
   LIBS qwen38_decoder qwen38_batch qwen38_uploader qwen38_collective qwen38_attn qwen38_placement qwen38_names
        ingine_core ingine_kernels_gdn ingine_kernels_quant ingine_kernels_dense_ops CUDA::cudart
   GPU MODEL TIMEOUT 3600)
+
+# Phase 5 P2 infrastructure: the real-context corpus builder. Greedy step() continuation of the anchor
+# prompt out to QWEN38_CORPUS_N ids (default 131072), checkpointed to QWEN38_CORPUS_FILE every 8192 ids
+# (reboot-resumable: supra's /tmp has been wiped three times since 2026-11-29). One-off background row.
+ingine_add_test(NAME model_qwen38_corpus SOURCES test_qwen38_corpus.cpp
+  LIBS qwen38_decoder qwen38_batch qwen38_uploader qwen38_collective qwen38_attn qwen38_placement qwen38_names
+       ingine_core ingine_kernels_gdn ingine_kernels_quant ingine_kernels_dense_ops CUDA::cudart
+  GPU MODEL TIMEOUT 7200)

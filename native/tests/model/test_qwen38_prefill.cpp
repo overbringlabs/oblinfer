@@ -302,6 +302,12 @@ int main(int argc, char** argv) {
     int first_bad = -1, big = 0, stepflips = 0;
     double worst_abs = 0.0;
     int worst_row = -1, worst_card = -1, worst_plane = -1;
+    // Worst-element dossier (the drafts matched 8/8 while rows flag big — find out WHAT differs).
+    double we_d = 0.0;
+    int we_row = -1, we_card = -1, we_blk = -1, we_plane = -1;
+    long we_a = 0, we_b = 0;
+    double we_sa = 0.0, we_sb = 0.0;
+    int we_n05 = 0, we_n2 = 0, we_n8 = 0, we_total = 0;
     for (int d = 0; d < 2; ++d) {
       const std::size_t vrk = dr.vrow_test(d, 0), vrv = dr.vrow_test(d, 1);
       auto fK = grab_rows(d, dr.kv_k_test(d), vrk, dr.voff_test(d, 0), kWarm + 8);
@@ -320,8 +326,8 @@ int main(int argc, char** argv) {
             sa = __half2float(ha);
             sb = __half2float(hb);
             if (plane == 0) {
-              va = float(signed(fa[r * vrowb + e])) * sa;
-              vb = float(signed(fb[r * vrowb + e])) * sb;
+              va = float(std::int8_t(fa[r * vrowb + e])) * sa;
+              vb = float(std::int8_t(fb[r * vrowb + e])) * sb;
             } else {
               const int xa = (fa[r * vrowb + e / 2] >> (4 * (e & 1))) & 15;
               const int xb = (fb[r * vrowb + e / 2] >> (4 * (e & 1))) & 15;
@@ -330,9 +336,51 @@ int main(int argc, char** argv) {
             }
             rowmax = std::max(rowmax, std::fabs(double(va) - double(vb)));
             rowstep = std::max(rowstep, double(std::fabs(sa) + std::fabs(sb)));
+            const double ed = std::fabs(double(va) - double(vb));
+            if (ed > we_d) {
+              we_d = ed;
+              we_row = r;
+              we_card = d;
+              we_blk = blk;
+              we_plane = plane;
+              we_a = plane == 0 ? long(std::int8_t(fa[r * vrowb + e]))
+                                : long(((fa[r * vrowb + e / 2] >> (4 * (e & 1))) & 15) - 8);
+              we_b = plane == 0 ? long(std::int8_t(fb[r * vrowb + e]))
+                                : long(((fb[r * vrowb + e / 2] >> (4 * (e & 1))) & 15) - 8);
+              we_sa = sa;
+              we_sb = sb;
+            }
           }
           if (rowstep > 0.0 && rowmax > 3.0 * rowstep / 2.0) {
-            if (rowmax > worst_abs) { worst_abs = rowmax; worst_row = r; worst_card = d; worst_plane = plane; }
+            if (rowmax > worst_abs) {
+              worst_abs = rowmax;
+              worst_row = r;
+              worst_card = d;
+              worst_plane = plane;
+              // Population of the worst row at this element scale.
+              we_n05 = we_n2 = we_n8 = we_total = 0;
+              const double stp = rowstep / 2.0;
+              for (std::size_t e = 0; e < vrowb; ++e) {
+                const int blk = int(e / 32);
+                __half ha, hb;
+                std::memcpy(&ha, fa + soff_a + size_t(r) * 32 + size_t(blk) * 2, 2);
+                std::memcpy(&hb, fb + soff_b + size_t(r) * 32 + size_t(blk) * 2, 2);
+                const float s1 = __half2float(ha), s2 = __half2float(hb);
+                double x1, x2;
+                if (plane == 0) {
+                  x1 = double(std::int8_t(fa[r * vrowb + e])) * s1;
+                  x2 = double(std::int8_t(fb[r * vrowb + e])) * s2;
+                } else {
+                  x1 = double(((fa[r * vrowb + e / 2] >> (4 * (e & 1))) & 15) - 8) * s1;
+                  x2 = double(((fb[r * vrowb + e / 2] >> (4 * (e & 1))) & 15) - 8) * s2;
+                }
+                const double ed = std::fabs(x1 - x2);
+                ++we_total;
+                we_n05 += ed > 0.5 * stp;
+                we_n2 += ed > 2.0 * stp;
+                we_n8 += ed > 8.0 * stp;
+              }
+            }
             if (rowmax > 3.0 * rowstep) { ++big; if (first_bad < 0) first_bad = r; }
             else ++stepflips;  // 1.5..3 steps: scale-shift neighborhood noise, still rounding class
           }
@@ -343,6 +391,10 @@ int main(int argc, char** argv) {
     }
     std::printf("INFO plane dequant: big(>3steps)=%d stepflips=%d worst=%.4f@row%d card%d plane%d\n",
                 big, stepflips, worst_abs, worst_row, worst_card, worst_plane);
+    std::printf("INFO worst element: row%d blk%d plane%d a=%ld*%.4f=%.3f b=%ld*%.4f=%.3f delta=%.3f | "
+                "worst-row population: %d/%d elems >0.5 step, %d >2, %d >8\n",
+                we_row, we_blk, we_plane, we_a, we_sa, double(we_a) * we_sa, we_b, we_sb,
+                double(we_b) * we_sb, we_d, we_n05, we_total, we_n2, we_n8);
     check(big == 0, "P1 plane deltas within quantization rounding (>3 block steps rows=" +
                         std::to_string(big) + ", first " + std::to_string(first_bad) + ")");
     std::fflush(stdout);
