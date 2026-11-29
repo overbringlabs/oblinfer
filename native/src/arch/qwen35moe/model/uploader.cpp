@@ -48,15 +48,57 @@ std::uint64_t align_up(std::uint64_t value, std::uint64_t unit) { return (value 
 // The workspace is the decoder's scratch, state, tables and logits: 85 MiB beyond the arena on span 0 and under
 // 10 MiB on span 1 when measured after init on supra, so 512 MiB covers both with room for the graph path.
 constexpr std::uint64_t kWorkspaceBytes = 512ull << 20;
-// The cache is the serving profile's: K and V of KV_HEADS x HEAD_DIM for each of the ten full-attention layers at
-// MAX_POS. q8_0 stores one byte per value plus a half-precision scale per 32 values, so 17/16 of the value
-// count; it measures 1,786 MiB on span 0 and 894 MiB on span 1 at 258048 positions.
-constexpr std::uint64_t kKvValues = std::uint64_t(NUM_FULL_LAYERS) * KV_HEADS * HEAD_DIM * 2 * MAX_POS;
-constexpr std::uint64_t kKvBytesAtMaxPos = kKvValues * 17 / 16;
-// Band ratio 2 puts two thirds of the cache on span 0. Below the banding break-even the whole cache stays on
-// span 0, but 1.0 GB at 98304 positions is less than that share, so the worst case is the banded one.
-constexpr std::uint64_t kKvBytesOnFirst = static_cast<std::uint64_t>(
-    static_cast<double>(kKvBytesAtMaxPos) * KV_BAND_RATIO / (1.0 + KV_BAND_RATIO));
+
+// The trunk cache the fit has to price is the one the decoder will actually allocate, so it follows the same
+// -ctk/-ctv model as the decoder's own parse (its default included) and the same position count. Pricing a
+// compile-time q8_0 profile instead was wrong in both directions: the decoder's default is BF16, twice the
+// bytes, and a caller that asks for q4_0 pays a quarter of what the fit reserved.
+enum class FitKv { Bf16, Q8_0, Q4_0 };
+
+FitKv fit_kv_type(const char* name) {
+  const char* v = std::getenv(name);
+  if (!v) return FitKv::Bf16;  // the decoder's own fallback
+  const std::string t(v);
+  if (t == "q8_0") return FitKv::Q8_0;
+  if (t == "q4_0") return FitKv::Q4_0;
+  if (t == "bf16" || t == "f16") return FitKv::Bf16;
+  return FitKv::Bf16;
+}
+
+double fit_kv_bytes_per_value(FitKv t) {
+  switch (t) {
+    case FitKv::Bf16: return 2.0;
+    case FitKv::Q8_0: return 1.0 + 2.0 / kernels::KV_BLOCK;   // one byte a value plus a half scale per block
+    case FitKv::Q4_0: return 0.5 + 2.0 / kernels::KV_BLOCK;   // a nibble a value plus the same scale
+  }
+  return 2.0;
+}
+
+// Both sides of the trunk cache at `max_pos`, for the formats the run will use.
+std::uint64_t fit_kv_bytes(FitKv k, FitKv v, std::uint64_t max_pos) {
+  const std::uint64_t values_per_side = std::uint64_t(NUM_FULL_LAYERS) * KV_HEADS * HEAD_DIM * max_pos;
+  const double per_value = fit_kv_bytes_per_value(k) + fit_kv_bytes_per_value(v);
+  return static_cast<std::uint64_t>(static_cast<double>(values_per_side) * per_value);
+}
+
+// Positions the fit prices: the caller's own -c when it set one, the serving profile otherwise.
+std::uint64_t fit_max_pos() {
+  const char* v = std::getenv("QWEN35MOE_MAXPOS");
+  if (!v || !*v) return MAX_POS;
+  const long long n = std::atoll(v);
+  return n > 0 ? std::uint64_t(n) : MAX_POS;
+}
+
+// Headroom the caller keeps for itself on a device: a desktop compositor, a co-tenant, a profiler. This is on top
+// of what the driver already reports as used, so it is for memory the process cannot see going away.
+std::uint64_t fit_reserve_bytes(int device) {
+  const char* both = std::getenv("QWEN35MOE_RESERVE_MIB");
+  const char* one = std::getenv(device == 0 ? "QWEN35MOE_RESERVE_MIB_0" : "QWEN35MOE_RESERVE_MIB_1");
+  const char* pick = one && *one ? one : both;
+  if (!pick || !*pick) return 0;
+  const long long mib = std::atoll(pick);
+  return mib > 0 ? std::uint64_t(mib) << 20 : 0;
+}
 
 // Theoretical read bandwidth of `device` in bytes/s: the driver's peak memory clock (kHz) times the bus width,
 // two transfers per clock. Zero when the driver reports neither, which sends the split back to free memory.
@@ -107,6 +149,37 @@ static bool upload_tensor_parallel(const SafetensorsModel& model, const Placemen
     return false;
   };
   const auto started = std::chrono::steady_clock::now();
+
+  // Preflight the spans the way the expert-split fit does for its own layout. A tensor-parallel span holds its
+  // mirrored dense planes plus its half of the experts, and then the decoder asks it for the cache and its
+  // workspace; without this the shortfall shows up as a raw cudaMalloc failure here or an out-of-memory in
+  // decoder init, with nothing said about which knob buys the room.
+  {
+    const FitKv fit_k = fit_kv_type("QWEN35MOE_CTK");
+    const FitKv fit_v = fit_kv_type("QWEN35MOE_CT_V");
+    const std::uint64_t kv_total = fit_kv_bytes(fit_k, fit_v, fit_max_pos());
+    const std::uint64_t kv_first = static_cast<std::uint64_t>(
+        static_cast<double>(kv_total) * KV_BAND_RATIO / (1.0 + KV_BAND_RATIO));
+    for (int d = 0; d < 2; ++d) {
+      if (cudaSetDevice(d) != cudaSuccess) return fail("cudaSetDevice failed");
+      std::size_t free_b = 0, total_b = 0;
+      if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
+        return fail("cannot query the free memory of device " + std::to_string(d));
+      }
+      const std::uint64_t need = std::max<std::uint64_t>(plan.total_bytes_span[std::size_t(d)], 1) +
+                                 kWorkspaceBytes + (d == 0 ? kv_first : kv_total - kv_first) +
+                                 fit_reserve_bytes(d);
+      if (need > std::uint64_t(free_b)) {
+        return fail("the tensor-parallel layout does not fit device " + std::to_string(d) + ": it needs " +
+                    std::to_string(need >> 20) + " MiB, the card has " + std::to_string(free_b >> 20) +
+                    " MiB free (weights " + std::to_string(plan.total_bytes_span[std::size_t(d)] >> 20) +
+                    ", cache " + std::to_string((d == 0 ? kv_first : kv_total - kv_first) >> 20) + " MiB at " +
+                    std::to_string(fit_max_pos()) +
+                    " positions, workspace " + std::to_string(kWorkspaceBytes >> 20) +
+                    " MiB); the expert split (QWEN35MOE_SPLIT_MODE=ep) or a smaller -c is what fits here");
+      }
+    }
+  }
 
   TextArena arena;
   arena.plan = plan;
@@ -366,6 +439,13 @@ bool upload_text_model(const std::filesystem::path& snapshot_dir, bool include_m
     }
   }
 
+  // The cache this run will ask for: both sides, at the caller's context, in the caller's formats.
+  const FitKv fit_k = fit_kv_type("QWEN35MOE_CTK");
+  const FitKv fit_v = fit_kv_type("QWEN35MOE_CT_V");
+  const std::uint64_t kv_total = fit_kv_bytes(fit_k, fit_v, fit_max_pos());
+  const std::uint64_t kv_first = static_cast<std::uint64_t>(
+      static_cast<double>(kv_total) * KV_BAND_RATIO / (1.0 + KV_BAND_RATIO));
+
   int split = experts_on_first;
   ExpertSplit decision;
   if (split < 0) {
@@ -379,8 +459,8 @@ bool upload_text_model(const std::filesystem::path& snapshot_dir, bool include_m
       if (cudaSetDevice(d) != cudaSuccess || cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
         return fail("cannot query the free memory of device " + std::to_string(d));
       }
-      const std::uint64_t reserve =
-          kWorkspaceBytes + (d == 0 ? kKvBytesOnFirst : kKvBytesAtMaxPos - kKvBytesOnFirst);
+      const std::uint64_t reserve = kWorkspaceBytes + (d == 0 ? kv_first : kv_total - kv_first) +
+                                    fit_reserve_bytes(d);
       const std::uint64_t weights = d == 0 ? model_bytes + dense_bytes : mirror_bytes;
       const std::uint64_t needed = weights + reserve;
       fit.room[d] = std::uint64_t(free_b) > needed ? std::uint64_t(free_b) - needed : 0;
@@ -390,7 +470,10 @@ bool upload_text_model(const std::filesystem::path& snapshot_dir, bool include_m
     if (!decision.fits) {
       return fail("the routed experts do not fit both cards: " + std::to_string(fit.room[0] >> 20) +
                   " MiB free for experts on device 0 and " + std::to_string(fit.room[1] >> 20) +
-                  " MiB on device 1, each expert " + std::to_string(fit.per_expert_bytes >> 20) + " MiB");
+                  " MiB on device 1, each expert " + std::to_string(fit.per_expert_bytes >> 20) +
+                  " MiB; the cache priced here is " + std::to_string(kv_total >> 20) +
+                  " MiB at " + std::to_string(fit_max_pos()) +
+                  " positions, so a smaller -c or -ctv q4_0 is what buys the room");
     }
     split = decision.experts_on_first;
     std::fprintf(stderr,
