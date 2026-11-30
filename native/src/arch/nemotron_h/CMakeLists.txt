@@ -15,3 +15,8 @@ target_include_directories(nemotron_h_config PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include
   ${PROJECT_SOURCE_DIR}/third_party)
 target_link_libraries(nemotron_h_config PUBLIC nemotron_h_data)
+
+# Tensor-name classifier: maps checkpoint keys to load sites, scales, layer/expert indices.
+add_library(nemotron_h_names STATIC model/tensor_names.cpp)
+target_include_directories(nemotron_h_names PUBLIC
+  ${CMAKE_CURRENT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include)

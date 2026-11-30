@@ -197,3 +197,7 @@ ingine_add_test(NAME model_nemotron_h_data SOURCES test_nemotron_h_data.cpp LIBS
 # Nemotron-H config resolver: Lightning/Bolt dialects and the per-block MoE table.
 ingine_add_test(NAME model_nemotron_h_config SOURCES test_nemotron_h_config.cpp
                 LIBS nemotron_h_config nemotron_h_data TIMEOUT 60)
+
+# Nemotron-H tensor-name classifier: exact cases plus optional full-index sweep.
+ingine_add_test(NAME model_nemotron_h_names SOURCES test_nemotron_h_names.cpp
+                LIBS nemotron_h_names TIMEOUT 120)
