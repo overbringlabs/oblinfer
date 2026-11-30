@@ -782,7 +782,8 @@ class Decoder {
   cudaStream_t streams_[2] = {nullptr, nullptr};
   void* layer_stage_ = nullptr;          // pinned bridge for the one residual handoff
   bool layer_roles_ready_ = false;
-  void activate_layer(int layer, int rows);
+  void activate_layer(int layer, int rows, bool batch);
+  void rebind_acts(int span);
   BatchCard batch_[2];
   BatchExchange* bpinned_ = nullptr;  // [2]
 

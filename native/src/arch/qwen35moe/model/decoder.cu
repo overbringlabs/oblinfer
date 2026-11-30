@@ -1272,7 +1272,10 @@ bool Decoder::init(const TextArena& arena, int max_pos, std::string* error) {
     // keeps resolving to the tensor's own placement.
     for (const PlacedTensor& p : arena.placed) {
       planes_[p.name][std::size_t(p.span)] = &p;
-      if (!placed_.count(p.name)) placed_[p.name] = &p;
+      // Under the layer split a tensor has a real plane on its owner and a zero-byte one on the other span; every
+      // single-span lookup means the real one, or a norm resolves to a null pointer.
+      const auto hit = placed_.find(p.name);
+      if (hit == placed_.end() || (hit->second->bytes == 0 && p.bytes != 0)) placed_[p.name] = &p;
     }
     // The layer split is its own executor: each layer runs whole on one card, so the tensor-parallel step (every
     // stage on both cards) and its tables are not what it uses.
@@ -1439,12 +1442,16 @@ bool Decoder::init(const TextArena& arena, int max_pos, std::string* error) {
     if (layer_split_) {
       // One full-range cache per full-attention layer, on the card that owns the layer: nothing is shared across
       // the link, and a layer's mixer reads its own band 0 as the plain path does.
-      for (int i = 0; i < NUM_FULL_LAYERS; ++i) {
-        const int owner = layer_span_[i] == 0 ? dev0_ : dev1_;
-        if (!kv_bands_init(&kv_bands_[i], max_pos, owner, owner, kv_type_k_, kv_type_v_, &band_error)) {
+      // kv_bands_ is indexed by full-attention layer, the owner table by trunk layer: walk the trunk.
+      int full = 0;
+      for (int l = 0; l < LAYERS; ++l) {
+        if (!is_full_layer(l)) continue;
+        const int owner = layer_span_[l] == 0 ? dev0_ : dev1_;
+        if (!kv_bands_init(&kv_bands_[full], max_pos, owner, owner, kv_type_k_, kv_type_v_, &band_error)) {
           if (error) *error = band_error;
           return false;
         }
+        ++full;
       }
       kv_bands_on_ = false;
       tp_head_split_ = false;
@@ -1593,6 +1600,20 @@ bool Decoder::init(const TextArena& arena, int max_pos, std::string* error) {
     check(cudaSetDevice(dev0_), "set device 0");
     }
 
+    // The layer split runs the single-token step on either card, so both cards' activation sets must exist even
+    // though the tensor-parallel step, which normally allocates them, is off.
+    if (layer_split_) {
+      alloc_span_acts(0);
+      alloc_span_acts(1);
+      // The flash-decoding split states are scratch behind one attention launch: each card that runs a layer
+      // needs its own, or the launch reads a pointer from the other card.
+      for (int d = 0; d < 2; ++d) {
+        check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "layer split states");
+        tp_kv_partial_[d] = static_cast<kernels::SplitState*>(
+            alloc(std::size_t(HEADS) * kernels::kMaxSplits * sizeof(kernels::SplitState)));
+      }
+      check(cudaSetDevice(dev0_), "layer split states device");
+    }
     if (tp_) {
       for (const char* unsupported : {"QWEN35MOE_SWAP_QG", "QWEN35MOE_FLAT_QG", "QWEN35MOE_DUMP"}) {
         if (std::getenv(unsupported)) {
@@ -2093,10 +2114,47 @@ void Decoder::moe(int l) {
 // slot) and the attention (one cache pass for n queries). The GDN recurrence stays serial in position by
 // construction, but it runs one launch for the block with the state held in registers.
 
+// Point the single-token members at one card's activation set. The sets are the same shapes, allocated per card
+// by alloc_span_acts; the layer split swaps which one the step writes.
+void Decoder::rebind_acts(int span) {
+  const Acts& a = acts_[span];
+  x_ = a.x;
+  h_ = a.h;
+  h2_ = a.h2;
+  y_ = a.y;
+  qkv_ = a.qkv;
+  qkv2_ = a.qkv2;
+  z_ = a.z;
+  a_ = a.a;
+  b_ = a.b;
+  beta_ = a.beta;
+  g_ = a.g;
+  gout_ = a.gout;
+  q_lin_ = a.q_lin;
+  k_lin_ = a.k_lin;
+  v_lin_ = a.v_lin;
+  qgate_ = a.qgate;
+  k_ = a.k;
+  v_ = a.v;
+  attn_ = a.attn;
+  q_attn_ = a.q_attn;
+  gate_attn_ = a.gate_attn;
+  moe_out_ = a.moe;
+  shared_out_ = a.shared;
+  shared_h_ = a.sh;
+  shared_up_ = a.su;
+  gdn_state_ = a.gdn_state;
+  conv_state_ = a.conv_state;
+  ids_dev_ = a.ids;
+  weights_dev_ = a.weights;
+  router_logits_ = a.router_logits;
+  if (tp_kv_partial_[span] != nullptr) kv_partial_ = tp_kv_partial_[span];
+}
+
 // Layer split: run the layer on its owning card. The roles (primary, peer), the stream and the activation set all
 // move together, and the residual stream crosses once, through pinned host memory, because these cards have no
 // peer access. Every layer's experts live in its own arena, so the peer is off for the whole run.
-void Decoder::activate_layer(int l, int rows) {
+void Decoder::activate_layer(int l, int rows, bool batch) {
   if (!layer_split_) return;
   if (!layer_roles_ready_) {
     layer_roles_ready_ = true;
@@ -2122,8 +2180,12 @@ void Decoder::activate_layer(int l, int rows) {
     // The chunk path passes more rows than the stage holds; it gets its own bridge when it is wired.
     throw std::runtime_error("activate_layer: rows beyond the pinned stage");
   }
+  // The residual stream of whichever path is running: the batch set on the verify width, the per-token members
+  // otherwise. Both live on the card the layer ran on, and both cross the same pinned bridge.
+  const float* const src = batch ? ba_.x : acts_[prev].x;
+  float* const dst = batch ? ba_alt_.x : acts_[owner].x;
   check(cudaSetDevice(phys_[prev]), "handoff out");
-  check(cudaMemcpyAsync(layer_stage_, ba_.x, bytes, cudaMemcpyDeviceToHost, streams_[prev]), "handoff out");
+  check(cudaMemcpyAsync(layer_stage_, src, bytes, cudaMemcpyDeviceToHost, streams_[prev]), "handoff out");
   check(cudaStreamSynchronize(streams_[prev]), "handoff out sync");
 
   dev0_ = phys_[owner];
@@ -2135,8 +2197,9 @@ void Decoder::activate_layer(int l, int rows) {
   active_span_ = owner;
 
   check(cudaSetDevice(dev0_), "handoff in");
-  check(cudaMemcpyAsync(ba_.x, layer_stage_, bytes, cudaMemcpyHostToDevice, s_), "handoff in");
+  check(cudaMemcpyAsync(dst, layer_stage_, bytes, cudaMemcpyHostToDevice, s_), "handoff in");
   check(cudaStreamSynchronize(s_), "handoff in sync");
+  if (!batch) rebind_acts(owner);
 }
 
 void Decoder::ensure_batch() {
@@ -3261,7 +3324,7 @@ void Decoder::batch_trunk(const int* ids, int n, int pos, bool captured) {
   const bool skip_moe = std::getenv("QWEN35MOE_SKIP_MOE") != nullptr;
 
   for (int l = 0; l < LAYERS; ++l) {
-    activate_layer(l, n);
+    activate_layer(l, n, true);
     check(kernels::rms_norm_rows(ba_.x, f32(layer_name(l, "input_layernorm.weight"), true), ba_.h, n, HIDDEN, EPS,
                                  s_),
           "batch input norm");
@@ -5348,7 +5411,7 @@ void Decoder::body(int token, int pos, bool captured) {
     std::printf("\n");
   }
   for (int l = 0; l < LAYERS; ++l) {
-    activate_layer(l, 1);
+    activate_layer(l, 1, false);
     if (std::getenv("QWEN35MOE_DUMP") && pos == 0 && l == 0) {
       std::vector<float> host(HIDDEN);
       check(cudaMemcpy(host.data(), x_, HIDDEN * 4, cudaMemcpyDeviceToHost), "save x_in");
@@ -5447,6 +5510,7 @@ void Decoder::body(int token, int pos, bool captured) {
         std::fclose(f);
       }
     }
+
   }
 
   check(dense::rms_norm(x_, f32("model.language_model.norm.weight", true), h_, HIDDEN, EPS, s_), "final norm");
