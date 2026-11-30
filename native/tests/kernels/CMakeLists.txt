@@ -195,6 +195,13 @@ ingine_add_test(NAME kernels_qwen38_batch_gemv_bits SOURCES test_qwen38_batch_ge
 ingine_add_test(NAME kernels_qwen38_prefill_gemm SOURCES test_qwen38_prefill_gemm.cpp
                 LIBS qwen38_prefill qwen38_batch ingine_kernels_dense_ops ingine_kernels_quant CUDA::cudart GPU TIMEOUT 900)
 
+# Ported flash prefill-attention (kernels/attn/prefill_flash.*): FP64-oracle parity over real cache bytes at
+# n = 1..512, both impls (FFMA tiles, tensor-core mma tiles), split-K + combine, causal staircase, the three
+# cache formats, and the head-split window. One card. Bounds per L-20261129-04 discipline: FFMA 1e-5,
+# mma rms 1e-3 / tail 2e-2.
+ingine_add_test(NAME kernels_qwen38_prefill_flash SOURCES test_qwen38_prefill_flash.cpp
+                LIBS qwen38_attn qwen38_batch ingine_kernels_quant CUDA::cudart ORACLE GPU TIMEOUT 900)
+
 # Nemotron-H Mamba-2 decode and chunked prefill against an FP64 reference; CUDA half needs sm_120.
 if(TARGET nemotron_h_mamba)
   ingine_add_test(NAME kernels_nemotron_h_mamba SOURCES test_nemotron_h_mamba.cpp

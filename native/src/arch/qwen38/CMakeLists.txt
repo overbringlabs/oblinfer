@@ -39,7 +39,8 @@ target_link_libraries(qwen38_collective PRIVATE qwen38_data CUDA::cudart)
 # Attention kernels: q/k norm + partial rotary, and decode attention with head-range and KV-head-plane
 # support. Copied from the qwen35moe pack's shape (the plan's reuse rule: copy the shape, own it here),
 # with head constants derived from Qwen38Shape so one source serves 27/9/4.
-add_library(qwen38_attn OBJECT kernels/attn/decode_attn.cu kernels/attn/rope_norm.cu)
+add_library(qwen38_attn OBJECT kernels/attn/decode_attn.cu kernels/attn/rope_norm.cu
+                                 kernels/attn/prefill_flash.cu)
 ingine_cuda_target(qwen38_attn)
 target_include_directories(qwen38_attn PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(qwen38_attn PRIVATE qwen38_data CUDA::cudart)

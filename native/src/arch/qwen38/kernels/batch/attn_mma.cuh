@@ -106,4 +106,8 @@ __device__ __forceinline__ std::uint32_t half2_at(const __half* p, int stride) {
   return lo | (hi << 16);
 }
 
+// exp on softmax weights only, as the FFMA paths use it: MUFU.EX2 with its range guard, 2^-21 relative, three
+// orders below the cache quantisation the weight multiplies anyway.
+__device__ __forceinline__ float exp_weight(float x) { return __expf(x); }
+
 }  // namespace ingine::arch::qwen38::kernels::attn_mma
