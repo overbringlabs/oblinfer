@@ -69,7 +69,10 @@ bool Decoder::prefill(const int* ids, int len, int pos, int* next, MtpDrafter* d
   }
   for (int p = 0; p < len;) {
     const int n = std::min(len - p, chunk_rows);
-    const bool wide = n > kBatchMax;
+    // QWEN38_CHUNK_FORCE: route even <=8-row chunks through step_chunk (width-8 bisection: if this
+    // diverges where step_batch is proven, the bug is in step_chunk's body, not in wide widths).
+    const bool force = std::getenv("QWEN38_CHUNK_FORCE") != nullptr;
+    const bool wide = n > kBatchMax || force;
     if (wide) {
       // P3b wide ingest: tile-GEMM spans + chunk GDN scan. The head runs only on the final chunk.
       int seed_row = -1;
