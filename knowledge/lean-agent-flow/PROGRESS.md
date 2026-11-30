@@ -13,8 +13,11 @@ get here".
 
 - `qwen35moe` tp step through ExchangeRing: per-card post_sum, slots/streams, tp-output gather, ep/tp table
   (agent tp-ring, claim live on the board)
-- `qwen38` parity: all six 2026-11-29 gate rows closed; next ready steps are T-20261129-01 (MMA verify)
-  and T-20261129-02 (Phase 5 prefill); the x-staged GEMV row waits on an owner call about GPU counters
+- `qwen38` parity P3b: **the chunk trunk was bitwise all along** — the "boundary catastrophe" was the dump
+  instrument (L-20261130-01, 5236f42) and every garbage "got" id was `*next = scratch[63]` past an
+  8-element stack array in the wide driver branch (fix in verification runs p3b-fix-c64 / -c64gb now
+  queued on supra; gates p3b-new-* ran pre-fix). Remaining real delta: the cg tile-GEMM numeric class
+  (1.6e-5 at L0 -> abs 15 at L56) — decides whether ids stay exact once the seed path is honest.
 
 ## Last completed
 

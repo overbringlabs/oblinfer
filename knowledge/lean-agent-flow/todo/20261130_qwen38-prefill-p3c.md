@@ -1,0 +1,48 @@
+---
+id: T-20261130-01
+date: 2026-11-30
+status: open
+trigger: P3b gates (scratch-fix rerun p3b-fix-c64 / -c64gb); this is the pp deliverable row of the gap plan
+areas: [gpu, qwen38, prefill]
+question: How does qwen38 chunked prefill go from 206 tok/s (Ffma tile) to past llama.cpp's 1760 (measured at 117k)?
+---
+
+# qwen38 Phase 5 P3c: MmaF16 spans + flash attention
+
+## Where P3b left the numbers (all measured, this checkout)
+
+| path | 1k-ish | 117k | ids |
+|---|---|---|---|
+| step_batch width 8 (P0) | 121 tok/s | 102 tok/s | EXACT |
+| step_chunk width 64, Ffma cg | 206 tok/s | 158-160 tok/s | re-gate = p3b-fix-c64 |
+| step_chunk, SPANS_GB (bit-equal engine) | 137 tok/s | — | diagnostic only |
+| llama.cpp reference | — | pp 1760, tg 49.90 | — |
+
+The trunk is bit-equal to the batch chain under the same GEMM spans (a6-w8gb / a6-w64gb, 5236f42); the
+one numeric variable of the wide path is the prefill tile class. Physics (T-20261129-02): dense 27B
+~27 GFLOP/card/token; one 5070 Ti mma-f16 measured 39 TFLOP/s -> ~715 tok/s/card -> TP2 ~1.4k. Ffma
+caps near 24.5 TFMA/s: a hard ~2x under the bar. MmaF16 is the only route.
+
+## Steps (each gateable)
+
+1. **MmaF16 spans behind a knob**: QWEN38_CHUNK_MODE=MMA makes cg() set a.mode = PrefillGemm::MmaF16
+   (engine ported in P3a; unit parity pinned at the ~2e-3 class on synthetic planes). Gate: chunk_audit
+   res drift vs step_batch recorded at the f16 class (L-20261129-04: measure before asserting), then the
+   p3b ids gate at {512,1003,1024,4096} decides. If ids flip: root-cause, never widen the gate.
+2. **Fp4Mma probe (report-only)**: same knob, FP4 — needs the per-tensor input_scale plumbing (P3a
+   note). Only after row 1 lands; measure the 790 TFLOP/s claim on real spans.
+3. **Flash attention port**: qwen35moe/kernels/attn/prefill_flash.{h,cu} (945 lines, head-dim 256 —
+   same geometry as Shape27, transferability already proven by attn_mma) replaces step_chunk's 8-row
+   batch_attention sub-block loop: prefill_attention_store + one tile pass per (head, tile, split) +
+   combine. Cache types match the manifest (q8_0 K / q4_0 V). Gate: non-attention stages unchanged;
+   attention stage delta recorded vs the verify path; ids gate decides.
+4. **Width ladder**: retune kChunkRows (64 -> 128/256) once rows 1+3 land; scratch scales with
+   kChunkRows; memdiag + compute-sanitizer per L-20261129-03.
+5. **Official rows**: spec_depth 117k rerun at chunk-64 (identity + honest pp ingest time), then the
+   A/B line vs 1760 in the gap plan table.
+
+## Do not
+
+- Do not touch step_batch or the decode graph paths except the inert dump hook (already env-gated).
+- Do not ship a numeric class without the ids gate at all four lengths and the 117k SAMEPASS row.
+- One lock acquisition per run on supra (IN_FLIGHT note, 2026-11-30).

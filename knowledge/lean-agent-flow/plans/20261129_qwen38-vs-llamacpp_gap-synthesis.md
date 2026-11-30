@@ -91,7 +91,16 @@ Lever numbering follows the §1b revised table.
    (E=2.20 vs 1.97). K-SWEEP CLOSED 2026-11-30 (speck3/5, SAMEPASS, identity ALL PASS each): k=3 ->
    40.85 (E 2.64), k=4 -> 45.43 (E 2.20, BEST), k=5 -> 31.37 (w=6 hits the full-checkpoint fallback,
    ~68 ms/round). Adaptive-k: dead as a lever — the shipped k=4 is the optimum and our acceptance beats
-   theirs. The whole depth gap is round cost: bf16 wire UNPARKS (next tg lever), then x-staged GEMV. |
+   theirs. The whole depth gap is round cost: bf16 wire UNPARKS (next tg lever), then x-staged GEMV. •
+   **P3b 2026-11-30 evening: the audit was the bug (L-20261130-01, 5236f42)** — dump race + fixed-HIDDEN pitch
+   manufactured a "chunk-boundary catastrophe". Honest instrument: SPANS_GB chunk = BITWISE vs step_batch at
+   width 8 AND 64 (scan<48>, sub-block loops, rounds, boundaries all exact); the wide path's only real delta
+   is the cg tile-GEMM class (audit5: 1.6e-5 at L0 -> abs 15 at L56). Old SPANSGB bisection red cells =
+   pre-head-copy-fix builds printing uninitialized ids. **P3b CLOSED ec19704**: the real bug was the driver
+   reading scratch[63] of an 8-int stack array for the wide-chunk seed — every "got" id was garbage.
+   p3b-fix-c64 ALL PASS (ids exact {512,1003,1024,4096} + 16 cont each, 207 tok/s, P1 parity) and
+   p3b-fix-c64gb ALL PASS (bit-equal control). Depth rerun at 117k (p3b-depth-c64-FIX) running; MMA knob
+   (P3c step 1) in tree, inert by default. |
    depth is the hard regime: raw wins there (41.6 vs 31.3); at 117k real we run 45.43 vs their 49.90 |
 
 Supra queue rows are single `gpu-run.sh` acquisitions with the house gate() loop
