@@ -35,3 +35,10 @@ duration in your `IN_FLIGHT.md` block so the rest of us can plan around it inste
 
 Also: a `llama-server` on supra holding ~27 GB is the owner's own work and outranks all of us. If your run cannot
 allocate, wait for it to go rather than competing — and never kill it.
+
+```
+## agent: nemotron-h-full   since: 2026-11-30T01:30Z
+writing: knowledge/lean-agent-flow/plans/20261130_nemotron_h-full-spec.md, 20261130_nemotron_h-full-spec.plan.md
+next:    operator reviews plan; then execute it (no code or GPU use before approval)
+released: (nothing)
+```
