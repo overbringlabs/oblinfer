@@ -20,7 +20,7 @@ namespace ingine::arch::nemotron_h {
 // ------------------------------------------------------------------------------------ shared text_config
 
 inline constexpr int VOCAB = 131072;      // vocab_size
-inline constexpr int MAX_POS = 1048576;   // max_position_embeddings, NVFP4 card
+// MAX_POS below is the default shape ceiling; both shapes expose their own MAX_POS.
 inline constexpr float EPS = 1e-5f;       // norm_eps and layer_norm_epsilon
 
 inline constexpr std::int32_t PAD_TOKEN_ID = 0;
@@ -64,6 +64,16 @@ inline constexpr float ROUTED_SCALING_FACTOR = 2.5f;      // routed_scaling_fact
 
 enum class LayerKind : std::uint8_t { Mamba, Moe, Attention };
 
+// One MoE block's routing and expert geometry. Lightning uses one value for all its MoE layers; Bolt's config
+// overrides it per block (expert counts 240/304/368/432/496 and intermediates 1536/2048/2304/2560).
+struct MoeBlockConfig {
+  int experts;
+  int top_k;
+  int intermediate;
+  int shared_intermediate;
+  float routed_scaling;
+};
+
 // layers_block_type verbatim: 23 Mamba + 23 MoE + 6 attention. Attention sits on layers 5, 12, 19, 26, 33 and 42;
 // the Mamba/MoE blocks between them alternate starting with Mamba (5 blocks before the first attention, then runs
 // of 6, 6, 6, 6, 8 and 9).
@@ -81,6 +91,65 @@ inline constexpr std::array<LayerKind, 52> LIGHTNING_BLOCK_TYPE = {
     LayerKind::Moe, LayerKind::Mamba, LayerKind::Attention, LayerKind::Moe,
     LayerKind::Mamba, LayerKind::Moe, LayerKind::Mamba, LayerKind::Moe,
     LayerKind::Mamba, LayerKind::Moe, LayerKind::Mamba, LayerKind::Moe};
+
+inline constexpr std::array<LayerKind, 88> BOLT_BLOCK_TYPE = {
+    LayerKind::Mamba, LayerKind::Moe, LayerKind::Mamba, LayerKind::Moe,
+    LayerKind::Mamba, LayerKind::Moe, LayerKind::Mamba, LayerKind::Attention,
+    LayerKind::Moe, LayerKind::Mamba, LayerKind::Moe, LayerKind::Mamba,
+    LayerKind::Moe, LayerKind::Mamba, LayerKind::Moe, LayerKind::Mamba,
+    LayerKind::Attention, LayerKind::Moe, LayerKind::Mamba, LayerKind::Moe,
+    LayerKind::Mamba, LayerKind::Moe, LayerKind::Mamba, LayerKind::Moe,
+    LayerKind::Mamba, LayerKind::Attention, LayerKind::Moe, LayerKind::Mamba,
+    LayerKind::Moe, LayerKind::Mamba, LayerKind::Moe, LayerKind::Mamba,
+    LayerKind::Moe, LayerKind::Mamba, LayerKind::Moe, LayerKind::Mamba,
+    LayerKind::Attention, LayerKind::Moe, LayerKind::Mamba, LayerKind::Moe,
+    LayerKind::Mamba, LayerKind::Moe, LayerKind::Mamba, LayerKind::Moe,
+    LayerKind::Mamba, LayerKind::Moe, LayerKind::Mamba, LayerKind::Attention,
+    LayerKind::Moe, LayerKind::Mamba, LayerKind::Moe, LayerKind::Mamba,
+    LayerKind::Moe, LayerKind::Mamba, LayerKind::Moe, LayerKind::Mamba,
+    LayerKind::Moe, LayerKind::Mamba, LayerKind::Attention, LayerKind::Moe,
+    LayerKind::Mamba, LayerKind::Moe, LayerKind::Mamba, LayerKind::Moe,
+    LayerKind::Mamba, LayerKind::Moe, LayerKind::Mamba, LayerKind::Moe,
+    LayerKind::Mamba, LayerKind::Attention, LayerKind::Moe, LayerKind::Mamba,
+    LayerKind::Moe, LayerKind::Mamba, LayerKind::Moe, LayerKind::Mamba,
+    LayerKind::Moe, LayerKind::Mamba, LayerKind::Attention, LayerKind::Moe,
+    LayerKind::Mamba, LayerKind::Moe, LayerKind::Mamba, LayerKind::Moe,
+    LayerKind::Mamba, LayerKind::Moe, LayerKind::Mamba, LayerKind::Moe,
+};
+
+// Per-block MoE geometry from llm_config.block_configs; non-MoE blocks carry the default.
+inline constexpr std::array<MoeBlockConfig, 88> BOLT_MOE_CONFIG = {{
+    {240, 9, 1536, 5376, 5.0}, {240, 9, 2048, 5376, 5.0}, {240, 9, 1536, 5376, 5.0},
+    {240, 9, 1536, 5376, 5.0}, {240, 9, 1536, 5376, 5.0}, {240, 9, 2048, 5376, 5.0},
+    {240, 9, 1536, 5376, 5.0}, {240, 9, 1536, 5376, 5.0}, {304, 9, 2304, 5376, 5.0},
+    {240, 9, 1536, 5376, 5.0}, {240, 9, 2304, 5376, 5.0}, {240, 9, 1536, 5376, 5.0},
+    {240, 9, 2048, 5376, 5.0}, {240, 9, 1536, 5376, 5.0}, {240, 9, 2048, 5376, 5.0},
+    {240, 9, 1536, 5376, 5.0}, {240, 9, 1536, 5376, 5.0}, {304, 9, 2304, 5376, 5.0},
+    {240, 9, 1536, 5376, 5.0}, {304, 9, 2048, 5376, 5.0}, {240, 9, 1536, 5376, 5.0},
+    {432, 9, 2560, 5376, 5.0}, {240, 9, 1536, 5376, 5.0}, {432, 9, 2304, 5376, 5.0},
+    {240, 9, 1536, 5376, 5.0}, {240, 9, 1536, 5376, 5.0}, {240, 9, 2048, 5376, 5.0},
+    {240, 9, 1536, 5376, 5.0}, {432, 9, 2304, 5376, 5.0}, {240, 9, 1536, 5376, 5.0},
+    {304, 9, 2560, 5376, 5.0}, {240, 9, 1536, 5376, 5.0}, {304, 9, 2304, 5376, 5.0},
+    {240, 9, 1536, 5376, 5.0}, {432, 9, 2304, 5376, 5.0}, {240, 9, 1536, 5376, 5.0},
+    {240, 9, 1536, 5376, 5.0}, {368, 9, 2304, 5376, 5.0}, {240, 9, 1536, 5376, 5.0},
+    {368, 9, 2048, 5376, 5.0}, {240, 9, 1536, 5376, 5.0}, {368, 9, 2304, 5376, 5.0},
+    {240, 9, 1536, 5376, 5.0}, {432, 9, 2560, 5376, 5.0}, {240, 9, 1536, 5376, 5.0},
+    {368, 9, 2560, 5376, 5.0}, {240, 9, 1536, 5376, 5.0}, {240, 9, 1536, 5376, 5.0},
+    {496, 9, 2560, 5376, 5.0}, {240, 9, 1536, 5376, 5.0}, {432, 9, 2560, 5376, 5.0},
+    {240, 9, 1536, 5376, 5.0}, {240, 9, 2304, 5376, 5.0}, {240, 9, 1536, 5376, 5.0},
+    {368, 9, 2304, 5376, 5.0}, {240, 9, 1536, 5376, 5.0}, {368, 9, 2560, 5376, 5.0},
+    {240, 9, 1536, 5376, 5.0}, {240, 9, 1536, 5376, 5.0}, {304, 9, 2048, 5376, 5.0},
+    {240, 9, 1536, 5376, 5.0}, {240, 9, 2304, 5376, 5.0}, {240, 9, 1536, 5376, 5.0},
+    {240, 9, 2304, 5376, 5.0}, {240, 9, 1536, 5376, 5.0}, {240, 9, 2048, 5376, 5.0},
+    {240, 9, 1536, 5376, 5.0}, {240, 9, 2048, 5376, 5.0}, {240, 9, 1536, 5376, 5.0},
+    {240, 9, 1536, 5376, 5.0}, {368, 9, 2048, 5376, 5.0}, {240, 9, 1536, 5376, 5.0},
+    {368, 9, 2304, 5376, 5.0}, {240, 9, 1536, 5376, 5.0}, {432, 9, 2304, 5376, 5.0},
+    {240, 9, 1536, 5376, 5.0}, {432, 9, 2560, 5376, 5.0}, {240, 9, 1536, 5376, 5.0},
+    {240, 9, 1536, 5376, 5.0}, {496, 9, 2560, 5376, 5.0}, {240, 9, 1536, 5376, 5.0},
+    {432, 9, 2560, 5376, 5.0}, {240, 9, 1536, 5376, 5.0}, {432, 9, 2560, 5376, 5.0},
+    {240, 9, 1536, 5376, 5.0}, {496, 9, 2560, 5376, 5.0}, {240, 9, 1536, 5376, 5.0},
+    {368, 9, 2560, 5376, 5.0}
+}};
 
 template <std::size_t Layers>
 inline constexpr std::array<int, Layers> kind_index_table(const std::array<LayerKind, Layers>& kinds,
@@ -114,7 +183,7 @@ inline constexpr int MTP_LAYERS = static_cast<int>(MTP_BLOCK_TYPES.size());  // 
 template <int HiddenSize, int LayerCount, int AttentionHeads, int MambaHeads, int MambaHeadDim,
           int MambaGroups, int RoutedExperts, int TopK, int SharedExperts, int MoeIntermediate,
           int SharedIntermediate, int MoeGroups, int MoeTopKGroups, bool NormTopkProb, bool TiedEmbeddings,
-          std::array<LayerKind, LayerCount> BlockTypes>
+          std::array<LayerKind, LayerCount> BlockTypes, int MaxPos, bool HasMtp>
 struct Shape {
   static constexpr int HIDDEN = HiddenSize;
   static constexpr int LAYERS = LayerCount;
@@ -150,6 +219,8 @@ struct Shape {
   static constexpr int NUM_MAMBA_LAYERS = count_kind(BlockTypes, LayerKind::Mamba);
   static constexpr int NUM_MOE_LAYERS = count_kind(BlockTypes, LayerKind::Moe);
   static constexpr int NUM_ATTENTION_LAYERS = count_kind(BlockTypes, LayerKind::Attention);
+  static constexpr int MAX_POS = MaxPos;                                  // checkpoint context ceiling
+  static constexpr bool HAS_MTP = HasMtp;
   static constexpr int MTP_LAYER_BEGIN = LAYERS;
 
   static_assert(LAYERS == static_cast<int>(BlockTypes.size()));
@@ -164,8 +235,24 @@ struct Shape {
   static_assert(NUM_MAMBA_LAYERS + NUM_MOE_LAYERS + NUM_ATTENTION_LAYERS == LAYERS);
 };
 
-using Shape30 =
-    Shape<2688, 52, 32, 64, 64, 8, 128, 6, 1, 1856, 3712, 1, 1, true, false, LIGHTNING_BLOCK_TYPE>;
+// Lightning's MoE geometry is uniform; generate the per-layer table for the same Shape interface Bolt uses.
+constexpr std::array<MoeBlockConfig, 52> make_lightning_moe_config() {
+  std::array<MoeBlockConfig, 52> r{};
+  for (auto& c : r) c = {128, 6, 1856, 3712, 2.5f};
+  return r;
+}
+inline constexpr std::array<MoeBlockConfig, 52> LIGHTNING_MOE_CONFIG = make_lightning_moe_config();
+
+// The per-layer MoE table is a static member of each shape, not a template argument: a struct with a float
+// member is not a structural type, so std::array<MoeBlockConfig, N> cannot be passed as a non-type argument.
+struct Shape30 : Shape<2688, 52, 32, 64, 64, 8, 128, 6, 1, 1856, 3712, 1, 1, true, false, LIGHTNING_BLOCK_TYPE,
+                       1048576, true> {
+  static constexpr auto MOE_CONFIG = LIGHTNING_MOE_CONFIG;
+};
+struct Shape74 : Shape<4096, 88, 32, 128, 64, 8, 240, 9, 1, 1536, 5376, 1, 1, true, false, BOLT_BLOCK_TYPE,
+                       262144, false> {
+  static constexpr auto MOE_CONFIG = BOLT_MOE_CONFIG;
+};
 
 using Defaults = Shape30;
 using NemotronHShape = Defaults;
@@ -198,6 +285,7 @@ inline constexpr bool TIED_EMBEDDINGS = Defaults::TIED_EMBEDDINGS;
 inline constexpr int NUM_MAMBA_LAYERS = Defaults::NUM_MAMBA_LAYERS;
 inline constexpr int NUM_MOE_LAYERS = Defaults::NUM_MOE_LAYERS;
 inline constexpr int NUM_ATTENTION_LAYERS = Defaults::NUM_ATTENTION_LAYERS;
+inline constexpr int MAX_POS = Defaults::MAX_POS;
 inline constexpr int MTP_LAYER_BEGIN = Defaults::MTP_LAYER_BEGIN;
 inline constexpr std::array<LayerKind, LAYERS> LAYER_KIND = Defaults::LAYER_KIND;
 inline constexpr std::array<int, LAYERS> MAMBA_INDEX = Defaults::MAMBA_INDEX;

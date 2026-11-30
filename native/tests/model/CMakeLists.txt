@@ -190,3 +190,6 @@ ingine_add_test(NAME model_qwen38_spec_depth SOURCES test_qwen38_spec_depth.cpp
   LIBS qwen38_decoder qwen38_batch qwen38_uploader qwen38_collective qwen38_attn qwen38_placement qwen38_names
        ingine_core ingine_kernels_gdn ingine_kernels_quant ingine_kernels_dense_ops CUDA::cudart
   GPU MODEL TIMEOUT 7200)
+
+# Nemotron-H shapes: Lightning 30B and Bolt 74B block tables, per-block MoE geometry and context ceilings.
+ingine_add_test(NAME model_nemotron_h_data SOURCES test_nemotron_h_data.cpp LIBS nemotron_h_data TIMEOUT 60)

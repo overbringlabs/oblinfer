@@ -75,6 +75,21 @@ static_assert(MTP_BLOCK_TYPES.size() == 2 && MTP_BLOCK_TYPES[0] == LayerKind::At
                   MTP_BLOCK_TYPES[1] == LayerKind::Moe,
               "mtp_layers_block_type is attention then moe");
 
+static_assert(kind_maps_cover_every_layer<Shape74>(), "Bolt layer tables cover every decoder layer");
+static_assert(Shape74::HIDDEN == 4096 && Shape74::LAYERS == 88 && Shape74::HEADS == 32 &&
+                  Shape74::MAMBA_HEADS == 128 && Shape74::MAMBA_GROUPS == 8 &&
+                  Shape74::MAX_POS == 262144 && !Shape74::HAS_MTP,
+              "Bolt 74B-A9B text core shape and 256k ceiling");
+static_assert(Shape74::NUM_MAMBA_LAYERS == 40 && Shape74::NUM_MOE_LAYERS == 40 &&
+                  Shape74::NUM_ATTENTION_LAYERS == 8,
+              "Bolt 40 Mamba + 40 MoE + 8 attention");
+static_assert(BOLT_BLOCK_TYPE[7] == LayerKind::Attention && BOLT_MOE_CONFIG[8].experts == 304 &&
+                  BOLT_MOE_CONFIG[48].experts == 496 && BOLT_MOE_CONFIG[48].intermediate == 2560,
+              "Bolt per-block layer and MoE tables");
+static_assert(Shape30::MAX_POS == 1048576 && Shape30::HAS_MTP &&
+                  Shape30::MOE_CONFIG[1].experts == 128 && Shape30::MOE_CONFIG[1].top_k == 6,
+              "Lightning 1M ceiling and uniform MoE geometry");
+
 static_assert(std::is_same_v<NemotronHShape, Shape30>, "the default shape is Lightning 30B-A3B");
 
 // The bare names stay pinned to Shape30 until the pack has a second shape.
