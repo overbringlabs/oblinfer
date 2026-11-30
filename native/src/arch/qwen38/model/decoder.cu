@@ -1003,6 +1003,10 @@ bool Decoder::ensure_checkpoint(std::string* error) {
 // One D2D pair each way per span; ~157 MB each copy, ~0.35 ms per span at streaming bandwidth, the two
 // cards' copies run on their own streams (MoE pack's measured checkpoint cost, same shape of buffer).
 void Decoder::checkpoint_gdn() {
+  // Lazy ring: callers (the k=4 test driver included) may snapshot a boundary without first calling
+  // ensure_checkpoint; the 2026-11-30 speck line aborted on a null dst when it tried.
+  std::string eerr;
+  if (!ensure_checkpoint(&eerr)) throw StepError("decoder: checkpoint ring: " + eerr);
   const std::size_t state_f = std::size_t(NUM_LINEAR_LAYERS) * S::LIN_VALUE_HEADS * LIN_KEY_DIM * LIN_VALUE_DIM;
   const std::size_t conv_f = std::size_t(NUM_LINEAR_LAYERS) * (CONV_K - 1) * S::LIN_CONV_DIM;
   for (int d = 0; d < 2; ++d) {

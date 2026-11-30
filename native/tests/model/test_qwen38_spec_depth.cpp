@@ -146,7 +146,15 @@ int main(int argc, char** argv) {
     // restore, then greedy the same tokens in-process. The loop's own row-snapshot fast path never
     // calls checkpoint_gdn() for k <= 4 (w > 5 only), so the boundary snapshot survives intact. If the
     // restore mechanism collided with the loop, the identity check fails — self-validating.
-    if (samepass) dec.checkpoint_gdn();
+    if (samepass) {
+      // checkpoint_gdn writes into the ring ensure_checkpoint lazily allocates — the loop's w>5 path
+      // calls it; the boundary snapshot needs it too, and StepError must not escape the test.
+      if (!dec.ensure_checkpoint(&error)) {
+        std::printf("FAIL samepass ensure_checkpoint: %s\n", error.c_str());
+        return 1;
+      }
+      dec.checkpoint_gdn();
+    }
 
     float* stash[2] = {nullptr, nullptr};
     const auto srow = [](int pos) { return pos & 63; };
