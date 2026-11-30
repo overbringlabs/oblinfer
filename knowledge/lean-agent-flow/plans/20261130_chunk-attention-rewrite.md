@@ -1,0 +1,49 @@
+# Chunk attention rewrite: to the reference shape
+
+Ruled 2026-11-30 (A). Target: `kernels/attn/prefill_flash.cu`'s `prefill_flash_mma_kernel`, the chunk path that is
+>50% of a prefill block at depth and ~49% on turbo at 32k. Reference: `llama.cpp/ggml/src/ggml-cuda/fattn-mma-f16.cuh`
+(sections 13-14 of `20261129_llamacpp-real-baseline.md` carry the line references).
+
+## Why the current kernel cannot be patched into it
+
+| | ours | reference |
+|---|---|---|
+| block | 16 rows x 8 heads = 128 columns, 512 threads, 1 block/SM | 8 positions x 8 heads = 64 columns, 128 threads, 2 blocks/SM |
+| Q | A operand, 128 dims per warp (2 warps per head) | B operand, in registers, whole head |
+| score | split across 2 warps, round trip through shared, 2 barriers per 16-position tile | stays in the warp that computed it |
+| shared | plain pitch, synchronous stores, decoded f16 | swizzled, `cp.async` two stages, raw bytes |
+| softmax | after a block-wide barrier | warp shuffles; shared only when `np > 1` |
+
+The two-warp score split is the reason the barrier cannot be removed without also changing the block shape: with
+Q as the A operand a warp owns only half a head's dims, so its partial score must be summed with its partner's.
+Q as the B operand is what makes one warp's score complete, and that is what frees the registers for 2 blocks/SM
+at 128 threads.
+
+## Steps, each with its gate
+
+1. **New kernel beside the old one.** `prefill_flash_mma2_kernel` in the same file, launched when
+   `QWEN35MOE_ATTN_MMA2=1`; the shipped path untouched. Shape: 64 columns (8 positions x 8 heads), 128 threads,
+   `nbatch_fa = 32`, Q in registers as B, swizzled shared tiles, `cp.async` double buffered. Gate:
+   `kernels_qwen35moe_prefill_attn` (FP64, all shapes) plus the existing ids gate in the bench.
+2. **Swizzle + ldmatrix.** `stride_tile = nbatch + 8` halfs with the XOR swizzle their `load_ldmatrix_swizzled`
+   uses; K and V fragments both through `ldmatrix` (`_trans` for V). Gate: same FP64 test, then 107 ms/block.
+3. **Raw staging.** `cp.async` copies the cache's stored bytes; dequantisation moves into the fragment build
+   (`s8`-style decode on the fragment words). This is what makes the staging asynchronous. Gate: FP64 test, then
+   the block time.
+4. **Split policy.** With 4 warps and 64 columns a block covers a quarter of the current tile, so `chunk_attn_splits`
+   must be re-derived (`2 * sm_count` blocks a wave, not one). Gate: 32k and 251k block times.
+5. **Keep or revert.** Ship only if 107.14 ms/block at 251k (supra) and 134.7 at 32k (turbo) improve; report both.
+
+## What is expected, honestly
+
+The reference reaches ~70% of fp16 peak in a prefill; we measure 53% at 251k and far less at 32k. Closing to ~70%
+takes the 55 s of attention at 251k to ~42 s, i.e. prefill 105 s -> ~92 s, still behind llama.cpp's 80 s with
+their drafter. The remaining gap after this rewrite is the dense/MoE stages, not attention.
+
+## Risks
+
+* Register pressure is the binding constraint; if 64 columns at 128 threads does not fit two blocks, fall back to
+  32 columns at 128 threads (their `ncols = 32` row, KV tile 32).
+* The masking of the last partial tile and the cross-tile softmax have to move with the shape; the FP64 gate
+  covers both, so a wrong mapping fails loudly rather than silently.
+* Supra is off-limits while the dense 27B run owns it; the gate and the turbo bench are enough for steps 1-3.
