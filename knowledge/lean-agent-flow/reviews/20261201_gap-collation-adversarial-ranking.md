@@ -121,3 +121,31 @@ demonstrated mmq path) moves from "headroom" back to PREREQUISITE for pp parity;
 -ub 256 + fa-on shape-table mechanisms stay on the ledger. The mb-* chain now running prices the
 rest: M4 = honest prefill-only/fill split + stage shares, M2 = wire share, M7 = in-situ fp4 tile
 rate deciding item 8.
+
+## M-batch partials (2026-12-01, cells mb-REG / mb-M5 / mb-M3)
+
+- **mb-REG ALL PASS**: `case 3:` in the batch dispatch is safe on the shipped gates.
+- **mb-M5 (verdict-inverting)**: batch GEMVs are **width-invariant to the bit** — row 0 of n=8 == n=1
+  for bf16, fp8 AND nvfp4; every scalar-vs-batch pair fails bits (L-04 stands). Consequence: the
+  unification target (R4) is ADOPT-BATCH-FOR-PLAIN, not scalar-matching twins — `step()` should run
+  the batch kernels so verify rows share one order by construction. Caveat: n=1 batch may be slower
+  than the scalar kernel (T-20261126-02 parked exactly that: batch head 0.238 ms slower at n=1) —
+  measure the raw row before committing plain decode to it.
+- **mb-M3**: v11 ring post_sum at verify-width payloads: 244,000 B -> 41.0 us/round, 122,000 B ->
+  22.6 us => slope ~9.4 GB/s one-way at these sizes (worse than the todo's "~15 GB/s" claim) with
+  ~3-19 us fixed floor. 256 rounds x 41 us = 10.5 ms of the 48.5 ms round at FP32: R2 (drop gateup:
+  244K -> 61K bytes/round) should recover ~7 ms of it. Smaller payloads (61000/30500 floats) need
+  the block-shape arg variant — rerun with the bench's fp8/nvfp4 modes for the n=1 row.
+- **mb-M7**: bench ran; fp4/tile rows pending parse (log has the full table).
+
+### mb-M7 parsed (2026-12-01) — the fp4 in-situ datum R6 asked for
+Grouped NVFP4 shapes, M=64: ffma 1.669 | mma-f16 1.161 | **fp4-mma 0.603 ms** — fp4 is 1.93x mma-f16,
+2.77x current FFMA. M-scaling mild (0.169 at M=8 -> 0.784 at M=512: already 77% of M=512 rate at 64)
+-> wide-M is NOT the gate for the fp4 class (R11's kill of the wide-M leg stands; the fp4 path does
+not need M=256 to pay off). Per-shape rows (o_proj 506k tok/s C vs 334k B; lm_head 254 MB plane
+read-floor 0.302 ms) confirm the dense spans move with engine class, not tile width.
+Extrapolation for the ladder: GEMM-class-only pp at short chunks could reach ~207 x 2.77 = 573 minus
+non-GEMM terms — wire+fill+attention (M2/M4) decide the real number; 1760 needs fp4 GEMMs (item 8)
++ re-layout (item 6) + fill fix (item 7) + flash — all four, per M1's bar surviving.
+Ship gate unchanged: fp4 error class (8.1e-2..1.1e-1 measured, d32308f) -> ONLY after the identity
+unification (item 5) makes prefill/verify engine class structurally invisible to the ids contract.

@@ -11,6 +11,19 @@ question: What does it take for spec verify to reproduce the step chain byte-for
 
 # Verify-vs-step bitwise: the structural fix under the identity contract
 
+## 2026-12-01 UPDATE — mb-M5 inverted the design (reviews/20261201_gap-collation-adversarial-ranking.md)
+
+Batch GEMVs are **bitwise width-invariant** (row0 at n=8 == n=1: bf16/fp8/nvfp4 all PASS); every
+scalar-vs-batch pair fails bits (L-20261129-04 stands). The route is therefore NOT "make batch twins
+match the scalar kernels" (option a, expensive, forever-two-implementations) but **option b: plain
+decode adopts the batch kernels** — `step()` runs `step_batch`-family primitives at n=1 so verify rows
+and decode rows share one accumulation order by construction. Gate first: measure batch-vs-scalar SPEED
+at n=1 (T-20261126-02 parked exactly this: the batch HEAD was 0.238 ms slower at n=1); the width-invariance
+arm in test_qwen38_batch_gemv_bits now locks the property. Attention merge trees still differ n=1 vs n>1
+(batch_attn.cu:402-425 vs :429-471) — the verify side must run the n=1 branch per query, or an n=1 mma
+fragment must be built FIRST so the shape choice costs nothing (R4 correction). Graph path: capture
+refuses step_batch (decoder.cu:1142) — decide graph-vs-rewrite explicitly.
+
 ## Why this is on the critical path, not a perf nicety
 
 Every "ids exact" row we bank this week (P0, P2, p3b-fix-c64, c64gb, flash depth) passes because no
