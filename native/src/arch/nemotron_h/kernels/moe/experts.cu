@@ -49,8 +49,10 @@ void moe_step(const MoeStepArgs& args, cudaStream_t stream) {
   // before measuring MoE decode speed against llama.cpp.
   std::vector<int> host_ids(size_t(args.tokens) * args.cfg.top_k);
   std::vector<float> host_w(size_t(args.tokens) * args.cfg.top_k);
-  cudaMemcpy(host_ids.data(), args.ids, host_ids.size() * sizeof(int), cudaMemcpyDeviceToHost);
-  cudaMemcpy(host_w.data(), args.weights, host_w.size() * sizeof(float), cudaMemcpyDeviceToHost);
+  // route_moe ran on `stream`; a plain cudaMemcpy uses the default stream and can read stale ids.
+  cudaMemcpyAsync(host_ids.data(), args.ids, host_ids.size() * sizeof(int), cudaMemcpyDeviceToHost, stream);
+  cudaMemcpyAsync(host_w.data(), args.weights, host_w.size() * sizeof(float), cudaMemcpyDeviceToHost, stream);
+  cudaStreamSynchronize(stream);
 
   const int hidden = args.hidden;
   const int I = args.cfg.intermediate;

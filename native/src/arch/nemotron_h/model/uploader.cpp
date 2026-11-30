@@ -12,7 +12,7 @@
 namespace ingine::arch::nemotron_h {
 namespace {
 
-constexpr std::uint64_t kSpanBudget = 15ull << 30;
+constexpr std::uint64_t kSpanBudget = 13ull << 30;  // 15 GiB leaves no room for the GUI on device 0
 
 bool fail(std::string* error, const std::string& message) {
   if (error != nullptr) *error = message;

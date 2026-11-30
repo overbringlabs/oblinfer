@@ -1,0 +1,121 @@
+// One-token decode of the three Nemotron-H layer kinds over the two placement spans. Weights stay where the
+// placement plan put them; only the FP32 residual row hops between devices, once per span change.
+#pragma once
+
+#include "arch/nemotron_h/kernels/attn/decode_attn.h"
+#include "arch/nemotron_h/kernels/mamba/mamba.h"
+#include "arch/nemotron_h/kernels/moe/experts.h"
+#include "arch/nemotron_h/model/config.h"
+#include "arch/nemotron_h/model/uploader.h"
+
+#include <array>
+#include <cstdint>
+#include <string>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+#include <cuda_bf16.h>
+#include <cuda_runtime.h>
+
+namespace ingine::arch::nemotron_h {
+
+class NemotronDecoder {
+ public:
+  NemotronDecoder(WeightBlock&& block, const ResolvedConfig& cfg, int second_gpu);
+  ~NemotronDecoder();
+  NemotronDecoder(const NemotronDecoder&) = delete;
+  NemotronDecoder& operator=(const NemotronDecoder&) = delete;
+
+  // Runs one token at a 0-based position and writes VOCAB logits to `logits` (host). Throws on out-of-range
+  // positions, a cache band overrun, or a CUDA failure. `stream` is accepted for call-site symmetry; the step
+  // uses the two device streams created at init so cross-span hops stay ordered by events.
+  void step(int32_t token, int64_t pos, std::vector<float>* logits, cudaStream_t stream = nullptr);
+  void capture_aux(std::array<void*, 12>* out) const;
+  int layer_device(int layer) const;
+
+ private:
+  struct Layer {
+    int span = 0;
+    float* norm = nullptr;  // FP32, plus-one folded in
+
+    // Mamba-2 mixer.
+    const void* in_proj = nullptr;
+    const float* in_scale = nullptr;
+    const __nv_bfloat16* a_log = nullptr;
+    const __nv_bfloat16* dt_bias = nullptr;
+    const __nv_bfloat16* d = nullptr;
+    const __nv_bfloat16* conv_w = nullptr;
+    const __nv_bfloat16* conv_b = nullptr;
+    const __nv_bfloat16* norm_w = nullptr;
+    const void* out_proj = nullptr;
+    const float* out_scale = nullptr;
+    kernels::MambaState state{};
+    kernels::MambaShape mamba{};
+
+    // Sparse MoE block.
+    const float* gate = nullptr;
+    const float* bias = nullptr;
+    kernels::PackedWeights up{};
+    kernels::PackedWeights down{};
+    kernels::PackedWeights shared_up{};
+    kernels::PackedWeights shared_down{};
+    MoeBlockConfig moe{};
+
+    // Full attention block.
+    const __nv_bfloat16* q_w = nullptr;
+    const __nv_bfloat16* k_w = nullptr;
+    const __nv_bfloat16* v_w = nullptr;
+    const __nv_bfloat16* o_w = nullptr;
+    float k_scale = 1.0f;
+    float v_scale = 1.0f;
+    void* kv_k = nullptr;
+    void* kv_v = nullptr;
+    int attn_index = -1;
+  };
+
+  struct Acts {
+    float* x = nullptr;
+    float* h = nullptr;
+    float* q = nullptr;
+    float* k = nullptr;
+    float* v = nullptr;
+    float* attn = nullptr;
+    float* out = nullptr;
+    int* ids = nullptr;
+    float* weights = nullptr;
+    float* logits = nullptr;
+  };
+
+  WeightBlock block_;
+  ResolvedConfig cfg_;
+  int dev_[2] = {0, 0};
+  cudaStream_t stream_[2] = {nullptr, nullptr};
+  cudaEvent_t event_[2] = {nullptr, nullptr};
+  std::unordered_map<std::string, const PlacedTensor*> named_;
+  std::vector<Layer> layers_;
+  std::vector<std::pair<int, void*>> owned_;
+  Acts acts_[2]{};
+  const __nv_bfloat16* embed_ = nullptr;
+  float* final_norm_ = nullptr;
+  kernels::PackedWeights head_{};
+  std::array<float*, 12> aux_{};
+  float* ones_[2] = {nullptr, nullptr};
+  int hidden_ = 0;
+  int heads_ = 0;
+  int max_topk_ = 1;
+  int aux_layer_[12] = {};
+  bool aux_final_[12] = {};
+
+  const PlacedTensor* find(const std::string& name) const;
+  void* ptr(const std::string& name, int span) const;
+  float scalar(const std::string& name, int span) const;
+  float* f32_from_bf16(const std::string& name, int span, int count);
+  void own(int device, void* p);
+  void add_into(int span, float* x, const float* y, int n);
+  int hop_to(int to, int from);
+  void build_tables();
+  void build_buffers();
+};
+
+}  // namespace ingine::arch::nemotron_h

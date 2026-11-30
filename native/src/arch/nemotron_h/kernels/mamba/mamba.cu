@@ -83,8 +83,9 @@ __global__ void norm_kernel(const float* __restrict__ y, const __nv_bfloat16* __
   __shared__ float sumsq[512];
   const int i = base + tid;
   sumsq[tid] = i < inner ? y[i] * y[i] : 0.0f;
+  __syncthreads();
   for (int off = 256; off > 0; off >>= 1) {
-    if (tid + off < 512) sumsq[tid] += sumsq[tid + off];
+    if (tid < off) sumsq[tid] += sumsq[tid + off];
     __syncthreads();
   }
   const float scale = rsqrtf(sumsq[0] / 512.0f + 1e-5f);

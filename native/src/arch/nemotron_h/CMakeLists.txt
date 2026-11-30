@@ -53,3 +53,11 @@ ingine_cuda_target(nemotron_h_attn)
 target_include_directories(nemotron_h_attn PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include)
 target_link_libraries(nemotron_h_attn PUBLIC CUDA::cudart)
+
+# Two-device decode runtime over Mamba / MoE / attention and the final LM head.
+add_library(nemotron_h_decoder STATIC model/decoder.cu)
+ingine_cuda_target(nemotron_h_decoder)
+target_include_directories(nemotron_h_decoder PUBLIC
+  ${CMAKE_CURRENT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include)
+target_link_libraries(nemotron_h_decoder PUBLIC nemotron_h_uploader nemotron_h_mamba nemotron_h_moe
+                      nemotron_h_attn ingine_kernels_dense_ops ingine_core CUDA::cudart)

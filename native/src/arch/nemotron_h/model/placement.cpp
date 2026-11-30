@@ -24,6 +24,33 @@ struct Item {
   std::uint64_t bytes;
 };
 
+// moe_step indexes an expert's packed weights by its numeric id, so the arena must store expert tensors in
+// numeric order. Name ordering would give 0, 1, 10, 100, ... and route to the wrong weights.
+int expert_rank(TensorKey key) {
+  switch (key) {
+    case TensorKey::ExpertUp: return 0;
+    case TensorKey::ExpertDown: return 1;
+    case TensorKey::SharedUp: return 2;
+    case TensorKey::SharedDown: return 3;
+    default: return -1;
+  }
+}
+
+bool placement_less(const Item& a, const Item& b) {
+  const int ra = expert_rank(a.info.key);
+  const int rb = expert_rank(b.info.key);
+  if (ra >= 0 || rb >= 0) {
+    if (ra != rb) return ra < rb;
+    if (a.info.layer != b.info.layer) return a.info.layer < b.info.layer;
+    const bool aw = a.info.scale == ScaleKind::None;
+    const bool bw = b.info.scale == ScaleKind::None;
+    if (aw != bw) return aw > bw;  // packed weights before their block scales
+    if (a.info.expert != b.info.expert) return a.info.expert < b.info.expert;
+    return a.name < b.name;
+  }
+  return a.bytes != b.bytes ? a.bytes > b.bytes : a.name < b.name;
+}
+
 }  // namespace
 
 PlacementPlan plan_placement(const SafetensorsModel& model, const ResolvedConfig& cfg,
@@ -75,9 +102,8 @@ PlacementPlan plan_placement(const SafetensorsModel& model, const ResolvedConfig
   for (const Item& it : items)
     by_span[(it.info.layer >= 0 && it.info.layer >= best) ? 1 : 0].push_back(&it);
   for (int span = 0; span < 2; ++span) {
-    std::sort(by_span[span].begin(), by_span[span].end(), [](const Item* a, const Item* b) {
-      return a->bytes != b->bytes ? a->bytes > b->bytes : a->name < b->name;
-    });
+    std::sort(by_span[span].begin(), by_span[span].end(),
+              [](const Item* a, const Item* b) { return placement_less(*a, *b); });
     std::uint64_t offset = 0;
     for (const Item* it : by_span[span]) {
       plan.tensors.push_back({it->name, it->info, span, offset, it->bytes});

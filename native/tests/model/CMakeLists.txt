@@ -210,3 +210,9 @@ ingine_add_test(NAME model_nemotron_h_placement SOURCES test_nemotron_h_placemen
 ingine_add_test(NAME model_nemotron_h_upload SOURCES test_nemotron_h_upload.cpp
                 LIBS nemotron_h_uploader nemotron_h_placement nemotron_h_names nemotron_h_config ingine_core
                 CUDA::cudart GPU MODEL TIMEOUT 1800)
+
+# Nemotron-H decode against the real Lightning snapshot; needs NEMOTRON_H_SNAPSHOT and two GPUs.
+ingine_add_test(NAME model_nemotron_h_decode SOURCES test_nemotron_h_decode.cpp
+                LIBS nemotron_h_decoder nemotron_h_uploader nemotron_h_mamba nemotron_h_moe nemotron_h_attn
+                     nemotron_h_placement nemotron_h_names ingine_kernels_dense_ops ingine_core CUDA::cudart
+                     GPU MODEL TIMEOUT 1800)
