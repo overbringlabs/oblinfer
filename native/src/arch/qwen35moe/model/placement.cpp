@@ -390,6 +390,47 @@ std::optional<PlacementPlan> plan_placement(std::span<const TensorSize> tensors,
   }
   plan.total_bytes_span[0] = span_cursor[0];
   plan.total_bytes_span[1] = span_cursor[1];
+  // QWEN35MOE_PLAN_CHECK: every plane must end inside the span that holds it. The layer split puts a tensor's
+  // whole plane on one span and a zero-byte plane on the other, a shape no earlier layout produced, so this is
+  // the cheap guard that a slot was not sized for one span and offset in another.
+  if (std::getenv("QWEN35MOE_PLAN_CHECK") != nullptr) {
+    auto overrun = [&](const char* what, int layer, int d, std::uint64_t begin, std::uint64_t bytes) {
+      if (begin + bytes <= plan.total_bytes_span[d]) return;
+      std::fprintf(stderr, "[plan] OVERRUN %s layer %d span %d: %llu + %llu > %llu\n", what, layer, d,
+                   static_cast<unsigned long long>(begin), static_cast<unsigned long long>(bytes),
+                   static_cast<unsigned long long>(plan.total_bytes_span[d]));
+    };
+    for (const TensorSlot& slot : plan.model) {
+      for (int d = 0; d < 2; ++d) overrun(slot.source.c_str(), -1, d, slot.span_offset[d], slot.split.bytes[d]);
+    }
+    for (const LayerPlan& lp : plan.layers) {
+      for (int d = 0; d < 2; ++d) {
+        overrun("dense area", lp.layer, d, lp.dense_arena_offset_span[d], lp.dense_bytes_span[d]);
+        overrun("expert area", lp.layer, d, lp.experts.arena_offset_span[d], lp.experts.bytes_span[d]);
+        for (const TensorSlot& slot : lp.dense)
+          overrun(slot.source.c_str(), lp.layer, d, lp.dense_arena_offset_span[d] + slot.span_offset[d],
+                  slot.split.bytes[d]);
+        for (const TensorSlot& slot : lp.experts.slots)
+          overrun(slot.source.c_str(), lp.layer, d, lp.experts.arena_offset_span[d] + slot.span_offset[d],
+                  slot.split.bytes[d]);
+      }
+    }
+    std::fprintf(stderr, "[plan] check done: spans %.0f / %.0f MiB\n", double(plan.total_bytes_span[0]) / 1048576.0,
+                 double(plan.total_bytes_span[1]) / 1048576.0);
+    // The fused expert table synthesises each expert's base as ptr - e * stride - off, so a stride that is not a
+    // multiple of the widest vector load misaligns every expert after the first.
+    for (const LayerPlan& lp : plan.layers) {
+      if (!lp.has_experts) continue;
+      std::fprintf(stderr, "[plan] layer %d stride=%llu (mod16=%llu, mod256=%llu) stride_span=%llu/%llu\n", lp.layer,
+                   static_cast<unsigned long long>(lp.experts.stride),
+                   static_cast<unsigned long long>(lp.experts.stride % 16),
+                   static_cast<unsigned long long>(lp.experts.stride % 256),
+                   static_cast<unsigned long long>(lp.experts.stride_span[0]),
+                   static_cast<unsigned long long>(lp.experts.stride_span[1]));
+    }
+    std::fflush(stderr);
+    std::fflush(stderr);
+  }
   plan.mode = mode;
   plan.layers = std::move(layers);
   return plan;
