@@ -1,0 +1,110 @@
+---
+id: R-20261201-01
+date: 2026-12-01
+status: standing
+areas: [qwen38, serving, process]
+source: two-round deepseek/deepseek-flash fan-out (6 investigators, 11 adversarial reviewers), 2026-11-30 night
+question: Ranked, verdict-corrected route map for closing the llama.cpp gap (tg 45.41 vs 49.90; pp disputed)
+---
+
+# Gap collation + adversarial ranking (round-1 x6, round-2 x11)
+
+Method: six parallel investigators (tg economics, pp physics, identity routes, bytes/token, acceptance
+economics, llama.cpp forensics) -> 47 raw findings deduplicated to 11 proposals -> one adversarial
+reviewer per proposal, instructed to reopen every file:line and re-derive every number.
+
+## Meta-corrections that change our own recorded numbers
+
+1. **The pp bar is disputed.** "llama.cpp pp=1760 @117k" has no cold-117k record in the repo: no
+   prompt_n, cold/warm, or split-mode line exists (R10). The same rig's method text describes
+   cache_prompt=true INCREMENTAL pp; scaling llama.cpp's published pp512 by fp4-pipe AND SM-count
+   ratios both land on ~1760 independently - artifact reading ~70% likely. Engineering bar until the
+   server-log falsifier runs: ~1.15k @117k / ~1.4k short (TP2 mma-f16 physics), not 1760. Every
+   future A/B row must record `prompt eval time = X ms / N tokens`, n_past, split_mode.
+2. **Our "158.6 tok/s pp@117k" was contaminated**: that row is prefill+FILL; the drafter fill is
+   ~172.7 s of the 737.8 s (R11 re-derivation: 1.476 ms/token is fill-shaped to three digits).
+   Derived prefill-only @117k ~= 207 tok/s - depth barely costs us, pending the per-stage profile.
+   Consequences: the honest pp gap class shrinks, AND fill becomes a newly-visible lever (~23% of the
+   depth wall; fill_cache_batch runs batch-8 GEMVs today).
+3. **The k-sweep is internally impossible** (R7+R8 independently): E(k=3)=2.64 > E(k=4)=2.20 violates
+   accept-monotonicity for identical streams; the harness charges the truncated last round
+   (test_qwen38_spec_depth.cpp:216-225 adds a+1). "k=4 optimal by sweep" must be re-derived; only the
+   tok/s ordering survives.
+4. **Acceptance is NOT depth-broken** (R8): measured conditionals are flat/rising (0.596/0.613/0.646
+   -> E=2.197, plans/20261126_qwen36-spec-decode.md:120) - E=2.20 at 117k is the shallow profile
+   itself. Accept side closed; budget moves to round cost. Per-depth tally = regression guard only.
+5. **bf16 wire was never a verify-vs-step risk** (R5): step(), step_batch, step_chunk and MTP fill all
+   call the SAME round()/post_sum - the wire is common-mode between the two contract arms today. It
+   changes the absolute stream once (re-anchor), never the pair gap. ~2.05 ms of the 4.3 ms n=1 wire
+   is payload; ~2.3 ms is fixed per-round protocol that no dtype halves.
+6. **NVFP4 GEMV 410 GB/s dispute resolved** (R9): 410 = 766 x 0.5625 x 0.95 - encoding width + 5%
+   per-element parity (the 7:1 x-ratio was a units artifact). But x-staging is NOT dead (V4 was a
+   different variant; staged-x "not started" per ledger) with a defensible ceiling ~0.6 ms/token.
+   Discriminator: dummy-LDG cost-add probe, 40 min, kernel scale.
+
+## Final ranking (verdict-corrected)
+
+### Tier 0 - zero/low-cost measurements that price everything below (one box session, ~25 min)
+- M1: server-log capture (N, X ms, n_past, split_mode) rerun of the llama.cpp pp row -> the bar.
+- M2: QWEN38_NOCOLL=1 chunk-64 @117k, timing-only -> wire share of pp (R3 model: 6.30->~4.3 ms/token).
+- M3: bench_exchange 244000/122000 (+61000/30500) v11 -> bf16 payload share at verify width.
+- M4: per-stage chunk wall-clock (timers exist in step_chunk), fill measured separately -> the split.
+- M5: 20-line canary: batch n=1 row-0 == batch n=8 row-0 bits (bf16/fp8/nvfp4) -> R4's premise.
+- M6: k=3 rerun vs k=4 with fixed E accounting -> the sweep artifact.
+- M7: existing bench F2-fp4 vs M3-mma-f16 at BENCH_M=64 -> FP4 in-situ rate (R6 go/no-go).
+
+### Tier A - bank next (real, cheap, low risk)
+1. **Gate/up Output-axis split** (R2 SHIP-AS-DESIGNED): gateup = 57.14% of wire bytes (confirmed to
+   the byte); 15.6->6.68 MB/card/token; 256->192 rounds/card; down-span alignment confirmed
+   (decoder.cu:99-100); MTP block flips too (mtp.cu:518-519, down_card local_input). Corrected:
+   tg +4-5%, pp low single-digit %; do BEFORE bf16 (it deletes the majority of bf16's target bytes).
+   Effort M+ (TpMatmul row-offset form + 4 drivers + graph recount). Ids: fp32-reassociation, full gates.
+2. **axpy collapse + n-row elementwise** (R1 REWORK->cleanup): the two residual axpy loops = 57% of
+   row-loop launches, collapse to ONE call, provably bitwise (S). Full fusion corrected: tg +0.6-2.0,
+   pp +3-9%; sequence after M4. Precondition for any width change (R11).
+3. **case 3: in INGINE_BATCH_DISPATCH** (R7): one line (batch_gemv.cu:300-321 verified); un-contaminates
+   the k=3 ledger row (M6 decides); no shipped-path change.
+
+### Tier B - structural, after Tier 0 settles sizes
+4. **bf16 wire** (R5 KILL-as-next): +8% at 117k only on the PRE-R2 wire; post-R2 worth ~+3-4%. Zero
+   call-site edits if post_sum keeps float in/out. Re-anchor once; never a pair-gap risk. Strike the
+   staged-ring fallback (bench: costs +1.7 ms) from T-20261128-02.
+5. **Path unification, corrected design** (R4 REWORK): direction stands as THE contract fix, but n=1 vs
+   n>1 attention merges DIFFERENT stream trees (batch_attn.cu:402-425 vs :429-471) - equality requires
+   running the n=1 branch per query. Build the n=1 mma-fragment verify shape FIRST (row outputs
+   independent of M) so equality costs ~0; then unify; retire four/mma verify without the -11% tax.
+   Graph path: capture refuses step_batch (decoder.cu:1142); the "3 position nodes" seam claim is
+   REFUTED - decide graph rewrite vs retirement explicitly. After unification, MMA prefill
+   (+38%/+26%) and every future engine class are identity-invisible -> D-20261130-01 closes.
+6. **Full Output-axis re-layout + gather collective** (R3 REWORK): 6.09x wire cut (2.56 MB/token,
+   2 HIDDEN rounds/layer); removes the ~493 tok/s wire ceiling; with mma+flash stacks ~595-750 tok/s,
+   NOT 1760. Effort L (gather port from qwen35moe collective.cu:637-721 - qwen38 ring has only
+   post_sum; GDN head-split; uploader multi-range). Start only if M1/M2/M4 demand >600 pp.
+7. **Fill-path optimization** (new, meta-correction 2): profile via M4; candidates: chunk-engine fill,
+   overlap with next chunk, on-demand fill. Un-ranked until measured; ~23% of the depth wall.
+
+### Tier C - optional / gated headroom
+8. **FP4 W4A4** (R6 REWORK): kernel real + SASS-proven (d32308f) but dead in qwen38 (no input_scale in
+   TpMatmul; chunk never selects it). Measured fp4-vs-oracle error 8.1e-2..1.1e-1 = 300-450x mma-f16
+   class; ship gate = after item 5. In-situ rate unmeasured (790 was register-only); M7 decides.
+   Corrected +0-60% short chunks, zero on failing depth rows; HEADROOM under the artifact reading.
+9. **flash-mma tile flip** (R11): one field (fa.impl=kAttnMma, window group-aligned), ceiling +3-4%
+   (attention ~184 us/row, not 1.47 ms) - ride it inside item 5/6's re-gates.
+
+### Killed by review (recorded so nobody re-spends)
+- Batched draft_chain(n=3) "same math": REFUTED (row i+1's token = row i's argmax post-sync,
+  mtp.cu:547-551 + test:196-205). Device-side argmax->embed (~0.2-0.4 ms) is the only remnant.
+- Adaptive-k revival on dispatch grounds: theory refutes (E monotone, k=4 dominates).
+- Wide-M as an independent lever (3-3.6% bound; split-K gate misread; underfill refuted).
+- Tree drafts as near-wins (needs top-k sampling + non-linear verify layout, L+).
+- L2 persistence hints (-2% measured next door); KV row-split q (doubles KV reads; head split banked).
+- Staged-ring exchange fallback (+1.7 ms per bench).
+- "Depth acceptance drop" framing; "k=4 optimal by sweep" pending M6.
+
+## Sequenced route (proposed)
+M1-M7 one box session -> Tier A (R2 first) -> item 5 (n=1-mma-first unification) -> flip MMA prefill +
+re-priced bf16 -> only if the M1 bar demands >600 pp: item 6 + item 8.
+tg forecast: 45.41 -> +2 (R2) -> +1 (fusion) -> +1.5 (post-unify wire) -> +3-4 (verify n=1 mma)
+=> ~52-54, past 49.90, structurally identified. pp: honest depth row = prefill-only ~207 + fill fix;
+bar ~1.15k needs item 5+6 at mma class (~595-750 projected); 1760 only if M1 vindicates it AND FP4 +
+4-bit attention land.
