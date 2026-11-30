@@ -118,6 +118,9 @@ int main(int argc, char** argv) {
   std::vector<int> specStream;  // element i = token at position L+i
   double spec_s = 0.0;
   int spec_rounds = 0, e_hits = 0;
+  std::vector<int> greedy;
+  double greedy_s = 0.0;
+  const bool samepass = std::getenv("QWEN38_MTP_SAMEPASS") != nullptr;
   {
     qwen::Decoder dec;
     if (!dec.init(arena, max_pos, &error)) {
@@ -138,6 +141,12 @@ int main(int argc, char** argv) {
     std::printf("INFO spec prefill+fill: %d ids in %.1f s\n", L,
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - tp).count());
     std::fflush(stdout);
+
+    // SAMEPASS mode: one decoder, one prefill. Snapshot GDN at the state boundary, run the spec loop,
+    // restore, then greedy the same tokens in-process. The loop's own row-snapshot fast path never
+    // calls checkpoint_gdn() for k <= 4 (w > 5 only), so the boundary snapshot survives intact. If the
+    // restore mechanism collided with the loop, the identity check fails — self-validating.
+    if (samepass) dec.checkpoint_gdn();
 
     float* stash[2] = {nullptr, nullptr};
     const auto srow = [](int pos) { return pos & 63; };
@@ -237,13 +246,31 @@ int main(int argc, char** argv) {
       if (p >= max_pos - k) break;
     }
     spec_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    if (samepass) {
+      dec.restore_gdn();  // back to the post-prefill boundary; KV rows >= L get overwritten before reads
+      const int gseed = seed;
+      greedy.push_back(gseed);
+      int gtok = gseed;
+      const auto t1 = std::chrono::steady_clock::now();
+      for (int i = 0; i < gen; ++i) {
+        int next = -1;
+        if (!dec.step(gtok, L + i + 1, &next, &error)) {
+          std::printf("FAIL samepass greedy step %d: %s\n", i, error.c_str());
+          return 1;
+        }
+        greedy.push_back(next);
+        gtok = next;
+      }
+      greedy_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count();
+      std::printf("INFO greedy (samepass): %zu tokens in %.2f s = %.2f tok/s at depth %d\n", greedy.size(),
+                  greedy_s, double(greedy.size()) / (greedy_s > 0 ? greedy_s : 1.0), L);
+      std::fflush(stdout);
+    }
     for (int d = 0; d < 2; ++d) cudaFree(stash[d]);
     cudaDeviceSynchronize();
   }  // decoder A frees its caches here
 
-  std::vector<int> greedy;
-  double greedy_s = 0.0;
-  {
+  if (!samepass) {
     qwen::Decoder dec;
     if (!dec.init(arena, max_pos, &error)) {
       std::printf("FAIL greedy decoder init: %s\n", error.c_str());
