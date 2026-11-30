@@ -76,3 +76,13 @@ target_include_directories(nemotron_h_mtp PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include
   ${PROJECT_SOURCE_DIR}/third_party)
 target_link_libraries(nemotron_h_mtp PUBLIC nemotron_h_decoder nemotron_h_attn nemotron_h_moe nemotron_h_names nemotron_h_config nemotron_h_data ingine_kernels_quant ingine_core CUDA::cudart)
+
+# DFlash block-diffusion drafter (Lightning): borrows the target lm_head, shares the block kernels with the
+# qwen35moe pack, and adds only the YaRN rope + NVFP4 graph it needs.
+add_library(nemotron_h_dflash STATIC model/dflash.cu)
+ingine_cuda_target(nemotron_h_dflash)
+target_include_directories(nemotron_h_dflash PUBLIC
+  ${CMAKE_CURRENT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include
+  ${PROJECT_SOURCE_DIR}/third_party)
+target_link_libraries(nemotron_h_dflash PUBLIC nemotron_h_config nemotron_h_data qwen35moe_dflash_kernels
+                      ingine_kernels_dense_ops ingine_kernels_quant ingine_core CUDA::cudart)
