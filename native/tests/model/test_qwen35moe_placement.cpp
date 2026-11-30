@@ -478,8 +478,9 @@ int nvidia_case() {
   const qwen::LayerPlan& mtp = layer(*plan, qwen::LAYERS);
   CHECK(mtp.has_experts);
   CHECK(mtp.experts.slots.size() == 2);
-  CHECK(mtp.experts.stride == 3000);
-  CHECK(mtp.experts.bytes == 3000);
+  // 3000 rounded up to the 16-byte expert pitch every kernel's vector loads need.
+  CHECK(mtp.experts.stride == 3008);
+  CHECK(mtp.experts.bytes == 3008);
 
   CHECK(!plan->model.empty());
   CHECK(plan->total_bytes > 0);
@@ -495,9 +496,9 @@ int ornith_case() {
   CHECK(plan->dialect == qwen::Dialect::Ornith);
   const qwen::LayerPlan& l0 = layer(*plan, 0);
   // Three artifacts per projection: 1000 + 64 + 4.
-  CHECK(l0.experts.stride == 3204);
+  CHECK(l0.experts.stride == 3216);  // 3204 rounded to the 16-byte expert pitch
   CHECK(l0.experts.slots.size() == 9);
-  CHECK(layer(*plan, qwen::LAYERS).experts.bytes == 3204 * std::uint64_t(qwen::EXPERTS));
+  CHECK(layer(*plan, qwen::LAYERS).experts.bytes == 3216 * std::uint64_t(qwen::EXPERTS));
   return 0;
 }
 

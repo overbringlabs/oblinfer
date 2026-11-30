@@ -302,11 +302,14 @@ std::optional<PlacementPlan> plan_placement(std::span<const TensorSize> tensors,
       lp.experts.slots.push_back(std::move(slot));
       offset += bytes;
     }
-    lp.experts.stride = offset;
+    // The stride is the pitch between experts, and every kernel that walks an expert block by arithmetic
+    // (base + e * stride) then reads 16-byte vectors. An unaligned stride made expert 1 land at 8 mod 16, which
+    // is a misaligned access on the first vector load of the second expert.
+    lp.experts.stride = align_up(offset, 16);
 
     if (tmpl.packed) {
-      // The packed tensors already hold every expert.
-      lp.experts.bytes = offset;
+      // The packed tensors already hold every expert; the block is one aligned stride.
+      lp.experts.bytes = lp.experts.stride;
     } else {
       // Every expert must carry every key, or the stride would mix layouts.
       for (int e = 0; e < EXPERTS; ++e) {
@@ -318,7 +321,7 @@ std::optional<PlacementPlan> plan_placement(std::span<const TensorSize> tensors,
           }
         }
       }
-      lp.experts.bytes = offset * std::uint64_t(EXPERTS);
+      lp.experts.bytes = lp.experts.stride * std::uint64_t(EXPERTS);
     }
     plan.total_bytes += lp.experts.bytes;
   }
@@ -390,6 +393,8 @@ std::optional<PlacementPlan> plan_placement(std::span<const TensorSize> tensors,
   }
   plan.total_bytes_span[0] = span_cursor[0];
   plan.total_bytes_span[1] = span_cursor[1];
+  plan.mode = mode;
+  plan.layers = std::move(layers);
   // QWEN35MOE_PLAN_CHECK: every plane must end inside the span that holds it. The layer split puts a tensor's
   // whole plane on one span and a zero-byte plane on the other, a shape no earlier layout produced, so this is
   // the cheap guard that a slot was not sized for one span and offset in another.
@@ -431,8 +436,6 @@ std::optional<PlacementPlan> plan_placement(std::span<const TensorSize> tensors,
     std::fflush(stderr);
     std::fflush(stderr);
   }
-  plan.mode = mode;
-  plan.layers = std::move(layers);
   return plan;
 }
 
