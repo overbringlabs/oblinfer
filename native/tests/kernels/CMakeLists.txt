@@ -200,3 +200,9 @@ if(TARGET nemotron_h_moe)
   ingine_add_test(NAME kernels_nemotron_h_moe SOURCES test_nemotron_h_moe.cpp
                   LIBS nemotron_h_moe ingine_kernels_quant CUDA::cudart GPU ORACLE TIMEOUT 600)
 endif()
+
+# Nemotron-H attention against an FP64 oracle; CUDA half needs sm_120.
+if(TARGET nemotron_h_attn)
+  ingine_add_test(NAME kernels_nemotron_h_attn SOURCES test_nemotron_h_attn.cpp
+                  LIBS nemotron_h_attn ingine_kernels_quant CUDA::cudart GPU ORACLE TIMEOUT 900)
+endif()

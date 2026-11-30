@@ -46,3 +46,10 @@ ingine_cuda_target(nemotron_h_moe)
 target_include_directories(nemotron_h_moe PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include)
 target_link_libraries(nemotron_h_moe PUBLIC nemotron_h_data ingine_kernels_quant CUDA::cudart)
+
+# Full GQA attention: rope_norm, FP8 KV decode and chunked prefill.
+add_library(nemotron_h_attn STATIC kernels/attn/decode_attn.cu kernels/attn/prefill_attn.cu)
+ingine_cuda_target(nemotron_h_attn)
+target_include_directories(nemotron_h_attn PUBLIC
+  ${CMAKE_CURRENT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include)
+target_link_libraries(nemotron_h_attn PUBLIC CUDA::cudart)
