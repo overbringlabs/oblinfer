@@ -91,6 +91,15 @@ class Decoder {
   // step_batch returns, row j is the hidden the next speculative round's draft needs for an
   // accepted depth j. Valid until the next step_batch call.
   const float* batch_hidden(int d) const { return batch_[d].x; }
+  // The trunk residual of the most recent prefill, wherever the driver actually wrote it: wide
+  // chunks leave the per-row residuals in the chunk scratch, not the batch scratch. Tests that
+  // hand-derived "(L-1)&7 into batch_hidden" read a stale buffer at width > 8 (spec-depth R1 0/3,
+  // 2026-11-30). `pos` must be a row of the last ingested chunk; valid until the next ingest.
+  const float* ingest_hidden(int d, int pos) const {
+    const int row = pos - ingest_begin_;
+    const float* base = ingest_wide_ ? chunk_[d].x : batch_[d].x;
+    return base + std::size_t(row) * Qwen38Shape::HIDDEN;
+  }
   // Speculative rollback surface (used by the 4-C loop before it lands inside the decoder itself):
   // checkpoint the GDN/conv state before a verify, restore on rejection. KV needs neither: positions
   // rewind and the next verify overwrites the rejected rows.
@@ -310,6 +319,8 @@ class Decoder {
   ChunkActs chunk_[2];
   bool ensure_chunk_scratch(std::string* error);
   bool batch_ready_ = false;
+  int ingest_begin_ = 0;   // first absolute position of the last prefill chunk
+  bool ingest_wide_ = false;  // it ran through step_chunk (chunk scratch holds its residual rows)
   bool build_matmul(const std::vector<TensorSlot>& slots, const std::string& base, Projection p, int rows,
                     int cols, TpMatmul* out, std::string* error, bool is_bf16 = false);
   float* f32_on(const std::vector<TensorSlot>& slots, const std::string& base, Projection p, bool plus_one,

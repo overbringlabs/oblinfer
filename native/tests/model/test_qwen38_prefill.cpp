@@ -290,9 +290,8 @@ int main(int argc, char** argv) {
     // (b) the serving-flow probe: hidden0 taken from the batched residual row, which differs from the
     // step() residual by step_batch's documented fp32 GDN rounding. Divergence here is acceptance noise
     // (spec decode keeps output ids-identical by construction); reported, not gated.
-    const int lrow = (kWarm - 1) % 8;
-    std::vector<const float*> hbatch = {dec.batch_hidden(0) + std::size_t(lrow) * qwen::HIDDEN,
-                                        dec.batch_hidden(1) + std::size_t(lrow) * qwen::HIDDEN};
+    std::vector<const float*> hbatch = {dec.ingest_hidden(0, kWarm - 1),
+                                        dec.ingest_hidden(1, kWarm - 1)};
     if (!dr.draft_chain(ptok.data(), hbatch.data(), 8, kWarm, outB.data(), &error)) {
       std::printf("FAIL fill probe (batched h): %s\n", error.c_str());
       return 1;

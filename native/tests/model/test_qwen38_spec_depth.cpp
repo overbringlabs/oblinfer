@@ -165,12 +165,13 @@ int main(int argc, char** argv) {
         return 1;
       }
     }
-    const int lrow = (L - 1) & 7;  // the final chunk's row holding position L-1's residual
+    // Position L-1's trunk residual lives wherever the last ingest wrote it — the batch scratch only
+    // when chunks stayed at width 8. ingest_hidden() resolves buffer + row (width-64 R1 0/3 read the
+    // stale batch rows, 2026-11-30).
     for (int d = 0; d < 2; ++d) {
       cudaSetDevice(d == 0 ? arena.spans[0].cuda_device : arena.spans[1].cuda_device);
       cudaMemcpy(stash[d] + std::size_t(srow(L - 1)) * S::HIDDEN,
-                 dec.batch_hidden(d) + std::size_t(lrow) * S::HIDDEN, std::size_t(S::HIDDEN) * 4,
-                 cudaMemcpyDeviceToDevice);
+                 dec.ingest_hidden(d, L - 1), std::size_t(S::HIDDEN) * 4, cudaMemcpyDeviceToDevice);
     }
     int t = seed;
     int p = L;
