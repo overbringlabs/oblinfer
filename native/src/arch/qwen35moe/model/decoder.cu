@@ -1257,7 +1257,9 @@ float Decoder::scalar(const std::string& name, float fallback) const {
 bool Decoder::init(const TextArena& arena, int max_pos, std::string* error) {
   try {
     arena_ = &arena;
-    layer_split_ = arena.mode == PlacementMode::LayerParallel;
+    // QWEN35MOE_LAYER_NOEXEC keeps the layer-mode arena but runs the shipped executor: the A/B that separates a
+    // placement problem from an executor one.
+    layer_split_ = arena.mode == PlacementMode::LayerParallel && std::getenv("QWEN35MOE_LAYER_NOEXEC") == nullptr;
     if (layer_split_) {
       for (int l = 0; l < LAYERS + MTP_LAYERS; ++l) layer_span_[l] = l < LAYERS / 2 ? 0 : 1;
     }
