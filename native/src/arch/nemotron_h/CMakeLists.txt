@@ -39,3 +39,10 @@ ingine_cuda_target(nemotron_h_mamba)
 target_include_directories(nemotron_h_mamba PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include)
 target_link_libraries(nemotron_h_mamba PUBLIC ingine_kernels_quant CUDA::cudart)
+
+# MoE router and squared-ReLU NVFP4 experts (Lightning and the per-block Bolt configs).
+add_library(nemotron_h_moe STATIC kernels/moe/router.cu kernels/moe/experts.cu)
+ingine_cuda_target(nemotron_h_moe)
+target_include_directories(nemotron_h_moe PUBLIC
+  ${CMAKE_CURRENT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include)
+target_link_libraries(nemotron_h_moe PUBLIC nemotron_h_data ingine_kernels_quant CUDA::cudart)
