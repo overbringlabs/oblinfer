@@ -6,15 +6,15 @@ A claim older than ~15 minutes with no matching fresh write is stale — delete 
 This file is a whiteboard, not a ledger.
 
 ```
-## agent: qwen38-parity   since: 2026-11-29T13:55Z (updated 00:40Z)
+## agent: qwen38-parity   since: 2026-11-29T13:55Z (updated 13:00Z)
 writing: native/src/arch/qwen38/**  native/tests/{kernels,model}/**  tests CMakeLists (append)  knowledge ledgers
-landed:  mma verify + baked wave (73.80@1k fp8 best; 44.66@131k +13.2%), P0 prefill exact, P1 fill_cache_batch
-         40edcf1 (fill ~free, 120.4 tok/s), batch-vs-scalar gemv contract unit (never bits, maxabs 1.2e-4;
-         L-20261129-04), bpartial fix d324839 (L-03), checkpoint restored.
-waiting: supra rows queued behind the ob-half line: prefill6 (dual-probe P1) + gemvbits canary, logs ~/qwen38-par/.
-next:    on verdicts: P2 honest-depth spec rows, then P3 GEMM widths (pp 779 route).
-note:    supra rebooted 3x today (~20:41, ~21:11, ~23:21) killing detached chains; logs now on /home,
-         gpu-run.sh re-restored after each wipe.
+landed:  P0+P1+P2 CLOSED (identity at 117k proven; spec 45.43 vs greedy 36.77; A/B: theirs 49.90 tg /
+         1760 pp, same file). k-window sweep closed: k=4 optimal, adaptive-k dead, the depth gap is
+         round cost. P3a tile-GEMM port parity ALL PASS. checkpoint_gdn ring guard fde906b.
+         Corpus: 116,984-id Elixir session at /home/tisaak/qwen38-par/ids-session.bin.
+next:    P3b wide-chunk prefill driver (step_chunk_ingest port + flash for the 16 full-attn layers;
+         GDN-at-width is the one new kernel piece). bf16 wire unparked as the following tg lever.
+aware:   nemotron-h-full claim live — my paths disjoint; llama-swap entries outrank my rows (never kill).
 ```
 
 ```
@@ -37,8 +37,8 @@ Also: a `llama-server` on supra holding ~27 GB is the owner's own work and outra
 allocate, wait for it to go rather than competing — and never kill it.
 
 ```
-## agent: nemotron-h-full   since: 2026-11-30T01:30Z
-writing: knowledge/lean-agent-flow/plans/20261130_nemotron_h-full-spec.md, 20261130_nemotron_h-full-spec.plan.md
-next:    operator reviews plan; then execute it (no code or GPU use before approval)
+## agent: nemotron-h-full   since: 2026-11-30T14:50Z
+writing: native/src/arch/nemotron_h/{CMakeLists.txt,model/decoder.h,model/decoder.cu}, native/tests/model/{CMakeLists.txt,test_nemotron_h_decode.cpp}, .superpowers/sdd/20261130_nemotron_h-full-spec.plan/progress.md
+next:    Task 9 RED -> decoder -> ctest -> commit; then Task 10
 released: (nothing)
 ```

@@ -88,8 +88,11 @@ Lever numbering follows the §1b revised table.
 | 6 | Phase 5 real prefill | **P0 CLOSED** (parity exact at {512,1003,1024,4096}, ingest 40.2->121 tok/s @short, 102 tok/s @117k) • **P1 CLOSED prefill15 ALL PASS 2026-11-30** (fill 119.7 tok/s ~free; drafts 8/8 matched-hidden + 0/8 serving-flow; plane gate retired report-only — L-04 add 3) • **P2 CLOSED ALL PASS 2026-11-30 03:4x**: spec stream IDENTICAL to greedy at 116,984-token real session depth (spec131kb), spec 45.43 vs greedy 36.77 tok/s, E=2.20, 30 rounds/64 tokens; A/B FINAL (ab-llama3 + server log, 12:35): llama.cpp on the identical 117k file — pp=1760, tg=49.90,
    draft acceptance 0.323 / mean len 1.97. THE REFERENCE DEGRADES AT DEPTH: the 79-82 headline was
    shallow-context; at real 117k the target is 50, and we are 45.43 (0.91x) with BETTER acceptance
-   (E=2.20 vs 1.97). Round-cost gap ~9 ms: candidates = their n_max 3 window (adaptive-k), exchange
-   x4 bytes (parked bf16 wire), x-re-read GEMV (queued differential A/B). | depth is the hard regime: raw wins there (41.6 vs 31.3) but their spec multiplier still leads ours until the rerun+AB numbers land |
+   (E=2.20 vs 1.97). K-SWEEP CLOSED 2026-11-30 (speck3/5, SAMEPASS, identity ALL PASS each): k=3 ->
+   40.85 (E 2.64), k=4 -> 45.43 (E 2.20, BEST), k=5 -> 31.37 (w=6 hits the full-checkpoint fallback,
+   ~68 ms/round). Adaptive-k: dead as a lever — the shipped k=4 is the optimum and our acceptance beats
+   theirs. The whole depth gap is round cost: bf16 wire UNPARKS (next tg lever), then x-staged GEMV. |
+   depth is the hard regime: raw wins there (41.6 vs 31.3); at 117k real we run 45.43 vs their 49.90 |
 
 Supra queue rows are single `gpu-run.sh` acquisitions with the house gate() loop
 (`/tmp/qwen38-parity.sh`, chain pid was 448767); the colleague's runs outrank by yielding.
