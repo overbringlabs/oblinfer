@@ -99,8 +99,11 @@ Lever numbering follows the §1b revised table.
    pre-head-copy-fix builds printing uninitialized ids. **P3b CLOSED ec19704**: the real bug was the driver
    reading scratch[63] of an 8-int stack array for the wide-chunk seed — every "got" id was garbage.
    p3b-fix-c64 ALL PASS (ids exact {512,1003,1024,4096} + 16 cont each, 207 tok/s, P1 parity) and
-   p3b-fix-c64gb ALL PASS (bit-equal control). Depth rerun at 117k (p3b-depth-c64-FIX) running; MMA knob
-   (P3c step 1) in tree, inert by default. |
+   p3b-fix-c64gb ALL PASS (bit-equal control). **117k identity at width-64 ALL PASS** (p3b-depth-c64FIX2,
+   9ced405): spec stream identical to greedy, 45.41 tok/s E=2.20 = the chunk-8 P2 row; prefill+fill
+   737.8 s = 158.6 tok/s at 117k. The earlier c64 depth FAIL was the harness reading batch_hidden
+   (stale at width 64) for the drafter bootstrap. GDN scan bitwise unit green (85edb37). MMA knob in
+   tree; a8b-mma-audit + p3b-mma-c64 queued. |
    depth is the hard regime: raw wins there (41.6 vs 31.3); at 117k real we run 45.43 vs their 49.90 |
 
 Supra queue rows are single `gpu-run.sh` acquisitions with the house gate() loop

@@ -6,16 +6,16 @@ A claim older than ~15 minutes with no matching fresh write is stale — delete 
 This file is a whiteboard, not a ledger.
 
 ```
-## agent: qwen38-parity   since: 2026-11-29T13:55Z (updated 21:45Z 11-30)
+## agent: qwen38-parity   since: 2026-11-29T13:55Z (updated 22:40Z 11-30)
 writing: native/src/arch/qwen38/**  native/tests/{kernels,model}/**  tests CMakeLists (append)  knowledge ledgers
-landed:  P0+P1+P2 CLOSED. P3b audit instrument FIXED (5236f42): audit4's boundary catastrophe was a
-         dump race + fixed-HIDDEN pitch, NOT state carry. With SPANS_GB the chunk trunk is BITWISE vs
-         step_batch at width 8 and 64 — scan<48>, sub-blocks, rounds, boundaries all exact. The old
-         SPANSGB bisection red cells were pre-head-copy-fix binaries (uninitialized "got" ids).
-         Real open question: does the cg tile-GEMM alone flip ids? p3b-new-c64 / p3b-new-c64gb running.
-next:    gate verdicts -> if c64gb PASS: ids risk is engine-class; decide P3c flash + MmaF16. GDN unit
-         test (test_qwen38_gdn_chunk_bits.cpp) pending CMake+run. bf16 wire is the following tg lever.
-aware:   nemotron-h-full claim live — my paths disjoint; llama-swap entries outrank my rows (never kill).
+landed:  P0-P2 + P3b CLOSED (5236f42 ec19704 9ced405): chunk-64 prefill ids-exact {512..4096} + 117k
+         identity (45.41 spec, E=2.20), 207 tok/s Ffma short / 159 at 117k. GDN scan bitwise unit green
+         (85edb37). MMA knob: short gate ALL PASS 285 tok/s; 117k row fails at the EOS-cluster tie ->
+         D-20261130-01: experimental, verify-bitwise GEMVs is the prereq. FLASH ported + unit ALL PASS
+         89 arms (b96c92f, group-6 staging fix).
+next:    flash chain running (p3b-flash-c64 -> a10-flash-2048 -> p3b-depth-c64flash). If green, Ffma+flash
+         ships the pp gain; then verify-bitwise GEMV, then bf16 wire for tg.
+aware:   nemotron-h-full claim live - my paths disjoint; llama-swap entries outrank my rows (never kill).
 ```
 
 ```

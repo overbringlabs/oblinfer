@@ -21,6 +21,7 @@
 #include <cuda_bf16.h>
 
 #include "arch/qwen38/kernels/attn/decode_attn.h"
+#include "arch/qwen38/kernels/attn/prefill_flash.h"
 #include "arch/qwen38/kernels/batch/batch_attn.h"
 #include "arch/qwen38/model/collective.h"
 #include "arch/qwen38/model/decode_graph.h"
@@ -76,6 +77,8 @@ class Decoder {
   const float* chunk_residual(int d) const { return chunk_[d].x; }
 
   static constexpr int kChunkRows = 64;
+  // Split-K columns one flash call runs (chunk.cu); the partial buffer sizes to this.
+  static constexpr int kFlashSplits = 8;
   // ---- the graph hooks of decode_graph.h (the capture module drives enqueue on one card's stream;
   // everything else here is the pack's own business) ----
   // The trunk residual row of span d after the last step (the MTP chain's h_0 input source).
@@ -311,6 +314,9 @@ class Decoder {
     float* gateup = nullptr;
     float* inter = nullptr;
     float* logits = nullptr;  // [kChunkRows, head_rows(d)] — full-vocab would be 64 rows x 248320;
+    // Flash prefill-attention partials (QWEN38_CHUNK_FLASH): [S::HEADS/2, kChunkRows, kFlashSplits]
+    // split states — 12 x 64 x 8 x 258 floats per card.
+    kernels::PrefillSplitState* flash_partial = nullptr;
                               // the head runs ONLY on the final chunk, rows 0..n-1 of it
     int* ids = nullptr;
     int* argmax = nullptr;

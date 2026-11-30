@@ -128,6 +128,19 @@ bool Decoder::ensure_chunk_scratch(std::string* error) {
   CH_AL(gateup, std::size_t(CR) * 2 * S::INTERMEDIATE);
   CH_AL(inter, std::size_t(CR) * S::INTERMEDIATE);
   CH_AL(logits, std::size_t(CR) * VOCAB);
+  // Flash prefill-attention partials: [heads/card, CR, splits] split states (QWEN38_CHUNK_FLASH).
+  for (int d = 0; d < 2; ++d) {
+    use(d);
+    void* p = nullptr;
+    const std::size_t bytes = std::size_t(CR) * (S::HEADS / 2) * kFlashSplits *
+                              sizeof(kernels::PrefillSplitState);
+    if (cudaMalloc(&p, bytes) != cudaSuccess) {
+      if (error) *error = "chunk scratch alloc: flash_partial";
+      return false;
+    }
+    owned_.push_back({d == 0 ? dev0_ : dev1_, p});
+    chunk_[d].flash_partial = static_cast<kernels::PrefillSplitState*>(p);
+  }
 #undef CH_AL
   for (int d = 0; d < 2; ++d) {
     use(d);
@@ -231,6 +244,9 @@ bool Decoder::step_chunk(const int* ids, int n, int pos, int* next, std::string*
 
     const bool spans_gb = std::getenv("QWEN38_CHUNK_SPANS_GB") != nullptr;   // bisection: gemv spans
     const bool gdn_off = std::getenv("QWEN38_CHUNK_GDN_STEPS") != nullptr;   // bisection: step-form scan
+    // P3c: one flash pass per full-attention layer replaces the 8-row verify sub-block loop. The FFMA
+    // tile form first; the mma tiles wait for verify-vs-step bitwise (D-20261130-01).
+    static const bool chunk_flash = std::getenv("QWEN38_CHUNK_FLASH") != nullptr;
     auto sg = [&](int d, const TpMatmul& m2, const float* x, int xs, float* y, int ys, int rows,
                   int rows_n) {
       // batch-path gb() call with runtime n: the exact primitive step_batch uses (8-row template walk)
@@ -287,6 +303,27 @@ bool Decoder::step_chunk(const int* ids, int n, int pos, int* next, std::string*
             rope.n = std::min(kernels::BATCH_MAX, n - tb);
             chk(kernels::qk_norm_rope_rows(rope, st), "chunk rope");
           }
+          if (chunk_flash) {
+            kernels::PrefillAttnArgs fa;
+            fa.q = c.q;
+            fa.k_new = c.kn;
+            fa.v_new = c.vn;
+            fa.k_cache = acts_[d].kv_k[cache];
+            fa.v_cache = acts_[d].kv_v[cache];
+            fa.kv_type_k = kv_type_k_;
+            fa.kv_type_v = kv_type_v_;
+            fa.out = c.attn;
+            fa.pos0 = pos;
+            fa.n = n;
+            fa.max_pos = max_pos_;
+            fa.kv_heads = 2;  // the card's cache rows hold its two KV heads, same window as ba
+            fa.kv_head_base = d * 2;
+            fa.head_begin = d * (S::HEADS / 2);
+            fa.head_count = S::HEADS / 2;
+            fa.partial = c.flash_partial;
+            fa.splits = kFlashSplits;
+            chk(kernels::prefill_attention(fa, st), "chunk flash attention");
+          } else {
           for (int tb = 0; tb < n; tb += kernels::BATCH_MAX) {
             const int rows = std::min(kernels::BATCH_MAX, n - tb);
             kernels::BatchAttnArgs ba;
@@ -308,6 +345,7 @@ bool Decoder::step_chunk(const int* ids, int n, int pos, int* next, std::string*
             ba.n = rows;
             ba.splits = kernels::batch_verify_wants_mma(ba) ? attn_splits_deep_ : attn_splits_;
             chk(kernels::batch_attention(ba, st), "chunk attention");
+          }
           }
           attn::OutputGateArgs og;
           og.count = (S::HEADS / 2) * HEAD_DIM;
