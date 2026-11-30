@@ -2201,7 +2201,7 @@ void Decoder::activate_layer(int l, int rows, bool batch) {
   check(cudaSetDevice(dev0_), "handoff in");
   check(cudaMemcpyAsync(dst, layer_stage_, bytes, cudaMemcpyHostToDevice, s_), "handoff in");
   check(cudaStreamSynchronize(s_), "handoff in sync");
-  if (!batch) rebind_acts(owner);
+  rebind_acts(owner);  // both paths: the batch MoE and GDN read the per-card state buffers
 }
 
 void Decoder::ensure_batch() {
