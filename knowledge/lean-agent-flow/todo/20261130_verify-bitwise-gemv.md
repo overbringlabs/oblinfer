@@ -1,0 +1,47 @@
+---
+id: T-20261130-02
+date: 2026-11-30
+status: open
+trigger: D-20261130-01 — the MMA 117k depth row flipped at the EOS-cluster tie; the identity gate rides logit
+  margins because step_batch (verify) is not bitwise vs step() (greedy) by construction
+areas: [gpu, qwen38, correctness]
+question: What does it take for spec verify to reproduce the step chain byte-for-byte, so prefill/round
+  engine classes stop mattering for served ids?
+---
+
+# Verify-vs-step bitwise: the structural fix under the identity contract
+
+## Why this is on the critical path, not a perf nicety
+
+Every "ids exact" row we bank this week (P0, P2, p3b-fix-c64, c64gb, flash depth) passes because no
+near-tie happened to land inside the perturbation gap. The gap is real and measured: batch GEMVs delta
+the scalar chain at 1.2e-4 maxabs on logits (L-20261129-04), and the attention pair/mma verify shapes
+reduce in different orders than the n=1 decode split too. Consequences queued behind this:
+
+- MMA prefill (+38% short, +26% at 117k) — blocked: its f16 staging flipped an EOS-cluster tie at idx5.
+- bf16 exchange wire (the next tg lever, 45 -> 72-class) — will perturb MORE than MMA did; shipping it
+  on today's structure is a guaranteed dice game.
+- flash mma-tiles — same class of exposure.
+
+## Plan (inventory -> canary -> fix the top terms, in order of delta size)
+
+1. **Inventory** (no GPU): list every kernel pair step()-path vs step_batch-path at Shape27:
+   fp8_gemv vs fp8_gemv_batch; bf16_gemv vs bf16_gemv_batch; nvfp4_gemv vs nvfp4_gemv_batch (head);
+   decode_attn vs batch_attention_pair (splits 23 vs the decode split-K, partial combine order);
+   rms_norm_rows vs norm_rows_any vs scalar norm; rope; conv/gdn steps (already bitwise: gdnbit unit);
+   silu/gated-norm elementwise (expect bitwise). Record the reduction structure of each side.
+2. **Canary** (extends kernels_qwen38_batch_gemv_bits): same weights/rows through BOTH forms, bitwise
+   compare per row, print delta per op on real packed spans — the ranked fix list falls out of it.
+3. **Fix, biggest first**: batch kernels replicate the scalar accumulation ORDER per row (same warp split,
+   same FMA chain direction). Weight traffic is unchanged (the x-staging win survives); only per-row
+   lane mapping must match. Attention: align the verify splits to the decode split schedule OR make
+   decode adopt the pair combine order — measure which direction costs no rate before rewriting.
+4. **Re-gate**: depth rows rerun (Ffma, MMA, flash, flash+MMA). When ALL are bitwise-stable against the
+   greedy chain, the prefill engine becomes a free perf choice and D-20261130-01 unlocks.
+
+## Non-negotiables
+
+- No gate weakening: the identity rows stay ids-exact; we fix numerics, not assertions.
+- Rate check after every kernel touch (the batch kernels exist FOR speed — a bitwise-but-slow verify
+  loses to llama.cpp; measure tg rows before/after, keep >=95% per L-20261128-05 discipline).
+- compute-sanitizer on any geometry change (L-20261129-03), one lock acquisition per supra run.
