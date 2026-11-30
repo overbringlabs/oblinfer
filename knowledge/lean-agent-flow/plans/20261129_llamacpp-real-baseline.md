@@ -311,3 +311,34 @@ executor assumes both spans run every layer. The execution half is what remains:
 
 Expected shape once it runs: decode as ep minus the hop (turbo ep is 84.7 tok/s at 32k, hop ~16% of prefill), and
 prefill up to ~1.8x from the pipeline overlap, bounded by the slower half.
+
+## 13. llama.cpp's prefill advantage is a tuned FA shape table, not one clever kernel
+
+Read from `/home/tisaak/build/llama.cpp` (mainline, 2026-11-30).
+
+`ggml/src/ggml-cuda/fattn-mma-f16.cuh` is a table: one `GGML_CUDA_FATTN_MMA_CONFIG_CASE(DKQ, DV, ncols,
+nthreads, occupancy, nbatch_fa, nbatch_K2, nbatch_V2, nbatch_combine, nstages_target, Q_in_reg)` per architecture
+family and per shape. For our head dimensions (DKQ = DV = 256) on the Ampere-derived path that sm_120 uses:
+
+| ncols | threads | blocks/SM | KV tile | Q in registers | stages |
+|---:|---:|---:|---:|---|---:|
+| 8 | 128 | 2 | 64 | yes | 2 |
+| 16 | 256 | 1 | 64 | yes | 2 |
+| 32 | 128 | 2 | 32 | yes | 2 |
+| 64 | 128 | 2 | 32 | yes | 2 |
+
+`ncols = ncols1 x ncols2` (query positions x GQA heads), so at GQA 8 the 64-column block is 8 positions of 8 heads,
+128 threads, a 32-position KV tile, two blocks an SM, `cp.async` staging in two stages, Q held in registers.
+
+Ours is a single shape: 16 query rows x 8 heads = 128 query columns, **512 threads, one block an SM, a 16-position
+KV tile, no cp.async in the attention staging, and fragments assembled with plain shared reads**. Per SM the two
+carry the same number of query columns; theirs carries them with four warps and two resident blocks, so one
+block's staging and softmax overlap the other's tensor-core work, which ours cannot do at one block an SM.
+
+That is the 2x on turbo (prefill 68 ms/block theirs at 48.7k against our 134.7 at 32k) in one sentence: a shape
+tuned per GPU across a table, against a single shape tuned on one.
+
+The target for the rewrite is therefore not a matter of taste. It is the row above: 128 threads, 2 blocks an SM,
+a 32-position KV tile with cp.async double buffering, Q in registers, and the score kept inside the warp that
+computed it. Also consistent with the chunk-width A/B (256 good, 512 worse for us, 512 is their ubatch): their
+kernels are tuned for 512, ours is tuned for 256, and neither transfers.
