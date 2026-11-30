@@ -13,13 +13,23 @@ get here".
 
 - `qwen35moe` tp step through ExchangeRing: per-card post_sum, slots/streams, tp-output gather, ep/tp table
   (agent tp-ring, claim live on the board)
-- `qwen38` parity P3b: **the chunk trunk was bitwise all along** — the "boundary catastrophe" was the dump
-  instrument (L-20261130-01, 5236f42) and every garbage "got" id was `*next = scratch[63]` past an
-  8-element stack array in the wide driver branch (fix in verification runs p3b-fix-c64 / -c64gb now
-  queued on supra; gates p3b-new-* ran pre-fix). Remaining real delta: the cg tile-GEMM numeric class
-  (1.6e-5 at L0 -> abs 15 at L56) — decides whether ids stay exact once the seed path is honest.
+- `qwen38` parity: P3b CLOSED + flash ported (see the 2026-11-30 entry). Next ready step: T-20261130-02
+  (verify-vs-step bitwise) inventory — it unblocks the MMA prefill, the bf16 wire, and flash-mma tiles.
 
 ## Last completed
+
+- 2026-11-30 (night): `qwen38` **P3b CLOSED, flash ported, MMA ruled experimental**. Three stacked
+  defects retired: dumper fixed-HIDDEN pitch + null-stream race (5236f42, L-20261130-01) and the
+  wide-chunk seed reading `scratch[63]` of an 8-int stack array (ec19704). Chunk-64 Ffma prefill: ids
+  exact {512,1003,1024,4096} + 16 continuations each, 207 tok/s short; **117k spec-vs-greedy identity
+  ALL PASS — 45.41 tok/s, E=2.20, prefill+fill 737.8 s** (9ced405 after the ingest_hidden fix);
+  SPANS_GB control ALL PASS; GDN scan bitwise unit 5/5 (85edb37). MMA knob 30391c6: short gate ALL
+  PASS 285 tok/s (+38%), 117k row FAILS idx5 on the EOS-cluster tie -> D-20261130-01: experimental
+  until T-20261130-02 (verify-vs-step bitwise) lands — the identity gate currently rides logit margins
+  because step_batch is 1.2e-4 off step by construction. Flash ported b96c92f (group-6 staging bug
+  fixed: 12 warps staging a 16-row tile; head-split bands KV/2), unit 89 arms ALL PASS, wired
+  QWEN38_CHUNK_FLASH (4c63f50): model gates green incl. 117k identity (45.39, E=2.20), pp-neutral at
+  Ffma spans (211 vs 207) — it is the enabler for the MMA regime, not today's lever.
 
 - 2026-11-29 (evening): `qwen38` **MMA verify landed and baked; headline 73.80 @1k ids-exact; depth +13.2%;
   prefill P0 exact**. Chain: mma verify kernel `f99e5b2` (24 (head,query) rows/block, staged f16, m16n8k16;
