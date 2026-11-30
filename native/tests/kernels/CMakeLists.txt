@@ -182,3 +182,9 @@ ingine_add_test(NAME kernels_qwen38_batch_attn4 SOURCES test_qwen38_batch_attn4.
 # puts ulps in every batched row (Phase-5 P1 draft parity chased exactly this). One card.
 ingine_add_test(NAME kernels_qwen38_batch_gemv_bits SOURCES test_qwen38_batch_gemv_bits.cpp
                 LIBS qwen38_batch ingine_kernels_dense_ops ingine_kernels_quant CUDA::cudart GPU TIMEOUT 600)
+
+# Ported prefill-width GEMM vs the shipped scalar decode kernels on synthetic planes (fp32-reassociation
+# bound for Ffma, fp16-operand bound for MmaF16, finite-launch sanity for Fp4Mma; NaN scale bytes
+# excluded). Kernel scale, one card — the checkpoint-side Fp4Mma bound lands with the P3b driver gate.
+ingine_add_test(NAME kernels_qwen38_prefill_gemm SOURCES test_qwen38_prefill_gemm.cpp
+                LIBS qwen38_prefill qwen38_batch ingine_kernels_dense_ops ingine_kernels_quant CUDA::cudart GPU TIMEOUT 900)

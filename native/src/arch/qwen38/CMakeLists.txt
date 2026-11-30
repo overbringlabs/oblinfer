@@ -82,3 +82,12 @@ add_library(qwen38_nvfp4_gemv2 OBJECT kernels/quant/nvfp4_gemv2.cu)
 ingine_cuda_target(qwen38_nvfp4_gemv2)
 target_include_directories(qwen38_nvfp4_gemv2 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(qwen38_nvfp4_gemv2 PRIVATE qwen38_data CUDA::cudart)
+
+# Prefill-width GEMMs (Phase 5 P3): the qwen38 copy of the sibling pack's tile engine — fp8/nvfp4/bf16
+# dense spans at 128-row x 64-token tiles, Ffma / MmaF16 / Fp4Mma forms. Header dependency is this pack's
+# own batch_dequant (identical bd:: surface, verified at port). Not yet linked into qwen38_decoder: the
+# chunked driver lands with the P3b gate.
+add_library(qwen38_prefill OBJECT kernels/prefill/prefill_gemm.cu)
+ingine_cuda_target(qwen38_prefill)
+target_include_directories(qwen38_prefill PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(qwen38_prefill PRIVATE qwen38_data qwen38_batch CUDA::cudart)
