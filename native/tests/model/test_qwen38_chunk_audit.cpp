@@ -63,7 +63,7 @@ bool have_two_cards() {
 }
 
 void ingest(qwen::TextArena& arena, const std::vector<int>& ids, int max_pos, bool chunk,
-            std::string* error) {
+            std::string* error, int* seed_out) {
   // Empty-string env values still read as "set" via getenv()!=nullptr — use unsetenv for off.
   // QWEN38_AUDIT_CHUNK pins the chunk-pass width (default 64); the batch pass is capped at 8 anyway.
   const char* wc = std::getenv("QWEN38_AUDIT_CHUNK");
@@ -76,6 +76,7 @@ void ingest(qwen::TextArena& arena, const std::vector<int>& ids, int max_pos, bo
   int nx = -1;
   if (!dec.prefill(ids.data(), int(ids.size()), 0, &nx, error)) return;
   cudaDeviceSynchronize();
+  *seed_out = nx;  // the head's verdict — the gate's actual product, never compared until now
 }
 
 }  // namespace
@@ -123,7 +124,9 @@ int main(int argc, char** argv) {
   std::string pdrop = std::string(prefix) + ".batch", cdrop = std::string(prefix) + ".chunk";
   std::remove(pdrop.c_str());
   std::remove(cdrop.c_str());
-  setenv("QWEN38_CHUNK_DUMP", prefix, 1);
+  const char* nodump = std::getenv("QWEN38_AUDIT_DUMP");  // =0: seed-only cell, no per-layer dumps
+  if (nodump && std::strcmp(nodump, "0") == 0) unsetenv("QWEN38_CHUNK_DUMP");
+  else setenv("QWEN38_CHUNK_DUMP", prefix, 1);
 
   qwen::TextArena arena;
   std::string error;
@@ -132,8 +135,11 @@ int main(int argc, char** argv) {
     return 1;
   }
   const int max_pos = n_ids + 64;
-  ingest(arena, ids, max_pos, false, &error);
-  ingest(arena, ids, max_pos, true, &error);
+  int seed_batch = -1, seed_chunk = -1;
+  ingest(arena, ids, max_pos, false, &error, &seed_batch);
+  ingest(arena, ids, max_pos, true, &error, &seed_chunk);
+  std::printf("INFO seeds: batch=%d chunk=%d %s\n", seed_batch, seed_chunk,
+              seed_batch == seed_chunk ? "MATCH" : "HEAD-DIVERGE");
   if (!error.empty()) {
     std::printf("FAIL ingest: %s\n", error.c_str());
     return 1;
