@@ -650,6 +650,7 @@ class Decoder {
   // the layer being run. Under every other layout the map is the identity and never moves, so all the code that
   // says "span 0" keeps meaning card 0.
   int span_of_[2] = {0, 1};
+  int active_span_ = 0;  // which logical role the last layer ran on
   int layer_span_[LAYERS + MTP_LAYERS] = {};  // the logical span that owns each layer
   bool layer_split_ = false;
 
@@ -777,6 +778,11 @@ class Decoder {
   // them at the layer where the halves meet, and the residual stream crosses once.
   BatchActs ba_alt_;
   bool ba_alt_ready_ = false;
+  int phys_[2] = {0, 0};                 // the physical device behind each logical role
+  cudaStream_t streams_[2] = {nullptr, nullptr};
+  void* layer_stage_ = nullptr;          // pinned bridge for the one residual handoff
+  bool layer_roles_ready_ = false;
+  void activate_layer(int layer, int rows);
   BatchCard batch_[2];
   BatchExchange* bpinned_ = nullptr;  // [2]
 

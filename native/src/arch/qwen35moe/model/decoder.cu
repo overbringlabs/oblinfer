@@ -1434,7 +1434,19 @@ bool Decoder::init(const TextArena& arena, int max_pos, std::string* error) {
       for (int i = 0; i < NUM_FULL_LAYERS; ++i) kv_bands_free(&kv_bands_[i]);
     };
     std::string band_error;
-    if (engage && plan_all(true, &band_error)) {
+    if (layer_split_) {
+      // One full-range cache per full-attention layer, on the card that owns the layer: nothing is shared across
+      // the link, and a layer's mixer reads its own band 0 as the plain path does.
+      for (int i = 0; i < NUM_FULL_LAYERS; ++i) {
+        const int owner = layer_span_[i] == 0 ? dev0_ : dev1_;
+        if (!kv_bands_init(&kv_bands_[i], max_pos, owner, owner, kv_type_k_, kv_type_v_, &band_error)) {
+          if (error) *error = band_error;
+          return false;
+        }
+      }
+      kv_bands_on_ = false;
+      tp_head_split_ = false;
+    } else if (engage && plan_all(true, &band_error)) {
       kv_bands_on_ = true;
     } else {
       if (engage) {
@@ -2078,6 +2090,52 @@ void Decoder::moe(int l) {
 // single-token path becomes per block: the norm, the routing, the cross-card hop (n rows through one pinned
 // slot) and the attention (one cache pass for n queries). The GDN recurrence stays serial in position by
 // construction, but it runs one launch for the block with the state held in registers.
+
+// Layer split: run the layer on its owning card. The roles (primary, peer), the stream and the activation set all
+// move together, and the residual stream crosses once, through pinned host memory, because these cards have no
+// peer access. Every layer's experts live in its own arena, so the peer is off for the whole run.
+void Decoder::activate_layer(int l, int rows) {
+  if (!layer_split_) return;
+  if (!layer_roles_ready_) {
+    layer_roles_ready_ = true;
+    phys_[0] = dev0_;
+    phys_[1] = dev1_;
+    streams_[0] = s_;
+    streams_[1] = s1_ != nullptr ? s1_ : s_;
+    if (layer_stage_ == nullptr) {
+      check(cudaHostAlloc(&layer_stage_, std::size_t(kPrefillRows) * HIDDEN * 4, cudaHostAllocDefault),
+            "layer stage");
+    }
+    // The hop stays off for every layer of this run: one card owns a layer outright.
+    dev1_ = dev0_;
+  }
+  const int owner = layer_span_[l];
+  if (owner == active_span_) {
+    check(cudaSetDevice(phys_[owner]), "activate current owner");
+    return;
+  }
+  const int prev = active_span_;
+  const std::size_t bytes = std::size_t(rows) * HIDDEN * 4;
+  if (bytes > std::size_t(kPrefillRows) * HIDDEN * 4) {
+    // The chunk path passes more rows than the stage holds; it gets its own bridge when it is wired.
+    throw std::runtime_error("activate_layer: rows beyond the pinned stage");
+  }
+  check(cudaSetDevice(phys_[prev]), "handoff out");
+  check(cudaMemcpyAsync(layer_stage_, ba_.x, bytes, cudaMemcpyDeviceToHost, streams_[prev]), "handoff out");
+  check(cudaStreamSynchronize(streams_[prev]), "handoff out sync");
+
+  dev0_ = phys_[owner];
+  dev1_ = phys_[owner];
+  s_ = streams_[owner];
+  std::swap(ba_, ba_alt_);
+  span_of_[0] = owner;
+  span_of_[1] = 1 - owner;
+  active_span_ = owner;
+
+  check(cudaSetDevice(dev0_), "handoff in");
+  check(cudaMemcpyAsync(ba_.x, layer_stage_, bytes, cudaMemcpyHostToDevice, s_), "handoff in");
+  check(cudaStreamSynchronize(s_), "handoff in sync");
+}
 
 void Decoder::ensure_batch() {
   if (batch_ready_) return;
@@ -3201,6 +3259,7 @@ void Decoder::batch_trunk(const int* ids, int n, int pos, bool captured) {
   const bool skip_moe = std::getenv("QWEN35MOE_SKIP_MOE") != nullptr;
 
   for (int l = 0; l < LAYERS; ++l) {
+    activate_layer(l, n);
     check(kernels::rms_norm_rows(ba_.x, f32(layer_name(l, "input_layernorm.weight"), true), ba_.h, n, HIDDEN, EPS,
                                  s_),
           "batch input norm");
@@ -4277,6 +4336,7 @@ void Decoder::chunk_moe(int l, int n) {
 }
 
 void Decoder::chunk_trunk(const int* ids, int n, int pos) {
+  if (layer_split_) throw std::runtime_error("layer split: chunked prefill is not wired yet");
   if (tp_) {
     tp_chunk_trunk(ids, n, pos);
     return;
@@ -5286,6 +5346,7 @@ void Decoder::body(int token, int pos, bool captured) {
     std::printf("\n");
   }
   for (int l = 0; l < LAYERS; ++l) {
+    activate_layer(l, 1);
     if (std::getenv("QWEN35MOE_DUMP") && pos == 0 && l == 0) {
       std::vector<float> host(HIDDEN);
       check(cudaMemcpy(host.data(), x_, HIDDEN * 4, cudaMemcpyDeviceToHost), "save x_in");
