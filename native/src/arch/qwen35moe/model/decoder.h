@@ -773,6 +773,10 @@ class Decoder {
   };
 
   BatchActs ba_;
+  // The layer split runs one layer on one card, so each card needs its own activation set: the roles swap between
+  // them at the layer where the halves meet, and the residual stream crosses once.
+  BatchActs ba_alt_;
+  bool ba_alt_ready_ = false;
   BatchCard batch_[2];
   BatchExchange* bpinned_ = nullptr;  // [2]
 

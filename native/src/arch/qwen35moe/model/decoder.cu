@@ -2083,41 +2083,54 @@ void Decoder::ensure_batch() {
   if (batch_ready_) return;
   const int n = kernels::BATCH_MAX;
   const std::size_t h4 = std::size_t(n) * HIDDEN * 4;
-  check(cudaSetDevice(dev0_), "batch device 0");
-  ba_.x = static_cast<float*>(alloc(h4));
-  ba_.h = static_cast<float*>(alloc(h4));
-  ba_.h2 = static_cast<float*>(alloc(h4));
-  ba_.y = static_cast<float*>(alloc(h4));
-  ba_.moe = static_cast<float*>(alloc(h4));
-  ba_.shared = static_cast<float*>(alloc(h4));
-  ba_.sh = static_cast<float*>(alloc(std::size_t(n) * SHARED_INTER * 4));
-  ba_.su = static_cast<float*>(alloc(std::size_t(n) * SHARED_INTER * 4));
-  ba_.qkv = static_cast<float*>(alloc(std::size_t(n) * LIN_CONV_DIM * 4));
-  ba_.qkv2 = static_cast<float*>(alloc(std::size_t(n) * LIN_CONV_DIM * 4));
-  ba_.z = static_cast<float*>(alloc(std::size_t(n) * LIN_VALUE_DIM_TOT * 4));
-  ba_.a = static_cast<float*>(alloc(std::size_t(n) * LIN_VALUE_HEADS * 4));
-  ba_.b = static_cast<float*>(alloc(std::size_t(n) * LIN_VALUE_HEADS * 4));
-  ba_.beta = static_cast<float*>(alloc(std::size_t(n) * LIN_VALUE_HEADS * 4));
-  ba_.g = static_cast<float*>(alloc(std::size_t(n) * LIN_VALUE_HEADS * 4));
-  ba_.gout = static_cast<float*>(alloc(std::size_t(n) * LIN_VALUE_DIM_TOT * 4));
-  ba_.q_lin = static_cast<float*>(alloc(std::size_t(n) * LIN_KEY_DIM_TOT * 4));
-  ba_.k_lin = static_cast<float*>(alloc(std::size_t(n) * LIN_KEY_DIM_TOT * 4));
-  ba_.v_lin = static_cast<float*>(alloc(std::size_t(n) * LIN_VALUE_DIM_TOT * 4));
-  ba_.qgate = static_cast<float*>(alloc(std::size_t(n) * Q_PROJ_ROWS * 4));
-  ba_.q = static_cast<float*>(alloc(std::size_t(n) * Q_DIM * 4));
-  ba_.gate = static_cast<float*>(alloc(std::size_t(n) * Q_DIM * 4));
-  ba_.attn = static_cast<float*>(alloc(std::size_t(n) * Q_DIM * 4));
-  ba_.k = static_cast<float*>(alloc(std::size_t(n) * KV_DIM * 4));
-  ba_.v = static_cast<float*>(alloc(std::size_t(n) * KV_DIM * 4));
-  ba_.logits = static_cast<float*>(alloc(std::size_t(n) * VOCAB * 4));
-  ba_.router_logits = static_cast<float*>(alloc(std::size_t(n) * attn::ROUTER_EXPERTS * 4));
-  ba_.ids = static_cast<int*>(alloc(std::size_t(n) * attn::ROUTER_TOP_K * 4));
-  ba_.weights = static_cast<float*>(alloc(std::size_t(n) * attn::ROUTER_TOP_K * 4));
-  ba_.argmax = static_cast<int*>(alloc(std::size_t(n) * 4));
-  ba_.dev_ids = static_cast<int*>(alloc(std::size_t(n) * 4));
+  auto fill = [&](BatchActs& b) {
+  b.x = static_cast<float*>(alloc(h4));
+  b.h = static_cast<float*>(alloc(h4));
+  b.h2 = static_cast<float*>(alloc(h4));
+  b.y = static_cast<float*>(alloc(h4));
+  b.moe = static_cast<float*>(alloc(h4));
+  b.shared = static_cast<float*>(alloc(h4));
+  b.sh = static_cast<float*>(alloc(std::size_t(n) * SHARED_INTER * 4));
+  b.su = static_cast<float*>(alloc(std::size_t(n) * SHARED_INTER * 4));
+  b.qkv = static_cast<float*>(alloc(std::size_t(n) * LIN_CONV_DIM * 4));
+  b.qkv2 = static_cast<float*>(alloc(std::size_t(n) * LIN_CONV_DIM * 4));
+  b.z = static_cast<float*>(alloc(std::size_t(n) * LIN_VALUE_DIM_TOT * 4));
+  b.a = static_cast<float*>(alloc(std::size_t(n) * LIN_VALUE_HEADS * 4));
+  b.b = static_cast<float*>(alloc(std::size_t(n) * LIN_VALUE_HEADS * 4));
+  b.beta = static_cast<float*>(alloc(std::size_t(n) * LIN_VALUE_HEADS * 4));
+  b.g = static_cast<float*>(alloc(std::size_t(n) * LIN_VALUE_HEADS * 4));
+  b.gout = static_cast<float*>(alloc(std::size_t(n) * LIN_VALUE_DIM_TOT * 4));
+  b.q_lin = static_cast<float*>(alloc(std::size_t(n) * LIN_KEY_DIM_TOT * 4));
+  b.k_lin = static_cast<float*>(alloc(std::size_t(n) * LIN_KEY_DIM_TOT * 4));
+  b.v_lin = static_cast<float*>(alloc(std::size_t(n) * LIN_VALUE_DIM_TOT * 4));
+  b.qgate = static_cast<float*>(alloc(std::size_t(n) * Q_PROJ_ROWS * 4));
+  b.q = static_cast<float*>(alloc(std::size_t(n) * Q_DIM * 4));
+  b.gate = static_cast<float*>(alloc(std::size_t(n) * Q_DIM * 4));
+  b.attn = static_cast<float*>(alloc(std::size_t(n) * Q_DIM * 4));
+  b.k = static_cast<float*>(alloc(std::size_t(n) * KV_DIM * 4));
+  b.v = static_cast<float*>(alloc(std::size_t(n) * KV_DIM * 4));
+  b.logits = static_cast<float*>(alloc(std::size_t(n) * VOCAB * 4));
+  b.router_logits = static_cast<float*>(alloc(std::size_t(n) * attn::ROUTER_EXPERTS * 4));
+  b.ids = static_cast<int*>(alloc(std::size_t(n) * attn::ROUTER_TOP_K * 4));
+  b.weights = static_cast<float*>(alloc(std::size_t(n) * attn::ROUTER_TOP_K * 4));
+  b.argmax = static_cast<int*>(alloc(std::size_t(n) * 4));
+  b.dev_ids = static_cast<int*>(alloc(std::size_t(n) * 4));
   // One split state per (head, split), each holding n online softmax states.
-  ba_.partial = static_cast<kernels::BatchSplitState*>(
+  b.partial = static_cast<kernels::BatchSplitState*>(
       alloc(std::size_t(HEADS) * kernels::kMaxSplits * sizeof(kernels::BatchSplitState)));
+  };
+
+  check(cudaSetDevice(dev0_), "batch device 0");
+  fill(ba_);
+  // The peer's set, when the layers are cut between the cards: same shapes, the other device, so a layer that runs
+  // there finds its scratch where it expects it.
+  if (layer_split_ && dev1_ != dev0_) {
+    check(cudaSetDevice(dev1_), "batch device 1");
+    fill(ba_alt_);
+    ba_alt_ready_ = true;
+    check(cudaSetDevice(dev0_), "batch device 0");
+  }
+
   batch_logits_kept_ = std::getenv("QWEN35MOE_BATCH_LOGITS") != nullptr;
   route_log_on_ = std::getenv("QWEN35MOE_ROUTE_LOG") != nullptr;
   if (batch_logits_kept_) {
