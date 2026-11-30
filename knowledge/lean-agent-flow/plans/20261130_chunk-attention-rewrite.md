@@ -58,7 +58,10 @@ shape including the head split.
 | turbo, ep, chunk 256 | shipped | one warp a head | delta |
 |---|---:|---:|---:|
 | 32,768 | 126.51 ms/block | 126.93 | +0.3% (neutral) |
-| 131,072 | 174.93 ms/block | 179.50 | **+2.6% (worse)** |
+| 131,072 | 174.93 ms/block | 179.50 | +2.6% (inside run variance) |
+
+A third run of the same shipped configuration measured 181.98 ms/block at 131k, so run-to-run spread is about
+4%: the 131k difference is noise, and the honest verdict is **no measurable change at either depth**.
 
 Reverted. The barrier and the shared score round trip are therefore **not** what the chunk attention spends: with
 them gone the kernel does not move, and at depth it loses a little to the extra register pressure (one block an
@@ -68,3 +71,21 @@ What that leaves as the difference against the reference is the transposed form 
 a warp holds 8 queries x the whole head, 64 columns a block, 128 threads, two blocks an SM, and the score/value
 passes swapped as their kernel does. That changes the mma count and the operand traffic, not just the plumbing,
 and it is the remaining step of this plan.
+
+## Where the time actually is (turbo, ep, chunked, per 256-row block)
+
+| stage | 32k | 131k |
+|---|---:|---:|
+| attn | 65.3 | **145** |
+| moe-xpert | 19.5 | 26 |
+| moe-merge (the exchange's merge) | 14.5 | 20 |
+| linear-in | 17.1 | 17.1 |
+| gdn | 8.5 | 8.5 |
+| linear-out | 8.2 | 8.2 |
+| moe-hop | 6.6 | 6.8 |
+| shared | 5.5 | 5.5 |
+| block total | 126-135 | 175-182 |
+
+At 131k attention is ~80% of a prefill block on turbo and it grew 2.2x for 4x the depth, so a large part of the
+per-block attention cost does not scale with positions. The exchange's two halves (hop 6.8, merge 20) are the
+second item at 15% and are exactly what the layer split removes. Everything else is flat and small.
