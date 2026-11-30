@@ -63,8 +63,10 @@ bool have_two_cards() {
 
 void ingest(qwen::TextArena& arena, const std::vector<int>& ids, int max_pos, bool chunk,
             std::string* error) {
+  // Empty-string env values still read as "set" via getenv()!=nullptr — use unsetenv for off.
   setenv("QWEN38_PREFILL_CHUNK", chunk ? "64" : "8", 1);
-  setenv("QWEN38_CHUNK_FORCE", chunk ? "1" : "", chunk);  // force so even the 8-row tail uses step_chunk
+  if (chunk) setenv("QWEN38_CHUNK_FORCE", "1", 1);
+  else unsetenv("QWEN38_CHUNK_FORCE");
   qwen::Decoder dec;
   if (!dec.init(arena, max_pos, error)) return;
   int nx = -1;
