@@ -397,7 +397,12 @@ bool Decoder::init(const TextArena& arena, int max_pos, std::string* error) {
     // Ring slots must hold the widest round payload of any driver: the batched MLP block is
     // kBatchMax * 2 * INTERMEDIATE floats; the single-token rounds (max 2 * INTERMEDIATE) use a
     // leading slice. The ring is Decoder-owned host-mapped memory, outside the arena plan.
-    if (!ring_.init(dev0_, dev1_, kBatchMax * 2 * S::INTERMEDIATE, ExchangeRing::kDefaultSlots, &ring_error)) {
+    // Slot width must cover the widest round payload: P3b's chunk rounds move kChunkRows-sized blocks
+    // (qgate at 64 x (Q_PROJ_ROWS + 2*KV_DIM) is the widest), so the ring is sized off the chunk, not
+    // the batch. Pinned cost: slots x 2 directions x this width x 4B (~7.5 MB) — trivial on 62 GB.
+    const int ring_cols = std::max(kChunkRows * (Q_PROJ_ROWS + 2 * S::KV_DIM),
+                                   kChunkRows * 2 * S::INTERMEDIATE);
+    if (!ring_.init(dev0_, dev1_, ring_cols, ExchangeRing::kDefaultSlots, &ring_error)) {
       if (error) *error = ring_error;
       return false;
     }

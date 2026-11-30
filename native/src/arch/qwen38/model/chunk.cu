@@ -36,6 +36,18 @@ void chk(cudaError_t status, const char* what) {
   if (status != cudaSuccess) throw std::runtime_error(std::string("chunk: ") + what + ": " + cudaGetErrorString(status));
 }
 
+// The row-wise helpers cap at BATCH_MAX rows; wide calls loop them (rows are independent, or the
+// kernel advances its own state — conv — so looping is bitwise-identical to a wide call).
+void norm_rows_any(const float* x, const float* w, float* y, int n, int width, float eps,
+                   cudaStream_t st) {
+  for (int t = 0; t < n; t += kernels::BATCH_MAX) {
+    const int rows = std::min(kernels::BATCH_MAX, n - t);
+    chk(kernels::rms_norm_rows(x + std::size_t(t) * width, w, y + std::size_t(t) * width, rows, width,
+                               eps, st),
+        "chunk norm rows");
+  }
+}
+
 // qwen38-local twin of decoder.cu's file-static gather: [rows, WQGATE] -> contiguous kn/vn blocks.
 // Copy-first per the house pattern; extraction waits for a second caller.
 __global__ void chunk_qgate_gather_kernel(const float* __restrict__ qgate, float* __restrict__ kn,
@@ -170,8 +182,12 @@ bool Decoder::step_chunk(const int* ids, int n, int pos, int* next, std::string*
       use(d);
       chk(cudaMemcpyAsync(chunk_[d].ids, ids, n * sizeof(int), cudaMemcpyHostToDevice, stream(d)),
           "chunk ids");
-      chk(kernels::embedding_rows(embed_[d], chunk_[d].ids, chunk_[d].x, n, S::HIDDEN, stream(d)),
-          "chunk embed");
+      for (int tb = 0; tb < n; tb += kernels::BATCH_MAX) {
+        const int rows = std::min(kernels::BATCH_MAX, n - tb);
+        chk(kernels::embedding_rows(embed_[d], chunk_[d].ids + tb, chunk_[d].x + std::size_t(tb) * S::HIDDEN,
+                                    rows, S::HIDDEN, stream(d)),
+            "chunk embed");
+      }
     }
 
     int lin = 0;
@@ -180,9 +196,7 @@ bool Decoder::step_chunk(const int* ids, int n, int pos, int* next, std::string*
       const bool full = is_full_layer(l);
       for (int d = 0; d < 2; ++d) {
         use(d);
-        chk(kernels::rms_norm_rows(chunk_[d].x, t.input_norm[d], chunk_[d].h, n, S::HIDDEN, EPS,
-                                   stream(d)),
-            "chunk input norm");
+        norm_rows_any(chunk_[d].x, t.input_norm[d], chunk_[d].h, n, S::HIDDEN, EPS, stream(d));
       }
       if (full) {
         for (int d = 0; d < 2; ++d) {
@@ -380,7 +394,7 @@ bool Decoder::step_chunk(const int* ids, int n, int pos, int* next, std::string*
           chk(attn::axpy(c.x + std::size_t(j) * S::HIDDEN, c.y + std::size_t(j) * S::HIDDEN, 1.0f,
                          S::HIDDEN, st),
               "chunk attn residual");
-        chk(kernels::rms_norm_rows(c.x, t.post_norm[d], c.h2, n, S::HIDDEN, EPS, st), "chunk post norm");
+        norm_rows_any(c.x, t.post_norm[d], c.h2, n, S::HIDDEN, EPS, st);
       }
       for (int d = 0; d < 2; ++d) {
         use(d);
@@ -422,9 +436,7 @@ bool Decoder::step_chunk(const int* ids, int n, int pos, int* next, std::string*
 
     for (int d = 0; d < 2; ++d) {
       use(d);
-      chk(kernels::rms_norm_rows(chunk_[d].x, final_norm_[d], chunk_[d].h, n, S::HIDDEN, EPS,
-                                 stream(d)),
-          "chunk final norm");
+      norm_rows_any(chunk_[d].x, final_norm_[d], chunk_[d].h, n, S::HIDDEN, EPS, stream(d));
     }
     if (next) {
       for (int d = 0; d < 2; ++d) {
