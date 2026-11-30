@@ -117,7 +117,9 @@ bool Decoder::prefill(const int* ids, int len, int pos, int* next, MtpDrafter* d
         return false;
     }
     p += n;
-    last = n - 1;
+    // Wide chunks seed exactly one row — scratch[0]. The unconditional last = n - 1 read
+    // scratch[63] past the 8-element stack array: every chunk-64 "got" id was garbage (2026-11-30).
+    last = wide ? 0 : n - 1;
   }
   *next = scratch[last];
   return true;
