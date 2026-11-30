@@ -136,7 +136,19 @@ bool Decoder::step_chunk(const int* ids, int n, int pos, int* next, std::string*
     if (!ids || n < 1 || n > kChunkRows) throw std::runtime_error("step_chunk: bad arguments");
     if (pos < 0 || pos + n > max_pos_) throw std::runtime_error("step_chunk: positions leave the cache");
     if (capturing_) throw std::runtime_error("step_chunk: not while capturing");
-    if (!ensure_batch_scratch(error)) return false;  // bpartial + pinned next host arrays
+    if (getenv("QWEN38_CHUNK_MEMDIAG")) {
+      for (int d = 0; d < 2; ++d) {
+        use(d);
+        size_t fre = 0, tot = 0;
+        if (cudaMemGetInfo(&fre, &tot) == cudaSuccess)
+          std::fprintf(stderr, "[chunk-mem] card%d free=%.2f MiB total=%.2f MiB\n", d, double(fre) / 1048576.0,
+                       double(tot) / 1048576.0);
+      }
+      std::fflush(stderr);
+    }
+    // step_batch's contract: ensure_batch_scratch is a bare allocator — the CALLER gates it on
+    // batch_ready_. Calling it unguarded per chunk leaked 614 MB per call (memdiag, 2026-11-30).
+    if (!batch_ready_ && !ensure_batch_scratch(error)) return false;
     if (!ensure_chunk_scratch(error)) return false;
     const int WQKV = S::LIN_CONV_DIM + S::LIN_VALUE_DIM_TOT;
     const int WQGATE = Q_PROJ_ROWS + 2 * S::KV_DIM;
@@ -229,14 +241,16 @@ bool Decoder::step_chunk(const int* ids, int n, int pos, int* next, std::string*
             chk(attn::split_q_gate(sp, st), "chunk split");
           }
           kernels::QkNormRopeRowsArgs rope;
-          rope.q = c.q;
-          rope.k = c.kn;
           rope.q_weight = t.q_norm[d];
           rope.k_weight = t.k_norm[d];
-          rope.pos0 = pos;
-          rope.n = n;
           rope.eps = EPS;
-          chk(kernels::qk_norm_rope_rows(rope, st), "chunk rope");
+          for (int tb = 0; tb < n; tb += kernels::BATCH_MAX) {  // capped helper: 8-row sub-blocks
+            rope.q = c.q + std::size_t(tb) * S::Q_DIM;
+            rope.k = c.kn + std::size_t(tb) * S::KV_DIM;
+            rope.pos0 = pos + tb;  // positions advance with the rows, so rope angles stay absolute
+            rope.n = std::min(kernels::BATCH_MAX, n - tb);
+            chk(kernels::qk_norm_rope_rows(rope, st), "chunk rope");
+          }
           for (int tb = 0; tb < n; tb += kernels::BATCH_MAX) {
             const int rows = std::min(kernels::BATCH_MAX, n - tb);
             kernels::BatchAttnArgs ba;

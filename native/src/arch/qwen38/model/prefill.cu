@@ -58,7 +58,7 @@ bool Decoder::prefill(const int* ids, int len, int pos, int* next, MtpDrafter* d
         return false;
       }
     } else {
-      if (!ensure_batch_scratch(error)) return false;
+      if (!batch_ready_ && !ensure_batch_scratch(error)) return false;  // caller-gated allocator
       use(1);
       if (cudaMemsetAsync(batch_[1].hshift + std::size_t(kBatchMax) * Qwen38Shape::HIDDEN, 0,
                           sizeof(float) * Qwen38Shape::HIDDEN, stream(1)) != cudaSuccess) {
