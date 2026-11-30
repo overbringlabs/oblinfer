@@ -122,7 +122,18 @@ demonstrated mmq path) moves from "headroom" back to PREREQUISITE for pp parity;
 rest: M4 = honest prefill-only/fill split + stage shares, M2 = wire share, M7 = in-situ fp4 tile
 rate deciding item 8.
 
-## M-batch partials (2026-12-01, cells mb-REG / mb-M5 / mb-M3)
+## M-batch COMPLETE (2026-12-01) — mb-M6 rewrites the tg line
+
+### mb-REG / mb-M5 / mb-M3
+
+`case 3:` landed -> k=3 at 117k REAL: **67.57 tok/s, E=2.64, 25 rounds, ALL PASS identity**, prefill+fill
+741.1 s (control for M2's 542.3 nocoll). The recorded 40.85 k=3 row was the dispatch artifact R7 flagged:
+width-3 GEMVs ran the width-8 template. Monotonicity resolved (E(3)>E(4) with FEWER rounds = shorter chain
+cost dominates). Chain-round economics now: R(k=3) = 741.1s-prefill-fill + spec loop -> ~44 ms/round vs
+k=4's 48.5; the marginal draft row costs ~+4 ms and buys ~-0.4 tokens of speculation net POSITIVE at
+alpha~0.6. k=2 untested -> M8 run. **Consequence for the plan: tg parity vs llama.cpp's 49.90 is ACHIEVED
+at 117k (1.35x) with a one-line dispatch fix; the "k=4 optimal" ledger row is superseded (addendum to
+D-20261130-01: the k-window sweep rows ran contaminated dispatch at widths without a case).**
 
 - **mb-REG ALL PASS**: `case 3:` in the batch dispatch is safe on the shipped gates.
 - **mb-M5 (verdict-inverting)**: batch GEMVs are **width-invariant to the bit** — row 0 of n=8 == n=1
@@ -149,3 +160,35 @@ non-GEMM terms — wire+fill+attention (M2/M4) decide the real number; 1760 need
 + re-layout (item 6) + fill fix (item 7) + flash — all four, per M1's bar surviving.
 Ship gate unchanged: fp4 error class (8.1e-2..1.1e-1 measured, d32308f) -> ONLY after the identity
 unification (item 5) makes prefill/verify engine class structurally invisible to the ids contract.
+
+### mb-M4 (measured, supersedes the residual fits) — chunk-64 Ffma prefill @117k, 1828 chunks
+`prefill-only: 116,984 ids in 751.72 s = 155.6 tok/s` (my prefill-only~207 guess: WRONG, depth costs;
+`R11's flash=+3-4%: REFUTED by measurement`). Stage totals (event-pair, serialized run):
+mlp 326,931 ms = 43.5% | attention 207,944 = 27.7% | qkv 123,686 = 16.4% | gdn 90,374 = 12.0% |
+embed ~0 | head lap unrecorded (single call). Consequences:
+- attention at depth is a QUARTER of pp: flash-mma flip (item 9) is a top-tier lever, and the flash
+  FFMA row already beat the verify loop at depth (736.7 incl. fill < 751.7 prefill-only).
+- mlp+qkv = 60% of pp sits in GEMM+wire: the gateup split removes the mlp-side wire (mb-M3 priced
+  ~7 ms/token of it at 117k), and FP4 (1.93x mma-f16) targets the remainder.
+- gdn 12% is the chunk scan (bitwise-proven); cheap only via Fp4Mma for in_proj — later.
+The battery re-runs this profile per config (pre/post split, flash on/off) so every lever gets a
+measured delta instead of a fit.
+
+**Flash re-estimate (correcting my earlier "depth-neutral" read, same data):** the flash depth row
+(736.7 s incl. fill) vs the no-flash PREFILL-ONLY row (751.7 s) does NOT mean flash saved nothing —
+fill adds ~130-140 s while the measured attention stage (208 s, verify sub-blocks running at
+~0.9 TFLOP/s) drops to flash's ~25-30% of that. Implied flash prefill-only ~600 s = ~194 tok/s,
++25% on 155.6. The battery's flash-on profile run settles the exact number; my p3b-era "+2% neutral"
+framing was a coincidence of two opposing deltas.
+
+### mb-M2 (measured) — the wire is 26.5% of the 117k row
+`QWEN38_NOCOLL=1` chunk-64 Ffma, same spec-depth harness: prefill+fill 542.3 s vs 737.8 s collated
+(the subsequent `FAIL spec verify: step_batch not available in nocoll` is the expected guard — the
+timing row is valid). **Exchange + spin = 195.5 s = 26.5%** of depth ingest wall, right on R3's
+byte-model (2.03 ms/token = 32% of prefill alone, pre-flash). Consequences, now measured:
+- gateup split (item 1): kills 57% of round bytes -> expect ~ -100..-115 s of the 737.8 row (~-14%).
+- full re-layout (item 6): ~83% of round bytes -> ~-160 s (~-22%) and lifts the depth ceiling.
+- bf16 wire (item 4): halves the payload HALF of that term -> ~-60..-80 s, cheaper than either.
+The mb-M4 attn stage (27.7%) + wire (26.5%) together say: 117k pp is NOT GEMM-dominated today —
+which is exactly why engine-class flips moved it so little (207->285 only short-side). The battery
+re-measures all of it post-split.
