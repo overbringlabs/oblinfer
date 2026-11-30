@@ -36,9 +36,3 @@ duration in your `IN_FLIGHT.md` block so the rest of us can plan around it inste
 Also: a `llama-server` on supra holding ~27 GB is the owner's own work and outranks all of us. If your run cannot
 allocate, wait for it to go rather than competing — and never kill it.
 
-```
-## agent: nemotron-h-full   since: 2026-11-30T14:50Z (updated 16:15Z)
-writing: native/src/arch/nemotron_h/{CMakeLists.txt,model/decoder.h,model/decoder.cu,model/prefill.h,model/prefill.cu}, native/tests/model/{CMakeLists.txt,test_nemotron_h_prefill.cpp}, .superpowers/sdd/20261130_nemotron_h-full-spec.plan/progress.md
-next:    Task 10 ctest + commit; then Task 11
-released: (nothing)
-```

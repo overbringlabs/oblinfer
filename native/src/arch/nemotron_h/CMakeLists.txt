@@ -69,3 +69,10 @@ target_include_directories(nemotron_h_prefill PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include)
 target_link_libraries(nemotron_h_prefill PUBLIC nemotron_h_decoder nemotron_h_mamba nemotron_h_moe
                       nemotron_h_attn ingine_kernels_dense_ops ingine_core CUDA::cudart)
+
+# MTP draft head (Lightning): one attention + one MoE physical layer, borrows base embed/lm_head.
+add_library(nemotron_h_mtp STATIC model/mtp.cu)
+target_include_directories(nemotron_h_mtp PUBLIC
+  ${CMAKE_CURRENT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include
+  ${PROJECT_SOURCE_DIR}/third_party)
+target_link_libraries(nemotron_h_mtp PUBLIC nemotron_h_decoder nemotron_h_attn nemotron_h_moe nemotron_h_names nemotron_h_config nemotron_h_data ingine_kernels_quant ingine_core CUDA::cudart)
