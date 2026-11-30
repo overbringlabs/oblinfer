@@ -1,0 +1,131 @@
+#include "model/capacity.h"
+
+#include <algorithm>
+#include <cstdio>
+
+#include "model/model_data.h"  // NUM_FULL_LAYERS, KV_HEADS, HEAD_DIM
+
+namespace ingine::arch::qwen35moe {
+
+namespace {
+
+// Values one side of the trunk cache holds at `max_pos`: K and V of every full-attention layer, one side at a time.
+std::uint64_t values_per_side(std::uint64_t max_pos) {
+  return std::uint64_t(NUM_FULL_LAYERS) * KV_HEADS * HEAD_DIM * max_pos;
+}
+
+std::uint64_t need_on_span(const CapacityInputs& in, std::uint64_t kv_total, int span) {
+  return in.weights_span[span] + kCapacityWorkspaceBytes + capacity_kv_bytes_on_span(kv_total, span) +
+         in.reserve_span[span];
+}
+
+// The largest span's shortfall in MiB, and which span it was, for the log line.
+std::string shortfall(const CapacityInputs& in, std::uint64_t kv_total) {
+  std::string worst;
+  std::uint64_t worst_gap = 0;
+  int worst_span = -1;
+  for (int d = 0; d < 2; ++d) {
+    const std::uint64_t need = need_on_span(in, kv_total, d);
+    if (need > in.free_span[d] && need - in.free_span[d] > worst_gap) {
+      worst_gap = need - in.free_span[d];
+      worst_span = d;
+    }
+  }
+  if (worst_span < 0) return {};
+  char buf[192];
+  std::snprintf(buf, sizeof buf, "device %d is %llu MiB short (needs %llu, has %llu MiB free)", worst_span,
+                static_cast<unsigned long long>(worst_gap >> 20),
+                static_cast<unsigned long long>(need_on_span(in, kv_total, worst_span) >> 20),
+                static_cast<unsigned long long>(in.free_span[worst_span] >> 20));
+  return buf;
+}
+
+bool fits(const CapacityInputs& in, std::uint64_t kv_total) {
+  for (int d = 0; d < 2; ++d) {
+    if (need_on_span(in, kv_total, d) > in.free_span[d]) return false;
+  }
+  return true;
+}
+
+}  // namespace
+
+double capacity_bytes_per_value(CacheType type) noexcept {
+  switch (type) {
+    case CacheType::Bf16: return 2.0;
+    case CacheType::Q8_0: return 1.0 + 2.0 / 32.0;  // a byte a value, a half-precision scale per block of 32
+    case CacheType::Q4_0: return 0.5 + 2.0 / 32.0;  // a nibble a value, the same scale
+  }
+  return 2.0;
+}
+
+std::uint64_t capacity_kv_bytes(CacheType k, CacheType v, std::uint64_t max_pos) noexcept {
+  const double per_value = capacity_bytes_per_value(k) + capacity_bytes_per_value(v);
+  return static_cast<std::uint64_t>(static_cast<double>(values_per_side(max_pos)) * per_value);
+}
+
+std::uint64_t capacity_kv_bytes_on_span(std::uint64_t kv_total, int span) noexcept {
+  const std::uint64_t first = static_cast<std::uint64_t>(
+      static_cast<double>(kv_total) * kCapacityKvBandRatio / (1.0 + kCapacityKvBandRatio));
+  return span == 0 ? first : kv_total - first;
+}
+
+const char* capacity_kv_name(CacheType type) noexcept {
+  switch (type) {
+    case CacheType::Bf16: return "bf16";
+    case CacheType::Q8_0: return "q8_0";
+    case CacheType::Q4_0: return "q4_0";
+  }
+  return "bf16";
+}
+
+CapacityDecision resolve_capacity(const CapacityInputs& in, CacheType k_want, CacheType v_want,
+                                  std::uint64_t max_pos_want) {
+  CapacityDecision out;
+  out.k = k_want;
+  out.v = v_want;
+  out.max_pos = max_pos_want;
+
+  auto request = [&](CacheType k, CacheType v, std::uint64_t pos) {
+    return capacity_kv_bytes(k, v, pos);
+  };
+
+  // Rung 1: the request as asked.
+  if (fits(in, request(k_want, v_want, max_pos_want))) {
+    out.fits = true;
+    return out;
+  }
+
+  // Rung 2: the value cache at a nibble. K stays at the requested precision: keys carry the score, values only
+  // carry the sum, so the cheaper side is the one that costs accuracy least.
+  if (v_want != CacheType::Q4_0 && fits(in, request(k_want, CacheType::Q4_0, max_pos_want))) {
+    out.v = CacheType::Q4_0;
+    out.degraded = true;
+    out.fits = true;
+    out.note = std::string("cache value degraded to q4_0 (K8V4) to fit");
+    return out;
+  }
+
+  // Rung 3: halve the context, with the cheap value cache if that rung already spent it. Every position removed
+  // is both a cache byte and, later, attention time, so this is the rung that costs the least for the most room.
+  CacheType v_floor = (v_want == CacheType::Q4_0) ? CacheType::Q4_0 : CacheType::Q4_0;
+  for (std::uint64_t pos = max_pos_want / 2; pos >= kCapacityMinPos; pos /= 2) {
+    if (fits(in, request(k_want, v_floor, pos))) {
+      out.v = v_floor;
+      out.max_pos = pos;
+      out.degraded = true;
+      out.fits = true;
+      out.note = std::string("cache value degraded to q4_0 and context halved to ") + std::to_string(pos) +
+                 " to fit";
+      return out;
+    }
+  }
+
+  // Nothing fits. Report the request's shortfall against the smallest rung, which is the most room available.
+  out.fits = false;
+  out.degraded = true;
+  out.note = "does not fit even at " + std::to_string(kCapacityMinPos) + " positions with a q4_0 value cache: " +
+             shortfall(in, request(k_want, CacheType::Q4_0, kCapacityMinPos));
+  return out;
+}
+
+}  // namespace ingine::arch::qwen35moe

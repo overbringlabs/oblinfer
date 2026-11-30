@@ -18,6 +18,11 @@ target_link_libraries(qwen35moe_names PRIVATE qwen35moe_data)
 # Placement planner: dense slots and one packed expert block per MoE layer, from the checkpoint's real tensor
 # sizes. Host only, like the name classifier.
 add_library(qwen35moe_placement OBJECT model/placement.cpp)
+
+# Capacity: the cache/context ladder both the uploader and the decoder read, so the fit and the allocation cannot
+# disagree. Header-only CUDA-free logic plus its table; no GPU, no CUDA headers beyond the KvType enum.
+add_library(qwen35moe_capacity OBJECT model/capacity.cpp)
+target_include_directories(qwen35moe_capacity PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_include_directories(qwen35moe_placement PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(qwen35moe_placement PRIVATE qwen35moe_data qwen35moe_names)
 

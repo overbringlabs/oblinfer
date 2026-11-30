@@ -342,3 +342,31 @@ The target for the rewrite is therefore not a matter of taste. It is the row abo
 a 32-position KV tile with cp.async double buffering, Q in registers, and the score kept inside the warp that
 computed it. Also consistent with the chunk-width A/B (256 good, 512 worse for us, 512 is their ubatch): their
 kernels are tuned for 512, ours is tuned for 256, and neither transfers.
+
+## 14. The reference kernel's mechanism, and the capacity ladder
+
+Read from the subagent map of `flash_attn_ext_f16` (`fattn-mma-f16.cuh`), 2026-11-30.
+
+The mechanism, beyond the shape table in section 13:
+
+* **Q is the B operand.** The score pass runs `mma(A=K, B=Q)` and the value pass `mma(A=V, B=Q)` (lines 615-623,
+  971-979). Q stays in registers as B, so a warp's score never leaves it and no shared round trip is needed for
+  the same reason ours is: we compute `A=Q, B=K` and split one head's k-steps across two warps, which forces the
+  score through shared behind two barriers per tile.
+* **Swizzled shared tiles.** `stride_tile_K = swz ? nbatch_K2 : nbatch_K2 + 4` (line 558), with
+  `load_ldmatrix_swizzled` / `load_ldmatrix_trans_swizzled` for both K and V (605, 962). Ours reads plain.
+* **cp.async in two stages** (`cp_async_cg_16`, lines 708-777) with V preloaded a tile ahead (577).
+* **Warp-shuffle softmax** when one warp owns the column (`ggml_cuda_shfl_xor`, 717-723, 807-813); a shared
+  exchange only when several warps share a column (`np > 1`, 1622-1686), which is the case they avoid by shape.
+
+So the rewrite target is: 128 threads, 2 blocks/SM, 32-position KV tile, Q in registers as B, swizzled shared,
+cp.async double buffering, score and softmax inside one warp. That is sections 13 and 14 together, and it is
+implementable against the FP64 gate.
+
+## 15. Capacity ladder (CPU-only, landed)
+
+`model/capacity.{h,cpp}` resolves the cache once, for both the fit and the allocation: request as asked, else V
+at q4_0 (K8V4), else halve the context down to 4096, else fail naming the short device and the MiB gap. The
+uploader now calls it, publishes the accepted `-ctk`/`-ctv` for the decoder, and prices the fit from the same
+numbers. `QWEN35MOE_RESERVE_MIB[_0|_1]` is part of the request. `model_qwen35moe_capacity` covers the ladder's
+six cases on synthetic free-memory numbers, host only.

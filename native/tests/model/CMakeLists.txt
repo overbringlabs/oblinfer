@@ -4,6 +4,9 @@ ingine_add_test(NAME model_qwen35moe_names SOURCES test_qwen35moe_names.cpp LIBS
 # dense slots and packed expert blocks from both export dialects (host only)
 ingine_add_test(NAME model_qwen35moe_placement SOURCES test_qwen35moe_placement.cpp
                 LIBS qwen35moe_placement qwen35moe_names TIMEOUT 120)
+# the cache/context ladder: pure arithmetic on free-memory numbers, no GPU
+ingine_add_test(NAME model_qwen35moe_capacity SOURCES test_qwen35moe_capacity.cpp
+                LIBS qwen35moe_capacity TIMEOUT 60)
 # one real layer at a time (~1.1 GB of GPU memory)
 ingine_add_test(NAME model_layer SOURCES test_layer.cpp LIBS ingine_model GPU MODEL TIMEOUT 600)
 # the decode runtime (graphs, verify widths, rollback, pipelined steps, device-selected verify) and the Generator's
@@ -46,28 +49,28 @@ endif()
 # Also the tensor-parallel proofs: both split layouts on the real weights, the split matmul against the unsplit
 # one, and the two-card sum eager and inside a graph.
 ingine_add_test(NAME model_qwen35moe_upload SOURCES test_qwen35moe_upload.cpp
-                LIBS qwen35moe_uploader qwen35moe_placement qwen35moe_names qwen35moe_collective
+                LIBS qwen35moe_uploader qwen35moe_capacity qwen35moe_placement qwen35moe_names qwen35moe_collective
                      ingine_kernels_quant ingine_core CUDA::cudart
                 TIMEOUT 1800)
 
 # One-token decoder smoke test on the real checkpoint (needs QWEN35MOE_SNAPSHOT)
 # OBJECT libraries do not propagate their objects, so every one the decoder calls is listed here.
 ingine_add_test(NAME model_qwen35moe_decoder SOURCES test_qwen35moe_decoder.cpp
-                LIBS qwen35moe_decoder qwen35moe_uploader qwen35moe_moe qwen35moe_attn qwen35moe_batch
+                LIBS qwen35moe_decoder qwen35moe_uploader qwen35moe_capacity qwen35moe_moe qwen35moe_attn qwen35moe_batch
                      qwen35moe_prefill qwen35moe_prefill_attn
                      qwen35moe_placement qwen35moe_names ingine_kernels_gdn ingine_kernels_quant
                      ingine_kernels_dense_ops ingine_core CUDA::cudart TIMEOUT 1800)
 
 # Depth benchmark: prefill then decode, tok/s only (QWEN35MOE_DEPTH, QWEN35MOE_GEN)
 ingine_add_test(NAME model_qwen35moe_bench SOURCES test_qwen35moe_bench.cpp
-                LIBS qwen35moe_decoder qwen35moe_uploader qwen35moe_moe qwen35moe_attn qwen35moe_batch
+                LIBS qwen35moe_decoder qwen35moe_uploader qwen35moe_capacity qwen35moe_moe qwen35moe_attn qwen35moe_batch
                      qwen35moe_prefill qwen35moe_prefill_attn
                      qwen35moe_placement qwen35moe_names ingine_kernels_gdn ingine_kernels_quant
                      ingine_kernels_dense_ops ingine_core CUDA::cudart TIMEOUT 5400)
 
 # A/B of the two routed-expert paths on real weights (needs QWEN35MOE_SNAPSHOT)
 ingine_add_test(NAME model_qwen35moe_moe_paths SOURCES test_qwen35moe_moe_paths.cpp
-                LIBS qwen35moe_moe qwen35moe_uploader qwen35moe_placement qwen35moe_names
+                LIBS qwen35moe_moe qwen35moe_uploader qwen35moe_capacity qwen35moe_placement qwen35moe_names
                      ingine_kernels_quant ingine_core CUDA::cudart TIMEOUT 900)
 
 # MTP draft head: the 19 real tensors, an FP64 reference of the whole block in the test, both cache formats, the
@@ -83,7 +86,7 @@ ingine_add_test(NAME model_qwen35moe_mtp SOURCES test_qwen35moe_mtp.cpp
 # come out with their counts and the expected tokens per verify step, per prompt and pooled, next to the measured
 # cost of a chain that long (needs QWEN35MOE_SNAPSHOT; ~23 GB of GPU memory)
 ingine_add_test(NAME model_qwen35moe_mtp_accept SOURCES test_qwen35moe_mtp_accept.cpp
-                LIBS qwen35moe_decoder qwen35moe_uploader qwen35moe_mtp qwen35moe_mtp_kernels qwen35moe_batch
+                LIBS qwen35moe_decoder qwen35moe_uploader qwen35moe_capacity qwen35moe_mtp qwen35moe_mtp_kernels qwen35moe_batch
                      qwen35moe_prefill qwen35moe_prefill_attn qwen35moe_moe qwen35moe_attn qwen35moe_placement
                      qwen35moe_names
                      ingine_kernels_gdn ingine_kernels_quant ingine_kernels_dense_ops ingine_core
@@ -94,7 +97,7 @@ ingine_add_test(NAME model_qwen35moe_mtp_accept SOURCES test_qwen35moe_mtp_accep
 # real checkpoint — n = 1 bit-identical to step(), identical ids for n = 2..4 (the gate) with the logits inside a
 # 5e-2 smoke bound, and the ms-per-step table at 1024 and 258048 (needs QWEN35MOE_SNAPSHOT; ~23 GB)
 ingine_add_test(NAME model_qwen35moe_step_batch SOURCES test_qwen35moe_step_batch.cpp
-                LIBS qwen35moe_decoder qwen35moe_uploader qwen35moe_moe qwen35moe_attn qwen35moe_batch
+                LIBS qwen35moe_decoder qwen35moe_uploader qwen35moe_capacity qwen35moe_moe qwen35moe_attn qwen35moe_batch
                      qwen35moe_prefill qwen35moe_prefill_attn qwen35moe_placement qwen35moe_names ingine_kernels_gdn
                      ingine_kernels_quant ingine_kernels_dense_ops ingine_core CUDA::cudart
                 GPU MODEL TIMEOUT 3600)
