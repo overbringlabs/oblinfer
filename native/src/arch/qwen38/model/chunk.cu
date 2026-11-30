@@ -473,10 +473,13 @@ bool Decoder::step_chunk(const int* ids, int n, int pos, int* next, std::string*
                                    head_.rows[d], chunk_[d].argmax + tb, chunk_[d].argmax_val + tb, st),
               "chunk argmax");
         }
-        chk(cudaMemcpyAsync(batch_[d].next_host, chunk_[d].argmax, n * sizeof(int),
+        // Only the LAST row's continuation is the contract — copy that one entry, not the whole 64-row
+        // argmax array (the pinned next_host block is sized 2 x kBatchMax ints; a wide copy overflowed
+        // it — "chunk next ids: invalid argument", 2026-11-30).
+        chk(cudaMemcpyAsync(batch_[d].next_host, chunk_[d].argmax + (n - 1), sizeof(int),
                             cudaMemcpyDeviceToHost, st),
             "chunk next ids");
-        chk(cudaMemcpyAsync(batch_[d].next_val_host, chunk_[d].argmax_val, n * sizeof(float),
+        chk(cudaMemcpyAsync(batch_[d].next_val_host, chunk_[d].argmax_val + (n - 1), sizeof(float),
                             cudaMemcpyDeviceToHost, st),
             "chunk next vals");
       }
@@ -484,9 +487,8 @@ bool Decoder::step_chunk(const int* ids, int n, int pos, int* next, std::string*
       chk(cudaSetDevice(dev1_), "chunk sync device");
       chk(cudaStreamSynchronize(s1_), "chunk sync 1");
       chk(cudaSetDevice(dev0_), "chunk restore device");
-      const int j = n - 1;
-      const int win = batch_[1].next_val_host[j] > batch_[0].next_val_host[j] ? 1 : 0;
-      *next = batch_[win].next_host[j] + (win ? head_.rows[0] : 0);
+      const int win = batch_[1].next_val_host[0] > batch_[0].next_val_host[0] ? 1 : 0;
+      *next = batch_[win].next_host[0] + (win ? head_.rows[0] : 0);
     }
     return true;
   } catch (const std::exception& e) {
