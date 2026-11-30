@@ -1205,7 +1205,7 @@ const PlacedTensor* Decoder::plane(const std::string& name, int span) const {
 }
 
 void* Decoder::span_base(int span) const {
-  return arena_->spans[std::size_t(span)].device;
+  return arena_->spans[std::size_t(span_of_[span])].device;
 }
 
 const float* Decoder::f32(const std::string& name, bool plus_one) {
@@ -1257,6 +1257,10 @@ float Decoder::scalar(const std::string& name, float fallback) const {
 bool Decoder::init(const TextArena& arena, int max_pos, std::string* error) {
   try {
     arena_ = &arena;
+    layer_split_ = arena.mode == PlacementMode::LayerParallel;
+    if (layer_split_) {
+      for (int l = 0; l < LAYERS + MTP_LAYERS; ++l) layer_span_[l] = l < LAYERS / 2 ? 0 : 1;
+    }
     max_pos_ = max_pos;
     dev0_ = arena.spans.empty() ? 0 : arena.spans[0].cuda_device;
     dev1_ = arena.spans.size() > 1 ? arena.spans[1].cuda_device : dev0_;

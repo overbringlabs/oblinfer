@@ -646,6 +646,13 @@ class Decoder {
   float* gdn_state_ = nullptr;   // [NUM_LINEAR_LAYERS, LIN_VALUE_HEADS, LIN_KEY_DIM, LIN_VALUE_DIM]
   float* conv_state_ = nullptr;  // [NUM_LINEAR_LAYERS, CONV_K - 1, LIN_CONV_DIM]
 
+  // Layer split: a logical span is a role (primary, peer), and the table says which physical arena plays it for
+  // the layer being run. Under every other layout the map is the identity and never moves, so all the code that
+  // says "span 0" keeps meaning card 0.
+  int span_of_[2] = {0, 1};
+  int layer_span_[LAYERS + MTP_LAYERS] = {};  // the logical span that owns each layer
+  bool layer_split_ = false;
+
   int dev0_ = 0;
   int dev1_ = 1;
   float* peer_x_ = nullptr;    // device 1: MoE input

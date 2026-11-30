@@ -356,7 +356,10 @@ bool upload_text_model(const std::filesystem::path& snapshot_dir, bool include_m
   // link, and `tp-output` for every plane on the output axis.
   // No override means the topology decides, and on a matching pair that is tensor parallel: measured faster at
   // every depth (166.4 / 158.5 / 118.7 tok/s at 1k / 32k / 258048 against ep's 158.5 / 144.7 / 104.4).
-  PlacementMode mode = PlacementMode::TensorParallelMixed;
+  // The default the parser gives an empty string: the expert split, per the 2026-11-30 ruling (prefill 106.4
+  // ms/block against the mixed layout's 283.2 at 251k, and the only layout that fits a 32 GB pair with a desktop
+  // on one card). The tensor-parallel names stay reachable.
+  PlacementMode mode = PlacementMode::ExpertParallel;
   if (const char* text = std::getenv("QWEN35MOE_SPLIT_MODE")) {
     const std::optional<PlacementMode> parsed = parse_placement_mode(text);
     if (!parsed) return fail("QWEN35MOE_SPLIT_MODE: expected ep, tp, tp-in, tp-output or layer, got " + std::string(text));
