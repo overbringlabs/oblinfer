@@ -37,28 +37,58 @@ bool Decoder::prefill(const int* ids, int len, int pos, int* next, MtpDrafter* d
   }
   int scratch[kBatchMax];
   int last = 0;  // the row of the final chunk that carries the prompt's last token
+  // P3b: QWEN38_PREFILL_CHUNK pins the ingest width (8..kChunkRows); the wide path runs step_chunk —
+  // tile-GEMM spans + chunk GDN scan — while the default stays on the proven step_batch chain.
+  int chunk_rows = kBatchMax;
+  if (const char* e = std::getenv("QWEN38_PREFILL_CHUNK")) {
+    const int v = std::atoi(e);
+    if (v > kBatchMax && v <= kChunkRows) chunk_rows = v;
+  }
   if (drafter) {
     // P1: the carried fc-hidden for the very first chunk. Position pos-1's residual is unknown to a
     // cold fill (the warm chain never runs at p=0 either), so row 0 of chunk 0 gets zeros; every
-    // later chunk carries the true residual of its predecessor's last row. The batch scratch is
-    // lazily created by step_batch and hshift lives in it, so make sure it exists before touching it.
-    if (!ensure_batch_scratch(error)) return false;
-    use(1);
-    if (cudaMemsetAsync(batch_[1].hshift + std::size_t(kBatchMax) * Qwen38Shape::HIDDEN, 0,
-                        sizeof(float) * Qwen38Shape::HIDDEN, stream(1)) != cudaSuccess) {
-      if (error) *error = "prefill: carried residual clear failed";
-      return false;
+    // later chunk carries the true residual of its predecessor's last row. The hshift tile lives in
+    // whichever scratch the driver mode allocates lazily, so make sure that one exists first.
+    if (chunk_rows > kBatchMax) {
+      if (!ensure_chunk_scratch(error)) return false;
+      use(1);
+      if (cudaMemsetAsync(chunk_[1].hshift + std::size_t(kChunkRows) * Qwen38Shape::HIDDEN, 0,
+                          sizeof(float) * Qwen38Shape::HIDDEN, stream(1)) != cudaSuccess) {
+        if (error) *error = "prefill: carried residual clear failed";
+        return false;
+      }
+    } else {
+      if (!ensure_batch_scratch(error)) return false;
+      use(1);
+      if (cudaMemsetAsync(batch_[1].hshift + std::size_t(kBatchMax) * Qwen38Shape::HIDDEN, 0,
+                          sizeof(float) * Qwen38Shape::HIDDEN, stream(1)) != cudaSuccess) {
+        if (error) *error = "prefill: carried residual clear failed";
+        return false;
+      }
     }
   }
   for (int p = 0; p < len;) {
-    const int n = std::min(len - p, kBatchMax);
-    if (!step_batch(ids + p, n, pos + p, scratch, error)) return false;
+    const int n = std::min(len - p, chunk_rows);
+    const bool wide = n > kBatchMax;
+    if (wide) {
+      // P3b wide ingest: tile-GEMM spans + chunk GDN scan. The head runs only on the final chunk.
+      int seed_row = -1;
+      if (!step_chunk(ids + p, n, pos + p, p + n >= len ? &seed_row : nullptr, error)) return false;
+      if (p + n >= len) {
+        scratch[0] = seed_row;  // continuation of the prompt's last row
+        last = 0;
+      }
+    } else if (!step_batch(ids + p, n, pos + p, scratch, error)) {
+      return false;
+    }
     if (drafter) {
       use(1);
       const cudaStream_t st = stream(1);
-      float* hs = batch_[1].hshift;
-      const float* carry = hs + std::size_t(kBatchMax) * Qwen38Shape::HIDDEN;
-      const float* res = batch_hidden(1);  // valid until the next step_batch
+      float* hs = wide ? chunk_[1].hshift : batch_[1].hshift;
+      const float* carry = hs + std::size_t(wide ? kChunkRows : kBatchMax) * Qwen38Shape::HIDDEN;
+      // The chunk's residual rows: step_chunk leaves chunk_[1].x as the final trunk residual per row;
+      // batch mode reads the batch scratch. Both valid until the next ingest call.
+      const float* res = wide ? chunk_[1].x : batch_hidden(1);
       if (cudaMemcpyAsync(hs, carry, sizeof(float) * Qwen38Shape::HIDDEN, cudaMemcpyDeviceToDevice, st) !=
           cudaSuccess) {
         if (error) *error = "prefill: shift copy failed";

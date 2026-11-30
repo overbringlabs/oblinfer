@@ -65,6 +65,17 @@ class Decoder {
   // cache rows from the chunk's own residual tile — the same rows draft_chain would have stored.
   bool prefill(const int* ids, int len, int pos, int* next, std::string* error);
   bool prefill(const int* ids, int len, int pos, int* next, MtpDrafter* drafter, std::string* error);
+
+  // Phase 5 P3b: one wide chunk (1..kChunkRows rows) of teacher-forced tokens through the whole trunk,
+  // dense spans on the prefill-width tile GEMM (kernels/prefill), GDN through the chunk scan (one state
+  // pass per layer), attention in 8-row sub-blocks so a chunk's rows are causal within it. The batched
+  // verify kernel caps at BATCH_MAX rows by its partial layout; the sub-block loop is the sibling pack's
+  // answer, kept until the flash port replaces it. Eager, like step_batch.
+  bool step_chunk(const int* ids, int n, int pos, int* next, std::string* error);
+  // The chunk's trunk residual rows [n, HIDDEN] on one span (the drafter fill's hidden feed).
+  const float* chunk_residual(int d) const { return chunk_[d].x; }
+
+  static constexpr int kChunkRows = 64;
   // ---- the graph hooks of decode_graph.h (the capture module drives enqueue on one card's stream;
   // everything else here is the pack's own business) ----
   // The trunk residual row of span d after the last step (the MTP chain's h_0 input source).
@@ -218,8 +229,8 @@ class Decoder {
   static constexpr int kSnapWin = 4;   // 4-D snapshot rows per layer; deeper rejects replay
   struct BatchActs {
     float* x = nullptr;      // [8, HIDDEN] residual
-    float* hshift = nullptr; // [kBatchMax + 1, HIDDEN] prefill's shifted fc-hidden tile; row kBatchMax
-                             // is the carried residual of the previous chunk (P1, prefill.cu)
+    float* hshift = nullptr;  // [kBatchMax + 1, HIDDEN] prefill's shifted fc-hidden tile; row kBatchMax
+                              // is the carried residual of the previous chunk (P1, prefill.cu)
     float* h = nullptr;      // [8, HIDDEN]
     float* h2 = nullptr;     // [8, HIDDEN]
     float* y = nullptr;      // [8, HIDDEN]
@@ -263,6 +274,41 @@ class Decoder {
   // to n rows with explicit strides; y is [n, rows] at row pitch ys.
   void gb(int d, const TpMatmul& m, const float* x, int xs, float* y, int ys, int rows, int n);
   BatchActs batch_[2];
+  // Phase 5 P3b: the wide-chunk twins — same fields, kChunkRows rows, no snapshot buffers (a chunk
+  // never rolls back) and no pinned host arrays (the head's next[] reuses the batch ones at row 0..7
+  // only for the LAST chunk; intermediate chunks produce no visible next id).
+  struct ChunkActs {
+    float* x = nullptr;      // [kChunkRows, HIDDEN] residual (also the drafter fill's feed source)
+    float* hshift = nullptr; // [kChunkRows + 1, HIDDEN] shifted tile; row kChunkRows is the carry
+    float* h = nullptr;
+    float* h2 = nullptr;
+    float* y = nullptr;
+    float* qkvz = nullptr;   // [kChunkRows, LIN_CONV_DIM + LIN_VALUE_DIM_TOT]
+    float* qkv2 = nullptr;
+    float* gq = nullptr;
+    float* gk = nullptr;
+    float* gv = nullptr;
+    float* a = nullptr;
+    float* b = nullptr;
+    float* beta = nullptr;
+    float* g = nullptr;
+    float* gout = nullptr;
+    float* qgate = nullptr;  // [kChunkRows, Q_PROJ_ROWS + 2*KV_DIM]
+    float* q = nullptr;
+    float* gate = nullptr;
+    float* kn = nullptr;
+    float* vn = nullptr;
+    float* attn = nullptr;
+    float* gateup = nullptr;
+    float* inter = nullptr;
+    float* logits = nullptr;  // [kChunkRows, head_rows(d)] — full-vocab would be 64 rows x 248320;
+                              // the head runs ONLY on the final chunk, rows 0..n-1 of it
+    int* ids = nullptr;
+    int* argmax = nullptr;
+    float* argmax_val = nullptr;
+  };
+  ChunkActs chunk_[2];
+  bool ensure_chunk_scratch(std::string* error);
   bool batch_ready_ = false;
   bool build_matmul(const std::vector<TensorSlot>& slots, const std::string& base, Projection p, int rows,
                     int cols, TpMatmul* out, std::string* error, bool is_bf16 = false);

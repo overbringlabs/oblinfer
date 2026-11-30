@@ -1,0 +1,472 @@
+// Phase 5 P3b: the wide-chunk trunk step. One call ingests up to kChunkRows teacher-forced tokens
+// through every layer with the weight traffic of ONE pass: dense spans run on the prefill-width tile
+// GEMM (kernels/prefill, ported in P3a) instead of the per-token GEMV chain, GDN runs through the
+// chunk scan (one state read/write per layer, batch_gdn.cu), and the row-wise helpers the batch
+// kernels cap at 8 rows run as 8-row sub-block loops. The loops are bitwise-safe by construction:
+// gates/gather/norm are per-row stateless, and conv's history pointer advances inside its kernel, so
+// chaining 8-row calls equals one wide call position-for-position.
+//
+// Attention (the 16 full layers) keeps the 8-row sub-block loop: each block stores its cache rows
+// before the next block queries them, so a chunk is causal within itself — the sibling pack's exact
+// construction, until the flash port replaces it with one tiled pass.
+//
+// Contract: eager only; positions contiguous; `next` (optional) is the greedy continuation of the
+// chunk's LAST row, computed only when requested (intermediate chunks skip the head entirely).
+#include "model/decoder.h"
+
+#include "arch/qwen38/kernels/attn/rope_norm.h"
+#include "arch/qwen38/kernels/batch/batch_attn.h"
+#include "arch/qwen38/kernels/batch/batch_gdn.h"
+#include "arch/qwen38/kernels/batch/batch_gemv.h"
+#include "arch/qwen38/kernels/prefill/prefill_gemm.h"
+
+#include <algorithm>
+#include <cstring>
+#include <stdexcept>
+#include <string>
+
+namespace ingine::arch::qwen38 {
+
+using S = Qwen38Shape;
+namespace attn = kernels;  // the pack's attention/rope/elementwise kernel aliases (mirrors decoder.cu)
+
+namespace {
+
+void chk(cudaError_t status, const char* what) {
+  if (status != cudaSuccess) throw std::runtime_error(std::string("chunk: ") + what + ": " + cudaGetErrorString(status));
+}
+
+// qwen38-local twin of decoder.cu's file-static gather: [rows, WQGATE] -> contiguous kn/vn blocks.
+// Copy-first per the house pattern; extraction waits for a second caller.
+__global__ void chunk_qgate_gather_kernel(const float* __restrict__ qgate, float* __restrict__ kn,
+                                          float* __restrict__ vn, int rows, int wqgate, int kq_off,
+                                          int kv_dim) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= rows * 2 * kv_dim) return;
+  const int t = i / (2 * kv_dim);
+  const int j = i - t * 2 * kv_dim;
+  const float* src = qgate + std::size_t(t) * wqgate;
+  if (j < kv_dim) kn[std::size_t(t) * kv_dim + j] = src[kq_off + j];
+  else vn[std::size_t(t) * kv_dim + (j - kv_dim)] = src[kq_off + kv_dim + (j - kv_dim)];
+}
+
+}  // namespace
+
+bool Decoder::ensure_chunk_scratch(std::string* error) {
+  if (chunk_[0].x) return true;
+  const int CR = kChunkRows;
+  const int WQKV = S::LIN_CONV_DIM + S::LIN_VALUE_DIM_TOT;
+  const int WQGATE = Q_PROJ_ROWS + 2 * S::KV_DIM;
+  // (nvcc rejects a member-pointer table over a function-local alias — plain macro walk instead.)
+#define CH_AL(field, floats)                                                       \
+  do {                                                                             \
+    for (int d = 0; d < 2; ++d) {                                                  \
+      use(d);                                                                      \
+      void* p = nullptr;                                                           \
+      if (cudaMalloc(&p, std::size_t(floats) * sizeof(float)) != cudaSuccess) {    \
+        if (error) *error = std::string("chunk scratch alloc: ") + #field;         \
+        return false;                                                              \
+      }                                                                            \
+      owned_.push_back({d == 0 ? dev0_ : dev1_, p});                               \
+      chunk_[d].field = static_cast<float*>(p);                                    \
+    }                                                                              \
+  } while (0)
+  CH_AL(x, std::size_t(CR) * S::HIDDEN);
+  CH_AL(hshift, std::size_t(CR + 1) * S::HIDDEN);
+  CH_AL(h, std::size_t(CR) * S::HIDDEN);
+  CH_AL(h2, std::size_t(CR) * S::HIDDEN);
+  CH_AL(y, std::size_t(CR) * S::HIDDEN);
+  CH_AL(qkvz, std::size_t(CR) * WQKV);
+  CH_AL(qkv2, std::size_t(CR) * S::LIN_CONV_DIM);
+  CH_AL(gq, std::size_t(CR) * LIN_KEY_DIM_TOT);
+  CH_AL(gk, std::size_t(CR) * LIN_KEY_DIM_TOT);
+  CH_AL(gv, std::size_t(CR) * S::LIN_VALUE_DIM_TOT);
+  CH_AL(a, std::size_t(CR) * S::LIN_VALUE_HEADS);
+  CH_AL(b, std::size_t(CR) * S::LIN_VALUE_HEADS);
+  CH_AL(beta, std::size_t(CR) * S::LIN_VALUE_HEADS);
+  CH_AL(g, std::size_t(CR) * S::LIN_VALUE_HEADS);
+  CH_AL(gout, std::size_t(CR) * S::LIN_VALUE_DIM_TOT);
+  CH_AL(qgate, std::size_t(CR) * WQGATE);
+  CH_AL(q, std::size_t(CR) * S::Q_DIM);
+  CH_AL(gate, std::size_t(CR) * S::Q_DIM);
+  CH_AL(kn, std::size_t(CR) * S::KV_DIM);
+  CH_AL(vn, std::size_t(CR) * S::KV_DIM);
+  CH_AL(attn, std::size_t(CR) * S::Q_DIM);
+  CH_AL(gateup, std::size_t(CR) * 2 * S::INTERMEDIATE);
+  CH_AL(inter, std::size_t(CR) * S::INTERMEDIATE);
+  CH_AL(logits, std::size_t(CR) * VOCAB);
+#undef CH_AL
+  for (int d = 0; d < 2; ++d) {
+    use(d);
+    void* ip = nullptr;
+    void* ai = nullptr;
+    if (cudaMalloc(&ip, CR * sizeof(int)) != cudaSuccess || cudaMalloc(&ai, CR * sizeof(int)) != cudaSuccess) {
+      if (error) *error = "chunk ids alloc";
+      return false;
+    }
+    owned_.push_back({d == 0 ? dev0_ : dev1_, ip});
+    owned_.push_back({d == 0 ? dev0_ : dev1_, ai});
+    chunk_[d].ids = static_cast<int*>(ip);
+    chunk_[d].argmax = static_cast<int*>(ai);
+    void* av = nullptr;
+    if (cudaMalloc(&av, CR * sizeof(float)) != cudaSuccess) {
+      if (error) *error = "chunk argmax vals alloc";
+      return false;
+    }
+    owned_.push_back({d == 0 ? dev0_ : dev1_, av});
+    chunk_[d].argmax_val = static_cast<float*>(av);
+  }
+  return true;
+}
+
+bool Decoder::step_chunk(const int* ids, int n, int pos, int* next, std::string* error) {
+  try {
+    if (!ids || n < 1 || n > kChunkRows) throw std::runtime_error("step_chunk: bad arguments");
+    if (pos < 0 || pos + n > max_pos_) throw std::runtime_error("step_chunk: positions leave the cache");
+    if (capturing_) throw std::runtime_error("step_chunk: not while capturing");
+    if (!ensure_batch_scratch(error)) return false;  // bpartial + pinned next host arrays
+    if (!ensure_chunk_scratch(error)) return false;
+    const int WQKV = S::LIN_CONV_DIM + S::LIN_VALUE_DIM_TOT;
+    const int WQGATE = Q_PROJ_ROWS + 2 * S::KV_DIM;
+
+    struct CgView {
+      const void* w;
+      const std::uint8_t* s;
+      float scale;
+      int rows;
+      int cols;
+      int begin;
+      kernels::PrefillWeight type;
+    };
+    auto view = [](const TpMatmul& m, int d) {
+      CgView c;
+      c.w = m.w[d];
+      c.s = m.s[d];
+      c.scale = m.scale;
+      c.rows = m.rows;
+      c.cols = m.span_cols;
+      c.begin = m.span_begin[d];
+      c.type = m.nvfp4() ? kernels::PrefillWeight::Nvfp4 : kernels::PrefillWeight::Fp8;
+      return c;
+    };
+    auto cg = [&](int d, const CgView& m, const float* x, int xs, float* y, int ys, int rows, int rows_n) {
+      kernels::PrefillGemmArgs a;
+      a.w = const_cast<void*>(m.w);
+      a.scales = const_cast<std::uint8_t*>(m.s);
+      a.scale = m.scale;
+      a.x = const_cast<float*>(x + m.begin);
+      a.y = y;
+      a.rows = rows;
+      a.cols = m.cols;
+      a.m = rows_n;
+      a.x_stride = xs;
+      a.y_stride = ys;
+      a.type = m.type;
+      a.mode = kernels::PrefillGemm::Ffma;  // fp32 accumulation: reassociation-class vs the batch path
+      chk(kernels::prefill_gemm(a, stream(d)), "chunk gemm");
+    };
+
+    for (int d = 0; d < 2; ++d) {
+      use(d);
+      chk(cudaMemcpyAsync(chunk_[d].ids, ids, n * sizeof(int), cudaMemcpyHostToDevice, stream(d)),
+          "chunk ids");
+      chk(kernels::embedding_rows(embed_[d], chunk_[d].ids, chunk_[d].x, n, S::HIDDEN, stream(d)),
+          "chunk embed");
+    }
+
+    int lin = 0;
+    for (int l = 0; l < S::LAYERS; ++l) {
+      const TpLayer& t = layers_[l];
+      const bool full = is_full_layer(l);
+      for (int d = 0; d < 2; ++d) {
+        use(d);
+        chk(kernels::rms_norm_rows(chunk_[d].x, t.input_norm[d], chunk_[d].h, n, S::HIDDEN, EPS,
+                                   stream(d)),
+            "chunk input norm");
+      }
+      if (full) {
+        for (int d = 0; d < 2; ++d) {
+          use(d);
+          cg(d, view(t.q_proj, d), chunk_[d].h, S::HIDDEN, chunk_[d].qgate, WQGATE, Q_PROJ_ROWS, n);
+          cg(d, view(t.k_proj, d), chunk_[d].h, S::HIDDEN, chunk_[d].qgate + Q_PROJ_ROWS, WQGATE,
+             S::KV_DIM, n);
+          cg(d, view(t.v_proj, d), chunk_[d].h, S::HIDDEN,
+             chunk_[d].qgate + Q_PROJ_ROWS + S::KV_DIM, WQGATE, S::KV_DIM, n);
+        }
+        for (int d = 0; d < 2; ++d) {
+          use(d);
+          round(d, chunk_[d].qgate, n * WQGATE);
+        }
+        const int cache = l / FULL_ATTENTION_INTERVAL;
+        for (int d = 0; d < 2; ++d) {
+          use(d);
+          ChunkActs& c = chunk_[d];
+          const cudaStream_t st = stream(d);
+          chunk_qgate_gather_kernel<<<(n * 2 * S::KV_DIM + 255) / 256, 256, 0, st>>>(
+              c.qgate, c.kn, c.vn, n, WQGATE, Q_PROJ_ROWS, S::KV_DIM);
+          chk(cudaGetLastError(), "chunk gather k/v");
+          attn::SplitQGateArgs sp;
+          sp.heads = S::HEADS;
+          sp.head_dim = HEAD_DIM;
+          for (int j = 0; j < n; ++j) {
+            sp.qgate = c.qgate + std::size_t(j) * WQGATE;
+            sp.q = c.q + std::size_t(j) * S::Q_DIM;
+            sp.gate = c.gate + std::size_t(j) * S::Q_DIM;
+            chk(attn::split_q_gate(sp, st), "chunk split");
+          }
+          kernels::QkNormRopeRowsArgs rope;
+          rope.q = c.q;
+          rope.k = c.kn;
+          rope.q_weight = t.q_norm[d];
+          rope.k_weight = t.k_norm[d];
+          rope.pos0 = pos;
+          rope.n = n;
+          rope.eps = EPS;
+          chk(kernels::qk_norm_rope_rows(rope, st), "chunk rope");
+          for (int tb = 0; tb < n; tb += kernels::BATCH_MAX) {
+            const int rows = std::min(kernels::BATCH_MAX, n - tb);
+            kernels::BatchAttnArgs ba;
+            ba.q = c.q + std::size_t(tb) * S::Q_DIM;
+            ba.k_new = c.kn + std::size_t(tb) * S::KV_DIM;
+            ba.v_new = c.vn + std::size_t(tb) * S::KV_DIM;
+            ba.k_cache = acts_[d].kv_k[cache];
+            ba.v_cache = acts_[d].kv_v[cache];
+            ba.kv_type_k = kv_type_k_;
+            ba.kv_type_v = kv_type_v_;
+            ba.out = c.attn + std::size_t(tb) * S::Q_DIM;
+            ba.pos0 = pos + tb;
+            ba.max_pos = max_pos_;
+            ba.head_begin = d * (S::HEADS / 2);
+            ba.head_count = S::HEADS / 2;
+            ba.kv_heads = 2;
+            ba.kv_head_base = d * 2;
+            ba.partial = batch_[d].bpartial;
+            ba.n = rows;
+            ba.splits = kernels::batch_verify_wants_mma(ba) ? attn_splits_deep_ : attn_splits_;
+            chk(kernels::batch_attention(ba, st), "chunk attention");
+          }
+          attn::OutputGateArgs og;
+          og.count = (S::HEADS / 2) * HEAD_DIM;
+          for (int j = 0; j < n; ++j) {
+            og.x = c.attn + std::size_t(j) * S::Q_DIM + std::size_t(d) * (S::HEADS / 2) * HEAD_DIM;
+            og.gate = c.gate + std::size_t(j) * S::Q_DIM + std::size_t(d) * (S::HEADS / 2) * HEAD_DIM;
+            chk(attn::output_gate(og, st), "chunk outgate");
+          }
+          cg(d, view(t.o_proj, d), c.attn, S::Q_DIM, c.y, S::HIDDEN, S::HIDDEN, n);
+        }
+        for (int d = 0; d < 2; ++d) {
+          use(d);
+          round(d, chunk_[d].y, n * S::HIDDEN);
+        }
+      } else {
+        for (int d = 0; d < 2; ++d) {
+          use(d);
+          cg(d, view(t.in_qkv, d), chunk_[d].h, S::HIDDEN, chunk_[d].qkvz, WQKV, S::LIN_CONV_DIM, n);
+          cg(d, view(t.in_z, d), chunk_[d].h, S::HIDDEN, chunk_[d].qkvz + S::LIN_CONV_DIM, WQKV,
+             S::LIN_VALUE_DIM_TOT, n);
+        }
+        for (int d = 0; d < 2; ++d) {
+          use(d);
+          round(d, chunk_[d].qkvz, n * WQKV);
+        }
+        for (int d = 0; d < 2; ++d) {
+          use(d);
+          ChunkActs& c = chunk_[d];
+          const cudaStream_t st = stream(d);
+          for (int tb = 0; tb < n; tb += kernels::BATCH_MAX) {
+            const int rows = std::min(kernels::BATCH_MAX, n - tb);
+            kernels::Bf16GemvBatchArgs ga;
+            ga.w = t.in_a[d];
+            ga.x = c.h + std::size_t(tb) * S::HIDDEN;
+            ga.y = c.a + std::size_t(tb) * S::LIN_VALUE_HEADS;
+            ga.rows = LIN_VALUE_HEADS;
+            ga.cols = S::HIDDEN;
+            ga.n = rows;
+            ga.x_stride = S::HIDDEN;
+            ga.y_stride = LIN_VALUE_HEADS;
+            chk(kernels::bf16_gemv_batch(ga, st), "chunk in_a");
+            kernels::Bf16GemvBatchArgs gbb;
+            gbb.w = t.in_b[d];
+            gbb.x = c.h + std::size_t(tb) * S::HIDDEN;
+            gbb.y = c.b + std::size_t(tb) * S::LIN_VALUE_HEADS;
+            gbb.rows = LIN_VALUE_HEADS;
+            gbb.cols = S::HIDDEN;
+            gbb.n = rows;
+            gbb.x_stride = S::HIDDEN;
+            gbb.y_stride = LIN_VALUE_HEADS;
+            chk(kernels::bf16_gemv_batch(gbb, st), "chunk in_b");
+          }
+          float* hist = acts_[d].conv_state + std::size_t(lin) * (CONV_K - 1) * S::LIN_CONV_DIM;
+          for (int tb = 0; tb < n; tb += kernels::BATCH_MAX) {
+            const int rows = std::min(kernels::BATCH_MAX, n - tb);
+            kernels::ConvStepsArgs cv;
+            cv.x = c.qkvz + std::size_t(tb) * WQKV;
+            cv.x_stride = WQKV;
+            cv.weight = t.conv_w[d];
+            cv.history = hist;
+            cv.y = c.qkv2 + std::size_t(tb) * S::LIN_CONV_DIM;
+            cv.conv_dim = S::LIN_CONV_DIM;
+            cv.n = rows;
+            cv.snaps = nullptr;
+            cv.snap_end = 0;
+            chk(kernels::conv_silu_steps(cv, st), "chunk conv");
+          }
+          for (int tb = 0; tb < n; tb += kernels::BATCH_MAX) {
+            const int rows = std::min(kernels::BATCH_MAX, n - tb);
+            kernels::GatherQkvRowsArgs gg;
+            gg.qkv = c.qkv2 + std::size_t(tb) * S::LIN_CONV_DIM;
+            gg.q = c.gq + std::size_t(tb) * LIN_KEY_DIM_TOT;
+            gg.k = c.gk + std::size_t(tb) * LIN_KEY_DIM_TOT;
+            gg.v = c.gv + std::size_t(tb) * S::LIN_VALUE_DIM_TOT;
+            gg.key_heads = LIN_KEY_HEADS;
+            gg.key_dim = LIN_KEY_DIM;
+            gg.value_heads = S::LIN_VALUE_HEADS;
+            gg.value_dim = LIN_VALUE_DIM;
+            gg.rows = rows;
+            gg.qkv_stride = S::LIN_CONV_DIM;
+            gg.grouped = false;
+            chk(kernels::gather_qkv_rows(gg, st), "chunk gather");
+            kernels::GdnGatesRowsArgs gt;
+            gt.a = c.a + std::size_t(tb) * S::LIN_VALUE_HEADS;
+            gt.b = c.b + std::size_t(tb) * S::LIN_VALUE_HEADS;
+            gt.dt_bias = t.dt_bias[d];
+            gt.a_log = t.a_log[d];
+            gt.beta = c.beta + std::size_t(tb) * S::LIN_VALUE_HEADS;
+            gt.g = c.g + std::size_t(tb) * S::LIN_VALUE_HEADS;
+            gt.heads = S::LIN_VALUE_HEADS;
+            gt.rows = rows;
+            chk(kernels::gdn_gates_rows(gt, st), "chunk gates");
+          }
+          kernels::GdnStepsArgs step;
+          step.q = c.gq;
+          step.k = c.gk;
+          step.v = c.gv;
+          step.beta = c.beta;
+          step.g = c.g;
+          step.state = acts_[d].gdn_state +
+                       std::size_t(lin) * S::LIN_VALUE_HEADS * LIN_KEY_DIM * LIN_VALUE_DIM;
+          step.out = c.gout;
+          step.v_heads = S::LIN_VALUE_HEADS;
+          step.n = n;
+          step.snaps = nullptr;
+          step.snap_end = 0;
+          chk(kernels::gdn_recurrent_chunk(step, st), "chunk gdn scan");
+          for (int tb = 0; tb < n; tb += kernels::BATCH_MAX) {
+            const int rows = std::min(kernels::BATCH_MAX, n - tb);
+            kernels::GatedNormRowsArgs gn;
+            gn.x = c.gout + std::size_t(tb) * S::LIN_VALUE_DIM_TOT;
+            gn.z = c.qkvz + std::size_t(tb) * WQKV + S::LIN_CONV_DIM;
+            gn.z_stride = WQKV;
+            gn.weight = t.gdn_norm[d];
+            gn.heads = S::LIN_VALUE_HEADS;
+            gn.v_dim = LIN_VALUE_DIM;
+            gn.rows = rows;
+            gn.eps = EPS;
+            chk(kernels::gated_norm_rows(gn, st), "chunk gated norm");
+          }
+          cg(d, view(t.out_proj, d), c.gout, S::LIN_VALUE_DIM_TOT, c.y, S::HIDDEN, S::HIDDEN, n);
+        }
+        for (int d = 0; d < 2; ++d) {
+          use(d);
+          round(d, chunk_[d].y, n * S::HIDDEN);
+        }
+        ++lin;
+      }
+      for (int d = 0; d < 2; ++d) {
+        use(d);
+        ChunkActs& c = chunk_[d];
+        const cudaStream_t st = stream(d);
+        for (int j = 0; j < n; ++j)
+          chk(attn::axpy(c.x + std::size_t(j) * S::HIDDEN, c.y + std::size_t(j) * S::HIDDEN, 1.0f,
+                         S::HIDDEN, st),
+              "chunk attn residual");
+        chk(kernels::rms_norm_rows(c.x, t.post_norm[d], c.h2, n, S::HIDDEN, EPS, st), "chunk post norm");
+      }
+      for (int d = 0; d < 2; ++d) {
+        use(d);
+        cg(d, view(t.gate, d), chunk_[d].h2, S::HIDDEN, chunk_[d].gateup, 2 * S::INTERMEDIATE,
+           S::INTERMEDIATE, n);
+        cg(d, view(t.up, d), chunk_[d].h2, S::HIDDEN, chunk_[d].gateup + S::INTERMEDIATE,
+           2 * S::INTERMEDIATE, S::INTERMEDIATE, n);
+      }
+      for (int d = 0; d < 2; ++d) {
+        use(d);
+        round(d, chunk_[d].gateup, n * 2 * S::INTERMEDIATE);
+      }
+      for (int d = 0; d < 2; ++d) {
+        use(d);
+        ChunkActs& c = chunk_[d];
+        const cudaStream_t st = stream(d);
+        for (int j = 0; j < n; ++j)
+          chk(attn::silu_mul(c.inter + std::size_t(j) * S::INTERMEDIATE,
+                             c.gateup + std::size_t(j) * 2 * S::INTERMEDIATE,
+                             c.gateup + std::size_t(j) * 2 * S::INTERMEDIATE + S::INTERMEDIATE,
+                             S::INTERMEDIATE, st),
+              "chunk silu");
+        cg(d, view(t.down, d), c.inter, S::INTERMEDIATE, c.y, S::HIDDEN, S::HIDDEN, n);
+      }
+      for (int d = 0; d < 2; ++d) {
+        use(d);
+        round(d, chunk_[d].y, n * S::HIDDEN);
+      }
+      for (int d = 0; d < 2; ++d) {
+        use(d);
+        ChunkActs& c = chunk_[d];
+        const cudaStream_t st = stream(d);
+        for (int j = 0; j < n; ++j)
+          chk(attn::axpy(c.x + std::size_t(j) * S::HIDDEN, c.y + std::size_t(j) * S::HIDDEN, 1.0f,
+                         S::HIDDEN, st),
+              "chunk mlp residual");
+      }
+    }
+
+    for (int d = 0; d < 2; ++d) {
+      use(d);
+      chk(kernels::rms_norm_rows(chunk_[d].x, final_norm_[d], chunk_[d].h, n, S::HIDDEN, EPS,
+                                 stream(d)),
+          "chunk final norm");
+    }
+    if (next) {
+      for (int d = 0; d < 2; ++d) {
+        use(d);
+        const cudaStream_t st = stream(d);
+        for (int tb = 0; tb < n; tb += kernels::BATCH_MAX) {
+          const int rows = std::min(kernels::BATCH_MAX, n - tb);
+          kernels::Nvfp4GemvBatchArgs g;
+          g.w = head_.w[d];
+          g.scales = head_.s[d];
+          g.scale = head_.scale;
+          g.x = chunk_[d].h + std::size_t(tb) * S::HIDDEN;
+          g.y = chunk_[d].logits + std::size_t(tb) * head_.rows[d];
+          g.rows = head_.rows[d];
+          g.cols = S::HIDDEN;
+          g.n = rows;
+          g.y_stride = head_.rows[d];
+          chk(kernels::nvfp4_gemv_batch(g, st), "chunk head");
+          chk(kernels::argmax_rows(chunk_[d].logits + std::size_t(tb) * head_.rows[d], rows,
+                                   head_.rows[d], chunk_[d].argmax + tb, chunk_[d].argmax_val + tb, st),
+              "chunk argmax");
+        }
+        chk(cudaMemcpyAsync(batch_[d].next_host, chunk_[d].argmax, n * sizeof(int),
+                            cudaMemcpyDeviceToHost, st),
+            "chunk next ids");
+        chk(cudaMemcpyAsync(batch_[d].next_val_host, chunk_[d].argmax_val, n * sizeof(float),
+                            cudaMemcpyDeviceToHost, st),
+            "chunk next vals");
+      }
+      chk(cudaStreamSynchronize(s0_), "chunk sync 0");
+      chk(cudaSetDevice(dev1_), "chunk sync device");
+      chk(cudaStreamSynchronize(s1_), "chunk sync 1");
+      chk(cudaSetDevice(dev0_), "chunk restore device");
+      const int j = n - 1;
+      const int win = batch_[1].next_val_host[j] > batch_[0].next_val_host[j] ? 1 : 0;
+      *next = batch_[win].next_host[j] + (win ? head_.rows[0] : 0);
+    }
+    return true;
+  } catch (const std::exception& e) {
+    if (error) *error = e.what();
+    return false;
+  }
+}
+
+}  // namespace ingine::arch::qwen38

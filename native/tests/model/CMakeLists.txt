@@ -131,7 +131,7 @@ ingine_add_test(NAME model_qwen38_placement SOURCES test_qwen38_placement.cpp LI
 # sm_120 cards and a DaisyRose snapshot (QWEN38_SNAPSHOT or the built-in supra hub path); skips cleanly
 # without either. Runs through /tmp/gpu-run.sh on supra (one 20-GB model per box at a time).
 ingine_add_test(NAME model_qwen38_load SOURCES test_qwen38_load.cpp
-  LIBS qwen38_decoder qwen38_batch qwen38_uploader qwen38_collective qwen38_attn qwen38_placement qwen38_names
+  LIBS qwen38_decoder qwen38_prefill qwen38_batch qwen38_uploader qwen38_collective qwen38_attn qwen38_placement qwen38_names
        ingine_core ingine_kernels_gdn ingine_kernels_quant ingine_kernels_dense_ops CUDA::cudart
   GPU MODEL TIMEOUT 3600)
 
@@ -140,19 +140,19 @@ ingine_add_test(NAME model_qwen38_load SOURCES test_qwen38_load.cpp
 # value-pres conversions replicated). Bounded residual ratio proves the row layouts, both group maps,
 # the interleaved halves and the delta rule at the wiring level, layer by layer. Skips cleanly.
 ingine_add_test(NAME model_qwen38_layers_double SOURCES test_qwen38_layers_double.cpp
-  LIBS qwen38_decoder qwen38_batch qwen38_uploader qwen38_collective qwen38_attn qwen38_placement qwen38_names
+  LIBS qwen38_decoder qwen38_prefill qwen38_batch qwen38_uploader qwen38_collective qwen38_attn qwen38_placement qwen38_names
        ingine_core ingine_kernels_gdn ingine_kernels_quant ingine_kernels_dense_ops CUDA::cudart
   MODEL ORACLE TIMEOUT 3600)
 
 # Phase 3 depth bench: synthetic-depth decode tok/s + rounds/token, the row scoreboard rigs parse.
 ingine_add_test(NAME model_qwen38_bench SOURCES test_qwen38_bench.cpp
-  LIBS qwen38_decoder qwen38_batch qwen38_uploader qwen38_collective qwen38_attn qwen38_placement qwen38_names
+  LIBS qwen38_decoder qwen38_prefill qwen38_batch qwen38_uploader qwen38_collective qwen38_attn qwen38_placement qwen38_names
        ingine_core ingine_kernels_gdn ingine_kernels_quant ingine_kernels_dense_ops CUDA::cudart
   GPU MODEL TIMEOUT 3600)
 
 # Phase 4-A drafter gate: greedy anchor run, teacher-forced MTP chains, per-depth alpha and E(n).
 ingine_add_test(NAME model_qwen38_mtp SOURCES test_qwen38_mtp.cpp
-  LIBS qwen38_decoder qwen38_batch qwen38_uploader qwen38_collective qwen38_attn qwen38_placement qwen38_names
+  LIBS qwen38_decoder qwen38_prefill qwen38_batch qwen38_uploader qwen38_collective qwen38_attn qwen38_placement qwen38_names
        ingine_core ingine_kernels_gdn ingine_kernels_quant ingine_kernels_dense_ops CUDA::cudart
   GPU MODEL TIMEOUT 3600)
 
@@ -172,7 +172,7 @@ target_link_libraries(model_qwen35moe_step_batch PRIVATE qwen35moe_mtp qwen35moe
 # per-token step() ingest on a real greedy stream: next-id and 16-token continuation parity at
 # L in {512, 1003 (ragged tail), 1024, 4096}, plus the per-token and chunked ingest rates.
 ingine_add_test(NAME model_qwen38_prefill SOURCES test_qwen38_prefill.cpp
-  LIBS qwen38_decoder qwen38_batch qwen38_uploader qwen38_collective qwen38_attn qwen38_placement qwen38_names
+  LIBS qwen38_decoder qwen38_prefill qwen38_batch qwen38_uploader qwen38_collective qwen38_attn qwen38_placement qwen38_names
        ingine_core ingine_kernels_gdn ingine_kernels_quant ingine_kernels_dense_ops CUDA::cudart
   GPU MODEL TIMEOUT 3600)
 
@@ -180,14 +180,14 @@ ingine_add_test(NAME model_qwen38_prefill SOURCES test_qwen38_prefill.cpp
 # prompt out to QWEN38_CORPUS_N ids (default 131072), checkpointed to QWEN38_CORPUS_FILE every 8192 ids
 # (reboot-resumable: supra's /tmp has been wiped three times since 2026-11-29). One-off background row.
 ingine_add_test(NAME model_qwen38_corpus SOURCES test_qwen38_corpus.cpp
-  LIBS qwen38_decoder qwen38_batch qwen38_uploader qwen38_collective qwen38_attn qwen38_placement qwen38_names
+  LIBS qwen38_decoder qwen38_prefill qwen38_batch qwen38_uploader qwen38_collective qwen38_attn qwen38_placement qwen38_names
        ingine_core ingine_kernels_gdn ingine_kernels_quant ingine_kernels_dense_ops CUDA::cudart
   GPU MODEL TIMEOUT 7200)
 
 # Phase 5 P2: speculative decode measured on a REAL long prompt (the session corpus ids file), with the
 # ids-identical-to-greedy invariant re-asserted at depth. Sequential double-decoder passes (memory).
 ingine_add_test(NAME model_qwen38_spec_depth SOURCES test_qwen38_spec_depth.cpp
-  LIBS qwen38_decoder qwen38_batch qwen38_uploader qwen38_collective qwen38_attn qwen38_placement qwen38_names
+  LIBS qwen38_decoder qwen38_prefill qwen38_batch qwen38_uploader qwen38_collective qwen38_attn qwen38_placement qwen38_names
        ingine_core ingine_kernels_gdn ingine_kernels_quant ingine_kernels_dense_ops CUDA::cudart
   GPU MODEL TIMEOUT 7200)
 
@@ -225,4 +225,9 @@ ingine_add_test(NAME model_nemotron_h_prefill SOURCES test_nemotron_h_prefill.cp
 
 ingine_add_test(NAME model_nemotron_h_mtp SOURCES test_nemotron_h_mtp.cpp
                 LIBS nemotron_h_mtp nemotron_h_decoder nemotron_h_attn nemotron_h_moe nemotron_h_uploader ingine_kernels_quant CUDA::cudart
+                GPU MODEL ORACLE TIMEOUT 1800)
+
+# Lightning DFlash block drafter: real draft checkpoint + target lm_head, six-layer FP64 oracle, loader refusals.
+ingine_add_test(NAME model_nemotron_h_dflash SOURCES test_nemotron_h_dflash.cpp
+                LIBS nemotron_h_dflash nemotron_h_decoder nemotron_h_mtp nemotron_h_attn ingine_kernels_quant ingine_core CUDA::cudart
                 GPU MODEL ORACLE TIMEOUT 1800)
