@@ -86,3 +86,14 @@ target_include_directories(nemotron_h_dflash PUBLIC
   ${PROJECT_SOURCE_DIR}/third_party)
 target_link_libraries(nemotron_h_dflash PUBLIC nemotron_h_config nemotron_h_data qwen35moe_dflash_kernels
                       ingine_kernels_dense_ops ingine_kernels_quant ingine_core CUDA::cudart)
+
+# One-request generator (the make_generator entry point ingine-serve links when this pack is selected).
+add_library(nemotron_h_model STATIC model/generator.cpp)
+target_include_directories(nemotron_h_model PUBLIC
+  ${CMAKE_CURRENT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include)
+target_link_libraries(nemotron_h_model PUBLIC nemotron_h_config nemotron_h_data nemotron_h_uploader
+                      nemotron_h_decoder nemotron_h_prefill nemotron_h_mtp nemotron_h_dflash
+                      ingine_kernels_dense_ops ingine_core CUDA::cudart)
+if(INGINE_ARCH_PACK STREQUAL "nemotron_h")
+  add_library(ingine_model ALIAS nemotron_h_model)
+endif()

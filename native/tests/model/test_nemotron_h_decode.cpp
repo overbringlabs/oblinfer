@@ -4,6 +4,7 @@
 #include "arch/nemotron_h/model/config.h"
 #include "arch/nemotron_h/model/decoder.h"
 #include "arch/nemotron_h/model/uploader.h"
+#include "ingine/generator.h"
 #include "kernels/dense/dense_ops.h"
 
 #include <cuda_runtime.h>
@@ -79,6 +80,44 @@ std::vector<int> continuation(const std::filesystem::path& dir, const ResolvedCo
   return out;
 }
 
+void check_generator(const char* dir) {
+  model::RuntimeOptions o;
+  o.model_dir = dir;
+  o.second_gpu = 1;
+  o.spec = true;
+  std::unique_ptr<model::Generator> g;
+  try {
+    g = model::make_generator(o);
+  } catch (const std::exception& e) {
+    throw std::runtime_error(std::string("make_generator: ") + e.what());
+  }
+  expect(g->model_id() == "nemotron-h-lightning-30b", "generator model_id");
+  expect(g->max_model_len() > 0, "generator max_model_len");
+
+  std::vector<int32_t> prompt(32);
+  for (std::size_t i = 0; i < prompt.size(); ++i) prompt[i] = static_cast<int32_t>(1 + i * 7);
+  int emitted = 0;
+  const auto stats = g->generate(prompt, 1, model::Sampling{}, {}, [&](std::span<const int32_t> tokens) {
+    emitted += static_cast<int>(tokens.size());
+    return true;
+  });
+  expect(emitted >= 1, "generator emitted a token");
+  expect(stats.prefill_seconds > 0, "generator prefill_seconds > 0");
+  expect(stats.decode_seconds > 0, "generator decode_seconds > 0");
+
+  model::RuntimeOptions bad;
+  bad.model_dir = dir;
+  bad.second_gpu = 1;
+  bad.kv_split = true;
+  bool rejected = false;
+  try {
+    auto unsupported = model::make_generator(bad);
+  } catch (const std::invalid_argument&) {
+    rejected = true;
+  }
+  expect(rejected, "generator rejects kv_split in this pack");
+}
+
 }  // namespace
 
 int main() {
@@ -93,6 +132,7 @@ int main() {
     return 77;
   }
   try {
+    check_generator(dir);
     const ResolvedConfig cfg = resolve_config(dir);
     check_expert_layout(dir, cfg);
     const std::vector<int> prompt{1,  42, 7,   19, 256, 3, 88, 1024,
@@ -106,16 +146,18 @@ int main() {
     for (void* p : aux) all_aux = all_aux && p != nullptr;
     expect(all_aux, "capture_aux fills 12 non-null pointers");
 
-    WeightBlock block;
-    std::string error;
-    if (!upload_nemotron_model(dir, cfg, 1, &block, &error)) throw std::runtime_error(error);
-    NemotronDecoder decoder(std::move(block), cfg, 1);
     bool rejected = false;
-    try {
-      std::vector<float> logits;
-      decoder.step(1, cfg.max_pos, &logits);
-    } catch (const std::runtime_error&) {
-      rejected = true;
+    {
+      WeightBlock block;
+      std::string error;
+      if (!upload_nemotron_model(dir, cfg, 1, &block, &error)) throw std::runtime_error(error);
+      NemotronDecoder decoder(std::move(block), cfg, 1);
+      try {
+        std::vector<float> logits;
+        decoder.step(1, cfg.max_pos, &logits);
+      } catch (const std::runtime_error&) {
+        rejected = true;
+      }
     }
     expect(rejected, "step rejects pos >= cfg.max_pos");
   } catch (const std::exception& e) {
