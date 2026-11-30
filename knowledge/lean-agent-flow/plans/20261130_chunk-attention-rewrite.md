@@ -89,3 +89,26 @@ and it is the remaining step of this plan.
 At 131k attention is ~80% of a prefill block on turbo and it grew 2.2x for 4x the depth, so a large part of the
 per-block attention cost does not scale with positions. The exchange's two halves (hop 6.8, merge 20) are the
 second item at 15% and are exactly what the layer split removes. Everything else is flat and small.
+
+## The rewrite's premises are all falsified (2026-11-30)
+
+| change to the chunk attention | result on turbo |
+|---|---|
+| split columns 35 -> 8 | decode 115 -> 66 tok/s, verify worse |
+| KV value at q4_0 (K8V4) | +1.2% prefill (noise); attention not KV-bandwidth-bound |
+| `ldmatrix.trans` for the value operand | -2% (noise) |
+| one warp a head, no shared score, one barrier a tile | neutral at 32k, noise at 131k; 255 registers, no spill |
+| two blocks an SM (half a group a block) | 107.00 vs 107.14 ms/block (noise) |
+| chunk width 128 / 256 / 512 | 256 best (128 and 512 both worse) |
+| **bf16 cache staging instead of decoding q8** | **attn 60.45 vs 62.00 ms (2.4%)** |
+
+The last one is the informative one: if the staging decode dominated, removing it entirely would have moved the
+stage by tens of percent. It moves it by 2.4%. Combined with the barrier and operand-assembly results, the chunk
+attention's time is the mma plus shared-load stream itself, running at ~53% of fp16 peak, and no structural knob
+on this arrangement moves it.
+
+The reference's exact transposed arrangement (Q as B, C->B conversion for the probabilities) is the one thing not
+tried. On this evidence it is a multi-day rewrite whose nearby relatives all measured flat, and the expected
+landing (~70% of peak, 105 s -> 92 s at 251k) still trails llama.cpp's 80 s. Recommendation: stop the rewrite and
+spend the budget where the measurements point -- the layer split (15% of a turbo block: hop 6.8 + merge 20 ms at
+131k) and the dense stages.
