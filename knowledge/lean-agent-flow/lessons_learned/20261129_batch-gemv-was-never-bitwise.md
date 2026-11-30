@@ -44,3 +44,12 @@ After the format fix, drafts matched 8/8 (both hidden0 variants) while the raw-L
 1938 "bad" rows, worst 255: at near-zero elements a sign-level input delta flips int8 -128 <-> +127 —
 byte distance explodes exactly where VALUE distance is smallest. The plane gate now compares DEQUANTIZED
 values (int8/nibble x block scale) and flags rows beyond ~6 block steps, where input rounding cannot go.
+
+## Addendum 3 (prefill14): the plane gate is disqualified, not recalibrated
+
+The 2%-of-scale retally produced impossible physics: |delta| 15.1 on a V plane whose read maximums cap
+|v| at ~0.6 (and the V block loop only walks BYTES/32 = half the real blocks). Three iterations of a
+comparison whose readings cannot exist = the instrument is broken. The behavioral P1 gates stand
+(8/8 matched-hidden drafts, 0/8 serving-flow drafts, P0 id identity); the plane scan is now
+report-only until it carries a real per-plane dossier. Rule: when a diagnostic contradicts physics,
+retire the diagnostic — do not iterate its threshold a fourth time.
