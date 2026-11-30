@@ -31,8 +31,11 @@ class NemotronDecoder {
   // positions, a cache band overrun, or a CUDA failure. `stream` is accepted for call-site symmetry; the step
   // uses the two device streams created at init so cross-span hops stay ordered by events.
   void step(int32_t token, int64_t pos, std::vector<float>* logits, cudaStream_t stream = nullptr);
+  // Advances Mamba states and attention caches for `n` consecutive positions starting at `start_pos`.
+  void prefill_chunk(const int32_t* ids, int64_t start_pos, int n, cudaStream_t stream = nullptr);
   void capture_aux(std::array<void*, 12>* out) const;
   int layer_device(int layer) const;
+  const ResolvedConfig& config() const { return cfg_; }
 
  private:
   struct Layer {
@@ -113,7 +116,8 @@ class NemotronDecoder {
   float* f32_from_bf16(const std::string& name, int span, int count);
   void own(int device, void* p);
   void add_into(int span, float* x, const float* y, int n);
-  int hop_to(int to, int from);
+  int hop_to(int to, int from, int tokens = 1);
+  int hop_to(int to, int from, float* dst, const float* src, int tokens);
   void build_tables();
   void build_buffers();
 };

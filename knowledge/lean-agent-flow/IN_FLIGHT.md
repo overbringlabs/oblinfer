@@ -37,8 +37,8 @@ Also: a `llama-server` on supra holding ~27 GB is the owner's own work and outra
 allocate, wait for it to go rather than competing — and never kill it.
 
 ```
-## agent: nemotron-h-full   since: 2026-11-30T14:50Z (updated 15:30Z)
-writing: native/src/arch/nemotron_h/{CMakeLists.txt,model/decoder.h,model/decoder.cu,model/placement.cpp,model/uploader.cpp,kernels/mamba/mamba.cu,kernels/moe/experts.cu}, native/tests/model/{CMakeLists.txt,test_nemotron_h_decode.cpp}, .superpowers/sdd/20261130_nemotron_h-full-spec.plan/progress.md
-next:    Task 9 final ctest + commit; then Task 10
+## agent: nemotron-h-full   since: 2026-11-30T14:50Z (updated 16:15Z)
+writing: native/src/arch/nemotron_h/{CMakeLists.txt,model/decoder.h,model/decoder.cu,model/prefill.h,model/prefill.cu}, native/tests/model/{CMakeLists.txt,test_nemotron_h_prefill.cpp}, .superpowers/sdd/20261130_nemotron_h-full-spec.plan/progress.md
+next:    Task 10 ctest + commit; then Task 11
 released: (nothing)
 ```

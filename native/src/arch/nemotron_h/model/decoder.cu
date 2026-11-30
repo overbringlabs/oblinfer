@@ -1,6 +1,7 @@
 #include "arch/nemotron_h/model/decoder.h"
 
 #include "kernels/attn/decode_attn.h"
+#include "kernels/attn/prefill_attn.h"
 #include "kernels/dense/dense_ops.h"
 #include "kernels/moe/router.h"
 #include "kernels/quant/gemv.h"
@@ -140,13 +141,17 @@ float* NemotronDecoder::f32_from_bf16(const std::string& name, int span, int cou
   return static_cast<float*>(p);
 }
 
-int NemotronDecoder::hop_to(int to, int from) {
+int NemotronDecoder::hop_to(int to, int from, int tokens) {
+  return hop_to(to, from, acts_[to].x, acts_[from].x, tokens);
+}
+
+int NemotronDecoder::hop_to(int to, int from, float* dst, const float* src, int tokens) {
   if (to == from) return from;
   check(cudaSetDevice(dev_[from]), "cudaSetDevice");
   check(cudaEventRecord(event_[from], stream_[from]), "event record");
   check(cudaSetDevice(dev_[to]), "cudaSetDevice");
   check(cudaStreamWaitEvent(stream_[to], event_[from], 0), "event wait");
-  check(cudaMemcpyAsync(acts_[to].x, acts_[from].x, static_cast<std::size_t>(hidden_) * sizeof(float),
+  check(cudaMemcpyAsync(dst, src, static_cast<std::size_t>(hidden_) * tokens * sizeof(float),
                         cudaMemcpyDeviceToDevice, stream_[to]),
         "cross-device hidden hop");
   return to;
@@ -397,6 +402,167 @@ void NemotronDecoder::step(int32_t token, int64_t pos, std::vector<float>* logit
   check(cudaMemcpyAsync(logits->data(), a.logits, static_cast<std::size_t>(VOCAB) * sizeof(float),
                         cudaMemcpyDeviceToHost, stream_[0]), "logits copy");
   check(cudaStreamSynchronize(stream_[0]), "logits sync");
+}
+
+void NemotronDecoder::prefill_chunk(const int32_t* ids, int64_t pos0, int n, cudaStream_t) {
+  if (ids == nullptr || n <= 0) throw std::runtime_error("nemotron_h prefill: empty chunk");
+  if (pos0 < 0 || pos0 + n > cfg_.max_pos)
+    throw std::runtime_error("nemotron_h prefill: position range outside config ceiling");
+
+  struct Batch {
+    float* x = nullptr;
+    float* h = nullptr;
+    float* q = nullptr;
+    float* k = nullptr;
+    float* v = nullptr;
+    float* attn = nullptr;
+    float* out = nullptr;
+    int* ids = nullptr;
+    float* weights = nullptr;
+  };
+  Batch b[2]{};
+  std::vector<void*> scratch[2];
+  const auto alloc = [&](int span, std::size_t bytes) -> void* {
+    check(cudaSetDevice(dev_[span]), "cudaSetDevice");
+    void* p = nullptr;
+    check(cudaMalloc(&p, bytes), "prefill scratch alloc");
+    scratch[static_cast<std::size_t>(span)].push_back(p);
+    return p;
+  };
+  const std::size_t rows = static_cast<std::size_t>(n);
+  for (int span = 0; span < 2; ++span) {
+    b[span].x = static_cast<float*>(alloc(span, rows * hidden_ * sizeof(float)));
+    b[span].h = static_cast<float*>(alloc(span, rows * hidden_ * sizeof(float)));
+    b[span].q = static_cast<float*>(alloc(span, rows * Q_DIM * sizeof(float)));
+    b[span].k = static_cast<float*>(alloc(span, rows * KV_DIM * sizeof(float)));
+    b[span].v = static_cast<float*>(alloc(span, rows * KV_DIM * sizeof(float)));
+    b[span].attn = static_cast<float*>(alloc(span, rows * Q_DIM * sizeof(float)));
+    b[span].out = static_cast<float*>(alloc(span, rows * hidden_ * sizeof(float)));
+    b[span].ids = static_cast<int*>(alloc(span, rows * max_topk_ * sizeof(int)));
+    b[span].weights = static_cast<float*>(alloc(span, rows * max_topk_ * sizeof(float)));
+  }
+
+  check(cudaSetDevice(dev_[0]), "cudaSetDevice");
+  for (int t = 0; t < n; ++t)
+    check(ingine::kernels::dense::embedding_row(embed_, ids[t], b[0].x + static_cast<std::size_t>(t) * hidden_,
+                                                hidden_, stream_[0]),
+          "embedding");
+
+  int span = 0;
+  for (int l = 0; l < cfg_.layers; ++l) {
+    Layer& layer = layers_[static_cast<std::size_t>(l)];
+    span = hop_to(layer.span, span, b[layer.span].x, b[span].x, n);
+    Acts& a = acts_[static_cast<std::size_t>(span)];  // stream/ones only; rows live in b[span]
+    check(cudaSetDevice(dev_[span]), "cudaSetDevice");
+    for (int t = 0; t < n; ++t)
+      check(rms_norm(b[span].x + static_cast<std::size_t>(t) * hidden_, layer.norm,
+                     b[span].h + static_cast<std::size_t>(t) * hidden_, hidden_, EPS, stream_[span]),
+            "layer norm");
+
+    switch (kind_of(cfg_.shape, l)) {
+      case LayerKind::Mamba: {
+        kernels::MambaCommon common;
+        common.input = b[span].h;
+        common.in_proj = layer.in_proj;
+        common.in_scale = layer.in_scale;
+        common.a_log = layer.a_log;
+        common.dt_bias = layer.dt_bias;
+        common.d = layer.d;
+        common.conv_w = layer.conv_w;
+        common.conv_b = layer.conv_b;
+        common.norm_w = layer.norm_w;
+        common.out_proj = layer.out_proj;
+        common.out_scale = layer.out_scale;
+        common.state = layer.state;
+        common.shape = layer.mamba;
+        common.batch = n;
+        kernels::MambaPrefillArgs args = kernels::prefill_args(common);
+        args.tokens_in = b[span].h;
+        args.out = b[span].out;
+        args.tokens = n;
+        args.chunk = n;
+        kernels::mamba_prefill(args, stream_[span]);
+        break;
+      }
+      case LayerKind::Moe: {
+        kernels::route_moe(layer.gate, layer.bias, b[span].h, n, hidden_, layer.moe, b[span].ids, b[span].weights,
+                           stream_[span]);
+        kernels::MoeStepArgs args;
+        args.x = b[span].h;
+        args.up = layer.up;
+        args.down = layer.down;
+        args.shared_up = layer.shared_up;
+        args.shared_down = layer.shared_down;
+        args.ids = b[span].ids;
+        args.weights = b[span].weights;
+        args.tokens = n;
+        args.hidden = hidden_;
+        args.cfg = layer.moe;
+        args.out = b[span].out;
+        kernels::moe_step(args, stream_[span]);
+        break;
+      }
+      case LayerKind::Attention: {
+        for (int t = 0; t < n; ++t) {
+          const std::size_t row = static_cast<std::size_t>(t);
+          check(gemv_bf16(layer.q_w, b[span].h + row * hidden_, b[span].q + row * Q_DIM, Q_DIM, hidden_,
+                          stream_[span]), "q gemv");
+          check(gemv_bf16(layer.k_w, b[span].h + row * hidden_, b[span].k + row * KV_DIM, KV_DIM, hidden_,
+                          stream_[span]), "k gemv");
+          check(gemv_bf16(layer.v_w, b[span].h + row * hidden_, b[span].v + row * KV_DIM, KV_DIM, hidden_,
+                          stream_[span]), "v gemv");
+          kernels::RopeNormArgs rope;
+          rope.q = b[span].q + row * Q_DIM;
+          rope.k = b[span].k + row * KV_DIM;
+          rope.q_weight = ones_[span];
+          rope.k_weight = ones_[span];
+          rope.heads = heads_;
+          rope.kv_heads = KV_HEADS;
+          rope.head_dim = HEAD_DIM;
+          rope.pos = pos0 + t;
+          kernels::rope_norm(rope, stream_[span]);
+        }
+        kernels::AttnPrefillArgs args;
+        args.q = b[span].q;
+        args.k_new = b[span].k;
+        args.v_new = b[span].v;
+        args.k_cache = layer.kv_k;
+        args.v_cache = layer.kv_v;
+        args.k_scale = layer.k_scale;
+        args.v_scale = layer.v_scale;
+        args.out = b[span].attn;
+        args.pos0 = pos0;
+        args.n = n;
+        args.pos_begin = 0;
+        args.cache_rows = cfg_.max_pos;
+        args.max_pos = cfg_.max_pos;
+        args.heads = heads_;
+        args.kv_heads = KV_HEADS;
+        args.head_dim = HEAD_DIM;
+        if (!kernels::prefill_attn(args, stream_[span]))
+          throw std::runtime_error("nemotron_h prefill: attention cache band overrun at " + std::to_string(pos0));
+        for (int t = 0; t < n; ++t) {
+          const std::size_t row = static_cast<std::size_t>(t);
+          check(gemv_bf16(layer.o_w, b[span].attn + row * Q_DIM, b[span].out + row * hidden_, hidden_, Q_DIM,
+                          stream_[span]), "o gemv");
+        }
+        break;
+      }
+    }
+    add_into(span, b[span].x, b[span].out, static_cast<int>(rows * hidden_));
+    for (int i = 0; i < 12; ++i) {
+      if (aux_layer_[i] != l) continue;
+      check(cudaMemcpyAsync(aux_[static_cast<std::size_t>(i)], b[span].x + (rows - 1) * hidden_,
+                            static_cast<std::size_t>(hidden_) * sizeof(float), cudaMemcpyDeviceToDevice,
+                            stream_[span]), "aux capture");
+    }
+    (void)a;
+  }
+
+  for (int span = 0; span < 2; ++span) {
+    check(cudaSetDevice(dev_[span]), "cudaSetDevice");
+    for (void* p : scratch[static_cast<std::size_t>(span)]) check(cudaFree(p), "prefill scratch free");
+  }
 }
 
 }  // namespace ingine::arch::nemotron_h

@@ -61,3 +61,11 @@ target_include_directories(nemotron_h_decoder PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include)
 target_link_libraries(nemotron_h_decoder PUBLIC nemotron_h_uploader nemotron_h_mamba nemotron_h_moe
                       nemotron_h_attn ingine_kernels_dense_ops ingine_core CUDA::cudart)
+
+# Chunked prefill shares the decoder's layers, states and KV caches.
+add_library(nemotron_h_prefill STATIC model/prefill.cu)
+ingine_cuda_target(nemotron_h_prefill)
+target_include_directories(nemotron_h_prefill PUBLIC
+  ${CMAKE_CURRENT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include)
+target_link_libraries(nemotron_h_prefill PUBLIC nemotron_h_decoder nemotron_h_mamba nemotron_h_moe
+                      nemotron_h_attn ingine_kernels_dense_ops ingine_core CUDA::cudart)
