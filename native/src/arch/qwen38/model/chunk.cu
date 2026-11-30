@@ -65,19 +65,21 @@ __global__ void chunk_qgate_gather_kernel(const float* __restrict__ qgate, float
 }  // namespace
 
 namespace {
-void dump_layers_chunk(int layer, const float* x, int row0, int rows, int dev) {
+void dump_layers_chunk(int layer, const float* x, int row0, int rows, int dev, int pitch = S::HIDDEN) {
   const char* pre = std::getenv("QWEN38_CHUNK_DUMP");
   if (!pre || rows <= 0) return;
   std::string nm = std::string(pre) + ".chunk";
   FILE* f = std::fopen(nm.c_str(), "ab");
   if (!f) return;
-  std::vector<float> host(std::size_t(rows) * S::HIDDEN);
+  std::vector<float> host(std::size_t(rows) * pitch);
   cudaSetDevice(dev);
+  cudaDeviceSynchronize();  // streams are non-blocking: a null-stream copy would race the computes
   cudaMemcpy(host.data(), x, sizeof(float) * host.size(), cudaMemcpyDeviceToHost);
-  unsigned int l = unsigned(layer), r0 = unsigned(row0), rn = unsigned(rows);
+  unsigned int l = unsigned(layer), r0 = unsigned(row0), rn = unsigned(rows), rp = unsigned(pitch);
   std::fwrite(&l, 4, 1, f);
   std::fwrite(&r0, 4, 1, f);
   std::fwrite(&rn, 4, 1, f);
+  std::fwrite(&rp, 4, 1, f);
   std::fwrite(host.data(), 4, host.size(), f);
   std::fclose(f);
 }
@@ -314,6 +316,7 @@ bool Decoder::step_chunk(const int* ids, int n, int pos, int* next, std::string*
           use(d);
           round(d, chunk_[d].y, n * S::HIDDEN);
         }
+      if (std::getenv("QWEN38_CHUNK_DUMP")) dump_layers_chunk(100 + l, chunk_[0].y, pos, n, dev0_);
       } else {
         for (int d = 0; d < 2; ++d) {
           use(d);
@@ -325,6 +328,7 @@ bool Decoder::step_chunk(const int* ids, int n, int pos, int* next, std::string*
           use(d);
           round(d, chunk_[d].qkvz, n * WQKV);
         }
+        if (std::getenv("QWEN38_CHUNK_DUMP")) dump_layers_chunk(300 + l, chunk_[0].qkvz, pos, n, dev0_, WQKV);
         for (int d = 0; d < 2; ++d) {
           use(d);
           ChunkActs& c = chunk_[d];
@@ -422,6 +426,7 @@ bool Decoder::step_chunk(const int* ids, int n, int pos, int* next, std::string*
             step.snaps = nullptr;
             step.snap_end = 0;
             chk(kernels::gdn_recurrent_chunk(step, st), "chunk gdn scan");
+          if (std::getenv("QWEN38_CHUNK_DUMP")) dump_layers_chunk(200 + l, chunk_[0].gout, pos, n, dev0_, S::LIN_VALUE_DIM_TOT);
           }
           for (int tb = 0; tb < n; tb += kernels::BATCH_MAX) {
             const int rows = std::min(kernels::BATCH_MAX, n - tb);

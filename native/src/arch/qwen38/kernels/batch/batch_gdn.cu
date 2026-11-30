@@ -362,9 +362,11 @@ cudaError_t gdn_recurrent_chunk(const GdnStepsArgs& args, cudaStream_t stream) {
     return cudaErrorInvalidValue;
   }
   if (args.n < 1 || args.n > GDN_CHUNK_MAX) return cudaErrorInvalidValue;
-  if (args.v_heads != 32) return cudaErrorInvalidValue;  // this pack's linear_value_num_heads
+  // Shape27 runs 48 value heads, Shape9/4 run 32; the steps kernel already branches the same way.
+  if (args.v_heads != 32 && args.v_heads != 48) return cudaErrorInvalidValue;
   const dim3 grid(args.v_heads, kColGroups);
-  gdn_chunk_kernel<32><<<grid, kThreads, 0, stream>>>(args);
+  if (args.v_heads == 48) gdn_chunk_kernel<48><<<grid, kThreads, 0, stream>>>(args);
+  else gdn_chunk_kernel<32><<<grid, kThreads, 0, stream>>>(args);
   return cudaGetLastError();
 }
 

@@ -37,14 +37,15 @@ std::vector<Rec> read_dump(const std::string& path) {
   if (!f) return out;
   while (true) {
     Rec r;
-    unsigned hdr[3];
-    if (std::fread(hdr, 4, 3, f) != 3) break;
+    unsigned hdr[4];
+    if (std::fread(hdr, 4, 4, f) != 4) break;
     r.l = hdr[0];
     r.r0 = hdr[1];
     r.n = hdr[2];
-    r.v.resize(std::size_t(r.n) * S::HIDDEN);
+    const unsigned pitch = hdr[3] ? hdr[3] : S::HIDDEN;
+    r.v.resize(std::size_t(r.n) * pitch);
     if (std::fread(r.v.data(), 4, r.v.size(), f) != r.v.size()) break;
-    out.push_back(std::move(r));
+    if (pitch == S::HIDDEN) out.push_back(std::move(r));  // this gate compares residuals only
   }
   std::fclose(f);
   return out;
@@ -64,7 +65,10 @@ bool have_two_cards() {
 void ingest(qwen::TextArena& arena, const std::vector<int>& ids, int max_pos, bool chunk,
             std::string* error) {
   // Empty-string env values still read as "set" via getenv()!=nullptr — use unsetenv for off.
-  setenv("QWEN38_PREFILL_CHUNK", chunk ? "64" : "8", 1);
+  // QWEN38_AUDIT_CHUNK pins the chunk-pass width (default 64); the batch pass is capped at 8 anyway.
+  const char* wc = std::getenv("QWEN38_AUDIT_CHUNK");
+  const std::string cw = std::to_string(chunk ? (wc ? std::atoi(wc) : 64) : 8);
+  setenv("QWEN38_PREFILL_CHUNK", cw.c_str(), 1);
   if (chunk) setenv("QWEN38_CHUNK_FORCE", "1", 1);
   else unsetenv("QWEN38_CHUNK_FORCE");
   qwen::Decoder dec;
@@ -113,9 +117,13 @@ int main(int argc, char** argv) {
     std::printf("skip: no snapshot\n");
     return kSkip;
   }
-  std::remove("/tmp/aud.batch");
-  std::remove("/tmp/aud.chunk");
-  setenv("QWEN38_CHUNK_DUMP", "/tmp/aud", 1);
+  // /tmp is tmpfs on supra: gigabyte dumps there starved the compiler (2026-11-30). Disk-backed prefix.
+  const char* prefix = std::getenv("QWEN38_AUDIT_PREFIX");
+  if (!prefix) prefix = "/home/tisaak/qwen38-par/aud";
+  std::string pdrop = std::string(prefix) + ".batch", cdrop = std::string(prefix) + ".chunk";
+  std::remove(pdrop.c_str());
+  std::remove(cdrop.c_str());
+  setenv("QWEN38_CHUNK_DUMP", prefix, 1);
 
   qwen::TextArena arena;
   std::string error;
@@ -130,19 +138,23 @@ int main(int argc, char** argv) {
     std::printf("FAIL ingest: %s\n", error.c_str());
     return 1;
   }
-  auto b = read_dump("/tmp/aud.batch");
-  auto c = read_dump("/tmp/aud.chunk");
+  auto b = read_dump(pdrop);
+  auto c = read_dump(cdrop);
   std::printf("INFO records: batch=%zu chunk=%zu\n", b.size(), c.size());
-  // Index batch records by (layer, row0); compare every chunk record's rows to them.
+  // Index EVERY record per layer: batch dumps come as many n-row records per layer (one per
+  // step_batch call), chunk as wider ones. The first-cut "break on first record per layer" compared
+  // rows past that record against the wrong input slice — the phantom L4 divergence (2026-11-30).
+  std::vector<Rec> by_layer[S::LAYERS];
   int first_bad_layer = -1, first_bad_row = -1;
   double worst = 0.0;
   int worst_l = -1, worst_r = -1;
   double per_layer_max[128] = {0.0};
+  for (Rec& r : b) if (int(r.l) < S::LAYERS) by_layer[r.l].push_back(std::move(r));
   for (const Rec& cr : c) {
-    for (const Rec& br : b) {
-      if (br.l != cr.l) continue;
-      for (unsigned j = 0; j < cr.n; ++j) {
-        const int gr = int(cr.r0 + j);
+    if (int(cr.l) >= S::LAYERS) continue;
+    for (unsigned j = 0; j < cr.n; ++j) {
+      const int gr = int(cr.r0 + j);
+      for (const Rec& br : by_layer[cr.l]) {
         const int bl = gr - int(br.r0);
         if (bl < 0 || bl >= int(br.n)) continue;
         for (int d = 0; d < S::HIDDEN; ++d) {
@@ -159,8 +171,8 @@ int main(int argc, char** argv) {
             worst_r = gr;
           }
         }
+        break;
       }
-      break;
     }
   }
   for (int l = 0; l < S::LAYERS; ++l) {

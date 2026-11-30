@@ -913,21 +913,27 @@ bool Decoder::build_graphs(std::string* error) {
 
 namespace {
 // Layer-residual dumper for the step_chunk audit. One record per (tag, layer, row0): u32 layer,
-// u32 row0, u32 rows, then rows x HIDDEN floats (span 0's stream, where every card-symmetric value
-// lands identically). Env QWEN38_CHUNK_DUMP=<prefix> enables; files are <prefix>.<tag>.
-void dump_layers(const char* tag, int layer, const float* x, int row0, int rows, int dev) {
+// u32 row0, u32 rows, u32 pitch, then rows x pitch floats (span 0's stream, where every
+// card-symmetric value lands identically). Pitch is the buffer's real row width — the stage
+// records ride qkvz (WQKV) and gout (LIN_VALUE_DIM_TOT), not HIDDEN; a fixed-HIDDEN read aliased
+// garbage across rows (audit4 forensics, 2026-11-30). Env QWEN38_CHUNK_DUMP=<prefix> enables;
+// files are <prefix>.<tag>.
+void dump_layers(const char* tag, int layer, const float* x, int row0, int rows, int dev,
+                 int pitch = S::HIDDEN) {
   const char* pre = std::getenv("QWEN38_CHUNK_DUMP");
   if (!pre || rows <= 0) return;
   std::string nm = std::string(pre) + "." + tag;
   FILE* f = std::fopen(nm.c_str(), "ab");
   if (!f) return;
-  std::vector<float> host(std::size_t(rows) * S::HIDDEN);
+  std::vector<float> host(std::size_t(rows) * pitch);
   cudaSetDevice(dev);
+  cudaDeviceSynchronize();  // streams are non-blocking: a null-stream copy would race the computes
   cudaMemcpy(host.data(), x, sizeof(float) * host.size(), cudaMemcpyDeviceToHost);
-  unsigned int l = unsigned(layer), r0 = unsigned(row0), rn = unsigned(rows);
+  unsigned int l = unsigned(layer), r0 = unsigned(row0), rn = unsigned(rows), rp = unsigned(pitch);
   std::fwrite(&l, 4, 1, f);
   std::fwrite(&r0, 4, 1, f);
   std::fwrite(&rn, 4, 1, f);
+  std::fwrite(&rp, 4, 1, f);
   std::fwrite(host.data(), 4, host.size(), f);
   std::fclose(f);
 }
@@ -1226,6 +1232,7 @@ bool Decoder::step_batch(const int* ids, int n, int pos, int* next, std::string*
         }
         use(0); round(0, batch_[0].y, n * S::HIDDEN);
         use(1); round(1, batch_[1].y, n * S::HIDDEN);
+        if (std::getenv("QWEN38_CHUNK_DUMP")) dump_layers("batch", 100 + l, batch_[0].y, pos, n, dev0_);
       } else {
         for (int d = 0; d < 2; ++d) {
           use(d);
@@ -1235,6 +1242,7 @@ bool Decoder::step_batch(const int* ids, int n, int pos, int* next, std::string*
         }
         use(0); round(0, batch_[0].qkvz, n * WQKV);
         use(1); round(1, batch_[1].qkvz, n * WQKV);
+        if (std::getenv("QWEN38_CHUNK_DUMP")) dump_layers("batch", 300 + l, batch_[0].qkvz, pos, n, dev0_, WQKV);
         for (int d = 0; d < 2; ++d) {
           use(d);
           Decoder::BatchActs& b = batch_[d];
@@ -1307,6 +1315,7 @@ bool Decoder::step_batch(const int* ids, int n, int pos, int* next, std::string*
           step.snaps = b.gsnaps + std::size_t(lin) * kSnapWin * S::LIN_VALUE_HEADS * LIN_KEY_DIM * LIN_VALUE_DIM;
           step.snap_end = n - 1 < kSnapWin ? n - 1 : kSnapWin;
           check(kernels::gdn_recurrent_steps(step, st), "b gdn scan");
+          if (std::getenv("QWEN38_CHUNK_DUMP")) dump_layers("batch", 200 + l, batch_[0].gout, pos, n, dev0_, S::LIN_VALUE_DIM_TOT);
           kernels::GatedNormRowsArgs norm;
           norm.x = b.gout;
           norm.z = b.qkvz + S::LIN_CONV_DIM;
