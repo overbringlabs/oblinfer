@@ -1274,7 +1274,9 @@ bool Decoder::init(const TextArena& arena, int max_pos, std::string* error) {
       planes_[p.name][std::size_t(p.span)] = &p;
       if (!placed_.count(p.name)) placed_[p.name] = &p;
     }
-    tp_ = arena.mode != PlacementMode::ExpertParallel;
+    // The layer split is its own executor: each layer runs whole on one card, so the tensor-parallel step (every
+    // stage on both cards) and its tables are not what it uses.
+    tp_ = arena.mode != PlacementMode::ExpertParallel && arena.mode != PlacementMode::LayerParallel;
     route_log_on_ = std::getenv("QWEN35MOE_ROUTE_LOG") != nullptr;
     // The balanced chunk needs a copy of every layer's dense slots on span 1; the uploader places them under
     // ep unless QWEN35MOE_DENSE_MIRROR=0, which is the A/B against the one-card chunk.

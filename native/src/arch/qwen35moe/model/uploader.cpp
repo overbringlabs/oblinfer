@@ -141,14 +141,21 @@ static bool upload_tensor_parallel(const SafetensorsModel& model, const Placemen
       if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
         return fail("cannot query the free memory of device " + std::to_string(d));
       }
+      // Under the layer split each span holds half the trunk's layers, so it holds half the cache: a full range
+      // for its five full-attention layers, not a band of every layer's range.
+      const std::uint64_t kv_here = plan.mode == PlacementMode::LayerParallel
+                                        ? kv_total / 2
+                                        : (d == 0 ? kv_first : kv_total - kv_first);
       const std::uint64_t need = std::max<std::uint64_t>(plan.total_bytes_span[std::size_t(d)], 1) +
-                                 kWorkspaceBytes + (d == 0 ? kv_first : kv_total - kv_first) +
-                                 capacity_reserve(d);
+                                 kWorkspaceBytes + kv_here + capacity_reserve(d);
       if (need > std::uint64_t(free_b)) {
         return fail("the tensor-parallel layout does not fit device " + std::to_string(d) + ": it needs " +
                     std::to_string(need >> 20) + " MiB, the card has " + std::to_string(free_b >> 20) +
                     " MiB free (weights " + std::to_string(plan.total_bytes_span[std::size_t(d)] >> 20) +
-                    ", cache " + std::to_string((d == 0 ? kv_first : kv_total - kv_first) >> 20) + " MiB at " +
+                    ", cache " + std::to_string((plan.mode == PlacementMode::LayerParallel
+                                                    ? kv_total / 2
+                                                    : (d == 0 ? kv_first : kv_total - kv_first)) >> 20) +
+                    " MiB at " +
                     std::to_string(capacity_max_pos()) +
                     " positions, workspace " + std::to_string(kWorkspaceBytes >> 20) +
                     " MiB); the expert split (QWEN35MOE_SPLIT_MODE=ep) or a smaller -c is what fits here");
