@@ -207,7 +207,13 @@ bool Decoder::step_chunk(const int* ids, int n, int pos, int* next, std::string*
       a.x_stride = xs;
       a.y_stride = ys;
       a.type = m.type;
-      a.mode = kernels::PrefillGemm::Ffma;  // fp32 accumulation: reassociation-class vs the batch path
+      // P3c step 1: QWEN38_CHUNK_MODE=MMA stages the same tile as fp16 into mma.sync m16n8k16
+      // (fp32 accum) — the only route past the ~24.5 TFMA/s FFMA ceiling. Default stays Ffma.
+      static const bool mma_mode = [] {
+        const char* e = std::getenv("QWEN38_CHUNK_MODE");
+        return e && std::strcmp(e, "MMA") == 0;
+      }();
+      a.mode = mma_mode ? kernels::PrefillGemm::MmaF16 : kernels::PrefillGemm::Ffma;
       chk(kernels::prefill_gemm(a, stream(d)), "chunk gemm");
     };
 
