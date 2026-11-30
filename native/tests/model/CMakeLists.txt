@@ -201,3 +201,7 @@ ingine_add_test(NAME model_nemotron_h_config SOURCES test_nemotron_h_config.cpp
 # Nemotron-H tensor-name classifier: exact cases plus optional full-index sweep.
 ingine_add_test(NAME model_nemotron_h_names SOURCES test_nemotron_h_names.cpp
                 LIBS nemotron_h_names TIMEOUT 120)
+
+# Nemotron-H placement: synthetic 88-layer invariants plus optional real-index fit check.
+ingine_add_test(NAME model_nemotron_h_placement SOURCES test_nemotron_h_placement.cpp
+                LIBS nemotron_h_placement nemotron_h_names nemotron_h_config ingine_core TIMEOUT 120)

@@ -20,3 +20,9 @@ target_link_libraries(nemotron_h_config PUBLIC nemotron_h_data)
 add_library(nemotron_h_names STATIC model/tensor_names.cpp)
 target_include_directories(nemotron_h_names PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include)
+
+# Two-device layer placement and the weight-block container.
+add_library(nemotron_h_placement STATIC model/placement.cpp)
+target_include_directories(nemotron_h_placement PUBLIC
+  ${CMAKE_CURRENT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include)
+target_link_libraries(nemotron_h_placement PUBLIC nemotron_h_config nemotron_h_names ingine_core)
