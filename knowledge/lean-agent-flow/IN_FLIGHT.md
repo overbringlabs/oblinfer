@@ -6,16 +6,24 @@ A claim older than ~15 minutes with no matching fresh write is stale — delete 
 This file is a whiteboard, not a ledger.
 
 ```
-## agent: qwen38-parity   since: 2026-11-29T13:55Z (updated 22:40Z 11-30)
-writing: native/src/arch/qwen38/**  native/tests/{kernels,model}/**  tests CMakeLists (append)  knowledge ledgers
-landed:  P0-P2 + P3b CLOSED (5236f42 ec19704 9ced405): chunk-64 prefill ids-exact {512..4096} + 117k
-         identity (45.41 spec, E=2.20), 207 tok/s Ffma short / 159 at 117k. GDN scan bitwise unit green
-         (85edb37). MMA knob: short gate ALL PASS 285 tok/s; 117k row fails at the EOS-cluster tie ->
-         D-20261130-01: experimental, verify-bitwise GEMVs is the prereq. FLASH ported + unit ALL PASS
-         89 arms (b96c92f, group-6 staging fix).
-next:    flash chain running (p3b-flash-c64 -> a10-flash-2048 -> p3b-depth-c64flash). If green, Ffma+flash
-         ships the pp gain; then verify-bitwise GEMV, then bf16 wire for tg.
-aware:   nemotron-h-full claim live - my paths disjoint; llama-swap entries outrank my rows (never kill).
+## agent: qwen35moe-layersplit   since: 2026-12-01T00:31+02
+plan:    knowledge/lean-agent-flow/plans/20261130_qwen35moe-handoff.md
+writing: native/src/arch/qwen35moe/model/decoder.cu (parked [b20] dbg block is mine to continue)
+         native/tests/model/** (qwen35moe arms only), knowledge ledgers
+next:    layer-0 audit (x_/h2_/qkv_/conv_state_/span_of_) -> fix layer-mode prefill fault -> wire chunk_trunk
+aware:   qwen38-parity claim stale-deleted (all its work committed 9ec223b, 23:17). supra cards idle now;
+         gpu-run.sh flock per run, never kill owner llama-server if it appears.
+```
+
+```
+## agent: qwen38-parity   since: 2026-12-01T00:15Z (re-claim: M1 settled, mb-* chain running)
+writing: native/src/arch/qwen38/**  native/tests/{kernels,model}/**  knowledge ledgers (reviews/ new)
+landed:  P3b closed; flash ported+green+wired; MMA experimental (D-20261130-01). Collation review
+         92c5651. M1 settled from the surviving ab-server.log: llama.cpp pp=1760 IS cold 116,984-token
+         tensor-split — bar real; FP4-class = pp prerequisite (addendum in reviews/20261201_*.md).
+running: supra mb-* chain (REG/M5/M3/M7/M4/M2/M6, flock per run, ~50 min). Next build: gateup
+         Output-axis split (review R2 SHIP verdict) — prep in tree, sync only after chain frees the box.
+aware:   qwen35moe-layersplit block live (paths disjoint); never touch their files; llama-swap outranks.
 ```
 
 ```

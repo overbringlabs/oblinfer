@@ -108,3 +108,16 @@ tg forecast: 45.41 -> +2 (R2) -> +1 (fusion) -> +1.5 (post-unify wire) -> +3-4 (
 => ~52-54, past 49.90, structurally identified. pp: honest depth row = prefill-only ~207 + fill fix;
 bar ~1.15k needs item 5+6 at mma class (~595-750 projected); 1760 only if M1 vindicates it AND FP4 +
 4-bit attention land.
+
+## Addendum 2026-12-01 — M1 verdict: THE BAR IS REAL
+
+The surviving server log (/home/tisaak/qwen38-par/ab-server.log, Nov 30 12:32) carries the exact
+falsification line R10 asked for:
+`prompt eval time = 66452.30 ms / 116984 tokens (0.57 ms per token, 1760.42 tokens per second)`
+N = 116,984 full cold prefill (the harness ran `--cache-ram 0`, so cache_prompt=true is inert), and
+`--split-mode tensor` — both cards, not layer-split. R10's one-card premise is dead; 1760 @117k TP2
+stands as measured. Consequences per R10's own decision rule: the FP4/W4A4 class (llama.cpp's
+demonstrated mmq path) moves from "headroom" back to PREREQUISITE for pp parity; their -b 2048 /
+-ub 256 + fa-on shape-table mechanisms stay on the ledger. The mb-* chain now running prices the
+rest: M4 = honest prefill-only/fill split + stage shares, M2 = wire share, M7 = in-situ fp4 tile
+rate deciding item 8.
