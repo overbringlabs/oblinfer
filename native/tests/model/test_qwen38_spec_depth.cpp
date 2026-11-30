@@ -169,13 +169,15 @@ int main(int argc, char** argv) {
       h = {dr.chain_hidden(0), dr.chain_hidden(1)};
     }
     const int k = chain;
-    specStream.push_back(seed);  // position L
+    // The stream IS the sequence of accepted candidates: round r's W[0] is the running t (the previous
+    // round's model-next), so pushing W[0..a] per round yields positions L, L+1, ... with NO separate
+    // seed push (the pre-seed push duplicated position L and diverged the comparison at index 1).
     const auto t0 = std::chrono::steady_clock::now();
-    while (int(specStream.size()) - 1 < gen) {
+    while (int(specStream.size()) < gen + 1) {
       dr.snapshot_rows(p, k);
       std::vector<int> W = {t};
       std::vector<const float*> hid = h;
-      for (int j = 1; j < k && int(specStream.size()) + j - 1 < gen; ++j) {
+      for (int j = 1; j < k && int(specStream.size()) + j - 1 < gen + 1; ++j) {
         int one = -1;
         const int tok_in = W.back();
         if (!dr.draft_chain(&tok_in, hid.data(), 1, p + j - 1, &one, &error)) {
@@ -202,7 +204,7 @@ int main(int argc, char** argv) {
       int a = 0;
       while (a + 1 < w && W[size_t(a + 1)] == m[size_t(a)]) ++a;
       e_hits += a + 1;
-      for (int j = 0; j <= a && int(specStream.size()) - 1 < gen; ++j) specStream.push_back(W[size_t(j)]);
+      for (int j = 0; j <= a && int(specStream.size()) < gen + 1; ++j) specStream.push_back(W[size_t(j)]);
       if (a + 1 < w) {
         dr.restore_rows(p, w);
         if (!dec.restore_gdn_row(a)) {
@@ -279,6 +281,11 @@ int main(int argc, char** argv) {
       bad = int(i);
       break;
     }
+  }
+  if (bad >= 0) {  // first-differing-position dump, the house audit pattern
+    for (std::size_t i = std::min<std::size_t>(size_t(bad), 6); i < std::min<std::size_t>(bad + 6, std::min(specStream.size(), greedy.size())); ++i)
+      std::printf("  idx%zu spec=%d greedy=%d\n", i, specStream[i], greedy[i]);
+    std::fflush(stdout);
   }
   std::printf("INFO spec: %d tokens in %d rounds, %.2f tok/s at depth %d (E=%.2f)\n", gen, spec_rounds,
               double(gen + 1) / (spec_s > 0 ? spec_s : 1.0), L,
