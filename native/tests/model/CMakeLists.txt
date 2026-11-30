@@ -232,3 +232,10 @@ ingine_add_test(NAME model_nemotron_h_mtp SOURCES test_nemotron_h_mtp.cpp
 ingine_add_test(NAME model_nemotron_h_dflash SOURCES test_nemotron_h_dflash.cpp
                 LIBS nemotron_h_dflash nemotron_h_decoder nemotron_h_mtp nemotron_h_attn ingine_kernels_quant ingine_core CUDA::cudart
                 GPU MODEL ORACLE TIMEOUT 1800)
+
+# Diagnostic: per-layer residual diff of step_chunk vs step_batch on identical tokens (report-only;
+# it locates the width-8 step_chunk divergence that failed the forced probe). Sequential double load.
+ingine_add_test(NAME model_qwen38_chunk_audit SOURCES test_qwen38_chunk_audit.cpp
+  LIBS qwen38_decoder qwen38_prefill qwen38_batch qwen38_uploader qwen38_collective qwen38_attn qwen38_placement qwen38_names
+       ingine_core ingine_kernels_gdn ingine_kernels_quant ingine_kernels_dense_ops CUDA::cudart
+  GPU MODEL TIMEOUT 3600)

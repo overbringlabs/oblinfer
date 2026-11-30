@@ -910,6 +910,29 @@ bool Decoder::build_graphs(std::string* error) {
   return true;
 }
 
+
+namespace {
+// Layer-residual dumper for the step_chunk audit. One record per (tag, layer, row0): u32 layer,
+// u32 row0, u32 rows, then rows x HIDDEN floats (span 0's stream, where every card-symmetric value
+// lands identically). Env QWEN38_CHUNK_DUMP=<prefix> enables; files are <prefix>.<tag>.
+void dump_layers(const char* tag, int layer, const float* x, int row0, int rows, int dev) {
+  const char* pre = std::getenv("QWEN38_CHUNK_DUMP");
+  if (!pre || rows <= 0) return;
+  std::string nm = std::string(pre) + "." + tag;
+  FILE* f = std::fopen(nm.c_str(), "ab");
+  if (!f) return;
+  std::vector<float> host(std::size_t(rows) * S::HIDDEN);
+  cudaSetDevice(dev);
+  cudaMemcpy(host.data(), x, sizeof(float) * host.size(), cudaMemcpyDeviceToHost);
+  unsigned int l = unsigned(layer), r0 = unsigned(row0), rn = unsigned(rows);
+  std::fwrite(&l, 4, 1, f);
+  std::fwrite(&r0, 4, 1, f);
+  std::fwrite(&rn, 4, 1, f);
+  std::fwrite(host.data(), 4, host.size(), f);
+  std::fclose(f);
+}
+}  // namespace
+
 bool Decoder::ensure_batch_scratch(std::string* error) {
   try {
     for (int d = 0; d < 2; ++d) {
@@ -1343,6 +1366,7 @@ bool Decoder::step_batch(const int* ids, int n, int pos, int* next, std::string*
                            S::HIDDEN, st), "b mlp residual");
         }
       }
+      if (std::getenv("QWEN38_CHUNK_DUMP")) dump_layers("batch", l, batch_[0].x, pos, n, dev0_);
     }
 
     // Final norm, the batched head, per-row argmax with values, one readback pair, host merge.

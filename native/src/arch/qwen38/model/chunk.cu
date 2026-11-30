@@ -64,6 +64,25 @@ __global__ void chunk_qgate_gather_kernel(const float* __restrict__ qgate, float
 
 }  // namespace
 
+namespace {
+void dump_layers_chunk(int layer, const float* x, int row0, int rows, int dev) {
+  const char* pre = std::getenv("QWEN38_CHUNK_DUMP");
+  if (!pre || rows <= 0) return;
+  std::string nm = std::string(pre) + ".chunk";
+  FILE* f = std::fopen(nm.c_str(), "ab");
+  if (!f) return;
+  std::vector<float> host(std::size_t(rows) * S::HIDDEN);
+  cudaSetDevice(dev);
+  cudaMemcpy(host.data(), x, sizeof(float) * host.size(), cudaMemcpyDeviceToHost);
+  unsigned int l = unsigned(layer), r0 = unsigned(row0), rn = unsigned(rows);
+  std::fwrite(&l, 4, 1, f);
+  std::fwrite(&r0, 4, 1, f);
+  std::fwrite(&rn, 4, 1, f);
+  std::fwrite(host.data(), 4, host.size(), f);
+  std::fclose(f);
+}
+}  // namespace
+
 bool Decoder::ensure_chunk_scratch(std::string* error) {
   if (chunk_[0].x) return true;
   const int CR = kChunkRows;
@@ -202,6 +221,15 @@ bool Decoder::step_chunk(const int* ids, int n, int pos, int* next, std::string*
       }
     }
 
+    const bool spans_gb = std::getenv("QWEN38_CHUNK_SPANS_GB") != nullptr;   // bisection: gemv spans
+    const bool gdn_off = std::getenv("QWEN38_CHUNK_GDN_STEPS") != nullptr;   // bisection: step-form scan
+    auto sg = [&](int d, const TpMatmul& m2, const float* x, int xs, float* y, int ys, int rows,
+                  int rows_n) {
+      // batch-path gb() call with runtime n: the exact primitive step_batch uses (8-row template walk)
+      for (int tb = 0; tb < rows_n; tb += kernels::BATCH_MAX)
+        gb(d, m2, x + std::size_t(tb) * xs, xs, y + std::size_t(tb) * ys, ys, rows,
+           std::min(kernels::BATCH_MAX, rows_n - tb));
+    };
     int lin = 0;
     for (int l = 0; l < S::LAYERS; ++l) {
       const TpLayer& t = layers_[l];
@@ -213,10 +241,10 @@ bool Decoder::step_chunk(const int* ids, int n, int pos, int* next, std::string*
       if (full) {
         for (int d = 0; d < 2; ++d) {
           use(d);
-          cg(d, view(t.q_proj, d), chunk_[d].h, S::HIDDEN, chunk_[d].qgate, WQGATE, Q_PROJ_ROWS, n);
-          cg(d, view(t.k_proj, d), chunk_[d].h, S::HIDDEN, chunk_[d].qgate + Q_PROJ_ROWS, WQGATE,
+          spans_gb ? sg(d, t.q_proj, chunk_[d].h, S::HIDDEN, chunk_[d].qgate, WQGATE, Q_PROJ_ROWS, n) : cg(d, view(t.q_proj, d), chunk_[d].h, S::HIDDEN, chunk_[d].qgate, WQGATE, Q_PROJ_ROWS, n);
+          spans_gb ? sg(d, t.k_proj, chunk_[d].h, S::HIDDEN, chunk_[d].qgate + Q_PROJ_ROWS, WQGATE, S::KV_DIM, n) : cg(d, view(t.k_proj, d), chunk_[d].h, S::HIDDEN, chunk_[d].qgate + Q_PROJ_ROWS, WQGATE,
              S::KV_DIM, n);
-          cg(d, view(t.v_proj, d), chunk_[d].h, S::HIDDEN,
+          spans_gb ? sg(d, t.v_proj, chunk_[d].h, S::HIDDEN, chunk_[d].qgate + Q_PROJ_ROWS + S::KV_DIM, WQGATE, S::KV_DIM, n) : cg(d, view(t.v_proj, d), chunk_[d].h, S::HIDDEN,
              chunk_[d].qgate + Q_PROJ_ROWS + S::KV_DIM, WQGATE, S::KV_DIM, n);
         }
         for (int d = 0; d < 2; ++d) {
@@ -280,7 +308,7 @@ bool Decoder::step_chunk(const int* ids, int n, int pos, int* next, std::string*
             og.gate = c.gate + std::size_t(j) * S::Q_DIM + std::size_t(d) * (S::HEADS / 2) * HEAD_DIM;
             chk(attn::output_gate(og, st), "chunk outgate");
           }
-          cg(d, view(t.o_proj, d), c.attn, S::Q_DIM, c.y, S::HIDDEN, S::HIDDEN, n);
+          spans_gb ? sg(d, t.o_proj, c.attn, S::Q_DIM, c.y, S::HIDDEN, S::HIDDEN, n) : cg(d, view(t.o_proj, d), c.attn, S::Q_DIM, c.y, S::HIDDEN, S::HIDDEN, n);
         }
         for (int d = 0; d < 2; ++d) {
           use(d);
@@ -289,8 +317,8 @@ bool Decoder::step_chunk(const int* ids, int n, int pos, int* next, std::string*
       } else {
         for (int d = 0; d < 2; ++d) {
           use(d);
-          cg(d, view(t.in_qkv, d), chunk_[d].h, S::HIDDEN, chunk_[d].qkvz, WQKV, S::LIN_CONV_DIM, n);
-          cg(d, view(t.in_z, d), chunk_[d].h, S::HIDDEN, chunk_[d].qkvz + S::LIN_CONV_DIM, WQKV,
+          spans_gb ? sg(d, t.in_qkv, chunk_[d].h, S::HIDDEN, chunk_[d].qkvz, WQKV, S::LIN_CONV_DIM, n) : cg(d, view(t.in_qkv, d), chunk_[d].h, S::HIDDEN, chunk_[d].qkvz, WQKV, S::LIN_CONV_DIM, n);
+          spans_gb ? sg(d, t.in_z, chunk_[d].h, S::HIDDEN, chunk_[d].qkvz + S::LIN_CONV_DIM, WQKV, S::LIN_VALUE_DIM_TOT, n) : cg(d, view(t.in_z, d), chunk_[d].h, S::HIDDEN, chunk_[d].qkvz + S::LIN_CONV_DIM, WQKV,
              S::LIN_VALUE_DIM_TOT, n);
         }
         for (int d = 0; d < 2; ++d) {
@@ -375,10 +403,26 @@ bool Decoder::step_chunk(const int* ids, int n, int pos, int* next, std::string*
                        std::size_t(lin) * S::LIN_VALUE_HEADS * LIN_KEY_DIM * LIN_VALUE_DIM;
           step.out = c.gout;
           step.v_heads = S::LIN_VALUE_HEADS;
-          step.n = n;
-          step.snaps = nullptr;
-          step.snap_end = 0;
-          chk(kernels::gdn_recurrent_chunk(step, st), "chunk gdn scan");
+          if (gdn_off) {
+            // bisection mode: the proven 8-row step form chained (state advances inside each call)
+            step.snaps = nullptr;  // the knobs path must zero these too — uninitialized otherwise
+            step.snap_end = 0;     // (caused the 1003 illegal-access in the first bisect run)
+            for (int tb = 0; tb < n; tb += kernels::BATCH_MAX) {
+              step.q = c.gq + std::size_t(tb) * LIN_KEY_DIM_TOT;
+              step.k = c.gk + std::size_t(tb) * LIN_KEY_DIM_TOT;
+              step.v = c.gv + std::size_t(tb) * S::LIN_VALUE_DIM_TOT;
+              step.beta = c.beta + std::size_t(tb) * S::LIN_VALUE_HEADS;
+              step.g = c.g + std::size_t(tb) * S::LIN_VALUE_HEADS;
+              step.out = c.gout + std::size_t(tb) * S::LIN_VALUE_DIM_TOT;
+              step.n = std::min(kernels::BATCH_MAX, n - tb);
+              chk(kernels::gdn_recurrent_steps(step, st), "chunk gdn steps");
+            }
+          } else {
+            step.n = n;
+            step.snaps = nullptr;
+            step.snap_end = 0;
+            chk(kernels::gdn_recurrent_chunk(step, st), "chunk gdn scan");
+          }
           for (int tb = 0; tb < n; tb += kernels::BATCH_MAX) {
             const int rows = std::min(kernels::BATCH_MAX, n - tb);
             kernels::GatedNormRowsArgs gn;
@@ -392,7 +436,7 @@ bool Decoder::step_chunk(const int* ids, int n, int pos, int* next, std::string*
             gn.eps = EPS;
             chk(kernels::gated_norm_rows(gn, st), "chunk gated norm");
           }
-          cg(d, view(t.out_proj, d), c.gout, S::LIN_VALUE_DIM_TOT, c.y, S::HIDDEN, S::HIDDEN, n);
+          spans_gb ? sg(d, t.out_proj, c.gout, S::LIN_VALUE_DIM_TOT, c.y, S::HIDDEN, S::HIDDEN, n) : cg(d, view(t.out_proj, d), c.gout, S::LIN_VALUE_DIM_TOT, c.y, S::HIDDEN, S::HIDDEN, n);
         }
         for (int d = 0; d < 2; ++d) {
           use(d);
@@ -412,9 +456,9 @@ bool Decoder::step_chunk(const int* ids, int n, int pos, int* next, std::string*
       }
       for (int d = 0; d < 2; ++d) {
         use(d);
-        cg(d, view(t.gate, d), chunk_[d].h2, S::HIDDEN, chunk_[d].gateup, 2 * S::INTERMEDIATE,
+        spans_gb ? sg(d, t.gate, chunk_[d].h2, S::HIDDEN, chunk_[d].gateup, 2 * S::INTERMEDIATE, S::INTERMEDIATE, n) : cg(d, view(t.gate, d), chunk_[d].h2, S::HIDDEN, chunk_[d].gateup, 2 * S::INTERMEDIATE,
            S::INTERMEDIATE, n);
-        cg(d, view(t.up, d), chunk_[d].h2, S::HIDDEN, chunk_[d].gateup + S::INTERMEDIATE,
+        spans_gb ? sg(d, t.up, chunk_[d].h2, S::HIDDEN, chunk_[d].gateup + S::INTERMEDIATE, 2 * S::INTERMEDIATE, S::INTERMEDIATE, n) : cg(d, view(t.up, d), chunk_[d].h2, S::HIDDEN, chunk_[d].gateup + S::INTERMEDIATE,
            2 * S::INTERMEDIATE, S::INTERMEDIATE, n);
       }
       for (int d = 0; d < 2; ++d) {
@@ -431,7 +475,7 @@ bool Decoder::step_chunk(const int* ids, int n, int pos, int* next, std::string*
                              c.gateup + std::size_t(j) * 2 * S::INTERMEDIATE + S::INTERMEDIATE,
                              S::INTERMEDIATE, st),
               "chunk silu");
-        cg(d, view(t.down, d), c.inter, S::INTERMEDIATE, c.y, S::HIDDEN, S::HIDDEN, n);
+        spans_gb ? sg(d, t.down, c.inter, S::INTERMEDIATE, c.y, S::HIDDEN, S::HIDDEN, n) : cg(d, view(t.down, d), c.inter, S::INTERMEDIATE, c.y, S::HIDDEN, S::HIDDEN, n);
       }
       for (int d = 0; d < 2; ++d) {
         use(d);
@@ -446,6 +490,7 @@ bool Decoder::step_chunk(const int* ids, int n, int pos, int* next, std::string*
                          S::HIDDEN, st),
               "chunk mlp residual");
       }
+      if (std::getenv("QWEN38_CHUNK_DUMP")) dump_layers_chunk(l, chunk_[0].x, pos, n, dev0_);
     }
 
     for (int d = 0; d < 2; ++d) {
