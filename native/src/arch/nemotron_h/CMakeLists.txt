@@ -32,3 +32,10 @@ add_library(nemotron_h_uploader STATIC model/uploader.cpp)
 target_include_directories(nemotron_h_uploader PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include)
 target_link_libraries(nemotron_h_uploader PUBLIC nemotron_h_placement nemotron_h_config nemotron_h_names ingine_core CUDA::cudart)
+
+# Mamba-2 mixer: causal conv1d, selective SSM scan and gated RMSNorm at the two checkpoint shapes.
+add_library(nemotron_h_mamba STATIC kernels/mamba/mamba.cu)
+ingine_cuda_target(nemotron_h_mamba)
+target_include_directories(nemotron_h_mamba PUBLIC
+  ${CMAKE_CURRENT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include)
+target_link_libraries(nemotron_h_mamba PUBLIC ingine_kernels_quant CUDA::cudart)

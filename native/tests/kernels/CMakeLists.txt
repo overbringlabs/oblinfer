@@ -188,3 +188,9 @@ ingine_add_test(NAME kernels_qwen38_batch_gemv_bits SOURCES test_qwen38_batch_ge
 # excluded). Kernel scale, one card — the checkpoint-side Fp4Mma bound lands with the P3b driver gate.
 ingine_add_test(NAME kernels_qwen38_prefill_gemm SOURCES test_qwen38_prefill_gemm.cpp
                 LIBS qwen38_prefill qwen38_batch ingine_kernels_dense_ops ingine_kernels_quant CUDA::cudart GPU TIMEOUT 900)
+
+# Nemotron-H Mamba-2 decode and chunked prefill against an FP64 reference; CUDA half needs sm_120.
+if(TARGET nemotron_h_mamba)
+  ingine_add_test(NAME kernels_nemotron_h_mamba SOURCES test_nemotron_h_mamba.cpp
+                  LIBS nemotron_h_mamba ingine_kernels_quant CUDA::cudart GPU ORACLE TIMEOUT 600)
+endif()
