@@ -26,3 +26,9 @@ add_library(nemotron_h_placement STATIC model/placement.cpp)
 target_include_directories(nemotron_h_placement PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include)
 target_link_libraries(nemotron_h_placement PUBLIC nemotron_h_config nemotron_h_names ingine_core)
+
+# Streaming two-device safetensors upload into the placement arenas.
+add_library(nemotron_h_uploader STATIC model/uploader.cpp)
+target_include_directories(nemotron_h_uploader PUBLIC
+  ${CMAKE_CURRENT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include)
+target_link_libraries(nemotron_h_uploader PUBLIC nemotron_h_placement nemotron_h_config nemotron_h_names ingine_core CUDA::cudart)

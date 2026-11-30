@@ -205,3 +205,8 @@ ingine_add_test(NAME model_nemotron_h_names SOURCES test_nemotron_h_names.cpp
 # Nemotron-H placement: synthetic 88-layer invariants plus optional real-index fit check.
 ingine_add_test(NAME model_nemotron_h_placement SOURCES test_nemotron_h_placement.cpp
                 LIBS nemotron_h_placement nemotron_h_names nemotron_h_config ingine_core TIMEOUT 120)
+
+# Nemotron-H upload: host-side missing-scale rejection; real two-card load with NEMOTRON_H_SNAPSHOT.
+ingine_add_test(NAME model_nemotron_h_upload SOURCES test_nemotron_h_upload.cpp
+                LIBS nemotron_h_uploader nemotron_h_placement nemotron_h_names nemotron_h_config ingine_core
+                CUDA::cudart GPU MODEL TIMEOUT 1800)
