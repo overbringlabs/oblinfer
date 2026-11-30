@@ -8,3 +8,10 @@ target_sources(nemotron_h_data INTERFACE model/model_data.h)
 
 add_library(nemotron_h_data_check OBJECT model/model_data_check.cpp)
 target_link_libraries(nemotron_h_data_check PRIVATE nemotron_h_data)
+
+# Checkpoint config resolver: flat Lightning and nested Bolt llm_config dialects.
+add_library(nemotron_h_config STATIC model/config.cpp)
+target_include_directories(nemotron_h_config PUBLIC
+  ${CMAKE_CURRENT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include
+  ${PROJECT_SOURCE_DIR}/third_party)
+target_link_libraries(nemotron_h_config PUBLIC nemotron_h_data)

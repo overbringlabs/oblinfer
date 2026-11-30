@@ -193,3 +193,7 @@ ingine_add_test(NAME model_qwen38_spec_depth SOURCES test_qwen38_spec_depth.cpp
 
 # Nemotron-H shapes: Lightning 30B and Bolt 74B block tables, per-block MoE geometry and context ceilings.
 ingine_add_test(NAME model_nemotron_h_data SOURCES test_nemotron_h_data.cpp LIBS nemotron_h_data TIMEOUT 60)
+
+# Nemotron-H config resolver: Lightning/Bolt dialects and the per-block MoE table.
+ingine_add_test(NAME model_nemotron_h_config SOURCES test_nemotron_h_config.cpp
+                LIBS nemotron_h_config nemotron_h_data TIMEOUT 60)
