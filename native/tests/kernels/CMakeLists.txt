@@ -158,6 +158,12 @@ endif()
 ingine_add_test(NAME kernels_qwen38_batch_gdn SOURCES test_qwen38_batch_gdn.cpp
                 LIBS qwen38_batch ingine_kernels_quant ingine_kernels_gdn CUDA::cudart GPU TIMEOUT 300)
 
+# The prefill chunk scan (gdn_recurrent_chunk, v_heads=48 — the Shape27 instantiation) BITWISE against
+# the step chain the decode path runs: identical inputs, out and final state byte-identical, the ragged
+# 8x8+3 tail and the 32+32+3 chained-scan boundary included. One card.
+ingine_add_test(NAME kernels_qwen38_gdn_chunk_bits SOURCES test_qwen38_gdn_chunk_bits.cpp
+                LIBS qwen38_batch ingine_kernels_quant ingine_kernels_gdn CUDA::cudart GPU TIMEOUT 300)
+
 # Phase 4 tail: the qwen38 NVFP4 decode GEMV variants against the shared quant GEMV. V2 (constant-LUT
 # decode) and V4 (same decode, read-only tables) must be bitwise-equal row for row, V3 may differ by
 # rounding only; the same run prints the GB/s table against the shared nvfp4 kernel and the shared fp8
