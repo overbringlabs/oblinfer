@@ -47,3 +47,24 @@ their drafter. The remaining gap after this rewrite is the dense/MoE stages, not
 * The masking of the last partial tile and the cross-tile softmax have to move with the shape; the FP64 gate
   covers both, so a wrong mapping fails loudly rather than silently.
 * Supra is off-limits while the dense 27B run owns it; the gate and the turbo bench are enough for steps 1-3.
+
+## Step 1 result (2026-11-30, measured and reverted)
+
+Built `prefill_flash_mma_w1_kernel` behind `QWEN35MOE_ATTN_MMA_W1`: one warp a head over the whole 256 dims, so
+the score stays in the warp that computed it and the tile loop keeps one barrier (the staging handoff) instead of
+two. Compiles to **254-255 registers, zero spill**, 256 threads, one block an SM; FP64 gate ALL PASS on every
+shape including the head split.
+
+| turbo, ep, chunk 256 | shipped | one warp a head | delta |
+|---|---:|---:|---:|
+| 32,768 | 126.51 ms/block | 126.93 | +0.3% (neutral) |
+| 131,072 | 174.93 ms/block | 179.50 | **+2.6% (worse)** |
+
+Reverted. The barrier and the shared score round trip are therefore **not** what the chunk attention spends: with
+them gone the kernel does not move, and at depth it loses a little to the extra register pressure (one block an
+SM at 255 registers).
+
+What that leaves as the difference against the reference is the transposed form proper: Q as the **B** operand so
+a warp holds 8 queries x the whole head, 64 columns a block, 128 threads, two blocks an SM, and the score/value
+passes swapped as their kernel does. That changes the mma count and the operand traffic, not just the plumbing,
+and it is the remaining step of this plan.
