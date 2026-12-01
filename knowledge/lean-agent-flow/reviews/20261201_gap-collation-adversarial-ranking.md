@@ -350,13 +350,14 @@ CHUNK_TIME row; M2 dense-fp4 bench column; M3 parse mb-M7 existing rows; M4 flas
 M5 bench_exchange floor/slope + fence-A/B variants; M6 axpy-collapse prefill-only rerun; M7 gemv2
 v3/shared close-out + attn4 n=5 hygiene; M8 one nsys (2 chunks + 1 k4 round); M9 fill lap. Fix the
 two dead-code defects (unreachable head lap; stale ring_cols 53 MB) in the same pass.
-THEN, in order: (1) item-5 completion (slice-2 absolute-block splits; batch1 graph-vs-eager decision
-now matters because M8 killed the graph alternative) -- this is the UNLOCK for everything class-
-changing; (2) width ladder to 192/256 (S, +8-9% pp, engine-independent); (3) axpy+n-row collapse
-(S-M, +2-5% pp, bitwise); (4) dense fp4 flip (L1, biggest pp single item, post-1); (5) flash-mma +
-bf16-wire re-priced (post-1); (6) e4m3-k32 spans (post-1, probe first); (7) L11b integer-dot GEMV --
-the one NEW big tg idea from this round (raw-decode -5.4 ms ceiling, quality re-anchor, kernel-
-scale probe decides); (8) fence-scope trim (~1 ms, S).
+THEN, in order (REVISED after round-3: fp4 dead, mma+flash are the show): (1) item-5 completion
+(slice-2 absolute-block splits; batch1 graph-vs-eager decision now matters because M8 killed the
+graph alternative) -- this is the unlock for the TWO surviving class levers; (2) MmaF16 chunk flip
+(+38% short / +26% depth, already measured, ships with 1) + flash-mma stage flip (~4x on the 27.7%
+attention stage -> -22..-27% of the depth row); (3) width ladder 192/256 (+8-9% pp); (4) axpy+n-row
+elementwise collapse (+2-5% pp, bitwise); (5) bf16 wire re-priced on remaining wire (~+3-8% pp);
+(6) e4m3-k32 for FP8 spans (shrunk target: dense fp8 mma already 22-49 TF, probe first); (7) L11b
+dp4a integer-dot (tg idea, new quality class, kernel probe); (8) fence-scope trim (~1 ms).
 DEAD POOL (do not revisit without new data): fill overlap, prefill graphs, w=5/48-row mma, 16-col
 gemv widening, copy-engine carrier, A-quant amortize standalone, f16 x-planes, L2 depth leg
 (unless M3 kt256 rows surprise), drop-release ring protocol.
@@ -388,3 +389,9 @@ twin's recorded 410: the BATCH kernel is the laggard at n=1; revisit batch-gemv 
 
 Pending: n2-m1a/b (GEMM laps width 64 vs 192), n2-m6full (post-collapse 117k row), n2-m6gate
 (ids battery for axpy-collapse + ring_cols change).
+
+**n2-m1a/b — width ladder 64->192 on Ffma: NULL (+0.7%, 243.0->244.7 tok/s @16k, laps identical).**
+The staging-bound tile does not profit from wave fill (PP4's 1.30x wave model refuted in situ;
+PP2's attention-fill argument refuted too — verify-pass count scales with n). R11's wide-M kill
+CONFIRMED with direct A/B. Re-open ONLY under MmaF16 (bench M-scaling 48.6->62.8 TFLOP/s M64->512
+suggests +25% ceiling there — measure after the flip, not before).
