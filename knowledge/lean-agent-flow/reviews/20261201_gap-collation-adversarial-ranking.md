@@ -247,6 +247,17 @@ rows for zero accepts. On the 1k harness the same k=4 reaches E=3.33 (alpha[3]=0
 REGIME-DEPENDENT, not global; the mid-window rows decide the serving default (window-aware k is the
 fallback if regimes stay split).
 
+### mid-window curve -> serving k DECIDED: k=4 stays default
+ids-mid (60,048, realistic code content): k=4 **73.81 (E2.87, a1 19/23 a2 13/23 a3 11/23)** > k=3
+72.03 (E2.24), both ALL PASS, greedy baseline 40.97 (spec speedup 1.80x). Third draft lands at 0.48
+conditional — the a3=0 seen at 117k was purely the turn-boundary tie cluster. Decision:
+- serve k=4 (content-dominated sessions; ties to the 1k harness E=3.33 regime),
+- the 117k boundary-window rows (k=3 75.95 "champion") remain valid A/B-window results — the
+  49.90-beating claims stand on them as measured — but are NOT the k-selection evidence,
+- adaptive-k revisited only behind a cheap trigger (prev round committed a special-cluster token ->
+  w=3); the old "adaptive-k dead" verdict is void (dispatch-contaminated), but so is the pro-k=3
+  sweep — new sweep needs the fixed w=3 path AND per-window tallies, both of which now exist.
+
 ### b-b1-depth (item 5 slice 1, verified 75ae97d)
 QWEN38_DECODE_BATCH1=1 at 117k: ALL PASS; greedy (batch n=1, eager) 47.28 tok/s vs 36.77 graphed
 scalar (+28.6%); spec 53.72/E2.28 with the tally IDENTICAL to scalar-baseline runs (22/29,15/29,0/28)

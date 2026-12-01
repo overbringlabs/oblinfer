@@ -29,8 +29,7 @@ landed:  P3b closed; flash ported+green+wired; MMA experimental (D-20261130-01).
          tensor-split — bar real; FP4-class = pp prerequisite (addendum in reviews/20261201_*.md).
 landed:  gateup Output-axis split SHIPPED (battery ALL PASS incl. b-depth64: 117k identity intact,
          k=4 spec 53.82 > 49.90 llama.cpp; chunk-64 247 short; depth row -12%).
-running: curve rows c-k4/c-k3 -> d-k4 (W/m dump, a3=0 bisection) -> mtp-depth alphas; one flock per
-         run. Landed since: batch1 decode slice verified (+28.6% at depth, 75ae97d).
+running: nothing queued; all M-batch/curve/mid-window cells banked (k=4 serve default decided).
 aware:   qwen35moe-layersplit block live (paths disjoint); never touch their files; llama-swap outranks.
 ```
 

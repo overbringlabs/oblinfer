@@ -49,6 +49,10 @@ get here".
     Focused gates: `model_nemotron_h_dflash` + `text_nemotron_tokenizer` PASS; Inkling golden tests skipped
     (no `models/Inkling-2-Mini` snapshot on this box).
 
+- 2026-12-01 (cont): k decision CLOSED — serve k=4 (mid-code window 73.81 > 72.03; a3=0 at the A/B
+  window was a turn-boundary tie artifact, indices clean per d-k4 dumps). batch1 decode verified
+  (+28.6% at depth, 75ae97d); slice-2 design = absolute-block attention splits (T-20261130-02).
+
 - 2026-12-01: `qwen38` **tg ahead on the A/B window: spec 53.82 tok/s @117k vs llama.cpp 49.90 (same
   116,984-id prompt)** — gateup Output-axis
   split shipped (battery ALL PASS: 117k identity intact, E=2.28; short chunk-64 207->247, batch-8

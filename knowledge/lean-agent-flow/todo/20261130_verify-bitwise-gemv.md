@@ -52,6 +52,19 @@ reduce in different orders than the n=1 decode split too. Consequences queued be
 4. **Re-gate**: depth rows rerun (Ffma, MMA, flash, flash+MMA). When ALL are bitwise-stable against the
    greedy chain, the prefill engine becomes a free perf choice and D-20261130-01 unlocks.
 
+## Slice 2 design (2026-12-01, from d-k4 follow-up): ABSOLUTE-BLOCK attention splits
+
+Width-uniform m[] without R4's per-query tax. Today both sides derive split width from a count that
+includes the window: batch_attn.cu `count = args.pos0 + args.n; per_split = ceil(count/splits)`
+(pair ~400, four-query ~836, flash alike), decode_attn.cu equivalently from `pos+1`. Fix: one shared
+schedule `B = ceil(max_pos/splits)`, blocks `[b*B, min((b+1)*B, horizon))`, horizon = pos0+t+1 for
+row t in batch, pos+1 in decode. Then row t's partial set + combine order == a single step at that
+position, FOR ANY n: identity becomes structural along axis B (unify5's 11/600), E becomes comparable
+across k, and graph-for-batch1 loses its last numerics objection. Block-uniform staging is preserved
+(the partition is still block-constant); cost is partial-state bookkeeping only. Work list: decode
+pair/four/mma schedules + batch twins + prefill flash splits aligned + full re-anchor (one-time stream
+change) + all gates rerun. Ship after slice 1's graph decision.
+
 ## Non-negotiables
 
 - No gate weakening: the identity rows stay ids-exact; we fix numerics, not assertions.
