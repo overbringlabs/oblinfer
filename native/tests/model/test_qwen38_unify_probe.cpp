@@ -144,9 +144,14 @@ int main(int argc, char** argv) {
     cudaDeviceSynchronize();
   }
   int dab = 0, dbc = 0;
+  int shown = 0;
   for (int t = 1; t <= n; ++t) {
     if (a[size_t(t)] != b[size_t(t)]) ++dab;
     if (b[size_t(t)] != c[size_t(t)]) ++dbc;
+    if ((a[size_t(t)] != b[size_t(t)] || b[size_t(t)] != c[size_t(t)]) && shown < 12) {
+      ++shown;
+      std::printf("DIVERGE t=%d A=%d B=%d C=%d\n", t, a[size_t(t)], b[size_t(t)], c[size_t(t)]);
+    }
   }
   std::printf("INFO arms: A scalar %.1f tok/s | B batch1 %.1f tok/s | C batch4 %.1f tok/s\n", n / ta,
               n / tb, n / tc);
