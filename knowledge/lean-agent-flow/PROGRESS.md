@@ -17,8 +17,11 @@ get here".
   Update (agent qwen35moe-chunk4, same day): **step 4 landed** — chunked prefill runs in layer mode and is
   gated; step 5 (spec/MTP in layer mode) is the next ready step, blockers todo/20261201 items 2, 3 and 5.
   No board claim live on `native/src/arch/qwen35moe/**`.
-- `qwen38` parity: P3b CLOSED + flash ported (see the 2026-11-30 entry). Next ready step: T-20261130-02
-  (verify-vs-step bitwise) inventory — it unblocks the MMA prefill, the bf16 wire, and flash-mma tiles.
+- `qwen38` parity: P3b CLOSED + flash ported (see the 2026-11-30 entry). **T-20261130-02 slice 2 landed
+  kernel-side (c27af75)**: absolute bands + one verify shape for all widths; attn4 width_identity 84/84
+  PASS. Model battery + unify probe + sanitizer chained on supra (logs `~/qwen38-par/slice2-*`).
+  Note: `kernels_qwen35moe_batch_chain` fails to LINK in the supra tree (qwen35moe agent's surface, not
+  mine) — full-tree builds there are red until they fix it.
 
 ## Last completed
 

@@ -52,6 +52,20 @@ reduce in different orders than the n=1 decode split too. Consequences queued be
 4. **Re-gate**: depth rows rerun (Ffma, MMA, flash, flash+MMA). When ALL are bitwise-stable against the
    greedy chain, the prefill engine becomes a free perf choice and D-20261130-01 unlocks.
 
+## Slice 2 LANDED 2026-12-01 (c27af75) — kernel side green, battery running
+
+Absolute bands in all four sites (batch pair/four/mma, decode_attn :543/:747, prefill_flash :309/:445);
+n=1 routes through the pair walk (stream 1 dead) — the legacy decode-shape else-walk + `if (n==1)` tail
+shuffle merge deleted from batch_verify_kernel, merge loop unconditional kStreams rounds. four-query and
+mma shapes env-off by default (`QWEN38_VERIFY_SHAPES` gate at batch_attn.cu:1373/1394). attn4 unit gains
+`width_identity()`: 84 checks all PASS incl. row0 bitwise n=1 vs n=4 at {4096, 11390, 11400, 131072}
+(band edge 11399 at 23 splits, depth 262144) — pre-fix those arms diffed 5.9e-7..1.4e-6 at first element.
+fp64 accuracy arms unchanged; rate tables stable (pair n=1..4 same GB/s as before at 16k-131k rows).
+Remaining for slice 2 close: model battery (b-* on supra, re-anchor: bands move the token stream once),
+unify probe (scalar decode vs batch n=1 — now SAME band grid, shape twins, expect near-zero DIVERGE),
+compute-sanitizer memcheck on the attn4 unit (geometry change, L-20261129-03). Then slice 3 = MTP chain
+family unification (batch1 ships when P1 probe goes green).
+
 ## Slice 2 design (2026-12-01, from d-k4 follow-up): ABSOLUTE-BLOCK attention splits
 
 Width-uniform m[] without R4's per-query tax. Today both sides derive split width from a count that
