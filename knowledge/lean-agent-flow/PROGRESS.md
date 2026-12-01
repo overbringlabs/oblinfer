@@ -11,8 +11,9 @@ get here".
 
 ## In flight
 
-- `qwen35moe` layer-split: faults resolved and gated (see the 2026-12-01 entry); step 3b (decoder-gate
-  nondeterminism) open with repro + next moves in the plan. Agent qwen35moe-layersplit, board claim live.
+- `qwen35moe` layer-split: all faults + nondeterminism resolved and gated (see the 2026-12-01 entry);
+  next is plan step 4 (chunk_trunk wiring), awaiting the operator's go. Agent qwen35moe-layersplit,
+  board claim live.
 - `qwen38` parity: P3b CLOSED + flash ported (see the 2026-11-30 entry). Next ready step: T-20261130-02
   (verify-vs-step bitwise) inventory — it unblocks the MMA prefill, the bf16 wire, and flash-mma tiles.
 
