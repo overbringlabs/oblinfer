@@ -112,6 +112,17 @@ differ bitwise from sequential step hidden where tokens agree), e-k3ses-shapes /
 (mma-shape rows: does the old-band PASS behavior + 73.81-class rate return), e-stage-{FFMA,FLASH}
 (why flash pp is -4.6%), sanitizer --error-limit=0 retry.
 
+## Shape probe: the -15% haircut IS the shapes-env-off default; mma rows keep identity (117k)
+
+e-k3ses-shapes (session window, chain=3, QWEN38_VERIFY_SHAPES=1): **76.39 tok/s E=2.64 in 25 rounds**
+vs banked c-k3 75.95 E=2.64/25 — same row within noise. Greedy 38.84 unchanged (shapes don't touch
+plain). Identity ALL PASS (diverge -1) => at 117k the mma verify rows agree with sequential decode
+better than the pair walk does (pair-walk default flipped mid-idx35; mma default never flipped
+anything in the old regime). Reading: width-bitwise was never the load-bearing property for THIS
+gate — verify-vs-sequential agreement is. Pending e-k4mid-shapes (mid window, mma): if PASS, the
+idx35 tie sits inside the mma-vs-pair ROW delta, and "mma-shapes-ON default" likely ships both the
+rate recovery and the identity — with the n=1 mma fragment (R4) as the belt-and-braces follow-up.
+
 ## Slice 2 design (2026-12-01, from d-k4 follow-up): ABSOLUTE-BLOCK attention splits
 
 Width-uniform m[] without R4's per-query tax. Today both sides derive split width from a count that
