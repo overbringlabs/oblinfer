@@ -6,16 +6,6 @@ A claim older than ~15 minutes with no matching fresh write is stale — delete 
 This file is a whiteboard, not a ledger.
 
 ```
-## agent: nemotron-h-full   since: 2026-12-01T17:20Z
-writing: tools/nemotron_h/{parity.sh,measure.py}, tools/nemotron_h/reports/,
-         knowledge/lean-agent-flow/PROGRESS.md, native/src/text/{tokenizer.cpp,tokenizer.h,chat.cpp,chat.h},
-         native/tests/text/{CMakeLists.txt,test_nemotron_tokenizer.cpp}, native/apps/serve/main.cpp
-next:    Task 14 parity harness + rows; Nemotron tokenizer/chat plain mode needed to start ingine-serve.
-         base 488561a+. Do not touch qwen35moe/qwen38 live paths.
-released: Task 13 at 488561a
-```
-
-```
 ## agent: qwen35moe-layersplit   since: 2026-12-01T00:31+02 (updated 03:15)
 landed:  1df05ff — layer-mode prefill faults resolved (band-loop device restore, span-true expert
          tables + 16-aligned stride_span, per-span logits/argmax/tables/reseed). step_batch LAYER
