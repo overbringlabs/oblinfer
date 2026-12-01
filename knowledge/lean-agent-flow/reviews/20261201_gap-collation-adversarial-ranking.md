@@ -235,6 +235,20 @@ scalar (+28.6%); spec 53.72/E2.28 with the tally IDENTICAL to scalar-baseline ru
 -> same stream, axis A now structural (shared kernel families), a3=0 reproduced a third time. Open:
 graph capture refuses step_batch — decide graph-for-batch1 vs ship-eager (eager already wins).
 
+### mtp-depth + b-b1-gate (04:2x) — the a3 cliff is 117k-specific
+1k harness: alpha[1..4] = 0.82 / 0.85 / 0.74 / 0.57, E(n=4)=3.33, verify 0/72 row flips, chains 3.49 ms
+— the third and fourth chained MTP drafts DO land at shallow depth. Against 117k's a3=0/28 (expected
+~7+ even with heavy decay, p<1e-6), the cliff is depth-specific and systematic. Candidates for d-k4's
+W/m dumps to discriminate: (i) W[3] == m[3] pattern -> harness index off-by-one at depth (would have
+shown at 1k too — low prior); (ii) W[3] garbage-like -> drafter cache at 117k (fill-written q8/q4 rows
+under deep attention at chain positions p+j) misreading; (iii) W[3] plausible-but-different -> real
+depth collapse of chained drafts on this corpus region (turn-boundary tokens) — then E(3) optimum is
+genuine and k-tuning simplifies.
+b-b1-gate: trunk + prefill + continuation gates ALL PASS under batch1; P1 cache-parity probe FAILS at
+index 1 — NOT a false alarm: with batch1 on, the drafter cache is written by two numeric families in
+one session (fill via mtp_gemv scalar chain vs warm steps now via batch chain). Recorded as item 5
+slice 3: the MTP chain families must unify alongside plain-decode adoption before batch1 ships.
+
 ### mb-M4 (measured, supersedes the residual fits) — chunk-64 Ffma prefill @117k, 1828 chunks
 `prefill-only: 116,984 ids in 751.72 s = 155.6 tok/s` (my prefill-only~207 guess: WRONG, depth costs;
 `R11's flash=+3-4%: REFUTED by measurement`). Stage totals (event-pair, serialized run):
