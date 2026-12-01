@@ -207,7 +207,11 @@ int main(int argc, char** argv) {
         hid = {dr.chain_hidden(0), dr.chain_hidden(1)};
       }
       const int w = int(W.size());
-      const bool ckpt_needed = w > 5;
+      // QWEN38_MTP_NORESTORE=1: skip the row-snapshot rewind and force checkpoint+replay instead —
+      // isolates snapshot-extraction bits from live-sequential state (the mid-idx35 suspect after
+      // the unify hidden-bits leg showed pair rows are width-bitwise 0/600).
+      static const bool norestore = std::getenv("QWEN38_MTP_NORESTORE") != nullptr;
+      const bool ckpt_needed = w > 5 || norestore;
       if (ckpt_needed) {
         if (!dec.ensure_checkpoint(&error)) {
           std::printf("FAIL checkpoint: %s\n", error.c_str());
@@ -241,7 +245,7 @@ int main(int argc, char** argv) {
       for (int j = 0; j <= a && int(specStream.size()) < gen + 1; ++j) specStream.push_back(W[size_t(j)]);
       if (a + 1 < w) {
         dr.restore_rows(p, w);
-        if (!dec.restore_gdn_row(a)) {
+        if (norestore || !dec.restore_gdn_row(a)) {
           dec.restore_gdn();
           std::vector<int> sub(W.begin(), W.begin() + a + 1);
           std::vector<int> msub(std::size_t(a + 1), -1);
