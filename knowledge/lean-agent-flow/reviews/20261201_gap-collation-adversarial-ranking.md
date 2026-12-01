@@ -4,7 +4,7 @@ date: 2026-12-01
 status: standing
 areas: [qwen38, serving, process]
 source: two-round deepseek/deepseek-flash fan-out (6 investigators, 11 adversarial reviewers), 2026-11-30 night
-question: Ranked, verdict-corrected route map for closing the llama.cpp gap (tg 45.41 vs 49.90; pp disputed)
+question: Ranked, verdict-corrected route map for closing the llama.cpp gap (tg 45.41 vs 49.90 on the shared 116,984-id prompt; pp 1760 confirmed real)
 ---
 
 # Gap collation + adversarial ranking (round-1 x6, round-2 x11)

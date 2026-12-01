@@ -19,7 +19,38 @@ get here".
 
 ## Last completed
 
-- 2026-12-01: `qwen38` **tg bar broken: spec 53.82 tok/s @117k vs llama.cpp 49.90** — gateup Output-axis
+- 2026-12-01: `nemotron_h` Task 14 parity harness landed with seven printed rows. **No parity claim**: the real
+  matrix is incomplete and the engines got different prompts (llama.cpp raw token ids; ingine renders its Jinja
+  chat template). Exact rows (`prefill/ttft/decode` in tok/s/ms/tok/s):
+  - `LOAD_TIMEOUT=900 bash tools/nemotron_h/parity.sh llama light 1024 0` →
+    `tools/nemotron_h/reports/llama-light-1024-spec0.json`: 1217.52 / 814.77 / 88.63, 992+32 tokens, 22.52 GB.
+  - `LOAD_TIMEOUT=900 bash tools/nemotron_h/parity.sh ingine light 1024 0` →
+    `tools/nemotron_h/reports/ingine-light-1024-spec0.json`: 58.90 / 16841.23 / 40.39, 992+32, 28.56 GB.
+  - `LOAD_TIMEOUT=900 bash tools/nemotron_h/parity.sh llama light 1024 1` →
+    `tools/nemotron_h/reports/llama-light-1024-spec1.json`: 1048.91 / 945.75 / 110.57, acceptance 18/36 = 0.50.
+  - `LOAD_TIMEOUT=900 bash tools/nemotron_h/parity.sh ingine light 1024 1` →
+    `tools/nemotron_h/reports/ingine-light-1024-spec1.json`: 57.61 / 17217.88 / 26.46, acceptance 0/30. A
+    temporary first-round dump showed target greedy id 9327 (`ells`) repeating while DFlash emitted punctuation;
+    debug code removed and the row re-measured on the final binary. Draft integration needs its own investigation.
+  - `LOAD_TIMEOUT=900 bash tools/nemotron_h/parity.sh llama light 524288 0` →
+    `tools/nemotron_h/reports/llama-light-524288-spec0.json`: 1943.98 / 269681.17 / 47.96, 524256+32, 30.28 GB.
+  - `LOAD_TIMEOUT=900 bash tools/nemotron_h/parity.sh llama light 1048576 0` →
+    `tools/nemotron_h/reports/llama-light-1048576-spec0.json`: 917.17 / 1143233.44 / 30.64, 1048544+32, 31.89 GB.
+  - `LOAD_TIMEOUT=900 bash tools/nemotron_h/parity.sh ingine light 8192 0` →
+    `tools/nemotron_h/reports/ingine-light-8192-spec0.json`: 50.70 / 160934.75 / 14.53, 8160+32, 29.05 GB.
+  - Smoke deltas at 1k, ingine/llama: non-spec prefill 0.048x, decode 0.456x; spec decode 0.239x with acceptance
+    0 vs 0.50. Directional only — do not publish as parity.
+  - Blocked rows, logged not hidden: `llama light {524288,1048576} 1` die during load (draft KV/compute buffer
+    OOM on CUDA0; `/tmp/opencode/nh-task14/logs/llama-light-{524288,1048576}-spec1.log`); `ingine light 8192 0`
+    is the largest row that fits, larger contexts OOM in prefill scratch/activations; `ingine bolt 262144 0` has
+    no local HF snapshot with weights. `--dense-fp8`/`--kv-fp8` fault on Nemotron-H; harness keeps them off.
+  - Supporting fixes: Nemotron split regex + duplicate added tokens loader, plain-text chat/parser mode for
+    checkpoints without Inkling grammar, `--prefill-chunk` serve flag, port TIME-WAIT retry, GPU-order default.
+    Focused gates: `model_nemotron_h_dflash` + `text_nemotron_tokenizer` PASS; Inkling golden tests skipped
+    (no `models/Inkling-2-Mini` snapshot on this box).
+
+- 2026-12-01: `qwen38` **tg ahead on the A/B window: spec 53.82 tok/s @117k vs llama.cpp 49.90 (same
+  116,984-id prompt)** — gateup Output-axis
   split shipped (battery ALL PASS: 117k identity intact, E=2.28; short chunk-64 207->247, batch-8
   121->137; prefill+fill 737.8->649.8 s; review R-20261201-01). `case 3:` dispatch fix made k=3 @117k
   hit 67.57 pre-split (6b6da75; b-k3 re-measures post-split). M-batch settled: 1760 pp bar REAL
