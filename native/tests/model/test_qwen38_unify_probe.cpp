@@ -72,6 +72,21 @@ int main(int argc, char** argv) {
   int n = 600;
   if (const char* e = std::getenv("QWEN38_UNIFY_N")) n = std::atoi(e);
   if (argc > 1) n = std::atoi(argv[1]);
+  // QWEN38_UNIFY_PRE=60048: prefill that many ids first, then window over the continuation, with the
+  // ring sized by QWEN38_UNIFY_MAXPOS (default 262144 = the serving grid). The shallow 608-cap regime
+  // (bands 27) proved width-bitwise 0/600 but never touched the 11398-band deep regime where the
+  // mid-idx35 flip lives — measured 2026-12-01.
+  int pre = 0;
+  if (const char* e = std::getenv("QWEN38_UNIFY_PRE")) pre = std::atoi(e);
+  int max_pos = 262144;
+  if (const char* e = std::getenv("QWEN38_UNIFY_MAXPOS")) max_pos = std::atoi(e);
+  if (pre > 0) {
+    if (pre + n + 4 > int(ids.size())) n = int(ids.size()) - pre - 4;
+    if (n < 4) {
+      std::printf("skip: ids file has no continuation past pre=%d (size %zu)\n", pre, ids.size());
+      return kSkip;
+    }
+  }
   if (n + 4 > int(ids.size())) n = int(ids.size()) - 4;
   // QWEN38_UNIFY_BITS=1 adds the hidden-level compare the token-level one cannot see: rows can
   // differ ~1e-7 while every argmax agrees, until a tie flips (spec_depth idx35 class).
@@ -100,15 +115,27 @@ int main(int argc, char** argv) {
   }
   std::vector<int> a(n + 1, -1), b(n + 1, -1), c(n + 1, -1);
   double ta = 0, tb = 0, tc = 0;
+  const int cap = pre > 0 ? max_pos : n + 8;  // depth runs exercise the serving band grid
+  auto arm_prefill = [&](qwen::Decoder& dec, const char* tag) {
+    if (pre <= 0) return true;
+    int seed = -1;
+    std::string perr;
+    if (!dec.prefill(ids.data(), pre, 0, &seed, &perr)) {
+      std::printf("FAIL %s prefill: %s\n", tag, perr.c_str());
+      return false;
+    }
+    return true;
+  };
   {
     qwen::Decoder dec;
-    if (!dec.init(arena, n + 8, &error)) {
+    if (!dec.init(arena, cap, &error)) {
       std::printf("FAIL init A: %s\n", error.c_str());
       return 1;
     }
+    if (!arm_prefill(dec, "A")) return 1;
     const auto t0 = std::chrono::steady_clock::now();
     for (int t = 1; t <= n; ++t) {
-      if (!dec.step(ids[size_t(t - 1)], t - 1, &a[size_t(t)], &error)) {
+      if (!dec.step(ids[size_t(pre + t - 1)], pre + t - 1, &a[size_t(t)], &error)) {
         std::printf("FAIL A step %d: %s\n", t, error.c_str());
         return 1;
       }
@@ -118,19 +145,21 @@ int main(int argc, char** argv) {
   }
   {
     qwen::Decoder dec;
-    if (!dec.init(arena, n + 8, &error)) {
+    if (!dec.init(arena, cap, &error)) {
       std::printf("FAIL init B: %s\n", error.c_str());
       return 1;
     }
+    if (!arm_prefill(dec, "B")) return 1;
     const auto t0 = std::chrono::steady_clock::now();
     int scratch[8];
     for (int t = 1; t <= n; ++t) {
-      if (!dec.step_batch(&ids[size_t(t - 1)], 1, t - 1, scratch, &error)) {
+      if (!dec.step_batch(&ids[size_t(pre + t - 1)], 1, pre + t - 1, scratch, &error)) {
         std::printf("FAIL B step_batch(1) %d: %s\n", t, error.c_str());
         return 1;
       }
       b[size_t(t)] = scratch[0];
       if (bits_on) {  // trunk hidden row feeding the NEXT token: bit-compare vs the n=4 window's row
+        cudaDeviceSynchronize();  // L-20261130-01: non-blocking streams escape the default-stream copy
         cudaMemcpy(hB[size_t(t)].data(), dec.batch_hidden(0), size_t(S::HIDDEN) * 4,
                    cudaMemcpyDeviceToHost);
       }
@@ -140,20 +169,22 @@ int main(int argc, char** argv) {
   }
   {
     qwen::Decoder dec;
-    if (!dec.init(arena, n + 8, &error)) {
+    if (!dec.init(arena, cap, &error)) {
       std::printf("FAIL init C: %s\n", error.c_str());
       return 1;
     }
+    if (!arm_prefill(dec, "C")) return 1;
     const auto t0 = std::chrono::steady_clock::now();
     int scratch[8];
     for (int t = 1; t <= n; t += 4) {
       int w = std::min(4, n - t + 1);
-      if (!dec.step_batch(&ids[size_t(t - 1)], w, t - 1, scratch, &error)) {
+      if (!dec.step_batch(&ids[size_t(pre + t - 1)], w, pre + t - 1, scratch, &error)) {
         std::printf("FAIL C verify %d: %s\n", t, error.c_str());
         return 1;
       }
       for (int i = 0; i < w; ++i) c[size_t(t + i)] = scratch[i];
       if (bits_on) {  // window row i's output hidden == the state token t+i+1 will be decoded from
+        cudaDeviceSynchronize();  // L-20261130-01: drain before reading the batch scratch
         for (int i = 0; i < w; ++i)
           cudaMemcpy(hC[size_t(t + i)].data(),
                      dec.batch_hidden(0) + size_t(i) * S::HIDDEN, size_t(S::HIDDEN) * 4,
@@ -193,6 +224,13 @@ int main(int argc, char** argv) {
     }
     std::printf("INFO hidden-bits B vs C: %d/%d positions differ, first=%d, %zu elems, maxabs %.3g\n",
                 npos, n, first, nel, worst);
+    if (npos) {  // first-position fingerprints: shift vs stale vs genuine (distinguish without rerun)
+      const float* x = hB[1].data();
+      const float* y = hC[1].data();
+      const float* z = hB[2].data();
+      std::printf("INFO fp hB1=[%.4f %.4f %.4f] hC1=[%.4f %.4f %.4f] hB2=[%.4f %.4f %.4f]\n", x[0], x[1],
+                  x[2], y[0], y[1], y[2], z[0], z[1], z[2]);
+    }
   }
   std::printf("INFO divergences over %d positions: A-vs-B %d, B-vs-C %d\n", n, dab, dbc);
   if (dab == 0 && dbc == 0)

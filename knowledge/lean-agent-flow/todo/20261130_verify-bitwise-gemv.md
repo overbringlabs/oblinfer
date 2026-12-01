@@ -151,6 +151,29 @@ round 11 a=2 commit): the restore READ path (restore_gdn_row snapshot rewind) �
 clean-window unify arm never exercises. Probe: QWEN38_MTP_NORESTORE (per-round checkpoint + live
 replay, inert by default) queued as e-nr-mid after shipcheck.
 
+## NR adjudication: snap-rewind EXONERATED too — and my bits probe was in the WRONG REGIME
+
+e-nr-mid2 (mid, pair rows, checkpoint+replay bypassing restore_gdn_row): SAME flip at idx35, pair
+279-vs-449 => the snapshot READ path is not the delta source. Two probe bugs found en route: (a) the
+forced per-round checkpoint_gdn() clobbered the samepass boundary snapshot, corrupting the GREEDY arm
+(diverge@1 red herring, fixed by arm reordering 44df326); (b) the engine fallback path is sound (2k
+control ALL PASS). THE BIGGER CORRECTION: unify's hidden-bits 0/600 ran at init cap n+8=608 with NO
+prefill — bands 27, positions 0..600. The serving grid is max_pos 262144 => bands 11398 at depth
+60048+, i.e. a totally different (block,split) partition. Width-bitwise was NEVER proven in the deep
+regime at model level; the attn4 unit proves it for attention rows with synthetic cache content, but
+60k-token real GDN/conv state was only ever probed shallow. splits_at == attn_splits_ always
+(decoder.h:372) so pair-verify and scalar decode DO share grids (23) and mma uses 70 — tie-luck
+analysis stands (mma clears the tie by differing less, or differently, from 23-band sequential — the
+depth bits probe decides which). Now running: unify PRE=60000, MAXPOS=262144, BITS=1, N=64 in band 5
+— if B-vs-C shows deep-regime bit divergence at pair rows, slice-2's deep-grid invariance has a hole
+to hunt (conv-scan or partial-combine under wide bands); if 0, the 279-vs-449 gap lives in the
+verify-vs-step non-attention paths and the hunt moves there.
+
+FIRST depth run (no drains): tokens B-vs-C 0/44 but hidden-bits 44/44 MAXABS 1.88 — a stale-read
+signature (L-20261130-01 again: default-stream copy vs non-blocking stream writes), not a 1e-7-class
+width delta. Rerun adds cudaDeviceSynchronize before every copy + first-position fingerprints
+(hB1/hC1/hB2 head elements) so shift vs stale vs genuine is readable from one log: unify-depth-bits2.
+
 ## Slice 2 design (2026-12-01, from d-k4 follow-up): ABSOLUTE-BLOCK attention splits
 
 Width-uniform m[] without R4's per-query tax. Today both sides derive split width from a count that

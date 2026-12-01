@@ -26,19 +26,18 @@ landed:  M-batch + adversarial review closed (reviews/20261201_*, R-20261201-01)
          (k=3@117k 40.85->75.95), gateup Output-axis split (tg 53.82 > 49.90 A/B-window; pp 121->247
          short), batch1 decode switch (+28.6% eager at depth), unify probe + accept tallies, k decision
          = serve 4 (mid-window 73.81). Bar settled REAL (1760 = cold 116,984 tensor-split).
-next:    slice-2 VERIFIED (unify B-vs-C=0; battery 9/9; mma default-ON committed 088c6c6 — re-anchor
-         showed mma rows keep identity AND the banked rates; pair-walk rows flip a mid-idx35 tie).
-         Auto-chain on supra: dump/bits/sanitizer legs -> rebuild mma-default -> FULL battery + grid
-         rows (e-ses4, e-k3mid2, e-k4midb1x = batch1-on-shapes slice-3 gate) -> marker SHIP-DONE.
-         Flash PARKED for pp (-4.6%, attn is 6.2% of prefill). Then ranked route: bf16 wire re-price,
-         FP4/e4m3 tile spans for mlp/qkv, fence-scope trim. EP/KV-split still await Isaak's go.
+next:    ship grid re-banked (eb17c2c: battery 9/9, mid k4 74.39 > k3 72.76, ses 52.47, b1xmma gate
+         GREEN). NR verdict: snap-rewind EXONERATED (mid flips identically with rewind bypassed;
+         44df326 fixed samepass-clobber + regime-gap probe bugs). Depth-regime bits rerun ON CARDS
+         (~17 min, drains + fingerprints) -> decides copy-race artifact vs real deep width delta.
+         Then ranked route: bf16 wire re-price, FP4/e4m3 mlp tile spans (46.6% of pp). Flash PARKED.
+         EP/KV-split still await Isaak's go.
 aware:   qwen35moe-chunk4 released, its step 5 may re-claim supra — I take the lock per run only and
          yield between runs; nemotron block is paper-only. turbo OFF-LIMITS (finetune). llama-swap outranks.
-gpu-window: mma-default ship-check chain RUNNING (battery on rebuilt binaries + e-ses4/e-k3mid2/
-         e-k4midb1x -> SHIP-DONE; then e-nr-mid NORESTORE probe -> NR-DONE; then bench_exchange
-         fence A/B -> FENCEAB-DONE). ~3 h total, each run <=45 min under its own lock, gaps free —
-         chunk4, take them. Markers are fresh-named (no pre-crash collisions). Heads-up unchanged:
-         supra all-target builds are RED at kernels_qwen35moe_batch_chain; build by target name.
+gpu-window: ship-check + NR + fence chains COMPLETE (grid in todo 20261130_verify; markers all
+         fresh-named). Currently holding ONE run: unify-depth-bits2 (~17 min). Otherwise cards FREE —
+         chunk4 step 5, take the gaps, say so in your block and I will not queue over you. Heads-up:
+         supra all-target builds RED at kernels_qwen35moe_batch_chain; build by target name.
 ```
 
 ```
