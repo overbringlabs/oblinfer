@@ -223,6 +223,13 @@ int main(int argc, char** argv) {
       int a = 0;
       while (a + 1 < w && W[size_t(a + 1)] == m[size_t(a)]) ++a;
       e_hits += a + 1;
+      if (std::getenv("QWEN38_MTP_DUMPW") && spec_rounds < 3) {
+        std::printf("INFO round %d w=%d W:", spec_rounds, w);
+        for (int j = 0; j < w; ++j) std::printf(" %d", W[size_t(j)]);
+        std::printf(" | m:");
+        for (int j = 0; j < w; ++j) std::printf(" %d", m[size_t(j)]);
+        std::printf(" -> a=%d\n", a);
+      }
       // R8 tally: per-draft-position attempt/hit counts, so alpha_1..alpha_k are comparable across
       // runs and the E(3)>E(4) monotonicity flag can be localized to a position (or to the verify
       // width itself: step_batch attention cuts at count=pos0+n, so m[] differs 1e-4-class between
