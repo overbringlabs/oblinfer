@@ -47,6 +47,24 @@ caps near 24.5 TFMA/s: a hard ~2x under the bar. MmaF16 is the only route.
 - Do not ship a numeric class without the ids gate at all four lengths and the 117k SAMEPASS row.
 - One lock acquisition per run on supra (IN_FLIGHT note, 2026-11-30).
 
+## Route B first strike 2026-12-02: prefill 179 -> 335 tok/s @117k (1.87x), defaults flipped
+
+Order per D-20261201-02 (B->A->C, operator GO). Landed tonight:
+1. QWEN38_CHUNK_MODE=MMA everywhere in chunk (fp16-staged tiles): 654 -> 496 s (f09c0d7 w/ defaults).
+   The knob worked all along; every "MMA bug" sighting was the CHUNK_TIME event-init bug
+   (events created under the wrong current device at deep ingest; fixed 871775d).
+2. QWEN38_CHUNK_FLASH_MMA (L4 flip, kAttnMma — blocks per KV head/split/16-row tile):
+   496 -> 349.5 s; attn stage 223.7 -> 79.4 s (-65%); the FFMA scan was elementwise-bound,
+   ~200x the one-pass KV bytes (1d97ebb).
+3. Stage table @117k now: mlp 29 pct, attn 23, qkv 24, gdn 22 (496 s baseline; 349 s with tiles).
+   llama.cpp 1760 remains 5.3x ahead — next candidates: chunk-row widening (weight + KV amortization
+   over >64 rows; prefill_gemm already supports PREFILL_MAX_M=512; kChunkRows plumbing is the work),
+   KV-traffic reduction (q4_0 V is already half), bf16 wire re-price, Fp4Mma probe for the nvfp4
+   weights (skips fp16 staging; parity test bounds it).
+4. Rows: ses 56.40 tg (llama 49.90, +13%) ALL PASS; mid 70.77 tg ALL PASS; margins 0.037/0.055.
+   Defaults flipped (MMA + flash + flash-mma ON, opt-outs preserved); full battery + k-rows
+   chained as e-ses4f/e-k4midf -> FLIP-DONE.
+
 ## Flash verdict 2026-12-01: PARKED for pp (net -4.6%)
 
 Same-window A/B under absolute bands (ids-session, chunk 64, spec_depth path): ffma prefill+fill
