@@ -360,3 +360,31 @@ scale probe decides); (8) fence-scope trim (~1 ms, S).
 DEAD POOL (do not revisit without new data): fill overlap, prefill graphs, w=5/48-row mma, 16-col
 gemv widening, copy-engine carrier, A-quant amortize standalone, f16 x-planes, L2 depth leg
 (unless M3 kt256 rows surprise), drop-release ring protocol.
+
+---
+
+# Round-3 probes (n2-* batch, 2026-12-01 afternoon)
+
+**L1 KILL — dense fp4 == dense mma-f16.** prod_dense bench, REAL shapes, M=64: mlp_up [17408,5120]:
+ffma 0.627 ms (18.2 TFLOP/s) | mma-f16 0.235 (48.6) | **fp4 0.243 (46.9) = 0.97x**; mlp_down:
+mma 0.517 (22.1) | fp4 0.602 (18.9) = 0.86x (slower). M=128 up: fp4 0.483 vs mma 0.425. fp4 leads
+only at M=8 (floor). rel-vs-gemv: fp4 **1.9e-1**, mma-f16 4e-4. The celebrated 2.77x was a
+grouped-MoE-shape artifact; W4A4 buys NOTHING on this pack's dense spans. The mma-f16 flip
+(already measured 207->285 short / +26% depth) IS the GEMM lever, gated on item 5 only.
+T-20261130-01 step 2 CLOSED dead; L9's k32 upside shrinks accordingly.
+
+**L4 RE-PRICE UP — flash-mma ~4x the attention stage, direct bench.** depth 258k n=128: shipped
+verify-style pass 115.7 ms vs mma plan 20.4 ms; mma sustains 660 GB/s demanded (74% DRAM) vs the
+pair's documented 135. Scaled to chunk-64 @ mean-58k: stage 207.9 s -> ~45-60 s = **-22..-27% of
+the 649.8 s row (pp@117k ~181 -> ~232-246)**. FFMA-flash = 1.08x stays authoritative for the FFMA
+arm; the "3.6x implied" died with the mb-M4 fill subtraction (same contaminated derivation L7
+killed). Bench-only defect logged: two-card 512-row case errors invalid-argument at flash test
+:892 (splits-16 partial sizing or window alignment) — fix before using that arm.
+
+**L11 CONFIRMED DEAD (serving card).** nvfp4_gemv2 rerun: v3/shared **0.356x**, v4 0.824, v2 0.196.
+Scalar shared nvfp4 gemv = 556.8 GB/s / 990 Gelem/s at 17408x5120 — note scalar 556 vs the batch
+twin's recorded 410: the BATCH kernel is the laggard at n=1; revisit batch-gemv geometry separately
+(it feeds step_batch verify too). L11b (dp4a integer-dot) remains a new-quality-class idea only.
+
+Pending: n2-m1a/b (GEMM laps width 64 vs 192), n2-m6full (post-collapse 117k row), n2-m6gate
+(ids battery for axpy-collapse + ring_cols change).
