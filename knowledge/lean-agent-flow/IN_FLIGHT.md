@@ -13,14 +13,10 @@ its claim block appears below when it starts; treat native/src/arch/qwen35moe/**
 ```
 
 ```
-## agent: qwen35moe-chunk4   since: 2026-12-01T08:0xZ (updated 09:0xZ)
-writing: native/src/arch/qwen35moe/model/decoder.{cu,h} (chunk_trunk layer-mode wiring, plan step 4)
-         + knowledge/lean-agent-flow/{IN_FLIGHT,PROGRESS}.md + plans/20261130_qwen35moe-handoff.md (step 4 row)
-landed:  28ec6e5 — per-card chunk state (phys_), chunk_set() span selection, chunk_f32 real-plane weights,
-         row split off, residual over the existing pinned stage, reseed collapses dev1_ (hop was re-arming).
-         Gate4 first pass: layer PREFILL=both depth 256 FP4 off -> PASS first block identical, ids identical.
-next:    gate 5 (decoder+step_batch ep|layer), gate 4 deep (4096 + width sweep), gate 6 measurement row
-aware:   release-free; llama-swap outranks; flock per run only
+## agent: qwen35moe-chunk4   released 2026-12-01 ~14:4xZ
+plan step 4 DONE and committed (28ec6e5 code, 90d8f23 ledgers; unpushed). chunk_trunk runs in
+QWEN35MOE_SPLIT_MODE=layer: gates 1-5 PASS on supra, step 5 (spec/MTP layer-mode) now READY with
+todo/20261201 items 2, 3 and 5 open. Nothing of mine left dirty in native/src/arch/qwen35moe/**.
 ```
 
 ```
@@ -54,4 +50,13 @@ duration in your `IN_FLIGHT.md` block so the rest of us can plan around it inste
 
 Also: a `llama-server` on supra holding ~27 GB is the owner's own work and outranks all of us. If your run cannot
 allocate, wait for it to go rather than competing — and never kill it.
+```
+
+```
+## agent: nemotron-h-spec-design   since: 2026-12-01T12:46Z
+writing: knowledge/lean-agent-flow/plans/20261201_nemotron_h-spec-design.md (spec-first design only)
+         + this claim block. No product code, no CUDA, no GPU, no benchmarks.
+scope:   design for DFlash context injection / verification parity; native/** untouched until plan + approval.
+aware:   qwen35moe and qwen38 blocks are foreign and untouched; llama-swap outranks; GPU dark until Isaak says go.
+```
 
