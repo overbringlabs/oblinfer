@@ -229,6 +229,12 @@ alphas at 1k):
 Discriminator: if d-k4 shows W[3] plausible-but-different from m[2] in most rounds -> (a)/(b) at the
 drafter; if W[3] is frequently equal to m[3] instead of m[2] -> index off-by-one (b), a one-line fix.
 
+### b-b1-depth (item 5 slice 1, verified 75ae97d)
+QWEN38_DECODE_BATCH1=1 at 117k: ALL PASS; greedy (batch n=1, eager) 47.28 tok/s vs 36.77 graphed
+scalar (+28.6%); spec 53.72/E2.28 with the tally IDENTICAL to scalar-baseline runs (22/29,15/29,0/28)
+-> same stream, axis A now structural (shared kernel families), a3=0 reproduced a third time. Open:
+graph capture refuses step_batch — decide graph-for-batch1 vs ship-eager (eager already wins).
+
 ### mb-M4 (measured, supersedes the residual fits) — chunk-64 Ffma prefill @117k, 1828 chunks
 `prefill-only: 116,984 ids in 751.72 s = 155.6 tok/s` (my prefill-only~207 guess: WRONG, depth costs;
 `R11's flash=+3-4%: REFUTED by measurement`). Stage totals (event-pair, serialized run):
