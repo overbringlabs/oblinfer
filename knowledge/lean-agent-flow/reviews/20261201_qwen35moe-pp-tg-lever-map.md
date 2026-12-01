@@ -1,0 +1,50 @@
+---
+id: R-20261201-02
+date: 2026-12-01
+status: standing
+areas: [qwen35moe, serving, gpu]
+source: two-wave deepseek/deepseek-flash fan-out (2 investigators, 11 adversarial reviewers), 2026-12-01
+question: Ranked, verdict-corrected lever map for qwen35moe — close the pp gap vs llama.cpp (0.75x @251k, ~0.5x @turbo 32k) and raise tg (spec gain 1.16x vs their 1.93x; 233 vs 279 @32k)
+---
+
+# qwen35moe pp/tg lever collation (investigate x2, adversarial x11)
+
+Method: two read-only investigators built the lever lists from the handoff anatomy
+(`plans/20261130_qwen35moe-handoff.md`) against `/home/tisaak/git/llama.cpp`; eleven adversarial
+reviewers then attacked each lever at HEAD (post step-4 wiring `28ec6e5`). One reviewer compiled the
+kernels with the project flags to settle a register claim. Every corrected number below carries the
+reviewer's arithmetic; file:lines are theirs, spot-verified where load-bearing.
+
+## Now worth doing (cheap, bounded)
+
+| # | lever | verdict | corrected gain | cost | do first |
+|---|---|---|---|---|---|
+| 1 | **case-3 dispatch port** (T6) | CONFIRMED hole | width-3 row ~-39% round; k=2 currently overpriced by `verify_ema[3]` | 4 lines, 3 sites (`batch_gemv.cu:303-320`, `batch_moe.cu:420-426,:435-441`) | static: `grep -n 'case 3' kernels/batch/*`; then cost(3)≈cost(4) probe |
+| 2 | **verify-attention pair-grid reorder** (T1a) | 2-line falsifier | if pair blocks co-reside, L2 may absorb the 4 KV passes and the MMA port shrinks to the arithmetic term only | 2 lines (`batch_attn.cu:350` blockIdx.z->x) | run before any MMA port |
+| 3 | **CP=2 ring on the dense mma path** (P5a) | 1 template arg | attacks the barrier-serialized stage P1+P5 reviewers independently identified as the real stall (`prefill_tile.cuh:895`, 46.6<48 KB) | S | attribution bench: stage-only vs compute-only at `in_proj_qkv` |
+| 4 | **drafter-head read-shape A/B** (T3a) | settle a disagreement | T3 says `gemv.cu:149` 4B/lane -> 0.608 ms; T5 says the 0.370 vectorized fix already shipped (`decoder.cu:5838`) | 30 s bench vs `head_ms` print | one run decides; split-K variant DEAD (needs +143 MB plane for +0.8%) |
+
+## Real levers, re-priced (M/L)
+
+| # | lever | verdict | corrected gain | cost | gate |
+|---|---|---|---|---|---|
+| 5 | **batch kernels at n=1 via step() port** (T2) | SHRINK from +30% | **+10-13%** raw (114.9->~127-130 @251k): only 1.56 GB dense+head re-rates 520->773 GB/s | 4-line port + re-anchor every bitwise ids gate (~2.3% tie flips) | fix the rigged bench cost-loop first (`test_qwen35moe_step_batch.cpp:481` unsets the env before timing) |
+| 6 | **MMA verify attention** (T1b) | REAL, wrong mechanism | qwen38 analogue measured **-8.4% round, +13.2% tok/s**; band -8..-17% here | 64-row smem shape (~103 vs 60.9 KB) or 32-row caps n<=4; split rule must move 35-cols->sm_count | port `test_qwen38_batch_attn4`; after #2 |
+| 7 | **real-alpha k sweep** (T5) | measurement, not policy | `choose_drafts` already re-maximizes — no k change to ship; but the harness cannot rank k>=5 today (E=6.40 printed for BOTH k=5 and 6) | M: ids-file prompt, gen>=128, sweep 1..7 at 1024/32768 | fix E-saturation first; feeds #1's regime |
+| 8 | **Q-as-B-operand prefill FA** (P1 remnant) | REJECTED as specified, remnant real | 1.05-1.15x pp (62->48-55 ms attn @turbo 32k) | multi-step (swizzled ldmatrix; occupancy-2 unreachable at the current split policy) | `QWEN35MOE_ATTN_MMA2` behind FP64 gate, splits pinned 2/4, >=3 runs (4% spread) |
+| 9 | **layer-split prefill: gate before pipeline** (P2) | ceiling KILLED, test survives | 1.16-1.61x @32k only if bands were off (unresolved); ~1.0x @262k; pipeline = multi-day rework on the L-20261201-03 invariant | measurement S, pipeline L | same binary, saved JSON, ep vs layer-serial @32k+131k, K8V8 FP4=0; reproduces (or kills) the ungated 4737-vs-3170 row |
+| 10 | **card-1 idle dense wall** (emergent from P4+P3) | NEW direction | ~17 ms/chunk of dense stages (linear-in 9.3 + gdn 4.4 + linear-out 4.3) run card-0-only while card 1 finishes experts ~2x later; this, not hop slots, is the ep-prefill imbalance | M | CHECK COLLISION FIRST: falsified "tp-dense balance" (283 vs 106 ms) is per-GEMM column split + hop; this is whole-stage offload with row-split input — adjacent, not identical; #9's ep-vs-layer bench partly measures it already |
+
+## Killed (with receipts)
+
+- **T4 N=8 register spill** — ptxas at HEAD: `batch_gate_up_kernel<8>` = 162 regs, **0 spill stores/loads, LOCAL:0**; the two-N=4-pass cure ADDS ~+1 GB/card re-reads (-1.1..-2.3 ms). Slope residue belongs to attention passes (#2/#6) — attribution, not templates.
+- **T3 as scoped (split-K drafter head)** — cited lines are the test-only `draft()`; the serving chain already keeps ids device-side with one sync per round.
+- **P4 3rd hop slot / deferred axpy** — merge wait is ~98% stall on card 1's expert chain (4.02 MiB slots trivial, wait is real work elsewhere); `x += moe -> norm_{l+1}` edge is not reorderable; "more exchange slots will not help" already in the falsified list — re-confirmed.
+- **P3 GDN head split** — stage is 2.1% of the block (3.3 ms/chunk measured), not 12% (that figure was qwen38 arch/width); the 190 MB/chunk wire needs 58 GB/s sustained, PCIe5 x8 gives 31.5 — wire costs 1.8x the work it distributes.
+- **P5 as priced (W8A8 QMMA)** — QMMA.16832.F32.E4M3.E4M3 assembles on sm_120a (datacenter-only fear dead), but the stage sits at its own measured tile ceiling (41.6 vs 39.2 TFLOP/s best bench) and FLOPs were half-counted; corrected 1.02-1.05x; absorbed by #3.
+
+## What the panel changes about the gap
+
+- The tg story after corrections: raw +10-13% (#5) and verify-round -8..-17% (#2 then #6) stack to roughly **150-170 tok/s spec-on @251k** vs llama.cpp 137.4 — passing them is plausible without any new physics; the k-policy needs no change (#7 is measurement hygiene).
+- The pp story: no single lever closes 0.75x. #3/#8/#9/#10 each address the same measured anatomy (dense-on-card-0 + attention at ~55% roofline + wire 21 ms); order them by the two cheap benches (#3's attribution run, #9's ep-vs-layer row) before writing kernels.
+- Cross-reviewer disagreements are named in-line (#4, #9) — each resolves with one existing-binary run; none blocks another.
