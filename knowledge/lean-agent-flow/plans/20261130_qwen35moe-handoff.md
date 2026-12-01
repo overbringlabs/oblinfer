@@ -77,13 +77,28 @@ Falsified by measurement this session:
 | 1 | layer-0 audit | DONE | `[dl0]` print: every conv arg on d0 except `conv_state_` = **d1**; NOEXEC run faults `fused moe dev0: misaligned address` at layer 0 |
 | 2 | root-cause + fix | DONE (1df05ff) | three defects, see below; `model_qwen35moe_step_batch` SPLIT_MODE=layer ALL PASS (n=1 logits byte-identical, worst rel 2.8e-07, ids identical n=2/4/8), supra |
 | 3 | ep/tp regression gates | DONE | step_batch/decoder ep + placement + capacity ALL PASS (panel2-4, supra); no ep/tp behaviour change |
-| 3b | layer determinism (decoder test a==b) | 🔴 OPEN | eager: two instances diverge (idx4 271-vs-198) and flip across processes; CUDA_LAUNCH_BLOCKING makes a==b agree → ordering race in the layer decode path, hidden by blocking. Bindings printed clean (all per-span). ep a==b passes on the same binary. Dump-state ep/layer comparison + initcheck running (panels queued, gpu lock) |
+| 3b | layer determinism (decoder test a==b) | 🔴 OPEN | Evidence: pre-probe build eager → a/b id flip; LAUNCH_BLOCKING → a==b agree; per-layer DUMP pair diverged at layer 21's file with layers 0-20 bitwise equal; per-stage HASH pair found ALL of layer 21 identical (h/qkv/qkv2/hist/gout/y + router ids/rlogits/moe_out/shared_out); six eager runs of the probe build → one fingerprint; any per-step device drain silences it. memcheck: no invalid accesses; the ep-vs-legacy sync theory (legacy-stream reads never order against the non-blocking s1_) explains the sensitivity. `initcheck` on supra (`/tmp/san2.log`) is the remaining witness — it names in-allocation uninitialized reads. NOT layout, tables, or teardown |
 | 4 | wire `chunk_trunk` for layer mode | READY | next step after 3b lands |
 | 5 | spec/MTP gates in layer mode | BLOCKED-BY-4 | mtp tables unverified in layer mode (recorded below) |
 
-Note: ep and layer mode differ on the first generated token (1879 vs 2468 on this checkpoint) and layer
-reproduces the 2026-11-30 handoff anchor exactly. That is a legitimate reduction-order difference — ep
-merges the top-8 expert partials across two cards, layer sums them in one fused pass — not the bug in 3b.
+Note on ids: layer mode's first generated token flips between the ep stream (1879…) and the 2026-11-30
+anchor stream (2468…) depending on run conditions — under memcheck's serialization it matched ep
+exactly. So the ep-vs-layer id difference is probably the same 3b instability at a near-tie, not a
+legitimate reduction-order effect; treat "layer == ep ids" as the acceptance bar once 3b is fixed.
+
+### Next moves for 3b (handoff-ready)
+
+1. Read `/tmp/san2.log` on supra when initcheck finishes (started 2026-12-01 ~05:05, may take ~1 h;
+   kill-safe: it holds the gpu lock). Any "Uninitialized ... read" names the buffer directly.
+2. If initcheck is clean, the remaining structural suspect is the legacy-stream aliasing of `streams_[0]`
+   (= captured `s_` = NULL at role-arm): every card-0 sync rides the legacy default stream while card 1
+   rides the non-blocking `s1_`. Replace the capture with one real private stream per card **and** move
+   all card-0 launches onto it (the earlier attempt set `streams_[0]` to a private stream but left
+   step-0 layers 0-19 on legacy — the mismatch, not the idea, broke the tolerance check).
+3. Repro recipe: `QWEN35MOE_SPLIT_MODE=layer QWEN35MOE_HASH=1 model_qwen35moe_decoder --quick` twice,
+   diff the `[hash]` lines (`md5sum`); the pre-probe build (commit `1df05ff`) flakes visibly, the probe
+   build serializes the window. Bisect knob: `QWEN35MOE_DRAIN=1|2|3` (per-card device syncs at step
+   entry); per-layer witness files via `QWEN35MOE_DUMP=1` (`qwen_x_layer_*.bin`, `qwen_xm_layer_*.bin`).
 
 ### What the audit found (all three fixed)
 

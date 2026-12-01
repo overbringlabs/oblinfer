@@ -11,12 +11,11 @@ landed:  1df05ff — layer-mode prefill faults resolved (band-loop device restor
          tables + 16-aligned stride_span, per-span logits/argmax/tables/reseed). step_batch LAYER
          ALL PASS; ep/tp/placement/capacity green. L-20261201-01 lesson; T-20261201-03 parked.
 writing: native/src/arch/qwen35moe/model/decoder.{cu,h}, tests qwen35moe arms, knowledge ledgers
-open:    3b — decoder LAYER eager nondeterminism (two instances diverge at idx4; CUDA_LAUNCH_BLOCKING
-         makes them agree). Bindings printed clean. initcheck killed (it held the lock 50 min for a
-         weaker verdict than the blocking A/B already gives); 4 dump-state quick runs now on the lock,
-         ETA ~25 min total (2 ep, 2 layer), /tmp/st-*.bin.
-next:    localize from dumps -> instrument the divergent stage -> fix -> re-gate -> plan step 4
-         (chunk_trunk wiring for layer mode).
+open:    3b — decoder LAYER eager nondeterminism, fully bisected (plan 20261130_qwen35moe-handoff
+         status table): layout/tables/teardown cleared; card-1 tail read-visibility or an in-allocation
+         uninitialized read. initcheck running on supra now (~1 h more, holds gpu lock; /tmp/san2.log).
+next:    read initcheck -> apply fix (candidate: private per-card streams for the whole layer path,
+         plan §Next-moves-2) -> re-gate decoder LAYER x2 eager -> step 4 (chunk_trunk wiring).
 aware:   qwen38-parity + nemotron-h-full claims live; my paths disjoint; flock per run; llama-swap
          entries outrank everything (never kill).
 ```
