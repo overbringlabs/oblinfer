@@ -1352,8 +1352,12 @@ bool four_query_shape(const BatchAttnArgs& args) {
 constexpr int kVerifyMmaDepth = 16384;
 
 bool mma_shape(const BatchAttnArgs& args) {
-  static const bool enabled = std::getenv("QWEN38_VERIFY_SHAPES") != nullptr;  // slice-2, see above
-  return enabled && args.n >= kVerify4Min && args.n <= kVerify4Max && args.head_begin % kGroup == 0 &&
+  // 2026-12-01 re-anchor verdict: mma ON by DEFAULT (opt-out QWEN38_MMA_OFF). The mma rows pass the
+  // spec-vs-plain identity gate in both banked windows, both chains, and under the absolute bands
+  // (e-k3ses-shapes 76.39 ALL PASS; e-k4mid-shapes 74.39 ALL PASS = banked 73.81 restored), while the
+  // pair-walk rows flip a tie at mid-idx35. Width-bitwise was never what that gate needed.
+  static const bool off = std::getenv("QWEN38_MMA_OFF") != nullptr;
+  return !off && args.n >= kVerify4Min && args.n <= kVerify4Max && args.head_begin % kGroup == 0 &&
          args.head_count % kGroup == 0 && args.pos0 + args.n >= kVerifyMmaDepth;
 }
 

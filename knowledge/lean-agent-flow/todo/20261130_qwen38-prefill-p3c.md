@@ -46,3 +46,16 @@ caps near 24.5 TFMA/s: a hard ~2x under the bar. MmaF16 is the only route.
 - Do not touch step_batch or the decode graph paths except the inert dump hook (already env-gated).
 - Do not ship a numeric class without the ids gate at all four lengths and the 117k SAMEPASS row.
 - One lock acquisition per run on supra (IN_FLIGHT note, 2026-11-30).
+
+## Flash verdict 2026-12-01: PARKED for pp (net -4.6%)
+
+Same-window A/B under absolute bands (ids-session, chunk 64, spec_depth path): ffma prefill+fill
+654.2 s vs flash 684.2 s. Stage-lap share of the ffma chunked prefill: attn = 1854.7/29777 ms = 6.2%
+(embed 4.8, qkv 8117.8, gdn 5862-5866, mlp 13867-13874, head 58.9) — flash's prize stage was only ever
+~6% of pp; with kFlashSplits=8 partials it lands ~1.7x slower per row than the batched ffma scan on
+long rows. The unit-bench "660 vs 135 GB/s" priced flash against the per-token DECODE scan, not the
+batched prefill trunk — wrong baseline. Flash stays in-tree (89 unit arms green, env QWEN38_CHUNK_FLASH)
+as a tool; not a serving default. The pp budget speaks: the climb lives in mlp (46.6%) + qkv (27.2%) +
+gdn (19.7%) — the FP4 tile spans and e4m3-k32 probes from the ranked route, not attention. NOTE the
+stage-lap attempt via model_qwen38_prefill measured ffma twice (that test path never reads
+QWEN38_CHUNK_FLASH — wiring lives in chunk.cu); the decisive numbers above came from the spec_depth pair.
