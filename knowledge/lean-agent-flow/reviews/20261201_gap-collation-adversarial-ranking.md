@@ -208,17 +208,26 @@ margin-top2 readout optional (the bimodal split already isolates the mechanisms)
 k=4 tally running (lock-held) to close the E(3)>E(4) story: prediction is alpha_1(k4) != 22/25
 (stream branches early via width flips); equal alpha_1 would mean a round-accounting bug instead.
 
-### E(3)>E(4) RESOLVED — monotonicity assumed the very property item 5 removes
-E(k) monotone in k requires the verify row answers m[] to be WIDTH-invariant. step_batch computes
-m[] with count=pos0+w (split boundaries move with window width) -> width-4 m[j] != width-3 m[j] at
-the 1e-4 class = exactly the measured B-vs-C axis in unify4 (11/600 = 1.8% of answers flip with
-verify width). A flipped m[j] changes accept counts per round; the two runs' round streams diverge
-while EACH stays internally consistent (spec==its greedy, 64/64 both rows: k=3 25 rounds E=2.64,
-k=4 29 rounds E=2.28). So R7/R8's "impossible sweep" was correct arithmetic over a false premise —
-cross-k E comparison is meaningless until width-uniform m[] lands (item 5 slice 2). The k=3 champion
-row stands; the k optimum must be re-derived AFTER width-uniform verify, in one sweep.
-(Note: an intermediate "k=4 70.77/E2.79" monitor row was retracted — the file proved mid-run at
-read time; the genuine rerun is in flight and becomes the canonical post-split k=4 row.)
+### E(3)>E(4): the real cause is a3=0, and E(4) is arithmetically consistent
+The genuine k=4 tally (b-tally-k4, ALL PASS, prefill+fill 649.6 s): **a1=22/29, a2=15/29, a3=0/28**,
+e_hits=66 over 29 rounds -> E=(29+22+15+0)/29=2.28, matching the printed E exactly. The earlier rows
+I quoted as 23 rounds / 70.77 / E=2.79 / a1=22/23 / a2=19/23 were monitor noise off a mid-rotation
+file and are retracted; b-depth64's E=2.28 is NOT impossible (my c8ccd1a claim was wrong on both the
+arithmetic and on citing the not-yet-existing c-k4 figure) — that commit's message stands as written
+in history, corrected here.
+So the real finding is narrower and sharper: **a3 = 0 of 28.** E(4) < E(3) is fully explained by the
+third draft never being accepted, not by width-dependent m[]. Monotonicity is not violated: E(4) and
+E(3) are computed on different accept sequences because the streams branch at the first round, and a
+chain whose last position always misses is a legitimate profile.
+Fork under test (d-k4 dumps W/m for the first rounds; mtp-depth gives the P1 harness's per-depth
+alphas at 1k):
+  (a) drafter depth-3 QUALITY — the third chained MTP token is effectively never the model's answer;
+      if so, k=3 is the true optimum and the k-sweep "k=4 optimal" line is retired outright;
+  (b) depth-3 WIRING — chain_hidden feedback or the p+2 position at the third draft_chain call;
+      a fixable bug that would lift E(4) above E(3) (a3>0) and give a faster k=4 row;
+  (c) verify-side m[2] at w=4 — lowest prior, the attn4 unit passes cover it.
+Discriminator: if d-k4 shows W[3] plausible-but-different from m[2] in most rounds -> (a)/(b) at the
+drafter; if W[3] is frequently equal to m[3] instead of m[2] -> index off-by-one (b), a one-line fix.
 
 ### mb-M4 (measured, supersedes the residual fits) — chunk-64 Ffma prefill @117k, 1828 chunks
 `prefill-only: 116,984 ids in 751.72 s = 155.6 tok/s` (my prefill-only~207 guess: WRONG, depth costs;
