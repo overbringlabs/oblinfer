@@ -395,3 +395,11 @@ The staging-bound tile does not profit from wave fill (PP4's 1.30x wave model re
 PP2's attention-fill argument refuted too — verify-pass count scales with n). R11's wide-M kill
 CONFIRMED with direct A/B. Re-open ONLY under MmaF16 (bench M-scaling 48.6->62.8 TFLOP/s M64->512
 suggests +25% ceiling there — measure after the flip, not before).
+
+**n2-m6full — post-split prefill-only @117k = 636.8 s = 183.7 tok/s.** Laps: mlp 211.9 s (33.3%,
+-115 s — the gateup wire, byte-model matched a third time), attn 208.6 s (32.8%, NOW CO-#1),
+qkv 123.2 (19.3%), gdn 90.4 (14.2%). Revised endgame: MmaF16 (~2.5-2.7x both families per n2-m2*
+-> -130 s) + flash-mma (-150 s) -> ~350 s = 334 tok/s; + width-under-mma + wire/re-layout -> honest
+destination ~450-560. 1760 needs sustained ~45 TFLOP/s/card mma: our bench tile already does
+48.6-62.8 at M>=64 — the distance is in-situ utilization (rounds, staging, waves), no missing
+opcode class remains after fp4's kill.
