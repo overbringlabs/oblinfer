@@ -173,6 +173,33 @@ __global__ __launch_bounds__(kThreads) void fused_exchange(const float* __restri
   }
 }
 
+// v4b/v5b: fused round with the CONSUMER-side all-thread fence folded away (the trim candidate from
+// reviews/20261201 L13: collective.cu :54/:78 are fences after a spin, before uncached cv loads that
+// cannot be prefetched stale; the producer-side fence stays — it orders the __stwt stores before the
+// flag store). Difference v4-v4b prices the trim per round; model rounds are 3 x 64 per token.
+__global__ __launch_bounds__(kThreads) void fused_exchange_trim(const float* __restrict__ local, float* host_own,
+                                                                const float* host_peer, volatile int* own_flag,
+                                                                volatile int* peer_flag, float* __restrict__ out,
+                                                                int n, int tag) {
+  const int stride = gridDim.x * blockDim.x * 4;
+  for (int i = (blockIdx.x * blockDim.x + threadIdx.x) * 4; i < n; i += stride) {
+    st_host(host_own + i, *reinterpret_cast<const float4*>(local + i));
+  }
+  __threadfence_system();
+  __syncthreads();
+  if (threadIdx.x == 0) *own_flag = tag;
+
+  if (threadIdx.x == 0) {
+    while (*peer_flag != tag) __nanosleep(64);
+  }
+  __syncthreads();
+  for (int i = (blockIdx.x * blockDim.x + threadIdx.x) * 4; i < n; i += stride) {
+    const float4 a = *reinterpret_cast<const float4*>(local + i);
+    const float4 b = ld_peer(host_peer + i);
+    *reinterpret_cast<float4*>(out + i) = make_float4(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w);
+  }
+}
+
 // ---- state ----------------------------------------------------------------------------------------------
 struct Row {
   std::string name;
@@ -487,6 +514,22 @@ Row run_zerocopy(State& s, int depth, const char* label) {
                        fused_exchange<<<1, kThreads, 0, s.stream[1][idx]>>>(s.in[1][set], s.half(1, slot),
                                                                            s.half(0, slot), s.flag(1, slot),
                                                                            s.flag(0, slot), o1, s.n, tag);
+                     });
+}
+
+// v4b/v5b: same rounds, consumer-side fence trimmed (prices L13's fold per round).
+Row run_zerocopy_trim(State& s, int depth, const char* label) {
+  return run_variant(s, label, "none", depth, depth, false, Ref::Sum, 2.0 * s.bytes,
+                     [&](int r, int slot, int idx, int tag, float* o0, float* o1) {
+                       const int set = s.src(r);
+                       CK(cudaSetDevice(s.dev[0]));
+                       fused_exchange_trim<<<1, kThreads, 0, s.stream[0][idx]>>>(s.in[0][set], s.half(0, slot),
+                                                                                s.half(1, slot), s.flag(0, slot),
+                                                                                s.flag(1, slot), o0, s.n, tag);
+                       CK(cudaSetDevice(s.dev[1]));
+                       fused_exchange_trim<<<1, kThreads, 0, s.stream[1][idx]>>>(s.in[1][set], s.half(1, slot),
+                                                                                s.half(0, slot), s.flag(1, slot),
+                                                                                s.flag(0, slot), o1, s.n, tag);
                      });
 }
 
@@ -1242,6 +1285,8 @@ void run_payload(int n, int rounds, const std::string& filter) {
   }
   if (wanted(filter, "v4 ")) print_row(run_zerocopy(s, 1, "v4 zerocopy fused D=1"));
   if (wanted(filter, "v5 ")) print_row(run_zerocopy(s, 3, "v5 zerocopy fused D=3"));
+  if (wanted(filter, "v4b")) print_row(run_zerocopy_trim(s, 1, "v4b fused D=1 fence-trim"));
+  if (wanted(filter, "v5b")) print_row(run_zerocopy_trim(s, 3, "v5b fused D=3 fence-trim"));
 #if defined(BENCH_EXCHANGE_NCCL)
   if (wanted(filter, "nccl")) print_row(run_nccl(s));
 #endif
