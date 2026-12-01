@@ -83,6 +83,19 @@ files that fooled the first monitor — lesson: rm the marker in the writer befo
 a marker older than the chain), flash depth re-anchor (e-flash64, marker FLASH-DONE recreated today).
 Serve-k decision re-checks against banked k=4 73.81 > k=3 72.03.
 
+## Re-anchor update 2026-12-01 ~16:3x: mid-window identity FLIPS under new bands (k=4mid RC=1)
+
+e-k4mid (fresh bands, ids-mid, chain=4, default scalar greedy): 66.52 tok/s E=2.75 (24 rounds),
+**FAIL spec-stream-identical-to-greedy, first diverge idx35** (spec=279 vs greedy=449 — common tokens,
+near-tie profile). Banked pre-slice-2 row was 73.81/E2.87/ALL PASS on the OLD stream. This is the
+documented scalar-vs-batch family gap (1.2e-4 logits, L-20261129-04) finally landing inside argmax —
+exactly the exposure D-20261130-01 was raised to kill; the banked PASS rows were tie-lucky, not
+structural. b1anchor queued (e-k4midb1/e-k3midb1, QWEN38_DECODE_BATCH1=1): if identity goes green there,
+the flip is proven scalar-family and slice-3 (batch1 as plain decode) ships the fix. NOTE: a monitor
+event quoting "e-k3mid 72.03 diverge:52 RC=1" was an ARTIFACT (no such lines on disk; that was the
+banked old-band row shape leaking through whitespace-tokenized dedup) — k3mid still running; trust the
+files. My watch scripts now use line-safe comm-based dedup.
+
 ## Slice 2 design (2026-12-01, from d-k4 follow-up): ABSOLUTE-BLOCK attention splits
 
 Width-uniform m[] without R4's per-query tax. Today both sides derive split width from a count that
