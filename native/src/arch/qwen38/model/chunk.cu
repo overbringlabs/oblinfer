@@ -273,11 +273,11 @@ bool Decoder::step_chunk(const int* ids, int n, int pos, int* next, std::string*
       a.x_stride = xs;
       a.y_stride = ys;
       a.type = m.type;
-      // P3c step 1: QWEN38_CHUNK_MODE=MMA stages the same tile as fp16 into mma.sync m16n8k16
-      // (fp32 accum) — the only route past the ~24.5 TFMA/s FFMA ceiling. Default stays Ffma.
+      // P3c step 1 -> default flipped 2026-12-02 (route B, D-20261201-02): the fp16-staged mma.sync
+      // tiles are the serving default (+32% pp @117k, gates green); QWEN38_CHUNK_MODE=FFMA opts out.
       static const bool mma_mode = [] {
         const char* e = std::getenv("QWEN38_CHUNK_MODE");
-        return e && std::strcmp(e, "MMA") == 0;
+        return !(e && std::strcmp(e, "FFMA") == 0);
       }();
       a.mode = mma_mode ? kernels::PrefillGemm::MmaF16 : kernels::PrefillGemm::Ffma;
       chk(kernels::prefill_gemm(a, stream(d)), "chunk gemm");
@@ -297,9 +297,13 @@ bool Decoder::step_chunk(const int* ids, int n, int pos, int* next, std::string*
 
     const bool spans_gb = std::getenv("QWEN38_CHUNK_SPANS_GB") != nullptr;   // bisection: gemv spans
     const bool gdn_off = std::getenv("QWEN38_CHUNK_GDN_STEPS") != nullptr;   // bisection: step-form scan
-    // P3c: one flash pass per full-attention layer replaces the 8-row verify sub-block loop. The FFMA
-    // tile form first; the mma tiles wait for verify-vs-step bitwise (D-20261130-01).
-    static const bool chunk_flash = std::getenv("QWEN38_CHUNK_FLASH") != nullptr;
+    // P3c -> default flipped 2026-12-02 route B: flash + tensor-core tiles are serving default
+    // (pp @117k 179 -> 335 tok/s cumulative); QWEN38_CHUNK_FLASH=0 opts out of both,
+    // QWEN38_CHUNK_FLASH_MMA=0 keeps flash but not the tiles.
+    static const bool chunk_flash = [] {
+      const char* e = std::getenv("QWEN38_CHUNK_FLASH");
+      return !(e && e[0] == '0');
+    }();
     auto sg = [&](int d, const TpMatmul& m2, const float* x, int xs, float* y, int ys, int rows,
                   int rows_n) {
       // batch-path gb() call with runtime n: the exact primitive step_batch uses (8-row template walk)
@@ -377,11 +381,13 @@ bool Decoder::step_chunk(const int* ids, int n, int pos, int* next, std::string*
             fa.head_count = S::HEADS / 2;
             fa.partial = c.flash_partial;
             fa.splits = kFlashSplits;
-            // L4 flip (D-20261130-01 unblocked by slice-2 structural identity, operator GO 2026-12-02
-            // D-20261201-02 route B): tensor-core tiles per KV head — the FFMA scan costs ~200x the
-            // one-pass KV bytes at depth, it is elementwise-bound. Default off until the 117k rows say
-            // otherwise.
-            static const bool flash_mma = std::getenv("QWEN38_CHUNK_FLASH_MMA") != nullptr;
+            // L4 flip (D-20261130-01 unblocked by slice-2 structural identity, shipped as default
+            // 2026-12-02 route B): tensor-core tiles per KV head — the FFMA scan costs ~200x the
+            // one-pass KV bytes at depth, it is elementwise-bound. QWEN38_CHUNK_FLASH_MMA=0 opts out.
+            static const bool flash_mma = [] {
+              const char* e = std::getenv("QWEN38_CHUNK_FLASH_MMA");
+              return !(e && e[0] == '0');
+            }();
             fa.impl = flash_mma ? kernels::kAttnMma : kernels::kAttnFfma;
             chk(kernels::prefill_attention(fa, st), "chunk flash attention");
           } else {
