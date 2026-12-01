@@ -383,6 +383,10 @@ std::optional<PlacementPlan> plan_placement(std::span<const TensorSize> tensors,
         stride_span[d] += slot.split.bytes[std::size_t(d)];
       }
     }
+    // The same rule as the expert-parallel stride: kernels walk an expert block as base + e * stride with
+    // 16-byte vector loads, so the pitch must be a multiple of 16 on each span too. The 4-byte scale
+    // artifacts leave the padded sum 4 mod 16 without this.
+    for (int d = 0; d < 2; ++d) stride_span[d] = align_up(stride_span[d], 16);
     for (int d = 0; d < 2; ++d) {
       span_cursor[d] = align_up(span_cursor[d], kPlaneAlign);
       lp.experts.arena_offset_span[d] = span_cursor[d];

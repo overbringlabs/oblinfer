@@ -70,6 +70,44 @@ Falsified by measurement this session:
 2. The fixed per-round cost (~6 ms of 40) and the per-layer hop, both measured as real.
 3. Attention re-shape only after raw-byte staging — that is what makes two blocks/SM fit.
 
+## Status (amended 2026-12-01, agent qwen35moe-laysplit)
+
+| # | step | state | evidence |
+|---|---|---|---|
+| 1 | layer-0 audit | DONE | `[dl0]` print: every conv arg on d0 except `conv_state_` = **d1**; NOEXEC run faults `fused moe dev0: misaligned address` at layer 0 |
+| 2 | root-cause + fix | DONE | three defects, see below; `model_qwen35moe_step_batch` SPLIT_MODE=layer ALL PASS (n=1 logits byte-identical, worst rel 2.8e-07, ids identical n=2/4/8), supra |
+| 3 | ep/tp regression gates | RUNNING | decoder ep + step_batch ep + placement + capacity queued `/tmp/gates-driver.log` |
+| 4 | wire `chunk_trunk` for layer mode | READY | next step after gates land |
+| 5 | spec/MTP gates in layer mode | BLOCKED-BY-4 | mtp tables unverified in layer mode (recorded below) |
+
+### What the audit found (all three fixed)
+
+1. **Init device leak**: the layer-mode KV-band loop (`kv_bands_init(owner, owner)`) leaves the current
+   device on card 1; `kv_partial_`, `gdn_state_`, `conv_state_` were then `cudaMalloc`'d on card 1 while
+   every span-0 kernel runs on card 0 — no P2P, illegal access at layer 0's conv. Fix: restore
+   `cudaSetDevice(dev0_)` after the loop. Ep/tp never saw it (their band loop ends on card 0).
+2. **Expert-table layout mixup**: the fused/batch expert tables (built whenever `!tp_`) read the
+   unsuffixed ep plan fields while the layer arena uploads at the kPlaneAlign-padded span offsets — the
+   ep raw offsets land 4/8 mod 16 against span-padded bytes → `misaligned address` in `fused moe dev0`
+   at layer 0. Fix: `span_experts` selects `stride_span[d]`/`span_offset[d]` when the arena is
+   LayerParallel (applies to the NOEXEC A/B too — the table must match the arena, not the executor).
+3. **Cross-card singletons in the wired executor**: `moe_block`/`batch_moe` read `fused_[0]`/`batch_[0]`
+   while card 1 runs, `logits_`/`argmax_dev_` were card-0-only, GDN checkpoint/restore + anchors saved
+   only the member-bound pair, `ensure_batch` gated `ba_alt_` on the collapsed role pair, and the
+   embedding (span 0) seeded while roles sat on card 1 after each step. Fixes: span-selected
+   table/scratch/`BatchCard`, `logits`+`argmax` into `Acts` (bound by `rebind_acts`), `tp_gdn_copies`
+   made span-aware for layer mode, `ensure_layer_roles()`/`reseed_span0()` helpers (reseed swaps the
+   ba_ pair back — the step seed is a fresh residual, nothing crosses).
+
+### Known, deferred
+
+- `record_linear_layer(0, ...)` hardcodes span 0: with `linear_record_` on (spec audit), span-1 layers
+  record to the wrong buffers. `chunk_trunk` still throws for layer mode (step 4 removes the throw).
+- MTP expert tables: unverified under the layer arena; the step_batch test prints its own skip for tp
+  arenas. Spec gates come after chunk wiring.
+- NOEXEC A/B semantics after fix 2: the ep executor on a layer arena still faults from layer 20 up
+  (dense weights of span-1 layers read by card-0 kernels) — correct diagnostic behaviour, not a bug.
+
 ## Commits
 
 This session: `181cefa` (capacity accounting), `6406a21` (capacity ladder), `880d811` (ep default), `1ac7981` (mixed layout + tp init fix), `691f499` (layer placement), `e22334b` (executor), `406f881`, `8035b14`, `a6faef3`, `99f9df9`, `1f2445c`, `6818011`, `a5525bf`.

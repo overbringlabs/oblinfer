@@ -49,6 +49,20 @@ const char* kv_name(attn::KvType type) {
   return type == attn::KvType::Q8_0 ? "q8_0" : type == attn::KvType::Q4_0 ? "q4_0" : "bf16";
 }
 
+// LAYERDBG: which allocation owns this pointer. A device the kernel does not run on is the arena assumption.
+std::string pdev(const void* p) {
+  cudaPointerAttributes a{};
+  if (cudaPointerGetAttributes(&a, p) != cudaSuccess) {
+    cudaGetLastError();
+    return "?";
+  }
+  const char* t = a.type == cudaMemoryTypeHost     ? "h"
+                  : a.type == cudaMemoryTypeDevice ? "d"
+                  : a.type == cudaMemoryTypeManaged ? "m"
+                                                    : "u";
+  return std::string(t) + std::to_string(a.device);
+}
+
 }  // namespace
 
 namespace {
@@ -999,6 +1013,12 @@ Decoder::~Decoder() {
   // The step graphs before anything they reference: their child nodes clone the per-layer hop graphs, which go
   // with the rest of device 1 further down.
   cudaSetDevice(dev0_);
+  if (layer_split_) {
+    // The roles may sit on card 1 (the last layer's owner); every member below aliases span 0's originals,
+    // which the d-loop does not free. Rebind first, or a member freed here double-frees an acts_[1] buffer
+    // and leaves a sticky cudaErrorInvalidValue for the next Decoder in the process.
+    rebind_acts(0);
+  }
   // The tensor-parallel buffers: span 1's activations, both spans' staging blocks and per-expert scales.
   for (int d = 0; d < 2; ++d) {
     cudaSetDevice(d == 0 ? dev0_ : dev1_);
@@ -1018,10 +1038,13 @@ Decoder::~Decoder() {
         if (a.ids) cudaFree(a.ids);
         if (a.weights) cudaFree(a.weights);
         if (a.router_logits) cudaFree(a.router_logits);
+        if (a.logits) cudaFree(a.logits);
+        if (a.argmax) cudaFree(a.argmax);
       }
       if (a.scale2) cudaFree(a.scale2);
     }
     if (tp_kv_partial_[d]) {
+      if (kv_partial_ == tp_kv_partial_[d]) kv_partial_ = nullptr;  // rebound member alias
       cudaFree(tp_kv_partial_[d]);
       tp_kv_partial_[d] = nullptr;
     }
@@ -1064,15 +1087,27 @@ Decoder::~Decoder() {
     }
     if (fused_[d].device) cudaFree(fused_[d].device);
   }
-  if (dev1_ != dev0_) {
+  // Layer mode collapses the role pair; the peer exchange objects exist whenever init saw two cards.
+  if (dev1_ != dev0_ || layer_split_) {
     if (pinned_) cudaFreeHost(pinned_);
+    // Events are context objects: ev_x_/ev_y_free_ were created on card 0's, the other pair on card 1's.
+    const int card0 = layer_split_ ? phys_[0] : dev0_;
+    const int card1 = layer_split_ ? phys_[1] : dev1_;
+    cudaSetDevice(card0);
     for (int i = 0; i < 2; ++i) {
       if (ev_x_[i]) cudaEventDestroy(ev_x_[i]);
-      if (ev_x_free_[i]) cudaEventDestroy(ev_x_free_[i]);
-      if (ev_y_[i]) cudaEventDestroy(ev_y_[i]);
       if (ev_y_free_[i]) cudaEventDestroy(ev_y_free_[i]);
     }
-    if (s1_) cudaStreamDestroy(s1_);
+    cudaSetDevice(card1);
+    for (int i = 0; i < 2; ++i) {
+      if (ev_x_free_[i]) cudaEventDestroy(ev_x_free_[i]);
+      if (ev_y_[i]) cudaEventDestroy(ev_y_[i]);
+    }
+    if (s1_) {
+      if (layer_split_) cudaSetDevice(phys_[1]);
+      cudaStreamDestroy(s1_);
+    }
+    cudaSetDevice(card0);
   }
   if (peer_ids_) cudaFree(peer_ids_);
   if (peer_weights_) cudaFree(peer_weights_);
@@ -1165,6 +1200,7 @@ Decoder::~Decoder() {
   cudaSetDevice(dev0_);
   if (router_logits_) cudaFree(router_logits_);
   if (kv_partial_) cudaFree(kv_partial_);
+  if (kv_partial_home_ && kv_partial_home_ != kv_partial_) cudaFree(kv_partial_home_);
   if (argmax_dev_) cudaFree(argmax_dev_);
   if (dev1_ != dev0_) {
     cudaSetDevice(dev1_);
@@ -1179,6 +1215,30 @@ Decoder::~Decoder() {
     cudaSetDevice(dev0_);
     if (pinned_in_) cudaFreeHost(pinned_in_);
     if (pinned_out_) cudaFreeHost(pinned_out_);
+  }
+  // The layer split's second activation set — the pair that swaps into ba_ at every card change — lives on
+  // card 1; nothing else frees it.
+  if (layer_split_ && ba_alt_ready_) {
+    cudaSetDevice(phys_[1]);
+    for (float* p : {ba_alt_.x, ba_alt_.h, ba_alt_.h2, ba_alt_.y, ba_alt_.moe, ba_alt_.shared, ba_alt_.sh,
+                     ba_alt_.su, ba_alt_.qkv, ba_alt_.qkv2, ba_alt_.z, ba_alt_.a, ba_alt_.b, ba_alt_.beta,
+                     ba_alt_.g, ba_alt_.gout, ba_alt_.q_lin, ba_alt_.k_lin, ba_alt_.v_lin, ba_alt_.qgate,
+                     ba_alt_.q, ba_alt_.gate, ba_alt_.attn, ba_alt_.k, ba_alt_.v, ba_alt_.logits,
+                     ba_alt_.router_logits, ba_alt_.weights}) {
+      if (p) cudaFree(p);
+    }
+    for (int* p : {ba_alt_.ids, ba_alt_.argmax, ba_alt_.dev_ids}) {
+      if (p) cudaFree(p);
+    }
+    if (ba_alt_.partial) cudaFree(ba_alt_.partial);
+    if (ba_alt_.band_states) cudaFree(ba_alt_.band_states);
+    if (ba_alt_.head_states) cudaFree(ba_alt_.head_states);
+  }
+  // A teardown must not leave a sticky error for the next Decoder in the process.
+  const cudaError_t dtor_sticky = cudaGetLastError();
+  if (dtor_sticky != cudaSuccess) {
+    std::fprintf(stderr, "[dtor] sticky: %s\n", cudaGetErrorString(dtor_sticky));
+    std::fflush(stderr);
   }
 }
 
@@ -1457,6 +1517,10 @@ bool Decoder::init(const TextArena& arena, int max_pos, std::string* error) {
       }
       kv_bands_on_ = false;
       tp_head_split_ = false;
+      // The per-owner loop left the last owner (card 1) current. The member arenas below — kv_partial_,
+      // gdn_state_, conv_state_ — belong to card 0 like every other dense stage, and a cudaMalloc here
+      // without the restore lands them on card 1: no P2P, and the layer-0 conv faults on a d1 pointer.
+      check(cudaSetDevice(dev0_), "layer bands restore");
     } else if (engage && plan_all(true, &band_error)) {
       kv_bands_on_ = true;
     } else {
@@ -1477,6 +1541,7 @@ bool Decoder::init(const TextArena& arena, int max_pos, std::string* error) {
     // Flash-decoding scratch: one SplitState per (query head, position split).
     kv_partial_ = static_cast<kernels::SplitState*>(
         alloc(std::size_t(HEADS) * kernels::kMaxSplits * sizeof(kernels::SplitState)));
+    kv_partial_home_ = kv_partial_;
     gdn_state_ = static_cast<float*>(
         alloc(std::size_t(NUM_LINEAR_LAYERS) * LIN_VALUE_HEADS * LIN_KEY_DIM * LIN_VALUE_DIM * 4));
     conv_state_ = static_cast<float*>(alloc(std::size_t(NUM_LINEAR_LAYERS) * (CONV_K - 1) * LIN_CONV_DIM * 4));
@@ -1546,10 +1611,15 @@ bool Decoder::init(const TextArena& arena, int max_pos, std::string* error) {
       fscratch_down_[d] = static_cast<float*>(alloc(std::size_t(attn::ROUTER_TOP_K) * HIDDEN * 4));
     }
     check(cudaSetDevice(dev0_), "set device 0");
+    // The layer split uploads each expert block with the span layout: slots padded to kPlaneAlign and the
+    // per-span stride. The unsuffixed plan fields describe the expert-parallel arena instead, and mixing the
+    // two reads the wrong bytes; `tp_` is false in layer mode, so this builder serves both.
+    const bool span_experts = arena.mode == PlacementMode::LayerParallel;
     for (int l = 0; l < LAYERS; ++l) {
       const LayerPlan& lp = arena.plan.layers[std::size_t(l)];
       if (!lp.has_experts) throw std::runtime_error("layer " + std::to_string(l) + " has no expert block");
       int off[3][4] = {};
+      int off_span[2][3][4] = {};
       for (const TensorSlot& slot : lp.experts.slots) {
         const int proj = slot.projection == Projection::GateProj ? 0 : slot.projection == Projection::UpProj ? 1 : 2;
         const int art = slot.artifact == Artifact::Weight          ? 0
@@ -1557,6 +1627,7 @@ bool Decoder::init(const TextArena& arena, int max_pos, std::string* error) {
                         : slot.artifact == Artifact::WeightScale2  ? 2
                                                                    : 3;
         off[proj][art] = int(slot.offset);
+        for (int d = 0; d < 2; ++d) off_span[d][proj][art] = int(slot.span_offset[d]);
       }
       const int stride = int(lp.experts.stride);
       for (int e = 0; e < EXPERTS; ++e) {
@@ -1572,21 +1643,23 @@ bool Decoder::init(const TextArena& arena, int max_pos, std::string* error) {
             f.stride_bytes = 0;
             continue;
           }
-          f.stride_bytes = stride;
-          f.scale_stride_bytes = stride;
-          f.gate_weight_off = off[0][0];
-          f.up_weight_off = off[1][0];
-          f.down_weight_off = off[2][0];
-          f.gate_scale_off = off[0][1];
-          f.up_scale_off = off[1][1];
-          f.down_scale_off = off[2][1];
+          const int st = span_experts ? int(lp.experts.stride_span[d]) : stride;
+          const int (*o)[4] = span_experts ? off_span[d] : off;
+          f.stride_bytes = st;
+          f.scale_stride_bytes = st;
+          f.gate_weight_off = o[0][0];
+          f.up_weight_off = o[1][0];
+          f.down_weight_off = o[2][0];
+          f.gate_scale_off = o[0][1];
+          f.up_scale_off = o[1][1];
+          f.down_scale_off = o[2][1];
           f.gate_scale2 = gate2;
           f.up_scale2 = up2;
           f.down_scale2 = down2;
           f.w_base = static_cast<const std::uint8_t*>(ptr(ebase + "gate_proj.weight")) -
-                     std::size_t(e) * std::size_t(stride) - std::size_t(off[0][0]);
+                     std::size_t(e) * std::size_t(st) - std::size_t(o[0][0]);
           f.s_base = static_cast<const std::uint8_t*>(ptr(ebase + "gate_proj.weight_scale")) -
-                     std::size_t(e) * std::size_t(stride) - std::size_t(off[0][1]);
+                     std::size_t(e) * std::size_t(st) - std::size_t(o[0][1]);
         }
       }
     }
@@ -1799,6 +1872,15 @@ void Decoder::linear_layer(int l) {
   conv.history = conv_hist;
   conv.y = qkv2_;
   conv.conv_dim = LIN_CONV_DIM;
+  if (std::getenv("QWEN35MOE_LAYERDBG") && l == 0) {
+    int dev = -1;
+    check(cudaGetDevice(&dev), "dbg");
+    std::fprintf(stderr, "[dl0] dev=%d conv x=%p%s w=%p%s hist=%p%s y=%p%s\n", dev, static_cast<const void*>(conv.x),
+                 pdev(conv.x).c_str(), static_cast<const void*>(conv.weight), pdev(conv.weight).c_str(),
+                 static_cast<const void*>(conv.history), pdev(conv.history).c_str(), static_cast<const void*>(conv.y),
+                 pdev(conv.y).c_str());
+    std::fflush(stderr);
+  }
   check(gdn::conv_silu_step(conv, s_), "conv");
 
   gdn::GdnGateArgs gates;
@@ -2053,14 +2135,17 @@ void Decoder::moe(int l) {
   }
 
   kernels::FusedMoeArgs a0;
-  a0.layers = fused_[0].device + std::size_t(l) * EXPERTS;
+  // Under the layer split the running card is its owner's: the fused table and the scratch it reads must be
+  // that card's (fused_[d].device is allocated on physical card d at init, with real entries for its span).
+  const int fspan = layer_split_ ? active_span_ : 0;
+  a0.layers = fused_[fspan].device + std::size_t(l) * EXPERTS;
   a0.x = h2_;
   a0.ids = ids_dev_;
   a0.weights = weights_dev_;
   a0.y = moe_out_;
-  a0.scratch_gate = fscratch_gate_[0];
-  a0.scratch_up = fscratch_up_[0];
-  a0.scratch_down = fscratch_down_[0];
+  a0.scratch_gate = fscratch_gate_[fspan];
+  a0.scratch_up = fscratch_up_[fspan];
+  a0.scratch_down = fscratch_down_[fspan];
   check(kernels::fused_moe_apply(a0, s_), "fused moe dev0");
 
   if (hop) {
@@ -2150,7 +2235,51 @@ void Decoder::rebind_acts(int span) {
   ids_dev_ = a.ids;
   weights_dev_ = a.weights;
   router_logits_ = a.router_logits;
+  logits_ = a.logits;
+  argmax_dev_ = a.argmax;
   if (tp_kv_partial_[span] != nullptr) kv_partial_ = tp_kv_partial_[span];
+}
+
+// Layer split: arm the per-span roles once. Physical devices and streams are captured here, because the
+// member roles collapse (dev1_ = dev0_: one card owns each layer, the peer hop is off) and later callers
+// like ensure_batch must still find both cards.
+void Decoder::ensure_layer_roles() {
+  if (layer_roles_ready_ || !layer_split_) return;
+  layer_roles_ready_ = true;
+  phys_[0] = dev0_;
+  phys_[1] = dev1_;
+  // Span 0 runs on the member stream so the legacy ordering holds: work issued on s_ before the first
+  // handoff must be ordered against the pinned copies, and a private non-blocking stream does not get
+  // implicit ordering with the legacy stream (measured: batch-vs-step drift 1.3e-1).
+  streams_[0] = s_;
+  streams_[1] = s1_ != nullptr ? s1_ : s_;
+  if (layer_stage_ == nullptr) {
+    check(cudaHostAlloc(&layer_stage_, std::size_t(kPrefillRows) * HIDDEN * 4, cudaHostAllocDefault),
+          "layer stage");
+  }
+  // The hop stays off for every layer of this run: one card owns a layer outright.
+  dev1_ = dev0_;
+}
+
+// The seed stage (embedding) belongs to span 0, which holds the embedding table. A step re-seeds the residual
+// stream, so when the previous step's last layer left the roles on the other card nothing has to cross the
+// link: move the roles and the binds back before the embedding launch. The batch pair follows the same
+// invariant (ba_ belongs to active_span_), so it swaps together.
+void Decoder::reseed_span0() {
+  if (!layer_split_) return;
+  ensure_layer_roles();
+  if (active_span_ == 0) {
+    check(cudaSetDevice(dev0_), "reseed device");
+    return;
+  }
+  std::swap(ba_, ba_alt_);
+  dev0_ = phys_[0];
+  s_ = streams_[0];
+  span_of_[0] = 0;
+  span_of_[1] = 1;
+  active_span_ = 0;
+  check(cudaSetDevice(dev0_), "reseed device");
+  rebind_acts(0);
 }
 
 // Layer split: run the layer on its owning card. The roles (primary, peer), the stream and the activation set all
@@ -2158,19 +2287,7 @@ void Decoder::rebind_acts(int span) {
 // peer access. Every layer's experts live in its own arena, so the peer is off for the whole run.
 void Decoder::activate_layer(int l, int rows, bool batch) {
   if (!layer_split_) return;
-  if (!layer_roles_ready_) {
-    layer_roles_ready_ = true;
-    phys_[0] = dev0_;
-    phys_[1] = dev1_;
-    streams_[0] = s_;
-    streams_[1] = s1_ != nullptr ? s1_ : s_;
-    if (layer_stage_ == nullptr) {
-      check(cudaHostAlloc(&layer_stage_, std::size_t(kPrefillRows) * HIDDEN * 4, cudaHostAllocDefault),
-            "layer stage");
-    }
-    // The hop stays off for every layer of this run: one card owns a layer outright.
-    dev1_ = dev0_;
-  }
+  ensure_layer_roles();
   const int owner = layer_span_[l];
   if (owner == active_span_) {
     check(cudaSetDevice(phys_[owner]), "activate current owner");
@@ -2206,6 +2323,9 @@ void Decoder::activate_layer(int l, int rows, bool batch) {
 
 void Decoder::ensure_batch() {
   if (batch_ready_) return;
+  // In layer mode the roles may sit on the last step's far card; the batch set is filled on span 0 and
+  // reached from there, and reseed also arms the physical pair.
+  reseed_span0();
   const int n = kernels::BATCH_MAX;
   const std::size_t h4 = std::size_t(n) * HIDDEN * 4;
   auto fill = [&](BatchActs& b) {
@@ -2248,9 +2368,9 @@ void Decoder::ensure_batch() {
   check(cudaSetDevice(dev0_), "batch device 0");
   fill(ba_);
   // The peer's set, when the layers are cut between the cards: same shapes, the other device, so a layer that runs
-  // there finds its scratch where it expects it.
-  if (layer_split_ && dev1_ != dev0_) {
-    check(cudaSetDevice(dev1_), "batch device 1");
+  // there finds its scratch where it expects it. `phys_`, not the collapsed role pair, is the second card here.
+  if (layer_split_ && phys_[1] != phys_[0]) {
+    check(cudaSetDevice(phys_[1]), "batch device 1");
     fill(ba_alt_);
     ba_alt_ready_ = true;
     check(cudaSetDevice(dev0_), "batch device 0");
@@ -2266,8 +2386,9 @@ void Decoder::ensure_batch() {
   // The routed experts at verify width, per card: the same plan buffers on both, and the expert tables the
   // fused path already built, widened to batch_moe.h's 64-bit block description.
   for (int d = 0; d < 2; ++d) {
-    if (d == 1 && dev1_ == dev0_) continue;  // one card: there is no peer to hold a second plan
-    check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "batch scratch device");
+    if (d == 1 && !layer_split_ && dev1_ == dev0_) continue;  // one card: there is no peer to hold a second plan
+    // Under the layer split the member roles are collapsed; the second card is reached through phys_.
+    check(cudaSetDevice(layer_split_ ? phys_[d] : (d == 0 ? dev0_ : dev1_)), "batch scratch device");
     BatchCard& c = batch_[d];
     c.gate = static_cast<float*>(alloc(std::size_t(kernels::BATCH_PAIRS) * MOE_INTER * 4));
     c.up = static_cast<float*>(alloc(std::size_t(kernels::BATCH_PAIRS) * MOE_INTER * 4));
@@ -2363,24 +2484,26 @@ void Decoder::ensure_batch() {
 
 void Decoder::ensure_gdn_checkpoint() {
   if (gdn_ckpt_ready_) return;
-  check(cudaSetDevice(dev0_), "checkpoint device 0");
+  if (layer_split_) ensure_layer_roles();
+  // The first pair belongs to span 0's card, which under the layer split is not necessarily the active role.
+  check(cudaSetDevice(layer_split_ ? phys_[0] : dev0_), "checkpoint device 0");
   const std::size_t state = std::size_t(NUM_LINEAR_LAYERS) * LIN_VALUE_HEADS * LIN_KEY_DIM * LIN_VALUE_DIM * 4;
   const std::size_t conv = std::size_t(NUM_LINEAR_LAYERS) * (CONV_K - 1) * LIN_CONV_DIM * 4;
   gdn_ckpt_ = static_cast<float*>(alloc(state));
   conv_ckpt_ = static_cast<float*>(alloc(conv));
-  if (tp_) {
+  if (tp_ || layer_split_) {
     // Each card's recurrence is its own copy of the same state, so the rollback copy has to be per card too.
     acts_[0].gdn_ckpt = gdn_ckpt_;
     acts_[0].conv_ckpt = conv_ckpt_;
-    check(cudaSetDevice(dev1_), "checkpoint device 1");
+    check(cudaSetDevice(layer_split_ ? phys_[1] : dev1_), "checkpoint device 1");
     acts_[1].gdn_ckpt = static_cast<float*>(alloc(state));
     acts_[1].conv_ckpt = static_cast<float*>(alloc(conv));
     check(cudaSetDevice(dev0_), "checkpoint device 0");
   }
   // The anchor is the same pair again, per span in use, so the loop's checkpoint cannot disturb it.
-  const int spans = tp_ ? 2 : 1;
+  const int spans = tp_ || layer_split_ ? 2 : 1;
   for (int d = 0; d < spans; ++d) {
-    check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "anchor device");
+    check(cudaSetDevice(layer_split_ ? phys_[d] : (d == 0 ? dev0_ : dev1_)), "anchor device");
     gdn_anchor_[d] = static_cast<float*>(alloc(state));
     conv_anchor_[d] = static_cast<float*>(alloc(conv));
   }
@@ -2391,7 +2514,8 @@ void Decoder::ensure_gdn_checkpoint() {
 bool Decoder::checkpoint_gdn(std::string* error) {
   try {
     ensure_gdn_checkpoint();
-    if (tp_) {
+    if (tp_ || layer_split_) {
+      // Both cards hold live recurrence under the layer split; the members bind only the active one.
       tp_gdn_copies(true);
       return true;
     }
@@ -2410,7 +2534,7 @@ bool Decoder::checkpoint_gdn(std::string* error) {
 bool Decoder::restore_gdn(std::string* error) {
   try {
     if (!gdn_ckpt_ready_) throw std::runtime_error("restore_gdn: no checkpoint was taken");
-    if (tp_) {
+    if (tp_ || layer_split_) {
       tp_gdn_copies(false);
       return true;
     }
@@ -2437,12 +2561,12 @@ bool Decoder::save_anchor_gdn(std::string* error) {
     ensure_gdn_checkpoint();
     const std::size_t state = std::size_t(NUM_LINEAR_LAYERS) * LIN_VALUE_HEADS * LIN_KEY_DIM * LIN_VALUE_DIM * 4;
     const std::size_t conv = std::size_t(NUM_LINEAR_LAYERS) * (CONV_K - 1) * LIN_CONV_DIM * 4;
-    const int spans = tp_ ? 2 : 1;
+    const int spans = tp_ || layer_split_ ? 2 : 1;
     for (int d = 0; d < spans; ++d) {
-      check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "anchor device");
-      const cudaStream_t st = d == 0 ? s_ : s1_;
-      const float* from_state = d == 0 ? gdn_state_ : acts_[1].gdn_state;
-      const float* from_conv = d == 0 ? conv_state_ : acts_[1].conv_state;
+      check(cudaSetDevice(layer_split_ ? phys_[d] : (d == 0 ? dev0_ : dev1_)), "anchor device");
+      const cudaStream_t st = layer_split_ ? streams_[d] : (d == 0 ? s_ : s1_);
+      const float* from_state = d == 0 || layer_split_ ? acts_[d].gdn_state : acts_[1].gdn_state;
+      const float* from_conv = d == 0 || layer_split_ ? acts_[d].conv_state : acts_[1].conv_state;
       check(cudaMemcpyAsync(gdn_anchor_[d], from_state, state, cudaMemcpyDeviceToDevice, st), "anchor save state");
       check(cudaMemcpyAsync(conv_anchor_[d], from_conv, conv, cudaMemcpyDeviceToDevice, st), "anchor save conv");
       check(cudaStreamSynchronize(st), "anchor save sync");
@@ -2460,12 +2584,12 @@ bool Decoder::restore_anchor_gdn(std::string* error) {
     if (!gdn_ckpt_ready_) throw std::runtime_error("restore_anchor_gdn: no anchor was saved");
     const std::size_t state = std::size_t(NUM_LINEAR_LAYERS) * LIN_VALUE_HEADS * LIN_KEY_DIM * LIN_VALUE_DIM * 4;
     const std::size_t conv = std::size_t(NUM_LINEAR_LAYERS) * (CONV_K - 1) * LIN_CONV_DIM * 4;
-    const int spans = tp_ ? 2 : 1;
+    const int spans = tp_ || layer_split_ ? 2 : 1;
     for (int d = 0; d < spans; ++d) {
-      check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "anchor device");
-      const cudaStream_t st = d == 0 ? s_ : s1_;
-      float* to_state = d == 0 ? gdn_state_ : acts_[1].gdn_state;
-      float* to_conv = d == 0 ? conv_state_ : acts_[1].conv_state;
+      check(cudaSetDevice(layer_split_ ? phys_[d] : (d == 0 ? dev0_ : dev1_)), "anchor device");
+      const cudaStream_t st = layer_split_ ? streams_[d] : (d == 0 ? s_ : s1_);
+      float* to_state = d == 0 || layer_split_ ? acts_[d].gdn_state : acts_[1].gdn_state;
+      float* to_conv = d == 0 || layer_split_ ? acts_[d].conv_state : acts_[1].conv_state;
       check(cudaMemcpyAsync(to_state, gdn_anchor_[d], state, cudaMemcpyDeviceToDevice, st), "anchor restore state");
       check(cudaMemcpyAsync(to_conv, conv_anchor_[d], conv, cudaMemcpyDeviceToDevice, st), "anchor restore conv");
       check(cudaStreamSynchronize(st), "anchor restore sync");
@@ -2832,6 +2956,13 @@ void Decoder::batch_linear_layer(int l, int n) {
   conv.y = ba_.qkv2;
   conv.conv_dim = LIN_CONV_DIM;
   conv.n = n;
+  if (std::getenv("QWEN35MOE_LAYERDBG") && l == 0) {
+    std::fprintf(stderr, "[lay0] conv x=%p%s w=%p%s hist=%p%s y=%p%s n=%d dim=%d\n", static_cast<const void*>(conv.x),
+                 pdev(conv.x).c_str(), static_cast<const void*>(conv.weight), pdev(conv.weight).c_str(),
+                 static_cast<const void*>(conv.history), pdev(conv.history).c_str(), static_cast<const void*>(conv.y),
+                 pdev(conv.y).c_str(), conv.n, conv.conv_dim);
+    std::fflush(stderr);
+  }
   check(kernels::conv_silu_steps(conv, s_), "batch conv");
 
   kernels::GdnGatesRowsArgs gates;
@@ -3261,7 +3392,9 @@ void Decoder::batch_moe(int l, int n, bool captured) {
     clear(ba_.moe, rows);
   }
 
-  BatchCard& c0 = batch_[0];
+  // Under the layer split the block runs on the layer's owner card, so the verify-width plan, tables and
+  // scratch are that card's set (ensure_batch allocated both through phys_).
+  BatchCard& c0 = batch_[layer_split_ ? active_span_ : 0];
   kernels::BatchMoeArgs a0;
   a0.layers = c0.layers + std::size_t(l) * EXPERTS;
   a0.x = ba_.h2;
@@ -3312,6 +3445,7 @@ void Decoder::batch_moe(int l, int n, bool captured) {
 // The block's trunk: the embedding rows, the forty layers and the final norm. The head is separate, because a
 // prefill pays it once for the whole prompt instead of once per block (step_batch_ingest).
 void Decoder::batch_trunk(const int* ids, int n, int pos, bool captured) {
+  reseed_span0();  // the embedding table lives on span 0; the block seed is the fresh residual
   const __nv_bfloat16* embed =
       static_cast<const __nv_bfloat16*>(ptr("model.language_model.embed_tokens.weight"));
   // A capture cannot carry the ids as a host pointer: the embedding kernel reads them out of ba_.dev_ids, which
@@ -3327,6 +3461,16 @@ void Decoder::batch_trunk(const int* ids, int n, int pos, bool captured) {
 
   for (int l = 0; l < LAYERS; ++l) {
     activate_layer(l, n, true);
+    if (std::getenv("QWEN35MOE_LAYERDBG")) {
+      int dev = -1;
+      check(cudaGetDevice(&dev), "dbg");
+      std::fprintf(stderr, "[b%02d] dev=%d active=%d span=%d/%d x=%p%s h2=%p%s qkv=%p%s gdn=%p%s conv=%p%s a1.gdn=%p%s\n",
+                   l, dev, active_span_, span_of_[0], span_of_[1], static_cast<void*>(ba_.x), pdev(ba_.x).c_str(),
+                   static_cast<void*>(ba_.h2), pdev(ba_.h2).c_str(), static_cast<void*>(ba_.qkv), pdev(ba_.qkv).c_str(),
+                   static_cast<void*>(gdn_state_), pdev(gdn_state_).c_str(), static_cast<void*>(conv_state_),
+                   pdev(conv_state_).c_str(), static_cast<void*>(acts_[1].gdn_state), pdev(acts_[1].gdn_state).c_str());
+      std::fflush(stderr);
+    }
     check(kernels::rms_norm_rows(ba_.x, f32(layer_name(l, "input_layernorm.weight"), true), ba_.h, n, HIDDEN, EPS,
                                  s_),
           "batch input norm");
@@ -5398,11 +5542,21 @@ DecodeGraph* Decoder::graph_for(int pos) {
 // loads every module, materialises every cached f32() norm weight and resolves every ptr() name that a later
 // capture would otherwise try to build inside itself.
 void Decoder::body(int token, int pos, bool captured) {
+  reseed_span0();  // the embedding table lives on span 0
   const __nv_bfloat16* embed =
       static_cast<const __nv_bfloat16*>(ptr("model.language_model.embed_tokens.weight"));
   if (captured) {
     check(embedding_row_dev(embed, token_dev_, x_, HIDDEN, s_), "embedding");
   } else {
+    if (std::getenv("QWEN35MOE_LAYERDBG") && pos == 0) {
+      int dev = -1;
+      check(cudaGetDevice(&dev), "embed dbg");
+      std::fprintf(stderr, "[embed] dev=%d embed=%p%s x=%p%s s_=%p active=%d split=%d err=%s\n", dev,
+                   static_cast<const void*>(embed), pdev(embed).c_str(), static_cast<void*>(x_), pdev(x_).c_str(),
+                   static_cast<void*>(s_), active_span_, static_cast<int>(layer_split_),
+                   cudaGetErrorString(cudaPeekAtLastError()));
+      std::fflush(stderr);
+    }
     check(dense::embedding_row(embed, token, x_, HIDDEN, s_), "embedding");
   }
   if (std::getenv("QWEN35MOE_DUMP") && pos == 0) {
@@ -5414,6 +5568,16 @@ void Decoder::body(int token, int pos, bool captured) {
   }
   for (int l = 0; l < LAYERS; ++l) {
     activate_layer(l, 1, false);
+    if (std::getenv("QWEN35MOE_LAYERDBG") && pos == 0 && (l == 0 || l == 3 || l == 20 || l == 23 || l == 39)) {
+      int dev = -1;
+      check(cudaGetDevice(&dev), "dbg d");
+      const KvBands& bands = kv_bands_[l / FULL_ATTENTION_INTERVAL];
+      std::fprintf(stderr, "[d%02d] dev=%d span=%d x=%s qkv=%s k=%s kv=%s part=%s gdn=%s conv=%s\n", l, dev,
+                   active_span_, pdev(x_).c_str(), pdev(qkv_).c_str(), pdev(k_).c_str(),
+                   pdev(bands.bands[0].k).c_str(), pdev(kv_partial_).c_str(), pdev(gdn_state_).c_str(),
+                   pdev(conv_state_).c_str());
+      std::fflush(stderr);
+    }
     if (std::getenv("QWEN35MOE_DUMP") && pos == 0 && l == 0) {
       std::vector<float> host(HIDDEN);
       check(cudaMemcpy(host.data(), x_, HIDDEN * 4, cudaMemcpyDeviceToHost), "save x_in");
@@ -5671,6 +5835,8 @@ void Decoder::alloc_span_acts(int d) {
     a.ids = ids_dev_;
     a.weights = weights_dev_;
     a.router_logits = router_logits_;
+    a.logits = logits_;
+    a.argmax = argmax_dev_;
   } else {
     const std::size_t h4 = HIDDEN * 4;
     a.x = static_cast<float*>(alloc(h4));
@@ -5707,6 +5873,8 @@ void Decoder::alloc_span_acts(int d) {
     a.ids = static_cast<int*>(alloc(attn::ROUTER_TOP_K * 4));
     a.weights = static_cast<float*>(alloc(attn::ROUTER_TOP_K * 4));
     a.router_logits = static_cast<float*>(alloc(std::size_t(attn::ROUTER_EXPERTS) * 4));
+    a.logits = static_cast<float*>(alloc(std::size_t(VOCAB) * 4));
+    a.argmax = static_cast<int*>(alloc(4));
   }
   if (tp_) a.scale2 = static_cast<float*>(alloc(std::size_t(LAYERS) * EXPERTS * 3 * 4));
   check(cudaSetDevice(current), "acts restore device");
@@ -7275,8 +7443,9 @@ void Decoder::tp_gdn_copies(bool save) {
   const std::size_t state = std::size_t(NUM_LINEAR_LAYERS) * LIN_VALUE_HEADS * LIN_KEY_DIM * LIN_VALUE_DIM * 4;
   const std::size_t conv = std::size_t(NUM_LINEAR_LAYERS) * (CONV_K - 1) * LIN_CONV_DIM * 4;
   for (int d = 0; d < 2; ++d) {
-    check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "gdn copy device");
-    const cudaStream_t st = d == 0 ? s_ : s1_;
+    // Under the layer split the member roles are collapsed; the physical pair and its stream are the cards.
+    check(cudaSetDevice(layer_split_ ? phys_[d] : (d == 0 ? dev0_ : dev1_)), "gdn copy device");
+    const cudaStream_t st = layer_split_ ? streams_[d] : (d == 0 ? s_ : s1_);
     const Acts& a = acts_[d];
     float* from_state = save ? a.gdn_state : a.gdn_ckpt;
     float* to_state = save ? a.gdn_ckpt : a.gdn_state;

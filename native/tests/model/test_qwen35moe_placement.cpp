@@ -353,6 +353,9 @@ int tensor_parallel_case(qwen::PlacementMode mode) {
       if (!lp.has_experts) continue;
       std::uint64_t stride = 0;
       for (const auto& slot : lp.experts.slots) stride = align256(stride) + slot.split.bytes[std::size_t(d)];
+      // The planner aligns the pitch to 16 after the last slot (kernels walk base + e * stride with
+      // 16-byte loads, and a 4-byte scale artifact leaves the sum short); the rebuild applies the same rule.
+      stride = (stride + 15) / 16 * 16;
       CHECK(stride == lp.experts.stride_span[d]);
       CHECK(lp.experts.bytes_span[d] == stride * std::uint64_t(qwen::EXPERTS) ||
             lp.experts.bytes_span[d] == stride);

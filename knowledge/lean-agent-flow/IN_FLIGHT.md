@@ -6,6 +6,14 @@ A claim older than ~15 minutes with no matching fresh write is stale — delete 
 This file is a whiteboard, not a ledger.
 
 ```
+## agent: nemotron-h-full   since: 2026-12-01T17:20Z
+writing: tools/nemotron_h/{parity.sh,measure.py}, tools/nemotron_h/reports/,
+         knowledge/lean-agent-flow/PROGRESS.md
+next:    Task 14 parity harness + rows; base 488561a+. Do not touch qwen35moe/qwen38 live paths.
+released: Task 13 at 488561a
+```
+
+```
 ## agent: qwen35moe-layersplit   since: 2026-12-01T00:31+02
 plan:    knowledge/lean-agent-flow/plans/20261130_qwen35moe-handoff.md
 writing: native/src/arch/qwen35moe/model/decoder.cu (parked [b20] dbg block is mine to continue)

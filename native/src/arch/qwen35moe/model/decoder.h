@@ -320,6 +320,8 @@ class Decoder {
     int* ids = nullptr;
     float* weights = nullptr;
     float* router_logits = nullptr;
+    float* logits = nullptr;    // head output: the last layer's card runs the head, so this is per-span too
+    int* argmax = nullptr;
     float* scale2 = nullptr;  // [LAYERS, EXPERTS, 3] per-expert weight_scale_2
   };
 
@@ -629,6 +631,7 @@ class Decoder {
   float* shared_h_ = nullptr;
   float* shared_up_ = nullptr;
   float* logits_ = nullptr;
+  kernels::SplitState* kv_partial_home_ = nullptr;  // the init allocation, before any rebind_acts alias
 
   kernels::SplitState* kv_partial_ = nullptr;  // [ATTN_HEADS * kMaxSplits]
   KvBands kv_bands_[NUM_FULL_LAYERS] = {};  // one plan per full-attention layer; count 1 is the plain cache
@@ -783,6 +786,8 @@ class Decoder {
   void* layer_stage_ = nullptr;          // pinned bridge for the one residual handoff
   bool layer_roles_ready_ = false;
   void activate_layer(int layer, int rows, bool batch);
+  void ensure_layer_roles();
+  void reseed_span0();
   void rebind_acts(int span);
   BatchCard batch_[2];
   BatchExchange* bpinned_ = nullptr;  // [2]

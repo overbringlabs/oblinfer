@@ -136,6 +136,13 @@ int main(int argc, char** argv) {
 
   const bool same = run_a == run_b;
   std::printf("%s determinism: two decoders agree\n", same ? "PASS" : "FAIL");
+  if (!same) {
+    std::printf("  a:");
+    for (int t : run_a) std::printf(" %d", t);
+    std::printf("\n  b:");
+    for (int t : run_b) std::printf(" %d", t);
+    std::printf("\n");
+  }
   ok &= same;
 
   bool in_range = true;
