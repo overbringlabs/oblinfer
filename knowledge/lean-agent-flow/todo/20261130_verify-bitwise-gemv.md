@@ -114,6 +114,30 @@ differ bitwise from sequential step hidden where tokens agree), e-k3ses-shapes /
 (mma-shape rows: does the old-band PASS behavior + 73.81-class rate return), e-stage-{FFMA,FLASH}
 (why flash pp is -4.6%), sanitizer --error-limit=0 retry.
 
+## Margin audit 2026-12-01: identity is tie-luck-bounded in EVERY shape config — now measured
+
+QWEN38_SPEC_MARGINS (top1-top2 logit gap per verify row + per plain step; getters decoder.h
+batch_logits/step_logits; the first merge_gap read DEVICE pointers on host -> segfault, fixed with
+993KB copy-first scratch). Mid window, family A(plain)-vs-B(pair verify) at the flip slot L+35:
+**spec margin 0.0046, plain 0.0233** — both arms' global minimum margin is exactly there (typical
+M32=10.8). Deep scalar-vs-batch logit delta is ~1e-2 class (boundary hidden deltas measured 0.4-3.0
+via SPEC_BITS scalar run; the b1-mode SPEC_BITS run was an artifact — acts_.x is stale under
+step_batch routing, do not trust that log) — larger than the margins -> argmax flip. e-k4mid pair and
+e-k4midb1 pair both flip at 35 by this mechanism; the pair-vs-pair bitwise unify result (0/44) does
+NOT cover the spec harness's restored/stale-row asymmetries.
+SHIPPING config (mma-ON + scalar plain): same audit gives spec min **0.0325 @L+35**, plain 0.0226,
+ALL PASS 73.12 — the same famous tie, cleared by ~1.6x the family delta. Verdict for the record: the
+ids-exact gate passes on margin-luck everywhere; the risk instrument from now on is min-margin-per-
+corpus vs per-config family delta (both printed by one run). Structural (luck-free) identity would
+need plain==verify same-chain bitwise INCLUDING the spec harness asymmetries — parked as mechanism
+curiosity; no shipped config depends on it. Batch1 ship decision (slice 3) must run THIS audit on
+b1xmma before defaulting.
+
+Probe-bug ledger for this leg (all mine, all caught by data): shapes-mixed unify depth runs (mma
+default poisoned the instrument), stale acts_ capture under b1, device-pointer host scan segfault,
+samepass boundary-checkpoint clobber (arm reordering fixed), and the pkill self-kill x2 — recorded
+once each, patterns added to watch-script habits.
+
 ## VERDICT: mma rows clear the flip — serving default flips to shapes-ON (reseed theory retracted)
 
 e-k4mid-shapes (mid, chain=4, SHAPES=1, abs bands): ALL PASS, diverge -1, 74.39 tok/s E2.87/23r —
@@ -169,10 +193,18 @@ depth bits probe decides which). Now running: unify PRE=60000, MAXPOS=262144, BI
 to hunt (conv-scan or partial-combine under wide bands); if 0, the 279-vs-449 gap lives in the
 verify-vs-step non-attention paths and the hunt moves there.
 
-FIRST depth run (no drains): tokens B-vs-C 0/44 but hidden-bits 44/44 MAXABS 1.88 — a stale-read
-signature (L-20261130-01 again: default-stream copy vs non-blocking stream writes), not a 1e-7-class
-width delta. Rerun adds cudaDeviceSynchronize before every copy + first-position fingerprints
-(hB1/hC1/hB2 head elements) so shift vs stale vs genuine is readable from one log: unify-depth-bits2.
+Two depth runs (two-instance and single-instance) printed 44/44 differ @maxabs 1.88 — BOTH were shape-
+mixed: the ship rebuild made mma the default and unify's C arm ran n=4 windows on MMA rows (70-split
+grid) vs B's pair n=1 (23) — a designed delta, not a finding; my own default change poisoned the
+instrument. With QWEN38_MMA_OFF=1, single-instance (one prefill, boundary restore, 44 positions at
+the band-5 deep regime): **hidden-bits 0/44, tokens A-B 0, B-C 0** — pair n=1 == pair n=4 window rows
+bitwise at depth with real 60k-token state. Slice-2 invariance CONFIRMED in the serving grid.
+Residual contradiction to hunt next: e-k4mid's round-12 m[3]=279 vs scalar 449 at idx35, given row
+answers are width-bitwise — but NOTE the unify arms feed ids-FILE continuation while spec_depth feeds
+model-GENERATED continuation: the streams past 60000 differ, so the invariance test above does not
+cover the flipped round's exact token path. Next instrument: spec_depth-internal bits (memcmp spec
+stash-row vs plain step-chain hidden per commit boundary at the SAME positions, MMA_OFF) — either
+localizes the first state/bit divergence or proves state equality and pins it to the row math.
 
 ## Slice 2 design (2026-12-01, from d-k4 follow-up): ABSOLUTE-BLOCK attention splits
 

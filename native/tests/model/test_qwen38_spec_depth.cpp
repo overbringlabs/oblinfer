@@ -23,11 +23,13 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -128,6 +130,54 @@ int main(int argc, char** argv) {
   // mode the greedy arm therefore runs FIRST, on the pristine post-prefill state, and the boundary
   // checkpoint — still intact — restores before the spec loop. Default path ordering is unchanged.
   const bool norestore = std::getenv("QWEN38_MTP_NORESTORE") != nullptr;
+  // QWEN38_SPEC_BITS=1: memcmp the spec stash-row (verify window row a output) against the plain
+  // step chain's residual at the SAME generation position, every step. The depth-regime unify probe
+  // proved pair n=1 == pair n=4 rows bitwise on fed-forward file continuations (0/44); the flip runs
+  // on model-GENERATED continuations — this closes that gap and localizes the first bit divergence.
+  const bool spec_bits = std::getenv("QWEN38_SPEC_BITS") != nullptr;
+  // QWEN38_SPEC_MARGINS=1: top-1 minus top-2 logit gap at every verify row and every plain step,
+  // keyed by generated position. Turns "tie luck vs real error" into measured numbers: if the gap at
+  // a diverge position is at the ~1e-4 family-delta class, the identity gate is luck-bounded there;
+  // if it is order-1, the row answer is genuinely wrong and the hunt escalates.
+  const bool margins_on = std::getenv("QWEN38_SPEC_MARGINS") != nullptr;
+  std::vector<float> specM, plainM;  // indexed (pos - L)
+  auto half_top2 = [](const float* p, int n, float& m1, float& m2) {
+    m1 = -std::numeric_limits<float>::infinity();
+    m2 = m1;
+    for (int i = 0; i < n; ++i) {
+      const float v = p[i];
+      if (v > m1) { m2 = m1; m1 = v; } else if (v > m2) { m2 = v; }
+    }
+  };
+  std::vector<float> lg0, lg1;  // host scratch for the margin scan (2 x VOCAB/2 floats)
+  auto merge_gap = [&](const float* c0, const float* c1) {
+    // global top-2 of a split vocab always lies within each half's local top-2; the buffers are
+    // DEVICE pointers (the earlier in-place scan segfaulted), copy first.
+    const int half = qwen::VOCAB / 2;
+    if (lg0.size() < std::size_t(half)) { lg0.resize(std::size_t(half)); lg1.resize(std::size_t(half)); }
+    cudaMemcpy(lg0.data(), c0, std::size_t(half) * 4, cudaMemcpyDeviceToHost);
+    cudaMemcpy(lg1.data(), c1, std::size_t(half) * 4, cudaMemcpyDeviceToHost);
+    float a1, a2, b1, b2;
+    half_top2(lg0.data(), half, a1, a2);
+    half_top2(lg1.data(), half, b1, b2);
+    const float cand[4] = {a1, a2, b1, b2};
+    float m1 = -std::numeric_limits<float>::infinity(), m2 = m1;
+    for (const float v : cand) {
+      if (v > m1) { m2 = m1; m1 = v; } else if (v > m2) { m2 = v; }
+    }
+    return m1 - m2;
+  };
+  std::vector<std::vector<float>> specH, plainH;  // indexed by (gen-pos - L): input state of that slot
+  std::vector<char> specFilled;
+  if (spec_bits) {
+    specH.assign(std::size_t(gen + 3), std::vector<float>(std::size_t(S::HIDDEN), 0.0f));
+    plainH.assign(std::size_t(gen + 3), std::vector<float>(std::size_t(S::HIDDEN), 0.0f));
+    specFilled.assign(std::size_t(gen + 3), 0);
+  }
+  if (margins_on) {
+    specM.assign(std::size_t(gen + 3), std::numeric_limits<float>::quiet_NaN());
+    plainM.assign(std::size_t(gen + 3), std::numeric_limits<float>::quiet_NaN());
+  }
   {
     qwen::Decoder dec;
     if (!dec.init(arena, max_pos, &error)) {
@@ -176,6 +226,20 @@ int main(int argc, char** argv) {
         }
         greedy.push_back(next);
         gtok = next;
+        if (spec_bits && i + 1 < int(plainH.size())) {  // scalar-chain input state for slot i+1
+          cudaDeviceSynchronize();
+          cudaMemcpy(plainH[size_t(i + 1)].data(), dec.residual(0), std::size_t(S::HIDDEN) * 4,
+                     cudaMemcpyDeviceToHost);
+        }
+        if (margins_on && i + 1 < int(plainM.size())) {  // plain-chain margin at the same slot
+          cudaDeviceSynchronize();
+          // Under QWEN38_DECODE_BATCH1 the step routes to step_batch: logits land in the batch
+          // buffers (row 0), acts_ stays stale.
+          const bool pb1 = std::getenv("QWEN38_DECODE_BATCH1") != nullptr;
+          plainM[size_t(i + 1)] =
+              pb1 ? merge_gap(dec.batch_logits(0, 0), dec.batch_logits(1, 0))
+                  : merge_gap(dec.step_logits(0), dec.step_logits(1));
+        }
       }
       greedy_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count();
       std::printf("INFO greedy (samepass): %zu tokens in %.2f s = %.2f tok/s at depth %d\n", greedy.size(),
@@ -265,6 +329,12 @@ int main(int argc, char** argv) {
         for (int j = 0; j < w; ++j) std::printf(" %d", m[size_t(j)]);
         std::printf(" -> a=%d\n", a);
       }
+      if (margins_on) {  // row j's argmax gap = margin of the token generated at position p+j+1
+        cudaDeviceSynchronize();  // logits valid only after the multi-stream window drains
+        for (int j = 0; j < w && p + j + 1 - L < int(specM.size()); ++j) {
+          specM[size_t(p + j + 1 - L)] = merge_gap(dec.batch_logits(0, j), dec.batch_logits(1, j));
+        }
+      }
       // R8 tally: per-draft-position attempt/hit counts, so alpha_1..alpha_k are comparable across
       // runs and the E(3)>E(4) monotonicity flag can be localized to a position (or to the verify
       // width itself: step_batch attention cuts at count=pos0+n, so m[] differs 1e-4-class between
@@ -288,6 +358,11 @@ int main(int argc, char** argv) {
             return 1;
           }
           m[a] = msub[size_t(a)];
+          if (margins_on && p + a + 1 - L < int(specM.size())) {
+            cudaDeviceSynchronize();
+            specM[size_t(p + a + 1 - L)] =
+                merge_gap(dec.batch_logits(0, a), dec.batch_logits(1, a));
+          }
         }
       }
       t = m[size_t(a)];
@@ -300,6 +375,13 @@ int main(int argc, char** argv) {
       }
       cudaDeviceSynchronize();
       h = {stash[0] + std::size_t(srow(newp)) * S::HIDDEN, stash[1] + std::size_t(srow(newp)) * S::HIDDEN};
+      if (spec_bits && newp - L < int(specH.size())) {  // input state of the NEXT generated slot
+        cudaDeviceSynchronize();
+        cudaMemcpy(specH[size_t(newp - L)].data(),
+                   dec.batch_hidden(0) + std::size_t(a) * S::HIDDEN, std::size_t(S::HIDDEN) * 4,
+                   cudaMemcpyDeviceToHost);
+        specFilled[size_t(newp - L)] = 1;
+      }
       p = newp;
       ++spec_rounds;
       if (spec_rounds <= 3) {
@@ -323,6 +405,20 @@ int main(int argc, char** argv) {
         }
         greedy.push_back(next);
         gtok = next;
+        if (spec_bits && i + 1 < int(plainH.size())) {  // scalar-chain input state for slot i+1
+          cudaDeviceSynchronize();
+          cudaMemcpy(plainH[size_t(i + 1)].data(), dec.residual(0), std::size_t(S::HIDDEN) * 4,
+                     cudaMemcpyDeviceToHost);
+        }
+        if (margins_on && i + 1 < int(plainM.size())) {  // plain-chain margin at the same slot
+          cudaDeviceSynchronize();
+          // Under QWEN38_DECODE_BATCH1 the step routes to step_batch: logits land in the batch
+          // buffers (row 0), acts_ stays stale.
+          const bool pb1 = std::getenv("QWEN38_DECODE_BATCH1") != nullptr;
+          plainM[size_t(i + 1)] =
+              pb1 ? merge_gap(dec.batch_logits(0, 0), dec.batch_logits(1, 0))
+                  : merge_gap(dec.step_logits(0), dec.step_logits(1));
+        }
       }
       greedy_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count();
       std::printf("INFO greedy (samepass): %zu tokens in %.2f s = %.2f tok/s at depth %d\n", greedy.size(),
@@ -365,6 +461,58 @@ int main(int argc, char** argv) {
 
   check(int(specStream.size()) == gen + 1,
         "spec produced " + std::to_string(specStream.size()) + " of " + std::to_string(gen + 1));
+  if (spec_bits) {
+    int npos = 0, first = -1, nchk = 0;
+    std::size_t nel = 0;
+    float worst = 0.0f;
+    for (int kq = 1; kq <= gen + 1 && kq < int(specH.size()); ++kq) {
+      if (!specFilled[size_t(kq)]) continue;
+      ++nchk;
+      if (std::memcmp(specH[size_t(kq)].data(), plainH[size_t(kq)].data(), std::size_t(S::HIDDEN) * 4) !=
+          0) {
+        ++npos;
+        if (first < 0) first = kq;
+        for (int j = 0; j < S::HIDDEN; ++j) {
+          const float x = specH[size_t(kq)][size_t(j)], y = plainH[size_t(kq)][size_t(j)];
+          if (x != y) ++nel;
+          const float dd = std::fabs(x - y);
+          if (dd > worst) worst = dd;
+        }
+      }
+    }
+    std::printf("INFO spec-bits round-boundary states: %d/%d checked differ, first=L+%d, %zu elems, "
+                "maxabs %.3g\n",
+                npos, nchk, first, nel, worst);
+    std::fflush(stdout);
+    if (const char* df = std::getenv("QWEN38_SPEC_BITS_DUMP")) {  // raw arrays for offline shift analysis
+      std::FILE* fh = std::fopen(df, "wb");
+      if (fh) {
+        const int rows = gen + 3;
+        std::fwrite(&rows, sizeof(int), 1, fh);
+        std::fwrite(specFilled.data(), 1, std::size_t(rows), fh);  // capture mask per slot
+        for (int kq = 0; kq < rows; ++kq) {
+          std::fwrite(specH[size_t(kq)].data(), sizeof(float), std::size_t(S::HIDDEN), fh);
+          std::fwrite(plainH[size_t(kq)].data(), sizeof(float), std::size_t(S::HIDDEN), fh);
+        }
+        std::fclose(fh);
+        std::printf("INFO spec-bits dump: %s (%d rows, mask, interleaved spec/plain)\n", df, rows);
+      }
+    }
+  }
+  if (margins_on) {
+    float smin = std::numeric_limits<float>::infinity(), pmin = smin;
+    int sminp = -1, pminp = -1;
+    for (int kq = 1; kq <= gen + 1 && kq < int(specM.size()); ++kq) {
+      if (!std::isnan(specM[size_t(kq)]) && specM[size_t(kq)] < smin) { smin = specM[size_t(kq)]; sminp = kq; }
+      if (!std::isnan(plainM[size_t(kq)]) && plainM[size_t(kq)] < pmin) { pmin = plainM[size_t(kq)]; pminp = kq; }
+    }
+    std::printf("INFO margins: spec min %.4g @L+%d | plain min %.4g @L+%d\n", smin, sminp, pmin, pminp);
+    for (int kq = 1; kq <= gen + 1 && kq < int(specM.size()); ++kq) {
+      if (std::isnan(specM[size_t(kq)]) && std::isnan(plainM[size_t(kq)])) continue;
+      std::printf("  M%-3d spec %12.6g plain %12.6g\n", kq, specM[size_t(kq)], plainM[size_t(kq)]);
+    }
+    std::fflush(stdout);
+  }
   int bad = -1;
   for (std::size_t i = 0; i < specStream.size() && i < greedy.size(); ++i) {
     if (specStream[i] != greedy[i]) {

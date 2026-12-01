@@ -94,6 +94,10 @@ class Decoder {
   // step_batch returns, row j is the hidden the next speculative round's draft needs for an
   // accepted depth j. Valid until the next step_batch call.
   const float* batch_hidden(int d) const { return batch_[d].x; }
+  // Per-row vocab-half logits for margin audits (tests): batch rows [8, VOCAB/2] on the span's card,
+  // valid until the next step_batch. Scalar steps expose the same half via step_logits.
+  const float* batch_logits(int d, int row) const { return batch_[d].logits + std::size_t(row) * (VOCAB / 2); }
+  const float* step_logits(int d) const { return acts_[d].logits; }
   // The trunk residual of the most recent prefill, wherever the driver actually wrote it: wide
   // chunks leave the per-row residuals in the chunk scratch, not the batch scratch. Tests that
   // hand-derived "(L-1)&7 into batch_hidden" read a stale buffer at width > 8 (spec-depth R1 0/3,
