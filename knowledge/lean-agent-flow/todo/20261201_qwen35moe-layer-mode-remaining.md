@@ -30,3 +30,10 @@ Four named gaps, each with its trigger. All found while resolving the prefill fa
    `cudaStreamSynchronize` cannot run inside a capture. `QWEN35MOE_GRAPH=1` with `layer` is untested and
    expected to misbehave; refuse it explicitly at init (one line) when someone asks for graphs on turbo.
    Trigger: graph-on serving experiment in layer mode.
+5. **`read_linear_state` / `reset_linear_state` stay member-bound**: both resolve the trunk recurrence through
+   `gdn_state_`/`conv_state_` (`if (!tp_)`), which `rebind_acts` points at the *active* card, so in layer mode
+   span 1 reads the same array as span 0 and a reset zeroes only one card's slots. The chunk/step paths are
+   unaffected (they use the bound pair deliberately, per layer); what is wrong is the per-span *view*:
+   `QWEN35MOE_STATEDIAG=1` in layer mode compares one card against itself, and `model_qwen35moe_bench`'s
+   `spans` is 2 there. Fix: key both on `tp_ || layer_split_` and address `acts_[span]` on `phys_[span]`.
+   Trigger: the state-diag run in layer mode, or step 5's spec gates, which reset and read per span.

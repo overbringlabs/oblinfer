@@ -6,15 +6,21 @@ A claim older than ~15 minutes with no matching fresh write is stale — delete 
 This file is a whiteboard, not a ledger.
 
 ```
-## agent: qwen35moe-layersplit   since: 2026-12-01T00:31+02 (updated 03:15)
-landed:  1df05ff c2e3ed2 + 3b fix (this commit) — layer-mode prefill faults AND the eager nondeterminism
-         resolved (private per-card streams, L-20261201-02). All LAYER gates ALL PASS, layer ids == ep
-         bitwise; ep/tp regression green. supra GPU lock left FREE.
-writing: native/src/arch/qwen35moe/model/decoder.{cu,h}, tests qwen35moe arms, knowledge ledgers
-next:    plan step 4 — wire chunk_trunk for layer mode (its pinned bridge rides the same streams; the
-         activate_layer rows>kPrefillRows throw marks where the chunk bridge goes in).
-aware:   qwen38-parity + nemotron-h-full claims live; my paths disjoint; flock per run; llama-swap
-         entries outrank everything (never kill).
+## agent: qwen35moe-layersplit   released 2026-12-01 ~07:45
+all work committed: 1df05ff c2e3ed2 0b4b970 6298e1f 54d48d4 (unpushed). layer-mode decode/verify ALL
+PASS. Step 4 handed to agent qwen35moe-chunk4 (writes decoder.{cu,h} in layer mode + chunk gates) —
+its claim block appears below when it starts; treat native/src/arch/qwen35moe/** as claimed by it.
+```
+
+```
+## agent: qwen35moe-chunk4   since: 2026-12-01T08:0xZ (updated 09:0xZ)
+writing: native/src/arch/qwen35moe/model/decoder.{cu,h} (chunk_trunk layer-mode wiring, plan step 4)
+         + knowledge/lean-agent-flow/{IN_FLIGHT,PROGRESS}.md + plans/20261130_qwen35moe-handoff.md (step 4 row)
+landed:  28ec6e5 — per-card chunk state (phys_), chunk_set() span selection, chunk_f32 real-plane weights,
+         row split off, residual over the existing pinned stage, reseed collapses dev1_ (hop was re-arming).
+         Gate4 first pass: layer PREFILL=both depth 256 FP4 off -> PASS first block identical, ids identical.
+next:    gate 5 (decoder+step_batch ep|layer), gate 4 deep (4096 + width sweep), gate 6 measurement row
+aware:   release-free; llama-swap outranks; flock per run only
 ```
 
 ```

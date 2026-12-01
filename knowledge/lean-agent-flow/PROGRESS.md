@@ -19,6 +19,16 @@ get here".
 
 ## Last completed
 
+- 2026-12-01: `qwen35moe` **plan step 4 — `chunk_trunk` wired for the layer split** (28ec6e5 + docs commit).
+  Chunked prefill runs in layer mode: chunk state (`ca_`/`cm_`/`chunk_partial_`) allocated per physical card and
+  every consumer indexed by the running owner (`chunk_set`), small weights by real plane (`chunk_f32`), row split
+  and dense mirror off, residual over the existing pinned stage (`kPrefillRows` is both the widest legal chunk and
+  that stage's capacity). Found on the way: `reseed_span0` moved `dev0_` but left `dev1_`, re-arming the MoE hop
+  for span-0 layers — the chunk then wrote a `chunk_pinned_` the split never allocates (L-20261201-03). Gates
+  (supra): bench layer lossless at 256/4096/16384 and widths 256/64/8 all "PASS first cache block identical" with
+  ids identical to the token reference; decoder + step_batch ALL PASS in ep and layer, layer ids unchanged.
+  First data at 131072: chunked prefill layer 4737 tok/s vs ep 3170.
+
 - 2026-12-01 (early): `qwen35moe` **layer-split prefill unblocked** (1df05ff, c2e3ed2). The handoff's
   layer-0 fault was a device leak in init (`cudaMalloc` following the band loop onto card 1), not the
   split; plus span-vs-ep expert-table offsets (NOEXEC misalign) and five card-0 singletons in the wired
