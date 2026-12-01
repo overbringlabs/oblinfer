@@ -32,6 +32,11 @@ next:    item 5 slice 2 IN BUILD — absolute bands + n=1 routed through the pai
          EP/KV-split still await Isaak's go.
 aware:   qwen35moe-chunk4 released, its step 5 may re-claim supra — I take the lock per run only and
          yield between runs; nemotron block is paper-only. turbo OFF-LIMITS (finetune). llama-swap outranks.
+gpu-window: battery + unify + sanitizer chained on ~/qwen38-par (marker BATTERY-DONE / UNIFY-DONE /
+         SAN-DONE). Expect ~2-3 h total; each run takes the lock for <=45 min (b-depth64 @117k is the
+         long one), lock FREE between runs — chunk4, take it whenever it's idle. Heads-up: supra
+         `cmake --build build` (all) is RED at kernels_qwen35moe_batch_chain link — build your targets
+         by name until that's fixed.
 ```
 
 ```
