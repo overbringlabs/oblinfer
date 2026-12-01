@@ -377,6 +377,12 @@ bool Decoder::step_chunk(const int* ids, int n, int pos, int* next, std::string*
             fa.head_count = S::HEADS / 2;
             fa.partial = c.flash_partial;
             fa.splits = kFlashSplits;
+            // L4 flip (D-20261130-01 unblocked by slice-2 structural identity, operator GO 2026-12-02
+            // D-20261201-02 route B): tensor-core tiles per KV head — the FFMA scan costs ~200x the
+            // one-pass KV bytes at depth, it is elementwise-bound. Default off until the 117k rows say
+            // otherwise.
+            static const bool flash_mma = std::getenv("QWEN38_CHUNK_FLASH_MMA") != nullptr;
+            fa.impl = flash_mma ? kernels::kAttnMma : kernels::kAttnFfma;
             chk(kernels::prefill_attention(fa, st), "chunk flash attention");
           } else {
           for (int tb = 0; tb < n; tb += kernels::BATCH_MAX) {
