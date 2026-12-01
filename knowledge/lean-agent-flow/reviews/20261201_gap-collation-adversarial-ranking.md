@@ -309,3 +309,54 @@ byte-model (2.03 ms/token = 32% of prefill alone, pre-flash). Consequences, now 
 The mb-M4 attn stage (27.7%) + wire (26.5%) together say: 117k pp is NOT GEMM-dominated today —
 which is exactly why engine-class flips moved it so little (207->285 only short-side). The battery
 re-measures all of it post-split.
+
+---
+
+# Round 2 (llama.cpp-anchored): levers L1-L13, adversarially reviewed (2026-12-01, 13 reviewers vs ~/git/llama.cpp)
+
+## Baseline corrections this round forces (read first)
+- **prefill-only @117k ~= 645 s = 181 tok/s** (not 515/227): L7 review — fill_cache_batch touches only
+  fc+qkv (47.2M params/card, no MLP/no attention, depth-INVARIANT): floor 1.5-2.3 s + launches = 3-8 s.
+  The "130-172 s fill" came from subtracting incomparable rows (751.7 pre-split prefill-only vs 736.7
+  post-config-mix incl-fill). mb-M4's stage shares are PRE-split; re-measure post-split before pricing
+  percentages off them.
+- **The 0.603-ms fp4 bench row is GROUPED MoE shapes, not dense** (bench_prefill_gemm prod_moe, synthetic
+  weights; PROGRESS:73 mislabeled 'in situ'). Dense fp4 tile IS instantiated (prefill_gemm.cu:32,74-91)
+  but never timed -> M2 probe.
+- **mb-M4 head=0.0 explained: `return true;` precedes `lap(ct.g[5])`** (chunk.cu:632-633) — unreachable
+  head lap. Fix with the ring_cols stale-size one-liner (decoder.cu:417 maxes on the DELETED gateup
+  round -> 53 MB pinned; comment says 7.5 MB / 62 GB host, both wrong).
+
+## Final verdict table
+| lever | verdict | corrected impact | unlock | falsifier (all cheap) |
+|---|---|---|---|---|
+| L1 dense Fp4Mma spans | REWORK->probe | -18..-23% of the 645 s row (-115..-150 s) at dense-fp4 ~= 2x FFMA; NOT -27.8% | quality-gated behind item 5; timing rows NOT blocked (mb-M2 precedent) | M2: prod_dense fp4 column, 5 real shapes, M=64; kill bar <1.5x |
+| L2 staging rework | REWORK | only ldmatrix-A survives (~5-15 s): the 604-cyc model failed arithmetic; B=512-K is 4 barriers too; kt256 rows EXIST in mb-M7 log | do AS PART of L1 (fp4 branch owns the ring) | M3: parse existing mb-M7 M1-M3/F2/F4/F5 rows |
+| L3 width ladder 192 + split-K | REWORK | width: +8-9% real (attention third dies under mma flash); split-K leg STRUCTURALLY DEAD (gate rows>128 + scratch assumes y_stride<=128) | re-gate after engine flips | M1: rebuild kChunkRows=192, CHUNK_TIME at 16k, 5 min |
+| L4 flash mma flip | REWORK | +3-20% of pp (bank low half); 47 TFLOP/s was a qwen35moe figure; unit A/B says mma/FFMA ~1.08x | item 5 FULL (1e-3/2e-2 class > the 2.4e-4 that flipped idx5) | M4: prefill_flash --bench --mma at 98304 (fix H/kGroup block-filter trap) |
+| L5 wire stack | REWORK(order) | bf16 ~10-33% OF WIRE depending on block policy (blocks pinned in ELEMENTS; 68% of the 244KB round is fence); copy-engine carrier KILL; endgame re-layout 2.38x not 2.55x | slice-2 FIRST (ledger says so), then bf16 | M5: bench_exchange 20480/65536 + 1/3/5-block fit; one nsys post-split |
+| L6 launch-tax collapse | REWORK | pp +2-5% (0.63us/node measured floor), tg +0.5-1.2; axpy collapse = 2-line bitwise FIRST | none | M6: swap axpy only, rerun prefill-only; <5 s kills the rest |
+| L7 fill overlap/chunk-fill | KILL | fill is 3-8 s; overlap needs ring-counter + hshift redesign for ~0 | - | M9 one event-pair lap as hygiene |
+| L8 prefill CUDA graph | KILL | <=1.6% ceiling (10,136 not 18,272/card; enqueue runs ahead); needs *_card refactor costing more than it buys; verify-graph redirect only +2.3%; 'B has no prefill graphs' FALSE (they graph pp too) | - | M8 nsys: sum(kernel)/wall >0.98 kills it |
+| L9 e4m3 k32 fp8 spans | REWORK | span -5% now, -9% ceiling after staging; our 'FP8' = plain e4m3 per-tensor (no MX) -> k32 needs NO scale plumbing; A-operand becomes e4m3 = new class; (b)(c) KILLED | cuBLASLt fork exists in-tree (inkling draft gemm plan cache) — probe both | M3 rows + fp8-k32 bench row |
+| L10 w=5 verify cliff | KILL | chain=4 verifies n=4 (not 5) — width 5 never happens; mma block is width-INDEPENDENT (fixed 24 rows, q<args.n mask) so k3->k4 gap is GEMV rows, not passes; 24->48 rows would REGRESS n=4 | slice-2 still required for width-uniform m[] | M7 attn4 n=5 row (5 min) as close-out hygiene |
+| L11 GEMV 16-col lane | KILL as spec'd | THE KERNEL EXISTS: nvfp4_gemv_v3 = 16-col/8B/one-scale = 0.46x measured (gemv2 harness, on record). Third strike pattern: fp8 16B widening lost too (355 vs 1266 GB/s) | REMNANT = L11b: B's dp4a/q8_1 integer-dot design (~6 ops/32 vals vs our ~80, exactness holds: e2m1x2 ints; ceiling to DRAM floor ~-5.4 ms/token) | M7: run kernels_qwen38_nvfp4_gemv2, v3/shared <1.0 closes |
+| L12 dp4a attention | REWORK->shrink | verify at 117k runs MMA shape (f16 staging, dp4a N/A); n=1 split kernel is the only target, ceiling -0.5..-1.5 ms; 135 GB/s provenance broken (real ~240); q8_1 Q BREAKS the 1e-5 fp64-oracle contract (renegotiate, not re-anchor); occupancy claim refuted (238->190 regs, need <=128); half2 V = downgrade | nsys-gated | M8 trace + retargeted attn4 rate() at 117k |
+| L13 PDL + ring tokens | REWORK | barriers don't exist (arrival counters, 1-2 blocks); PDL: core/pdl.cuh DEAD code, inkling helper is no-op in capture, gemv interleaves loads (nothing to hoist) -> needs prologue rewrite first; SURVIVOR: 4x membar.sys PER THREAD (collective.cu:54,59,78,83 outside the tid==0 guard, 4096/block!) -> fold to one fence pair, ceiling ~1 ms/step; drop-release idea KILLED (B's safety = host event sync; ours has none -> deadlock) | - | M5 bench_exchange floor rows |
+
+## The ranked route after round 2 (supersedes the round-1 table for pp; tg route unchanged in shape)
+MEASUREMENT BATCH (one ~60-min box session, no engine code except 2 one-liners): M1 width-192
+CHUNK_TIME row; M2 dense-fp4 bench column; M3 parse mb-M7 existing rows; M4 flash-mma bench sweep;
+M5 bench_exchange floor/slope + fence-A/B variants; M6 axpy-collapse prefill-only rerun; M7 gemv2
+v3/shared close-out + attn4 n=5 hygiene; M8 one nsys (2 chunks + 1 k4 round); M9 fill lap. Fix the
+two dead-code defects (unreachable head lap; stale ring_cols 53 MB) in the same pass.
+THEN, in order: (1) item-5 completion (slice-2 absolute-block splits; batch1 graph-vs-eager decision
+now matters because M8 killed the graph alternative) -- this is the UNLOCK for everything class-
+changing; (2) width ladder to 192/256 (S, +8-9% pp, engine-independent); (3) axpy+n-row collapse
+(S-M, +2-5% pp, bitwise); (4) dense fp4 flip (L1, biggest pp single item, post-1); (5) flash-mma +
+bf16-wire re-priced (post-1); (6) e4m3-k32 spans (post-1, probe first); (7) L11b integer-dot GEMV --
+the one NEW big tg idea from this round (raw-decode -5.4 ms ceiling, quality re-anchor, kernel-
+scale probe decides); (8) fence-scope trim (~1 ms, S).
+DEAD POOL (do not revisit without new data): fill overlap, prefill graphs, w=5/48-row mma, 16-col
+gemv widening, copy-engine carrier, A-quant amortize standalone, f16 x-planes, L2 depth leg
+(unless M3 kt256 rows surprise), drop-release ring protocol.
