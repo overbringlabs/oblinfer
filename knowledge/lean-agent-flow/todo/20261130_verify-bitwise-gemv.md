@@ -112,16 +112,21 @@ differ bitwise from sequential step hidden where tokens agree), e-k3ses-shapes /
 (mma-shape rows: does the old-band PASS behavior + 73.81-class rate return), e-stage-{FFMA,FLASH}
 (why flash pp is -4.6%), sanitizer --error-limit=0 retry.
 
-## Shape probe: the -15% haircut IS the shapes-env-off default; mma rows keep identity (117k)
+## VERDICT: mma rows clear the flip — serving default flips to shapes-ON (reseed theory retracted)
 
-e-k3ses-shapes (session window, chain=3, QWEN38_VERIFY_SHAPES=1): **76.39 tok/s E=2.64 in 25 rounds**
-vs banked c-k3 75.95 E=2.64/25 — same row within noise. Greedy 38.84 unchanged (shapes don't touch
-plain). Identity ALL PASS (diverge -1) => at 117k the mma verify rows agree with sequential decode
-better than the pair walk does (pair-walk default flipped mid-idx35; mma default never flipped
-anything in the old regime). Reading: width-bitwise was never the load-bearing property for THIS
-gate — verify-vs-sequential agreement is. Pending e-k4mid-shapes (mid window, mma): if PASS, the
-idx35 tie sits inside the mma-vs-pair ROW delta, and "mma-shapes-ON default" likely ships both the
-rate recovery and the identity — with the n=1 mma fragment (R4) as the belt-and-braces follow-up.
+e-k4mid-shapes (mid, chain=4, SHAPES=1, abs bands): ALL PASS, diverge -1, 74.39 tok/s E2.87/23r —
+matches banked 73.81/E2.87/23. Grid: mma-verify passes identity in 2 windows x 2 chains x both band
+regimes; pair-verify fails only mid-idx35. So the tie at 60083 falls inside the pair-vs-mma row delta,
+and my reseed/state-path theory is RETRACTED — the spec stash/restore machinery is exonerated. The
+width-bitwise property slice-2 built is still the determinism substrate (n=1 pair walk + band
+anchoring stand, unify B-vs-C=0 unchanged), but it is not what the identity gate needs; mma's own
+width behavior can be measured directly (n=3 vs n=4 rows on same prefix).
+
+Plan: default mma-shapes ON at n>=2 (flip the gate polarity in code: pair remains the n=1 shape —
+b1 ships under a dedicated identity run b1xshapes, not before); four-query stays off (it never fired
+at serve depths; keep as bench-only). Re-run full gate battery on the new default, re-bank headline
+rows (mid k4 74.39 > k3 — serve k=4 holds), then continue ranked route (bf16 wire, R4 n=1-mma as
+enabling work only if b1xshapes demands).
 
 ## Slice 2 design (2026-12-01, from d-k4 follow-up): ABSOLUTE-BLOCK attention splits
 
