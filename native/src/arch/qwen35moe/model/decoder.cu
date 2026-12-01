@@ -1844,7 +1844,24 @@ void Decoder::nvfp4_gemv(const std::string& base, const float* x, float* y, int 
 
 void Decoder::linear_layer(int l) {
   const std::string p = layer_name(l, "linear_attn.");
+  const bool stage_dump = std::getenv("QWEN35MOE_HASH") && l == 21;
+  auto stage_hash = [&](const char* what, const void* buf, int floats) {
+    if (!stage_dump) return;
+    std::vector<float> tmp(floats);
+    check(cudaMemcpy(tmp.data(), buf, std::size_t(floats) * 4, cudaMemcpyDeviceToHost), "stage hash");
+    std::uint64_t hv = 1469598103934665603ull;
+    const unsigned char* b = reinterpret_cast<const unsigned char*>(tmp.data());
+    for (std::size_t i = 0; i < tmp.size() * 4; ++i) {
+      hv ^= b[i];
+      hv *= 1099511628211ull;
+    }
+    std::printf("[stage] %s=%016llx\n", what, static_cast<unsigned long long>(hv));
+    std::fflush(stdout);
+  };
+  stage_hash("h", h_, HIDDEN);
   fp8_gemv(p + "in_proj_qkv", h_, qkv_, LIN_CONV_DIM, HIDDEN);
+  stage_hash("qkv", qkv_, LIN_CONV_DIM);
+  stage_hash("view_conv1d", f32(p + "conv1d.weight"), LIN_CONV_DIM * CONV_K);
   if (std::getenv("QWEN35MOE_DUMP") && l == 0) {
     std::vector<float> q(LIN_CONV_DIM);
     check(cudaMemcpy(q.data(), qkv_, LIN_CONV_DIM * 4, cudaMemcpyDeviceToHost), "dump qkv");
@@ -1882,6 +1899,8 @@ void Decoder::linear_layer(int l) {
     std::fflush(stderr);
   }
   check(gdn::conv_silu_step(conv, s_), "conv");
+  stage_hash("qkv2", qkv2_, LIN_CONV_DIM);
+  stage_hash("hist", conv.history, (CONV_K - 1) * LIN_CONV_DIM);
 
   gdn::GdnGateArgs gates;
   gates.a = a_;
@@ -1933,6 +1952,8 @@ void Decoder::linear_layer(int l) {
   check(gdn::gated_norm(norm, s_), "gdn norm");
 
   fp8_gemv(p + "out_proj", gout_, y_, HIDDEN, LIN_VALUE_DIM_TOT);
+  stage_hash("gout", gout_, LIN_VALUE_DIM_TOT);
+  stage_hash("y", y_, HIDDEN);
 }
 
 // A by-value kernel argument is frozen when the capture ends, so a launch whose argument carries the position
@@ -2080,6 +2101,19 @@ void Decoder::full_layer(int l, int pos) {
 }
 
 void Decoder::moe(int l) {
+  const bool stage_dump = std::getenv("QWEN35MOE_HASH") && l == 21;
+  auto stage_hash = [&](const char* what, const void* buf, std::size_t bytes) {
+    if (!stage_dump) return;
+    std::vector<unsigned char> tmp(bytes);
+    check(cudaMemcpy(tmp.data(), buf, bytes, cudaMemcpyDeviceToHost), "moe stage hash");
+    std::uint64_t hv = 1469598103934665603ull;
+    for (unsigned char c : tmp) {
+      hv ^= c;
+      hv *= 1099511628211ull;
+    }
+    std::printf("[mstage] %s=%016llx\n", what, static_cast<unsigned long long>(hv));
+    std::fflush(stdout);
+  };
   attn::RouterArgs router;
   router.weight = static_cast<const __nv_bfloat16*>(ptr(layer_name(l, "mlp.gate.weight")));
   router.x = h2_;
@@ -2088,6 +2122,11 @@ void Decoder::moe(int l) {
   router.logits = router_logits_;
   check(cudaSetDevice(dev0_), "set device 0");
   check(attn::route(router, s_), "router");
+  stage_hash("h2", h2_, HIDDEN * 4);
+  stage_hash("gate_w", router.weight, std::size_t(attn::ROUTER_EXPERTS) * HIDDEN * 2);
+  stage_hash("ids", ids_dev_, attn::ROUTER_TOP_K * 4);
+  stage_hash("rweights", weights_dev_, attn::ROUTER_TOP_K * 4);
+  stage_hash("rlogits", router_logits_, attn::ROUTER_EXPERTS * 4);
   log_route(l, last_pos_, 1, ids_dev_, router_logits_);
 
   exch_ = l & 1;
@@ -2192,6 +2231,8 @@ void Decoder::moe(int l) {
   shared.scratch_h = shared_h_;
   shared.scratch_up = shared_up_;
   check(attn::shared_expert(shared, s_), "shared expert");
+  stage_hash("moe_out", moe_out_, HIDDEN * 4);
+  stage_hash("shared_out", shared_out_, HIDDEN * 4);
 }
 
 // --------------------------------------------------------------------------------- verify width (step_batch)
@@ -5624,6 +5665,17 @@ void Decoder::body(int token, int pos, bool captured) {
       }
     }
     check(attn::axpy(x_, y_, 1.0f, HIDDEN, s_), "residual");
+    if (std::getenv("QWEN35MOE_DUMP") && pos == 0) {
+      // Mid-iteration witness: residual after the mixer, before the MoE terms.
+      std::vector<float> host(HIDDEN);
+      check(cudaMemcpy(host.data(), x_, HIDDEN * 4, cudaMemcpyDeviceToHost), "save x_mixer");
+      char path[64];
+      std::snprintf(path, sizeof(path), "/tmp/qwen_xm_layer_%02d.bin", l);
+      if (FILE* f = std::fopen(path, "wb")) {
+        std::fwrite(host.data(), 4, HIDDEN, f);
+        std::fclose(f);
+      }
+    }
 
     check(dense::rms_norm(x_, f32(layer_name(l, "post_attention_layernorm.weight"), true), h2_, HIDDEN, EPS, s_),
           "post norm");
@@ -5680,6 +5732,34 @@ void Decoder::body(int token, int pos, bool captured) {
   }
 
   check(dense::rms_norm(x_, f32("model.language_model.norm.weight", true), h_, HIDDEN, EPS, s_), "final norm");
+  if (std::getenv("QWEN35MOE_HASH")) {
+    // Measurement knob: hash the head's three inputs to split trunk divergence from head divergence.
+    auto fnv = [](const unsigned char* b, std::size_t n) {
+      std::uint64_t hv = 1469598103934665603ull;
+      for (std::size_t i = 0; i < n; ++i) {
+        hv ^= b[i];
+        hv *= 1099511628211ull;
+      }
+      return hv;
+    };
+    const float* vw = f32("model.language_model.norm.weight", true);
+    std::vector<float> hv1(HIDDEN), hv2(HIDDEN), hx(HIDDEN);
+    std::vector<std::uint16_t> hw(8192);
+    check(cudaMemcpy(hv1.data(), vw, HIDDEN * 4, cudaMemcpyDeviceToHost), "hash view");
+    check(cudaMemcpy(hv2.data(), h_, HIDDEN * 4, cudaMemcpyDeviceToHost), "hash h");
+    check(cudaMemcpy(hx.data(), x_, HIDDEN * 4, cudaMemcpyDeviceToHost), "hash x");
+    check(cudaMemcpy(hw.data(), ptr("lm_head.weight"), hw.size() * 2, cudaMemcpyDeviceToHost), "hash w");
+    std::printf("[hash2] pos=%d view=%016llx x=%016llx h=%016llx w0=%016llx\n", last_pos_,
+                static_cast<unsigned long long>(fnv(reinterpret_cast<const unsigned char*>(hv1.data()),
+                                                    HIDDEN * 4)),
+                static_cast<unsigned long long>(fnv(reinterpret_cast<const unsigned char*>(hx.data()),
+                                                    HIDDEN * 4)),
+                static_cast<unsigned long long>(fnv(reinterpret_cast<const unsigned char*>(hv2.data()),
+                                                    HIDDEN * 4)),
+                static_cast<unsigned long long>(fnv(reinterpret_cast<const unsigned char*>(hw.data()),
+                                                    hw.size() * 2)));
+    std::fflush(stdout);
+  }
   // The batched kernel beats the single-row one at n = 1 (0.370 against 0.608 ms for the same 286 MB, 773 against
   // 470 GB/s), so the trunk's own head goes through it. Same weights, same arithmetic, different row blocking.
   check(kernels::nvfp4_gemv_batch({static_cast<const std::uint8_t*>(ptr("lm_head.weight")),
@@ -5692,6 +5772,33 @@ void Decoder::body(int token, int pos, bool captured) {
 bool Decoder::step(int token, int pos, int* next_token, std::string* error) {
   try {
     last_pos_ = pos;
+    // Diagnostic (QWEN35MOE_DRAIN=1: drain card 0, 2: card 1, 3: both). Layer-eager divergence is
+    // timing-dependent and memcheck-clean; bisect which card's tail is not waited on.
+    if (layer_split_ && std::getenv("QWEN35MOE_DRAIN")) {
+      const int drain_mode = std::atoi(std::getenv("QWEN35MOE_DRAIN"));
+      if (layer_roles_ready_ && std::getenv("QWEN35MOE_LAYERDBG")) {
+        const auto busy = [](cudaStream_t st) {
+          const cudaError_t q = cudaStreamQuery(st);
+          if (q == cudaSuccess) return false;
+          cudaGetLastError();
+          return true;
+        };
+        const bool b0 = busy(streams_[0]), b1 = busy(streams_[1]);
+        if (b0 || b1) {
+          std::fprintf(stderr, "[busy] pos=%d enter card0=%d card1=%d\n", pos, b0, b1);
+          std::fflush(stderr);
+        }
+      }
+      if (drain_mode == 1 || drain_mode == 3) {
+        check(cudaSetDevice(phys_[0]), "drain 0");
+        check(cudaDeviceSynchronize(), "drain 0 sync");
+      }
+      if (drain_mode == 2 || drain_mode == 3) {
+        check(cudaSetDevice(phys_[1]), "drain 1");
+        check(cudaDeviceSynchronize(), "drain 1 sync");
+      }
+      check(cudaSetDevice(dev0_), "drain restore");
+    }
     check(cudaSetDevice(dev0_), "set device 0");
     if (DecodeGraph* graph = graph_for(pos)) {
       std::string why;
@@ -5728,6 +5835,18 @@ bool Decoder::step(int token, int pos, int* next_token, std::string* error) {
     int index = 0;
     read_back(&index, argmax_dev_, 4);
     read_back(logits_host_.data(), logits_, std::size_t(VOCAB) * 4);
+    if (std::getenv("QWEN35MOE_HASH")) {
+      // Measurement knob: a per-step FNV-1a over the full logits, to localize where two identical
+      // trunks first disagree at the head without shipping the 600 KB stream anywhere.
+      std::uint64_t hv = 1469598103934665603ull;
+      const unsigned char* b = reinterpret_cast<const unsigned char*>(logits_host_.data());
+      for (std::size_t i = 0; i < std::size_t(VOCAB) * 4; ++i) {
+        hv ^= b[i];
+        hv *= 1099511628211ull;
+      }
+      std::printf("[hash] pos=%d idx=%d h=%016llx\n", pos, index, static_cast<unsigned long long>(hv));
+      std::fflush(stdout);
+    }
     if (std::getenv("QWEN35MOE_DUMP") && pos == 4) {
       auto dump = [&](const char* file, const float* buffer, int count) {
         std::vector<float> host(count);
