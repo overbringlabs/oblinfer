@@ -66,7 +66,7 @@ ingine::model::Sampling generation_defaults(const std::filesystem::path& model_d
 
 int main(int argc, char** argv) {
   std::string model_dir, host = "127.0.0.1", ablation, backend = "fast", model_id, log_level = "INFO";
-  int port = 8003, max_ctx = 65536, max_queue = 4, max_model_len = 0, park_mb = -1;
+  int port = 8003, max_ctx = 65536, max_queue = 4, max_model_len = 0, park_mb = -1, prefill_chunk = 3072;
   int second_gpu = -1;
   int expert_split = 0;
   bool remote_experts = false, kv_split = false;
@@ -87,6 +87,7 @@ int main(int argc, char** argv) {
   ap.exclusive({"--engine", "--fake"}, true);
   ap.option("--ablation", "", "ablation file (safetensors) applied at every visit", &ablation);
   ap.option("--max-ctx", "", "positions held by the full-attention caches", &max_ctx);
+  ap.option("--prefill-chunk", "", "tokens per prefill chunk", &prefill_chunk);
   ap.option("--second-gpu", "",
             "second CUDA device the runtime opens for expert weights; decode stays on the first one; "
             "default: one device", &second_gpu);
@@ -221,6 +222,7 @@ int main(int argc, char** argv) {
       options.model_dir = model_dir;
       options.ablation = ablation;
       options.max_ctx = max_ctx;
+      options.prefill_chunk = prefill_chunk;
       options.dense_fp8 = dense_fp8;
       options.kv_fp8 = kv_fp8;
       options.spec = spec;

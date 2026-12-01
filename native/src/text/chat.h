@@ -9,6 +9,9 @@
 //     <|message_model|>NAME<|content_invoke_tool_json|>{"name":NAME,"args":{...}}<|end_message|>
 //                                                                               -> tool call
 //     ...<|content_model_end_sampling|>                                         -> end of turn
+//
+// Checkpoints without these tags (Nemotron-H) use their own Jinja template and stream plain text until an
+// end-of-turn token such as <|im_end|>.
 #pragma once
 
 #include "text/tokenizer.h"

@@ -37,6 +37,7 @@ struct RenderCache {
 struct FormatData {
   Tokenizer tokenizer;
   JinjaTemplate chat_template;
+  bool plain = false;  // no Inkling response grammar: stream ordinary tokens as content
   int32_t message_model = -1, message_user = -1, message_system = -1, message_tool = -1;
   int32_t content_text = -1, end_message = -1, end_sampling = -1, endoftext = -1;
   std::unordered_set<int32_t> stop_ids;
@@ -54,6 +55,10 @@ int32_t require_id(const Tokenizer& tok, std::string_view name) {
   if (!id) throw std::invalid_argument("tokenizer.json lacks " + std::string(name));
   return *id;
 }
+
+// Checkpoints without the Inkling response grammar still render their own chat template; their output is plain
+// text terminated by an end-of-turn token (Nemotron-H: <|im_end|>).
+bool has_special(const Tokenizer& tok, std::string_view name) { return tok.token_id(name).has_value(); }
 
 std::string read_file(const std::filesystem::path& path) {
   std::ifstream in(path, std::ios::binary);
@@ -341,6 +346,14 @@ ChatFormat ChatFormat::load(const std::filesystem::path& model_dir) {
   auto data = std::make_shared<detail::FormatData>(detail::FormatData{
       Tokenizer::load(model_dir), JinjaTemplate(read_file(model_dir / "chat_template.jinja"))});
   const Tokenizer& tok = data->tokenizer;
+  if (!has_special(tok, MESSAGE_MODEL)) {
+    data->plain = true;
+    for (const std::string_view tag : {"<|im_end|>", "<|im_start|>", "<|endoftext|>", "</s>"}) {
+      if (const auto id = tok.token_id(tag)) data->stop_ids.insert(*id);
+    }
+    if (data->stop_ids.empty()) throw std::invalid_argument("tokenizer.json lacks an end-of-turn token");
+    return ChatFormat(std::move(data));
+  }
   data->message_model = require_id(tok, MESSAGE_MODEL);
   data->message_user = require_id(tok, MESSAGE_USER);
   data->message_system = require_id(tok, MESSAGE_SYSTEM);
@@ -372,7 +385,10 @@ std::vector<int32_t> ChatFormat::stop_ids() const {
   return ids;
 }
 
-std::vector<int32_t> ChatFormat::no_thinking_prefill() const { return {data_->message_model, data_->content_text}; }
+std::vector<int32_t> ChatFormat::no_thinking_prefill() const {
+  if (data_->plain) return {};
+  return {data_->message_model, data_->content_text};
+}
 
 std::string ChatFormat::decode(std::span<const int32_t> ids) const { return data_->tokenizer.decode_lossy(ids); }
 
@@ -449,7 +465,7 @@ RenderedPrompt ChatFormat::render(const Json& messages, const Json& tools, const
   } catch (const TemplateError& e) {
     throw ChatError(std::string("chat template error: ") + e.what());
   }
-  if (!py::truthy(options.enable_thinking)) {
+  if (!py::truthy(options.enable_thinking) && !data_->plain) {
     prompt.text += MESSAGE_MODEL;
     prompt.text += CONTENT_TEXT;
     prompt.prefill_ids = no_thinking_prefill();
@@ -492,6 +508,10 @@ StreamParser::StreamParser(std::shared_ptr<const detail::FormatData> fmt, std::v
     stop_.push_back(std::move(s));
   }
   hold_len_ = longest - 1;
+  if (fmt_->plain) {
+    state_ = State::Body;
+    kind_ = Kind::Text;
+  }
 }
 
 Completion StreamParser::result() const {

@@ -1,0 +1,18 @@
+{
+  "engine": "llama",
+  "model": "light",
+  "context": 1024,
+  "spec": false,
+  "prefill_tok_s": 1217.52,
+  "ttft_ms": 814.77,
+  "decode_tok_s": 88.63,
+  "acceptance": null,
+  "peak_vram_bytes": 22519218176,
+  "prompt_tokens": 992,
+  "predicted_tokens": 32,
+  "draft_n": 0,
+  "draft_n_accepted": 0,
+  "elapsed_s": 1.17,
+  "base_url": "http://127.0.0.1:8937",
+  "measured_at": "2026-12-01T01:51:28+00:00"
+}

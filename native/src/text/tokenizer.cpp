@@ -23,6 +23,15 @@ constexpr std::string_view kSplitPattern =
     "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?"
     "|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?"
     "|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
+constexpr std::string_view kNemotronSplitPattern =
+    "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+"
+    "|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*"
+    "|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
+
+struct SplitStyle {
+  bool contractions;
+  std::size_t digit_run;
+};
 
 void require(bool ok, const char* what) {
   if (!ok) throw std::invalid_argument(std::string("tokenizer.json: unsupported ") + what);
@@ -33,7 +42,7 @@ bool has_type(const Json& v, const char* name) {
 }
 
 // The pipeline this tokenizer implements; anything else is rejected rather than silently mis-tokenised.
-void validate_pipeline(const Json& root, const Json& model) {
+SplitStyle validate_pipeline(const Json& root, const Json& model) {
   require(!root.contains("normalizer") || root["normalizer"].is_null(), "normalizer (expected none)");
   const Json& pre = root.at("pre_tokenizer");
   require(has_type(pre, "Sequence") && pre.contains("pretokenizers") && pre["pretokenizers"].is_array() &&
@@ -42,9 +51,15 @@ void validate_pipeline(const Json& root, const Json& model) {
   const Json& split = pre["pretokenizers"][0];
   const Json& bytes = pre["pretokenizers"][1];
   require(has_type(split, "Split") && split.contains("pattern") && split["pattern"].is_object() &&
-              split["pattern"].value("Regex", std::string{}) == kSplitPattern &&
               split.value("behavior", std::string{}) == "Isolated" && split.value("invert", Json(false)) == false,
           "pre_tokenizer.Split");
+  const std::string regex = split["pattern"].value("Regex", std::string{});
+  SplitStyle style{true, 3};
+  if (regex == kNemotronSplitPattern) {
+    style = {false, 1};
+  } else {
+    require(regex == kSplitPattern, "pre_tokenizer.Split");
+  }
   require(has_type(bytes, "ByteLevel") && bytes.value("add_prefix_space", Json(true)) == false &&
               bytes.value("use_regex", Json(true)) == false,
           "pre_tokenizer.ByteLevel");
@@ -56,6 +71,7 @@ void validate_pipeline(const Json& root, const Json& model) {
   for (const char* field : {"continuing_subword_prefix", "end_of_word_suffix"}) {
     require(!model.contains(field) || model[field].is_null() || model[field] == "", field);
   }
+  return style;
 }
 
 // GPT-2 byte <-> unicode alphabet.
@@ -176,17 +192,18 @@ std::size_t contraction(const Text& t, std::size_t pos) {
 }
 
 // End (codepoint index) of the pre-tokenizer piece starting at pos.
-std::size_t piece_end(const Text& t, std::size_t pos) {
+std::size_t piece_end(const Text& t, std::size_t pos, SplitStyle style) {
   static constexpr Element kA1[] = {{c_prefix, 0, 1}, {c_upper, 0, kMany}, {c_lower, 1, kMany}};
   static constexpr Element kA2[] = {{c_prefix, 0, 1}, {c_upper, 1, kMany}, {c_lower, 0, kMany}};
-  static constexpr Element kA3[] = {{c_number, 1, 3}};
+  const Element a3[] = {{c_number, 1, style.digit_run}};
   static constexpr Element kA4[] = {{c_blank, 0, 1}, {c_symbol, 1, kMany}, {c_crlf_slash, 0, kMany}};
   static constexpr Element kA5[] = {{c_space, 0, kMany}, {c_crlf, 1, kMany}};
   static constexpr Element kA6[] = {{c_space, 1, kMany}};
+  auto finish = [&](std::size_t end) { return style.contractions ? contraction(t, end) : end; };
   std::size_t end = pos;
-  if (match_elements(t, kA1, pos, false, end)) return contraction(t, end);
-  if (match_elements(t, kA2, pos, false, end)) return contraction(t, end);
-  if (match_elements(t, kA3, pos, false, end)) return end;
+  if (match_elements(t, kA1, pos, false, end)) return finish(end);
+  if (match_elements(t, kA2, pos, false, end)) return finish(end);
+  if (match_elements(t, a3, pos, false, end)) return end;
   if (match_elements(t, kA4, pos, false, end)) return end;
   if (match_elements(t, kA5, pos, false, end)) return end;
   if (match_elements(t, kA6, pos, true, end)) return end;
@@ -252,13 +269,15 @@ Tokenizer Tokenizer::load(const std::filesystem::path& model_dir) {
 Tokenizer Tokenizer::from_json(std::string_view tokenizer_json) {
   const Json root = Json::parse(tokenizer_json);
   const Json& model = root.at("model");
-  validate_pipeline(root, model);
+  const SplitStyle style = validate_pipeline(root, model);
 
   std::unordered_map<std::int32_t, char> byte_decoder;
   const auto b2c = byte_to_codepoint();
   for (int b = 0; b < 256; ++b) byte_decoder.emplace(b2c[static_cast<std::size_t>(b)], static_cast<char>(b));
 
   Tokenizer tok;
+  tok.split_contractions_ = style.contractions;
+  tok.split_digit_run_ = style.digit_run;
   const Json& vocab = model.at("vocab");
   std::unordered_map<std::string, std::int32_t> by_symbol;  // byte-level token string -> id (load only)
   by_symbol.reserve(vocab.size());
@@ -294,9 +313,15 @@ Tokenizer Tokenizer::from_json(std::string_view tokenizer_json) {
       throw std::invalid_argument("tokenizer.json: unsupported added token " + t.content);
     }
     const auto index = static_cast<std::size_t>(t.id);
-    if (present[index]) throw std::invalid_argument("tokenizer.json: added token overlaps the vocabulary");
-    present[index] = true;
-    tok.token_bytes_[index] = t.content;
+    if (present[index]) {
+      // Nemotron-H lists its added tokens in the vocabulary too; only an exact duplicate is safe.
+      if (tok.token_bytes_[index] != t.content || tok.added_[index]) {
+        throw std::invalid_argument("tokenizer.json: added token overlaps the vocabulary");
+      }
+    } else {
+      present[index] = true;
+      tok.token_bytes_[index] = t.content;
+    }
     tok.special_[index] = t.special;
     tok.added_[index] = true;
     tok.added_by_content_.emplace(t.content, t.id);
@@ -401,7 +426,7 @@ void Tokenizer::encode_ordinary(std::string_view text, std::vector<int32_t>& ids
   }
   const Text t{cps, cls};
   for (std::size_t pos = 0; pos < cps.size();) {
-    const std::size_t end = piece_end(t, pos);
+    const std::size_t end = piece_end(t, pos, {split_contractions_, split_digit_run_});
     const std::size_t b = spans[pos].offset;
     const std::size_t e = end < spans.size() ? spans[end].offset : text.size();
     encode_piece(text.substr(b, e - b), ids);

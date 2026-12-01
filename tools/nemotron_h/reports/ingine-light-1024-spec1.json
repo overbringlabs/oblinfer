@@ -1,0 +1,18 @@
+{
+  "engine": "ingine",
+  "model": "light",
+  "context": 1024,
+  "spec": true,
+  "prefill_tok_s": 57.61,
+  "ttft_ms": 17217.88,
+  "decode_tok_s": 26.46,
+  "acceptance": 0.0,
+  "peak_vram_bytes": 29137829888,
+  "prompt_tokens": 992,
+  "predicted_tokens": 32,
+  "draft_n": 30,
+  "draft_n_accepted": 0,
+  "elapsed_s": 19.33,
+  "base_url": "http://127.0.0.1:8936",
+  "measured_at": "2026-12-01T02:38:31+00:00"
+}

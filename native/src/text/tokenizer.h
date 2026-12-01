@@ -1,6 +1,7 @@
 // Adapted from fngine (github.com/satellitedown/fngine, Apache-2.0) for ingine.
-// Inkling-2 tokenizer (tokenizer.json): byte-level BPE with ignore_merges, the o200k-style split regex as a
-// hand-written matcher, no normalizer, added tokens recognised as literal spans (leftmost-longest).
+// Byte-level BPE with ignore_merges, the o200k-style split regex as a hand-written matcher, no normalizer,
+// added tokens recognised as literal spans (leftmost-longest). Two published split spellings are accepted:
+// Inkling-2 (contraction suffixes, digit runs up to 3) and Nemotron-H (neither).
 #pragma once
 
 #include <array>
@@ -108,6 +109,8 @@ class Tokenizer {
   std::vector<AddedToken> added_tokens_;
   std::array<std::vector<std::size_t>, 256> added_candidates_;  // by first byte, longest content first
   std::unordered_map<std::string, int32_t> added_by_content_;
+  bool split_contractions_ = true;  // split pattern has the (?i:'s|'t|...) suffix
+  std::size_t split_digit_run_ = 3;  // \p{N}{1,split_digit_run_}
 };
 
 }  // namespace ingine::text
