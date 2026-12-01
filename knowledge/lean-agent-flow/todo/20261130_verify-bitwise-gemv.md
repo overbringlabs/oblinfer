@@ -66,6 +66,23 @@ unify probe (scalar decode vs batch n=1 — now SAME band grid, shape twins, exp
 compute-sanitizer memcheck on the attn4 unit (geometry change, L-20261129-03). Then slice 3 = MTP chain
 family unification (batch1 ships when P1 probe goes green).
 
+## Slice 2 VERIFIED 2026-12-01 (post-crash session)
+
+Battery: ALL 9 runs RC=0, zero fail lines — b-load, b-gate, b-gate64, b-gate64gb, b-rate ALL PASS
+(ids-exact short rows stable ~140.9 tok/s chunk-8; batch 103.5 / chunk 154.6 tok/s ingest), b-audit
+clean, b-depth64 at 117k: **spec stream identical to greedy (first diverge -1)**, spec 45.67 tok/s
+E=2.20, greedy 38.81, a-tally 22/14/0 (turn-boundary tie window, known regime). b-bits: width-invariance
+PASS x3 (bf16/fp8/nvfp4), scalar-vs-batch FAIL x3 = documented standing property (L-20261129-04), not
+regression. unify probe (600 positions): **B-vs-C = 0 — batch n=1 is BITWISE vs batch n=4 at model
+level** (the structural contract, confirmed end to end); A-vs-B 17 = the scalar family delta stands as
+expected; rates A 42.9 / B 56.0 / C 130.1 tok/s → batch1-as-plain-decode is the slice-3 route.
+Queued: sanitizer re-chained (first attempt died: `compute-sanitizer` not on bare-ssh PATH — run by
+absolute path from /usr/local/cuda*/bin, marker SAN2-DONE), mid-window k-curve re-anchor running now
+(e-k4mid/e-k3mid/e-k3ses, marker REANCHOR-DONE; e-k3mid 05:21 and FLASH-DONE 23:15 were STALE pre-crash
+files that fooled the first monitor — lesson: rm the marker in the writer before launching, never trust
+a marker older than the chain), flash depth re-anchor (e-flash64, marker FLASH-DONE recreated today).
+Serve-k decision re-checks against banked k=4 73.81 > k=3 72.03.
+
 ## Slice 2 design (2026-12-01, from d-k4 follow-up): ABSOLUTE-BLOCK attention splits
 
 Width-uniform m[] without R4's per-query tax. Today both sides derive split width from a count that
