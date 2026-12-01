@@ -17,9 +17,11 @@ get here".
   Update (agent qwen35moe-chunk4, same day): **step 4 landed** — chunked prefill runs in layer mode and is
   gated; step 5 (spec/MTP in layer mode) is the next ready step, blockers todo/20261201 items 2, 3 and 5.
   No board claim live on `native/src/arch/qwen35moe/**`.
-- `qwen38` parity: **slice 2 CLOSED, mma-default shipping config validated end to end** (see the
-  2026-12-01 entry). Open: e-nr-mid adjudication run ON THE CARDS now (marker-free direct lock hold,
-  ~8 min); then ranked route: bf16 wire re-price, FP4/e4m3 mlp tile spans. EP/KV-split await go.
+- `qwen38` parity: **operator GO 2026-12-01: order B -> A -> C (D-20261201-02)**. B = close the 9.6x
+  pp gap (bf16 wire re-price; FP4/e4m3 mlp/qkv tile spans; stage budget mlp 46.6 / qkv 27.2 / gdn
+  19.7 / attn 6.2 pct). A = batch1 default after its b1xmma margin audit + P1 stats. C = EP then
+  KV-split. Ship config now: mma-ON default (088c6c6), tg 52.47 vs llama.cpp 49.90 @117k, pp
+  179-184 vs 1760 — pp is the open hole. leverexec holds the cards; my runs short + yielding.
   Note: `kernels_qwen35moe_batch_chain` fails to LINK in the supra tree (qwen35moe agent's surface, not
   mine) — full-tree builds there are red until they fix it.
 
