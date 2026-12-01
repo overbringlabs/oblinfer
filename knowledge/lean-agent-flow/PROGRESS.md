@@ -17,13 +17,28 @@ get here".
   Update (agent qwen35moe-chunk4, same day): **step 4 landed** — chunked prefill runs in layer mode and is
   gated; step 5 (spec/MTP in layer mode) is the next ready step, blockers todo/20261201 items 2, 3 and 5.
   No board claim live on `native/src/arch/qwen35moe/**`.
-- `qwen38` parity: P3b CLOSED + flash ported (see the 2026-11-30 entry). **T-20261130-02 slice 2 landed
-  kernel-side (c27af75)**: absolute bands + one verify shape for all widths; attn4 width_identity 84/84
-  PASS. Model battery + unify probe + sanitizer chained on supra (logs `~/qwen38-par/slice2-*`).
+- `qwen38` parity: **slice 2 CLOSED, mma-default shipping config validated end to end** (see the
+  2026-12-01 entry). Open: e-nr-mid adjudication run ON THE CARDS now (marker-free direct lock hold,
+  ~8 min); then ranked route: bf16 wire re-price, FP4/e4m3 mlp tile spans. EP/KV-split await go.
   Note: `kernels_qwen35moe_batch_chain` fails to LINK in the supra tree (qwen35moe agent's surface, not
   mine) — full-tree builds there are red until they fix it.
 
 ## Last completed
+
+- 2026-12-01 (post-crash): `qwen38` **item 5 slice 2 CLOSED + mma default shipped + ship-config grid
+  re-banked** (c27af75, 088c6c6, eb17c2c; 26 commits unpushed). Slice 2: absolute bands in all four
+  attention sites, n=1 routed through the pair walk, shape switches env-gated; attn4 84/84 bitwise
+  (width_identity), sanitizer memcheck 0 errors, unify B-vs-C 0/600 tokens AND 0/600 hidden-bits —
+  the pair path is state-level width-invariant. Re-anchor found the mid-window ids gate flipping at
+  idx35 on pair-verify rows (dump: verify row-3 argmax ≠ sequential after an a=2 snap-rewind round);
+  every suspect cleared by measurement — scalar family (b1 flips same), rows-vs-sequential (bits 0),
+  snap fallback sound (NR 2k control, after fixing two probe bugs: stale-marker fool, arm-ordering
+  clobber, edd5efd+44df326). **mma rows clear both windows at banked rates** => serving default now
+  mma-ON (QWEN38_MMA_OFF opt-out). Ship-config battery 9/9 ALL PASS: mid k4 74.39 > k3 72.76,
+  ses k4 52.47 (llama.cpp 49.90, lead +5.2%), batch1xmma gate 74.59 GREEN (slice 3 = stats probe only).
+  Flash PARKED for pp (-4.6%, attn = 6.2% of prefill; pp lives in mlp 46.6 / qkv 27.2 / gdn 19.7).
+  Fence trim priced ~0.05-0.1 ms/token, deprioritized vs L13's 1 ms claim. Open: e-nr-mid (mechanism
+  namer for the pair-row tie), then bf16 wire re-price + FP4/e4m3 tile spans; EP/KV-split await operator.
 
 - 2026-12-01: `qwen35moe` **plan step 4 — `chunk_trunk` wired for the layer split** (28ec6e5 + docs commit).
   Chunk state (`ca_`/`cm_`/`chunk_partial_`) now per physical card, consumers indexed by the running owner
