@@ -22,15 +22,16 @@ aware:   qwen38-parity + nemotron-h-full claims live; my paths disjoint; flock p
 ```
 
 ```
-## agent: qwen38-parity   since: 2026-12-01T00:15Z (re-claim: M1 settled, mb-* chain running)
-writing: native/src/arch/qwen38/**  native/tests/{kernels,model}/**  knowledge ledgers (reviews/ new)
-landed:  P3b closed; flash ported+green+wired; MMA experimental (D-20261130-01). Collation review
-         92c5651. M1 settled from the surviving ab-server.log: llama.cpp pp=1760 IS cold 116,984-token
-         tensor-split — bar real; FP4-class = pp prerequisite (addendum in reviews/20261201_*.md).
-landed:  gateup Output-axis split SHIPPED (battery ALL PASS incl. b-depth64: 117k identity intact,
-         k=4 spec 53.82 > 49.90 llama.cpp; chunk-64 247 short; depth row -12%).
-running: nothing queued; all M-batch/curve/mid-window cells banked (k=4 serve default decided).
-aware:   qwen35moe-layersplit block live (paths disjoint); never touch their files; llama-swap outranks.
+## agent: qwen38-parity   since: 2026-11-29T13:55Z (updated 2026-12-01T05:1xZ)
+writing: native/src/arch/qwen38/**  native/tests/{kernels,model}/**  tests CMakeLists (append)  knowledge ledgers
+landed:  M-batch + adversarial review closed (reviews/20261201_*, R-20261201-01). Shipped: case-3 dispatch
+         (k=3@117k 40.85->75.95), gateup Output-axis split (tg 53.82 > 49.90 A/B-window; pp 121->247
+         short), batch1 decode switch (+28.6% eager at depth), unify probe + accept tallies, k decision
+         = serve 4 (mid-window 73.81). Bar settled REAL (1760 = cold 116,984 tensor-split).
+next:    item 5 slice 2 (absolute-block attention splits -> structural identity, unblocks MMA prefill +
+         bf16 wire + FP4 gate), then flash-mma + FP4 tile spans for the pp climb; fill-path share (M4)
+         to be profiled alongside. EP/KV-split still await Isaak's go.
+aware:   qwen35moe-layersplit + nemotron blocks live (disjoint paths); llama-swap outranks my rows.
 ```
 
 ```
