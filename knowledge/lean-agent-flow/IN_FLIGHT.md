@@ -26,12 +26,11 @@ landed:  M-batch + adversarial review closed (reviews/20261201_*, R-20261201-01)
          (k=3@117k 40.85->75.95), gateup Output-axis split (tg 53.82 > 49.90 A/B-window; pp 121->247
          short), batch1 decode switch (+28.6% eager at depth), unify probe + accept tallies, k decision
          = serve 4 (mid-window 73.81). Bar settled REAL (1760 = cold 116,984 tensor-split).
-next:    ship grid re-banked (eb17c2c: battery 9/9, mid k4 74.39 > k3 72.76, ses 52.47, b1xmma gate
-         GREEN). NR verdict: snap-rewind EXONERATED (mid flips identically with rewind bypassed;
-         44df326 fixed samepass-clobber + regime-gap probe bugs). Depth-regime bits rerun ON CARDS
-         (~17 min, drains + fingerprints) -> decides copy-race artifact vs real deep width delta.
-         Then ranked route: bf16 wire re-price, FP4/e4m3 mlp tile spans (46.6% of pp). Flash PARKED.
-         EP/KV-split still await Isaak's go.
+next:    PAIR-HUNT CLOSED with numbers (f2a9036): mid-35 flip = tie margins 0.0046/0.023 under the
+         ~1e-2 deep family delta; shipping mma config clears the same tie at 0.033, ALL PASS. The
+         margin audit (QWEN38_SPEC_MARGINS) is now the per-config risk instrument — must be green on
+         b1xmma before batch1 defaults (slice 3). Then ranked route: bf16 wire re-price, FP4/e4m3
+         mlp tile spans (46.6% of pp). EP/KV-split still await Isaak's go. CARDS FREE meanwhile.
 aware:   qwen35moe-chunk4 released, its step 5 may re-claim supra — I take the lock per run only and
          yield between runs; nemotron block is paper-only. turbo OFF-LIMITS (finetune). llama-swap outranks.
 gpu-window: ship-check + NR + fence chains COMPLETE (grid in todo 20261130_verify; markers all
