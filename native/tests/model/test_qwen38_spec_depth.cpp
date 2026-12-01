@@ -223,7 +223,7 @@ int main(int argc, char** argv) {
       int a = 0;
       while (a + 1 < w && W[size_t(a + 1)] == m[size_t(a)]) ++a;
       e_hits += a + 1;
-      if (std::getenv("QWEN38_MTP_DUMPW") && spec_rounds < 3) {
+      if (std::getenv("QWEN38_MTP_DUMPW") && spec_rounds < 100) {
         std::printf("INFO round %d w=%d W:", spec_rounds, w);
         for (int j = 0; j < w; ++j) std::printf(" %d", W[size_t(j)]);
         std::printf(" | m:");

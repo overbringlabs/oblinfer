@@ -17,6 +17,7 @@
 #include <cuda_runtime.h>
 
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -29,6 +30,7 @@ using namespace ingine::test;
 namespace {
 
 namespace qwen = ingine::arch::qwen38;
+using S = qwen::Qwen38Shape;
 
 std::vector<int> load_ids(std::string* error) {
   const char* p = std::getenv("QWEN38_MTP_IDS");
@@ -71,6 +73,14 @@ int main(int argc, char** argv) {
   if (const char* e = std::getenv("QWEN38_UNIFY_N")) n = std::atoi(e);
   if (argc > 1) n = std::atoi(argv[1]);
   if (n + 4 > int(ids.size())) n = int(ids.size()) - 4;
+  // QWEN38_UNIFY_BITS=1 adds the hidden-level compare the token-level one cannot see: rows can
+  // differ ~1e-7 while every argmax agrees, until a tie flips (spec_depth idx35 class).
+  const bool bits_on = std::getenv("QWEN38_UNIFY_BITS") != nullptr;
+  std::vector<std::vector<float>> hB, hC;
+  if (bits_on) {
+    hB.assign(size_t(n + 1), std::vector<float>(size_t(S::HIDDEN)));
+    hC.assign(size_t(n + 1), std::vector<float>(size_t(S::HIDDEN)));
+  }
 
   qwen::TextArena arena;
   const char* snapshot = std::getenv("QWEN38_SNAPSHOT");
@@ -120,6 +130,10 @@ int main(int argc, char** argv) {
         return 1;
       }
       b[size_t(t)] = scratch[0];
+      if (bits_on) {  // trunk hidden row feeding the NEXT token: bit-compare vs the n=4 window's row
+        cudaMemcpy(hB[size_t(t)].data(), dec.batch_hidden(0), size_t(S::HIDDEN) * 4,
+                   cudaMemcpyDeviceToHost);
+      }
     }
     tb = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     cudaDeviceSynchronize();
@@ -139,6 +153,12 @@ int main(int argc, char** argv) {
         return 1;
       }
       for (int i = 0; i < w; ++i) c[size_t(t + i)] = scratch[i];
+      if (bits_on) {  // window row i's output hidden == the state token t+i+1 will be decoded from
+        for (int i = 0; i < w; ++i)
+          cudaMemcpy(hC[size_t(t + i)].data(),
+                     dec.batch_hidden(0) + size_t(i) * S::HIDDEN, size_t(S::HIDDEN) * 4,
+                     cudaMemcpyDeviceToHost);
+      }
     }
     tc = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     cudaDeviceSynchronize();
@@ -155,6 +175,25 @@ int main(int argc, char** argv) {
   }
   std::printf("INFO arms: A scalar %.1f tok/s | B batch1 %.1f tok/s | C batch4 %.1f tok/s\n", n / ta,
               n / tb, n / tc);
+  if (bits_on) {
+    int npos = 0, first = -1;
+    size_t nel = 0;
+    float worst = 0.0f;
+    for (int t = 1; t <= n; ++t) {
+      if (std::memcmp(hB[size_t(t)].data(), hC[size_t(t)].data(), size_t(S::HIDDEN) * 4) != 0) {
+        ++npos;
+        if (first < 0) first = t;
+        for (int j = 0; j < S::HIDDEN; ++j) {
+          const float x = hB[size_t(t)][size_t(j)], y = hC[size_t(t)][size_t(j)];
+          if (x != y) ++nel;
+          const float d = std::fabs(x - y);
+          if (d > worst) worst = d;
+        }
+      }
+    }
+    std::printf("INFO hidden-bits B vs C: %d/%d positions differ, first=%d, %zu elems, maxabs %.3g\n",
+                npos, n, first, nel, worst);
+  }
   std::printf("INFO divergences over %d positions: A-vs-B %d, B-vs-C %d\n", n, dab, dbc);
   if (dab == 0 && dbc == 0)
     std::printf("PASS unification premise: one stream across all three formulations\n");

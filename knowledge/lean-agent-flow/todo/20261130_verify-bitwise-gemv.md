@@ -96,6 +96,22 @@ event quoting "e-k3mid 72.03 diverge:52 RC=1" was an ARTIFACT (no such lines on 
 banked old-band row shape leaking through whitespace-tokenized dedup) — k3mid still running; trust the
 files. My watch scripts now use line-safe comm-based dedup.
 
+## b1 RETRACTS the scalar-family story — gap is spec-machinery vs sequential (2026-12-01 ~17:2x)
+
+e-k4midb1 + e-k3midb1 (QWEN38_DECODE_BATCH1=1, identity should be family-clean): **still FAIL at the
+exact same idx35, same pair 279-vs-449, spec stream byte-identical to the scalar-plain runs.** Both
+plain families agree with each other; spec is deterministic across all four runs. => the ~1e-6 input
+difference lives in the SPEC STATE MACHINERY (round reseed via batch_hidden stash / snap-window
+restore_rows / draft-chain handoff), NOT in attention shape families. Unify's B≡C (token-level) never
+tested it: arm C runs clean windows, no restore/stash/replay. Rates confirm batch1 ships anyway
+(greedy 48.23 vs 40.96 = +18%; spec unchanged 66.44). k3ses ALL PASS shows the gap is tie-luck-
+exposed on the mid window only — a sub-token-flip-class delta, not a large error.
+Instruments running/queued: e-k4mid-dump (DUMPW rounds<100 — which row-a m[] emitted 279), slice2-
+unify-bits (QWEN38_UNIFY_BITS: memcmp hB[t] vs hC[t] at EVERY position — does window-row output hidden
+differ bitwise from sequential step hidden where tokens agree), e-k3ses-shapes / e-k4mid-shapes
+(mma-shape rows: does the old-band PASS behavior + 73.81-class rate return), e-stage-{FFMA,FLASH}
+(why flash pp is -4.6%), sanitizer --error-limit=0 retry.
+
 ## Slice 2 design (2026-12-01, from d-k4 follow-up): ABSOLUTE-BLOCK attention splits
 
 Width-uniform m[] without R4's per-query tax. Today both sides derive split width from a count that
