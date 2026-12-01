@@ -1,7 +1,9 @@
 ---
 id: T-20261130-02
 date: 2026-11-30
-status: open
+status: slice 2 CLOSED — battery 9/9, unify B-vs-C 0 (hidden-bits 0/600 too), sanitizer 0 errors;
+mma default-ON shipped (088c6c6); residual mid-idx35 pair flip narrowed to snap-rewind, e-nr-mid
+probe + ship-config battery running on supra
 trigger: D-20261130-01 — the MMA 117k depth row flipped at the EOS-cluster tie; the identity gate rides logit
   margins because step_batch (verify) is not bitwise vs step() (greedy) by construction
 areas: [gpu, qwen38, correctness]
@@ -127,6 +129,27 @@ b1 ships under a dedicated identity run b1xshapes, not before); four-query stays
 at serve depths; keep as bench-only). Re-run full gate battery on the new default, re-bank headline
 rows (mid k4 74.39 > k3 — serve k=4 holds), then continue ranked route (bf16 wire, R4 n=1-mma as
 enabling work only if b1xshapes demands).
+
+## Ship-config grid re-banked 2026-12-01 ~18:0x (mma default, absolute bands)
+
+Battery 9/9 RC=0 ALL PASS on the rebuilt binaries (b-load/gate/gate64/audit/depth64/gate64gb/rate +
+m3/m3b wire). k grid, ids-exact gates all green: mid k=4 **74.39** (E2.87) > mid k=3 **72.76** (E2.24)
+> ses k=4 **52.47** (E2.20, 30 rounds; banked 53.82 pre-slice-2 = same stream, ~2.5% regime noise).
+llama.cpp tg bar 49.90 @117k: LEAD PRESERVED (+5.2%), mid-window 74.4 vs its ~49.9-slope. Serve-k=4
+stands. Slice-3 gate: **e-k4midb1x (batch1 plain + mma verify, mid) ALL PASS 74.59** — batch1 ships
+pending the P1 chain-family probe (drafter stats, not identity). Session window never flipped in any
+shape config; mid-idx35 belongs to pair-n>=2-verify rows only (NR probe adjudicating snap-rewind vs
+row-delta). Remaining: e-nr-mid, fence A/B (v4 vs v4b).
+
+## Slice 2 CLOSED — sanitizer + bits
+
+compute-sanitizer memcheck on the attn4 unit (pair-default binary): **84/84 checks, ERROR SUMMARY 0**
+— slice-2 geometry sound (L-20261129-03 satisfied). Unify hidden-bits: **0/600** — window-row trunk
+hiddens bitwise vs sequential steps; the pair walk is STATE-level width-invariant, stash/snap WRITE
+paths exonerated. Residual suspect for mid-idx35 (pair-verify flip, dump: round 12 m[3]=279 after
+round 11 a=2 commit): the restore READ path (restore_gdn_row snapshot rewind) — the one step the
+clean-window unify arm never exercises. Probe: QWEN38_MTP_NORESTORE (per-round checkpoint + live
+replay, inert by default) queued as e-nr-mid after shipcheck.
 
 ## Slice 2 design (2026-12-01, from d-k4 follow-up): ABSOLUTE-BLOCK attention splits
 
