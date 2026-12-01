@@ -170,6 +170,46 @@ bool Decoder::step_chunk(const int* ids, int n, int pos, int* next, std::string*
     if (!ids || n < 1 || n > kChunkRows) throw std::runtime_error("step_chunk: bad arguments");
     if (pos < 0 || pos + n > max_pos_) throw std::runtime_error("step_chunk: positions leave the cache");
     if (capturing_) throw std::runtime_error("step_chunk: not while capturing");
+    // M4 stage timing (R-20261201-01): QWEN38_CHUNK_TIME=1 wraps the chunk groups in card-0 event
+    // pairs; lap() device-syncs, so that run is timing-only (shares are the product, not rates).
+    static const bool ctime = std::getenv("QWEN38_CHUNK_TIME") != nullptr;
+    static cudaEvent_t eA, eB;
+    static bool einit = false;
+    struct CtAcc {
+      double g[6] = {0, 0, 0, 0, 0, 0};
+      long chunks = 0;
+      ~CtAcc() {
+        if (chunks <= 0) return;
+        std::printf("[chunk-time] %ld chunks embed=%.1f qkv=%.1f attn=%.1f gdn=%.1f mlp=%.1f head=%.1f ms\n",
+                    chunks, g[0], g[1], g[2], g[3], g[4], g[5]);
+        std::fflush(stdout);
+      }
+    };
+    static CtAcc ct;
+    auto lap = [&](double& acc) {
+      if (!ctime) return;
+      if (!einit) {
+        cudaEventCreate(&eA);
+        cudaEventCreate(&eB);
+        einit = true;
+      }
+      cudaEventRecord(eB, stream(0));
+      cudaEventSynchronize(eB);
+      float ms = 0.0f;
+      cudaEventElapsedTime(&ms, eA, eB);
+      acc += ms;
+      cudaEventRecord(eA, stream(0));
+    };
+    if (ctime) {
+      if (!einit) {
+        cudaEventCreate(&eA);
+        cudaEventCreate(&eB);
+        einit = true;
+      }
+      cudaSetDevice(dev0_);
+      cudaEventRecord(eA, stream(0));
+      ++ct.chunks;
+    }
     if (getenv("QWEN38_CHUNK_MEMDIAG")) {
       for (int d = 0; d < 2; ++d) {
         use(d);
@@ -255,6 +295,7 @@ bool Decoder::step_chunk(const int* ids, int n, int pos, int* next, std::string*
            std::min(kernels::BATCH_MAX, rows_n - tb));
     };
     int lin = 0;
+    lap(ct.g[0]);  // function entry -> here: embed + feed carry
     for (int l = 0; l < S::LAYERS; ++l) {
       const TpLayer& t = layers_[l];
       const bool full = is_full_layer(l);
@@ -275,6 +316,7 @@ bool Decoder::step_chunk(const int* ids, int n, int pos, int* next, std::string*
           use(d);
           round(d, chunk_[d].qgate, n * WQGATE);
         }
+        lap(ct.g[1]);  // full: qkv group end
         const int cache = l / FULL_ATTENTION_INTERVAL;
         for (int d = 0; d < 2; ++d) {
           use(d);
@@ -361,6 +403,7 @@ bool Decoder::step_chunk(const int* ids, int n, int pos, int* next, std::string*
           round(d, chunk_[d].y, n * S::HIDDEN);
         }
       if (std::getenv("QWEN38_CHUNK_DUMP")) dump_layers_chunk(100 + l, chunk_[0].y, pos, n, dev0_);
+        lap(ct.g[2]);  // full: attention group end
       } else {
         for (int d = 0; d < 2; ++d) {
           use(d);
@@ -373,6 +416,7 @@ bool Decoder::step_chunk(const int* ids, int n, int pos, int* next, std::string*
           round(d, chunk_[d].qkvz, n * WQKV);
         }
         if (std::getenv("QWEN38_CHUNK_DUMP")) dump_layers_chunk(300 + l, chunk_[0].qkvz, pos, n, dev0_, WQKV);
+        lap(ct.g[1]);  // linear: qkv group end
         for (int d = 0; d < 2; ++d) {
           use(d);
           ChunkActs& c = chunk_[d];
@@ -491,6 +535,7 @@ bool Decoder::step_chunk(const int* ids, int n, int pos, int* next, std::string*
           use(d);
           round(d, chunk_[d].y, n * S::HIDDEN);
         }
+        lap(ct.g[3]);  // linear: gdn group end
         ++lin;
       }
       for (int d = 0; d < 2; ++d) {
@@ -505,24 +550,23 @@ bool Decoder::step_chunk(const int* ids, int n, int pos, int* next, std::string*
       }
       for (int d = 0; d < 2; ++d) {
         use(d);
-        spans_gb ? sg(d, t.gate, chunk_[d].h2, S::HIDDEN, chunk_[d].gateup, 2 * S::INTERMEDIATE, S::INTERMEDIATE, n) : cg(d, view(t.gate, d), chunk_[d].h2, S::HIDDEN, chunk_[d].gateup, 2 * S::INTERMEDIATE,
-           S::INTERMEDIATE, n);
-        spans_gb ? sg(d, t.up, chunk_[d].h2, S::HIDDEN, chunk_[d].gateup + S::INTERMEDIATE, 2 * S::INTERMEDIATE, S::INTERMEDIATE, n) : cg(d, view(t.up, d), chunk_[d].h2, S::HIDDEN, chunk_[d].gateup + S::INTERMEDIATE,
-           2 * S::INTERMEDIATE, S::INTERMEDIATE, n);
-      }
-      for (int d = 0; d < 2; ++d) {
-        use(d);
-        round(d, chunk_[d].gateup, n * 2 * S::INTERMEDIATE);
+        // R2 output-split gate/up: local row-halves at pitch INTERMEDIATE; no gateup round.
+        const int ihalf = S::INTERMEDIATE / 2;
+        spans_gb ? sg(d, t.gate, chunk_[d].h2, S::HIDDEN, chunk_[d].gateup, S::INTERMEDIATE, ihalf, n) : cg(d, view(t.gate, d), chunk_[d].h2, S::HIDDEN, chunk_[d].gateup, S::INTERMEDIATE,
+           ihalf, n);
+        spans_gb ? sg(d, t.up, chunk_[d].h2, S::HIDDEN, chunk_[d].gateup + ihalf, S::INTERMEDIATE, ihalf, n) : cg(d, view(t.up, d), chunk_[d].h2, S::HIDDEN, chunk_[d].gateup + ihalf,
+           S::INTERMEDIATE, ihalf, n);
       }
       for (int d = 0; d < 2; ++d) {
         use(d);
         ChunkActs& c = chunk_[d];
         const cudaStream_t st = stream(d);
+        const int ihalf = S::INTERMEDIATE / 2;
         for (int j = 0; j < n; ++j)
-          chk(attn::silu_mul(c.inter + std::size_t(j) * S::INTERMEDIATE,
-                             c.gateup + std::size_t(j) * 2 * S::INTERMEDIATE,
-                             c.gateup + std::size_t(j) * 2 * S::INTERMEDIATE + S::INTERMEDIATE,
-                             S::INTERMEDIATE, st),
+          chk(attn::silu_mul(c.inter + std::size_t(j) * S::INTERMEDIATE + d * ihalf,
+                             c.gateup + std::size_t(j) * S::INTERMEDIATE,
+                             c.gateup + std::size_t(j) * S::INTERMEDIATE + ihalf,
+                             ihalf, st),
               "chunk silu");
         spans_gb ? sg(d, t.down, c.inter, S::INTERMEDIATE, c.y, S::HIDDEN, S::HIDDEN, n) : cg(d, view(t.down, d), c.inter, S::INTERMEDIATE, c.y, S::HIDDEN, S::HIDDEN, n);
       }
@@ -540,6 +584,7 @@ bool Decoder::step_chunk(const int* ids, int n, int pos, int* next, std::string*
               "chunk mlp residual");
       }
       if (std::getenv("QWEN38_CHUNK_DUMP")) dump_layers_chunk(l, chunk_[0].x, pos, n, dev0_);
+      lap(ct.g[4]);  // mlp group end
     }
 
     for (int d = 0; d < 2; ++d) {
@@ -585,6 +630,7 @@ bool Decoder::step_chunk(const int* ids, int n, int pos, int* next, std::string*
       *next = batch_[win].next_host[0] + (win ? head_.rows[0] : 0);
     }
     return true;
+    lap(ct.g[5]);  // head group end
   } catch (const std::exception& e) {
     if (error) *error = e.what();
     return false;

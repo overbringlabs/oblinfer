@@ -89,17 +89,31 @@ bool Decoder::build_matmul(const std::vector<TensorSlot>& slots, const std::stri
     if (error) *error = base + ": weight slot missing from the plan";
     return false;
   }
-  if (w->axis != SplitAxis::Input) {
-    if (error) *error = base + ": expected an input-split weight";
+  if (w->axis != SplitAxis::Input && w->axis != SplitAxis::Output) {
+    if (error) *error = base + ": expected a split weight";
     return false;
   }
-  out->rows = rows;
-  out->cols = cols;
-  out->span_cols = cols / 2;
-  out->span_begin[0] = 0;
-  out->span_begin[1] = cols / 2;
-  for (int d = 0; d < 2; ++d) {
-    out->w[d] = static_cast<const std::uint8_t*>(arena_->spans[d].device) + w->span_offset[d];
+  if (w->axis == SplitAxis::Output) {
+    // gate/up (R2): the span holds a contiguous ROW range at full columns. Present the view so the
+    // existing gemv/cg/sg primitives need no offset logic: span rows, full cols, x untouched.
+    out->rows = rows / 2;
+    out->cols = cols;
+    out->span_cols = cols;
+    out->span_begin[0] = 0;
+    out->span_begin[1] = 0;
+    out->output = true;
+    for (int d = 0; d < 2; ++d)
+      out->w[d] = static_cast<const std::uint8_t*>(arena_->spans[d].device) + w->span_offset[d];
+    // fall through to the shared scale/plane lookup below
+  } else {
+    out->rows = rows;
+    out->cols = cols;
+    out->span_cols = cols / 2;
+    out->span_begin[0] = 0;
+    out->span_begin[1] = cols / 2;
+    out->output = false;
+    for (int d = 0; d < 2; ++d)
+      out->w[d] = static_cast<const std::uint8_t*>(arena_->spans[d].device) + w->span_offset[d];
   }
   // A BF16 plane carries no scale (MTP default) and nvfp4() stays false (s[] null); the converted
   // MTP case (QWEN38_MTP_FP8=1) falls through to the per-tensor FP8 scalar the uploader wrote.
@@ -647,18 +661,23 @@ void Decoder::attn_body_card(int d, int l, int pos, int cache, GraphCapture* cap
   check(dense::rms_norm(a.x, t.post_norm[d], a.h2, S::HIDDEN, EPS, st), "post norm");
 }
 
+// gate/up are OUTPUT-split (R2): card d owns rows [d*INTER/2, (d+1)*INTER/2) at full columns and
+// computes its product block locally — the gateup exchange round is gone (57% of wire bytes).
 void Decoder::mlp_up_card(int d, int l) {
   const TpLayer& t = layers_[l];
   const Acts& a = acts_[d];
-  gemv(d, t.gate, a.h2, a.gateup, S::INTERMEDIATE);
-  gemv(d, t.up, a.h2, a.gateup + S::INTERMEDIATE, S::INTERMEDIATE);
-  round(d, a.gateup, 2 * S::INTERMEDIATE);
+  const int half = S::INTERMEDIATE / 2;
+  gemv(d, t.gate, a.h2, a.gateup, half);
+  gemv(d, t.up, a.h2, a.gateup + half, half);
 }
 
 void Decoder::mlp_down_card(int d, int l) {
   const TpLayer& t = layers_[l];
   const Acts& a = acts_[d];
-  check(attn::silu_mul(a.inter, a.gateup, a.gateup + S::INTERMEDIATE, S::INTERMEDIATE, stream(d)),
+  const int half = S::INTERMEDIATE / 2;
+  // the product lands exactly in down's input-span column block (span_begin[d] = d*half of the
+  // INTERMEDIATE-wide inter row), so down's gemv is unchanged
+  check(attn::silu_mul(a.inter + d * half, a.gateup, a.gateup + half, half, stream(d)),
         "silu mul");
   gemv(d, t.down, a.inter, a.y, S::HIDDEN);
   round(d, a.y, S::HIDDEN);
@@ -1342,25 +1361,25 @@ bool Decoder::step_batch(const int* ids, int n, int pos, int* next, std::string*
         }
         check(kernels::rms_norm_rows(b.x, t.post_norm[d], b.h2, n, S::HIDDEN, EPS, st), "b post norm");
       }
-      // MLP, same pairing rule: gate+up per card, one round pair over the full block, silu rows, down,
-      // one round pair.
+      // MLP (R2 output-split gate/up): each card computes its row-half locally (pitch INTERMEDIATE:
+      // gate at +0, up at +ihalf), the product block lands at down's input-span columns, and the
+      // gateup exchange pair is gone. Down keeps its own round.
+      const int ihalf = S::INTERMEDIATE / 2;
       for (int d = 0; d < 2; ++d) {
         use(d);
         Decoder::BatchActs& b = batch_[d];
-        gb(d, t.gate, b.h2, S::HIDDEN, b.gateup, 2 * S::INTERMEDIATE, S::INTERMEDIATE, n);
-        gb(d, t.up, b.h2, S::HIDDEN, b.gateup + S::INTERMEDIATE, 2 * S::INTERMEDIATE, S::INTERMEDIATE, n);
+        gb(d, t.gate, b.h2, S::HIDDEN, b.gateup, S::INTERMEDIATE, ihalf, n);
+        gb(d, t.up, b.h2, S::HIDDEN, b.gateup + ihalf, S::INTERMEDIATE, ihalf, n);
       }
-      use(0); round(0, batch_[0].gateup, n * 2 * S::INTERMEDIATE);
-      use(1); round(1, batch_[1].gateup, n * 2 * S::INTERMEDIATE);
       for (int d = 0; d < 2; ++d) {
         use(d);
         Decoder::BatchActs& b = batch_[d];
         const cudaStream_t st = stream(d);
         for (int j = 0; j < n; ++j) {
-          check(attn::silu_mul(b.inter + std::size_t(j) * S::INTERMEDIATE,
-                               b.gateup + std::size_t(j) * 2 * S::INTERMEDIATE,
-                               b.gateup + std::size_t(j) * 2 * S::INTERMEDIATE + S::INTERMEDIATE,
-                               S::INTERMEDIATE, st), "b silu");
+          check(attn::silu_mul(b.inter + std::size_t(j) * S::INTERMEDIATE + d * ihalf,
+                               b.gateup + std::size_t(j) * S::INTERMEDIATE,
+                               b.gateup + std::size_t(j) * S::INTERMEDIATE + ihalf,
+                               ihalf, st), "b silu");
         }
         gb(d, t.down, b.inter, S::INTERMEDIATE, b.y, S::HIDDEN, S::HIDDEN, n);
       }

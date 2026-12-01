@@ -161,6 +161,19 @@ non-GEMM terms — wire+fill+attention (M2/M4) decide the real number; 1760 need
 Ship gate unchanged: fp4 error class (8.1e-2..1.1e-1 measured, d32308f) -> ONLY after the identity
 unification (item 5) makes prefill/verify engine class structurally invisible to the ids contract.
 
+## 2026-12-01 — Tier A item 1 (gateup Output-axis split) SHIPPED, battery green
+
+Post-split battery (same harnesses, same ids): b-gate ALL PASS 137.3 (was 121, +13.5%); b-gate64
+ALL PASS 247 (was 207, +19.5%); b-audit seeds MATCH; b-gate64gb ALL PASS; **b-depth64 ALL PASS —
+117k identity (first diverge none) with spec 53.82 tok/s at k=4, E=2.28 — llama.cpp's 49.90 bar is
+BEATEN (1.08x) on tg at depth, from the wire cut alone; prefill+fill 649.8 s vs 737.8 (-12%, the
+M2-model predicted -14% on gateup share: holds).** Derived prefill-only @117k ~ 515 s = ~227 tok/s
+(was 155.6, +46%). The mb-M6 k=3 row (67.57, pre-split) re-measures at b-k3; k=2 curve at b-k2.
+The split also moved the SPANS_GB control rate (285->154.5 short: gb spans kept their old shape —
+irrelevant arm, correctness control only). Next in the ranked queue: item 5 (unification, now also
+the k=3/k=4 round-cost story's enabler), bf16 wire re-priced on the REMAINING wire (~43% of old),
+fill-path (M4), then re-layout/FP4 for the pp bar.
+
 ### mb-M4 (measured, supersedes the residual fits) — chunk-64 Ffma prefill @117k, 1828 chunks
 `prefill-only: 116,984 ids in 751.72 s = 155.6 tok/s` (my prefill-only~207 guess: WRONG, depth costs;
 `R11's flash=+3-4%: REFUTED by measurement`). Stage totals (event-pair, serialized run):

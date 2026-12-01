@@ -376,10 +376,11 @@ bool upload_checks(const qwen::TextArena& arena, const SafetensorsModel& model, 
 
   ok &= input_plane_case(arena, model, "model.language_model.layers.1.linear_attn.in_proj_qkv.weight",
                          "fp8 in_proj_qkv plane");
-  ok &= input_plane_case(arena, model, "model.language_model.layers.1.mlp.gate_proj.weight",
-                         "nvfp4 gate plane");
-  ok &= input_plane_case(arena, model, "model.language_model.layers.1.mlp.gate_proj.weight_scale",
-                         "nvfp4 gate scale plane");
+  // R2 (reviews/20261201): gate/up are OUTPUT-split — card spans hold contiguous row ranges.
+  ok &= output_plane_case(arena, model, "model.language_model.layers.1.mlp.gate_proj.weight",
+                          "nvfp4 gate plane (output rows)");
+  ok &= output_plane_case(arena, model, "model.language_model.layers.1.mlp.gate_proj.weight_scale",
+                          "nvfp4 gate scale plane (output rows)");
   ok &= input_plane_case(arena, model, "model.language_model.layers.3.self_attn.q_proj.weight",
                          "fp8 q_proj plane");
   ok &= output_plane_case(arena, model, "lm_head.weight", "lm_head rows");

@@ -77,11 +77,16 @@ SplitAxis axis_of(const TensorName& n) {
     case Projection::InQkv:
     case Projection::InZ:
     case Projection::OutProj:
-    case Projection::GateProj:
-    case Projection::UpProj:
     case Projection::DownProj:
     case Projection::MtpFc:
       return SplitAxis::Input;
+    case Projection::GateProj:
+    case Projection::UpProj:
+      // R2 (reviews/20261201): gate/up land on the Output axis — whole rows [d*INTER/2, (d+1)*INTER/2)
+      // at full columns. Card d then OWNS its inter half, the silu product sits exactly at down's
+      // input-span column block, and the gateup exchange round disappears (57.14% of wire bytes).
+      // Row ranges are contiguous for weights AND NVFP4 scale planes, so bytes per span stay equal.
+      return SplitAxis::Output;
     case Projection::LmHead:
       return SplitAxis::Output;
     default:

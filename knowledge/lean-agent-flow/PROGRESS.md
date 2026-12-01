@@ -11,12 +11,23 @@ get here".
 
 ## In flight
 
-- `qwen35moe` tp step through ExchangeRing: per-card post_sum, slots/streams, tp-output gather, ep/tp table
-  (agent tp-ring, claim live on the board)
+- `qwen35moe` layer-split: prefill faults resolved (see the 2026-12-01 entry); gate panel rerunning on
+  supra, then step 4 of the plan (wire `chunk_trunk` for layer mode). Agent qwen35moe-layersplit, board
+  claim live.
 - `qwen38` parity: P3b CLOSED + flash ported (see the 2026-11-30 entry). Next ready step: T-20261130-02
   (verify-vs-step bitwise) inventory — it unblocks the MMA prefill, the bf16 wire, and flash-mma tiles.
 
 ## Last completed
+
+- 2026-12-01: `qwen38` **tg bar broken: spec 53.82 tok/s @117k vs llama.cpp 49.90** — gateup Output-axis
+  split shipped (battery ALL PASS: 117k identity intact, E=2.28; short chunk-64 207->247, batch-8
+  121->137; prefill+fill 737.8->649.8 s; review R-20261201-01). `case 3:` dispatch fix made k=3 @117k
+  hit 67.57 pre-split (6b6da75; b-k3 re-measures post-split). M-batch settled: 1760 pp bar REAL
+  (ab-server.log, cold 116,984, tensor-split); wire = 26.5% of the depth row (M2); first per-stage
+  prefill profile mlp 43.5 / attn 27.7 / qkv 16.4 / gdn 12.0% (M4); unification route inverted to
+  adopt-batch-at-n=1 (M5 width-invariance, all three families); fp4-mma 1.93x mma-f16 in situ (M7).
+  Killed by review: batched draft_chain (argmax dependency), wide-M lever, staged-ring fallback,
+  L2 hints, depth-accept spend.
 
 - 2026-11-30 (night): `qwen38` **P3b CLOSED, flash ported, MMA ruled experimental**. Three stacked
   defects retired: dumper fixed-HIDDEN pitch + null-stream race (5236f42, L-20261130-01) and the
@@ -127,7 +138,8 @@ get here".
 
 ## In-flight claims
 
-- tp-ring: `native/src/arch/qwen35moe/model/{decoder,collective}.{h,cu}` (IN_FLIGHT live)
+- qwen35moe-layersplit: `native/src/arch/qwen35moe/model/decoder.{cu,h}`, `placement.cpp`, qwen35moe
+  test files (IN_FLIGHT live). The old tp-ring row is stale: no board claim, tree state moved past it.
 
 ## Journal
 

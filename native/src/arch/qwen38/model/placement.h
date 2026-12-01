@@ -4,8 +4,10 @@
 // parallel: every matmul weight is shared between the two spans along one named axis, everything
 // else is replicated. The two layouts:
 //   Output axis (outermost stored dim, the rows): each span holds whole disjoint rows, the outputs
-//     are disjoint and the consumer uses its slice, no exchange. Only lm_head lands here: each
-//     card argmaxes its own vocab half and the merge is two host floats.
+//     are disjoint and the consumer uses its slice, no exchange. lm_head lands here (each card
+//     argmaxes its vocab half, merge = two host floats) — and since the R2 split (reviews/
+//     20261201_gap-collation-adversarial-ranking.md) gate/up too: card d's 8704 inter rows are
+//     exactly down's input-span columns, so the 57%-of-bytes gateup round is gone.
 //   Input axis (innermost stored dim, the reduction): each span holds a slice of every row, its
 //     matmul output is a partial, and the cross-card sum reduces it. Every projection lands here
 //     — the MoE pack's proven form. The GDN input trio and its per-head params replicate instead:

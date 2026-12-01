@@ -21,8 +21,9 @@ writing: native/src/arch/qwen38/**  native/tests/{kernels,model}/**  knowledge l
 landed:  P3b closed; flash ported+green+wired; MMA experimental (D-20261130-01). Collation review
          92c5651. M1 settled from the surviving ab-server.log: llama.cpp pp=1760 IS cold 116,984-token
          tensor-split — bar real; FP4-class = pp prerequisite (addendum in reviews/20261201_*.md).
-running: supra mb-* chain (REG/M5/M3/M7/M4/M2/M6, flock per run, ~50 min). Next build: gateup
-         Output-axis split (review R2 SHIP verdict) — prep in tree, sync only after chain frees the box.
+landed:  gateup Output-axis split SHIPPED (battery ALL PASS incl. b-depth64: 117k identity intact,
+         k=4 spec 53.82 > 49.90 llama.cpp; chunk-64 247 short; depth row -12%).
+running: b-rate/b-load2/b-k2/b-k3 cells, each <=15 min, ONE flock per run (coordination note respected).
 aware:   qwen35moe-layersplit block live (paths disjoint); never touch their files; llama-swap outranks.
 ```
 

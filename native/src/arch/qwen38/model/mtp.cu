@@ -216,8 +216,9 @@ void MtpDrafter::post_card(int d, int i) {
   const cudaStream_t st = dec.stream(d);
   check(attn::axpy(a.x, a.y, 1.0f, S::HIDDEN, st), "mtp attention residual");
   check(dense::rms_norm(a.x, t.post_norm[d], a.h2, S::HIDDEN, EPS, st), "mtp post norm");
-  dec.mtp_gemv(d, t.gate, a.h2, a.gateup, S::INTERMEDIATE);
-  dec.mtp_gemv(d, t.up, a.h2, a.gateup + S::INTERMEDIATE, S::INTERMEDIATE);
+  const int ihalf = S::INTERMEDIATE / 2;  // R2: gate/up output-split, card owns its row half
+  dec.mtp_gemv(d, t.gate, a.h2, a.gateup, ihalf);
+  dec.mtp_gemv(d, t.up, a.h2, a.gateup + ihalf, ihalf);
 }
 
 void MtpDrafter::down_card(int d, int i) {
@@ -227,7 +228,8 @@ void MtpDrafter::down_card(int d, int i) {
   Decoder::Acts& a = dec.acts_[d];
   const Decoder::TpLayer& t = dec.layers_[S::LAYERS];
   const cudaStream_t st = dec.stream(d);
-  check(attn::silu_mul(a.inter, a.gateup, a.gateup + S::INTERMEDIATE, S::INTERMEDIATE, st), "mtp silu");
+  const int ihalf = S::INTERMEDIATE / 2;
+  check(attn::silu_mul(a.inter + d * ihalf, a.gateup, a.gateup + ihalf, ihalf, st), "mtp silu");
   dec.mtp_gemv(d, t.down, a.inter, a.y, S::HIDDEN);
 }
 
@@ -515,8 +517,7 @@ bool MtpDrafter::draft_chain(const int* tokens, const float* const* hidden0, int
 
       post_card(0, i);
       post_card(1, i);
-      dec.use(0); dec.round(0, dec.acts_[0].gateup, 2 * S::INTERMEDIATE);
-      dec.use(1); dec.round(1, dec.acts_[1].gateup, 2 * S::INTERMEDIATE);
+      // R2: gate/up are output-split now — no gateup round pair here.
 
       down_card(0, i);
       down_card(1, i);

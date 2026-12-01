@@ -149,6 +149,8 @@ class Decoder {
     int cols = 0;        // logical input width of the whole tensor
     int span_cols = 0;   // cols/2
     int span_begin[2] = {0, 0};  // first logical column this span reads
+    bool output = false;  // gate/up (R2 split): spans hold whole ROW ranges, full columns; then
+                          // rows = span rows, span_begin = first logical ROW, no exchange round
     bool nvfp4() const { return s[0] != nullptr; }
   };
 
@@ -389,7 +391,8 @@ class Decoder {
   int cap_rounds_ = 0;
   int graph_replays_ = 0;
   static constexpr int kGraphCapturePos = 2;      // any in-cache pos; the replay patches it
-  static constexpr int kRoundsPerToken = 2 * Qwen38Shape::LAYERS * 4;  // round() calls per step
+  static constexpr int kRoundsPerToken = 2 * Qwen38Shape::LAYERS * 3;  // round() calls per step
+  // (R2: gate/up are output-split — 3 round pairs per layer: qkv/qgate, o_proj, down)
 
   // Init-time conversions (FP32 views of BF16 planes) and their owner device, freed by the destructor.
   std::vector<std::pair<int, void*>> owned_;
