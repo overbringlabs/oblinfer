@@ -189,8 +189,17 @@ bool Decoder::step_chunk(const int* ids, int n, int pos, int* next, std::string*
     auto lap = [&](double& acc) {
       if (!ctime) return;
       if (!einit) {
+        // Events must belong to card 0 (stream(0)'s device) or every record below fails with an
+        // invalid-resource handle that surfaces at the next chk. Creation inherits the CURRENT
+        // device, and the ingest path's currency depends on history length — 117k + CHUNK_TIME
+        // died at chunk 2's embed while 8192 passed (2026-12-02). Prime eA too: elapsed() against
+        // a never-recorded event is not a defined operation.
+        const int prev = [] { int p; cudaGetDevice(&p); return p; }();
+        cudaSetDevice(dev0_);
         cudaEventCreate(&eA);
         cudaEventCreate(&eB);
+        cudaEventRecord(eA, stream(0));
+        cudaSetDevice(prev);
         einit = true;
       }
       cudaEventRecord(eB, stream(0));
@@ -202,8 +211,12 @@ bool Decoder::step_chunk(const int* ids, int n, int pos, int* next, std::string*
     };
     if (ctime) {
       if (!einit) {
+        const int prev = [] { int p; cudaGetDevice(&p); return p; }();
+        cudaSetDevice(dev0_);
         cudaEventCreate(&eA);
         cudaEventCreate(&eB);
+        cudaEventRecord(eA, stream(0));
+        cudaSetDevice(prev);
         einit = true;
       }
       cudaSetDevice(dev0_);
