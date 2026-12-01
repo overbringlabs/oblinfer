@@ -126,6 +126,72 @@ int main(int argc, char** argv) {
     }
     return true;
   };
+  const bool single_bits = bits_on && pre > 0;
+  if (single_bits) {
+    // Single-instance depth mode: ONE prefill, boundary checkpoint, then all three arms each
+    // restored to the boundary. The two-instance version conflated cross-instance prefill
+    // determinism with width sensitivity (measured 2026-12-01: 44/44 differ, ~5e-3 per elem at
+    // position 1 — a prefill delta class, not one-forward noise).
+    qwen::Decoder dec;
+    if (!dec.init(arena, cap, &error)) {
+      std::printf("FAIL init S: %s\n", error.c_str());
+      return 1;
+    }
+    if (!arm_prefill(dec, "S")) return 1;
+    std::string cerr2;
+    if (!dec.ensure_checkpoint(&cerr2)) {
+      std::printf("FAIL unify ensure_checkpoint: %s\n", cerr2.c_str());
+      return 1;
+    }
+    dec.checkpoint_gdn();
+    int scratch[8];
+    {
+      const auto t0 = std::chrono::steady_clock::now();
+      for (int t = 1; t <= n; ++t) {
+        if (!dec.step_batch(&ids[size_t(pre + t - 1)], 1, pre + t - 1, scratch, &error)) {
+          std::printf("FAIL S-B step_batch(1) %d: %s\n", t, error.c_str());
+          return 1;
+        }
+        b[size_t(t)] = scratch[0];
+        cudaDeviceSynchronize();
+        cudaMemcpy(hB[size_t(t)].data(), dec.batch_hidden(0), size_t(S::HIDDEN) * 4,
+                   cudaMemcpyDeviceToHost);
+      }
+      tb = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    }
+    dec.restore_gdn();
+    cudaDeviceSynchronize();
+    {
+      const auto t0 = std::chrono::steady_clock::now();
+      for (int t = 1; t <= n; t += 4) {
+        int w = std::min(4, n - t + 1);
+        if (!dec.step_batch(&ids[size_t(pre + t - 1)], w, pre + t - 1, scratch, &error)) {
+          std::printf("FAIL S-C verify %d: %s\n", t, error.c_str());
+          return 1;
+        }
+        for (int i = 0; i < w; ++i) c[size_t(t + i)] = scratch[i];
+        cudaDeviceSynchronize();
+        for (int i = 0; i < w; ++i)
+          cudaMemcpy(hC[size_t(t + i)].data(),
+                     dec.batch_hidden(0) + size_t(i) * S::HIDDEN, size_t(S::HIDDEN) * 4,
+                     cudaMemcpyDeviceToHost);
+      }
+      tc = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    }
+    dec.restore_gdn();
+    cudaDeviceSynchronize();
+    {
+      const auto t0 = std::chrono::steady_clock::now();
+      for (int t = 1; t <= n; ++t) {
+        if (!dec.step(ids[size_t(pre + t - 1)], pre + t - 1, &a[size_t(t)], &error)) {
+          std::printf("FAIL S-A step %d: %s\n", t, error.c_str());
+          return 1;
+        }
+      }
+      ta = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    }
+    cudaDeviceSynchronize();
+  } else {
   {
     qwen::Decoder dec;
     if (!dec.init(arena, cap, &error)) {
@@ -194,6 +260,7 @@ int main(int argc, char** argv) {
     tc = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     cudaDeviceSynchronize();
   }
+  }  // single_bits else-branch (three-instance arms)
   int dab = 0, dbc = 0;
   int shown = 0;
   for (int t = 1; t <= n; ++t) {
