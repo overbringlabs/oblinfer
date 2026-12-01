@@ -174,6 +174,16 @@ irrelevant arm, correctness control only). Next in the ranked queue: item 5 (uni
 the k=3/k=4 round-cost story's enabler), bf16 wire re-priced on the REMAINING wire (~43% of old),
 fill-path (M4), then re-layout/FP4 for the pp bar.
 
+### Post-split k-curve (117k, same binary generation, all identity ALL PASS internally)
+k=2: 53.22 (E 1.51, 43 rounds) | k=3: **75.85** (E 2.64, 25 rounds; pre-split 67.57) | k=4: 53.82
+(E 2.28, 29 rounds). **RED FLAG: E(3) > E(4) violates accept-monotonicity for one shared stream**
+(same anomaly pre-split: E(3)=2.64/E(4)=2.20 — and E(3) is bit-identical across the two binaries).
+Rows are self-consistent (spec==greedy within each run) but cross-k incomparable until explained:
+next instrument = per-depth accept tally in test_qwen38_spec_depth (R8 design, ~15 lines) plus a
+same-binary k=3/k=4 interleaved re-run. The tg champion claim (1.52x bar) stands on the k=3 row
+either way; the curve's SHAPE decides whether per-width state continuation (verify n=3 vs n=4
+snapshot semantics, kSnapWin=4) is the culprit.
+
 ### mb-M4 (measured, supersedes the residual fits) — chunk-64 Ffma prefill @117k, 1828 chunks
 `prefill-only: 116,984 ids in 751.72 s = 155.6 tok/s` (my prefill-only~207 guess: WRONG, depth costs;
 `R11's flash=+3-4%: REFUTED by measurement`). Stage totals (event-pair, serialized run):

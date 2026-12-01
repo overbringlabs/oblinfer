@@ -4,8 +4,10 @@
 // needs the stronger claim: fill_cache_batch runs bf16/fp8 gemv_batch where the warm chain ran the scalar
 // kernels, and if a single column's dot differs by an ulp, the drafter's cache rows differ and draft
 // argmaxes can flip at near-ties. This test asserts EQUAL BITS per column, every width 1..8, three shapes.
-// One card, kernel scale. (NVFP4 batch vs scalar is covered by the shared kernel itself: gb() runs the
-// same nvfp4_gemv_batch for n=1, so there is no scalar pair to differ from.)
+// One card, kernel scale. (Correction 2026-12-01: the old header claimed the NVFP4 pair was covered by the
+// shared kernel — true for the trunk spans, FALSE for the head: decoder.cu:795 runs scalar quant::nvfp4_gemv
+// while :1397 runs the batch twin. The width_arms() block tests head-class pairs bitwise, n=1-vs-n=8 batch
+// row-0 invariance (the path-unification premise), and scalar-vs-batch n=1 equality per family.)
 #include "common/test_util.h"
 
 #include "arch/qwen38/kernels/batch/batch_gemv.h"
@@ -167,6 +169,182 @@ void fp8_case(int rows, int cols, int n) {
   cudaFree(db);
 }
 
+// M5 (R-20261201-01, adversarial review R4): the width-invariance PREMISE of path unification —
+// batch-kernel row 0 must be bitwise identical at n=1 and at n=8, or "plain decode = step_batch(n=1)"
+// cannot inherit verify's bits. The nvfp4 arm additionally tests the scalar head pair
+// (quant::nvfp4_gemv vs nvfp4_gemv_batch n=1), which the file's header comment excluded as
+// "no scalar pair" — false for the head: decoder.cu:795 runs the scalar kernel, :1397 the batch one.
+template <typename BatchRun, typename ScalarRun>
+void width_bits(const char* name, int rows, BatchRun batch_run, ScalarRun scalar_run) {
+  const std::size_t n8 = std::size_t(8) * rows;
+  const std::size_t nr = std::size_t(rows);
+  std::vector<float> y8(n8), y1(nr), ys(nr);
+  batch_run(8, y8.data());
+  batch_run(1, y1.data());
+  scalar_run(ys.data());
+  bool bits81 = true, bits1s = true;
+  for (int r = 0; r < rows; ++r) {
+    bits81 = bits81 && std::memcmp(&y8[r], &y1[r], 4) == 0;
+    bits1s = bits1s && std::memcmp(&ys[r], &y1[r], 4) == 0;
+  }
+  expect_bits(bits81, std::string(name) + " width-invariance: batch row0 n=8 == n=1 bits");
+  expect_bits(bits1s, std::string(name) + " scalar-vs-batch n=1 bits");
+}
+
+void width_arms() {
+  const int rows = 4096, cols = 5120;
+  // bf16 plane
+  {
+    std::vector<__nv_bfloat16> hw(std::size_t(rows) * cols);
+    std::vector<float> hx(std::size_t(8) * cols);
+    ull sd = 0xB16F00Dull;
+    for (auto& v : hw) v = __float2bfloat16((float(lcg(sd) % 2001u) - 1000.0f) / 500.0f);
+    for (auto& v : hx) v = (float(lcg(sd) % 2001u) - 1000.0f) / 500.0f;
+    __nv_bfloat16* dw = nullptr;
+    float* dx = nullptr;
+    cudaMalloc(&dw, sizeof(__nv_bfloat16) * hw.size());
+    cudaMalloc(&dx, sizeof(float) * hx.size());
+    cudaMemcpy(dw, hw.data(), sizeof(__nv_bfloat16) * hw.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(dx, hx.data(), sizeof(float) * hx.size(), cudaMemcpyHostToDevice);
+    width_bits("bf16", rows,
+               [&](int n, float* out) {
+                 float* dy = nullptr;
+                 cudaMalloc(&dy, sizeof(float) * std::size_t(n) * rows);
+                 qwen38bk::Bf16GemvBatchArgs a;
+                 a.w = dw;
+                 a.x = dx;
+                 a.y = dy;
+                 a.rows = rows;
+                 a.cols = cols;
+                 a.n = n;
+                 qwen38bk::bf16_gemv_batch(a, nullptr);
+                 cudaDeviceSynchronize();
+                 cudaMemcpy(out, dy, sizeof(float) * std::size_t(n) * rows, cudaMemcpyDeviceToHost);
+                 cudaFree(dy);
+               },
+               [&](float* out) {
+                 // scalar twin row 0 (gemv_bf16 matches the decoder's single-token dense path)
+                 float* dy = nullptr;
+                 cudaMalloc(&dy, sizeof(float) * rows);
+                 ingine::kernels::dense::gemv_bf16(dw, dx, dy, rows, cols, nullptr);
+                 cudaDeviceSynchronize();
+                 cudaMemcpy(out, dy, sizeof(float) * rows, cudaMemcpyDeviceToHost);
+                 cudaFree(dy);
+               });
+    cudaFree(dw);
+    cudaFree(dx);
+  }
+  // fp8 plane
+  {
+    std::vector<std::uint8_t> w(std::size_t(rows) * cols);
+    std::vector<float> x(std::size_t(8) * cols);
+    ull sd = 0xF8E5ull;
+    for (auto& v : w) {
+      v = std::uint8_t(lcg(sd) & 0xFFu);
+      if ((v & 0x7Fu) == 0x7Fu) v ^= 0x08u;
+    }
+    for (auto& v : x) v = (float(lcg(sd) % 2001u) - 1000.0f) / 500.0f;
+    std::uint8_t* dw = nullptr;
+    float* dx = nullptr;
+    cudaMalloc(&dw, w.size());
+    cudaMalloc(&dx, sizeof(float) * x.size());
+    cudaMemcpy(dw, w.data(), w.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(dx, x.data(), sizeof(float) * x.size(), cudaMemcpyHostToDevice);
+    width_bits("fp8", rows,
+               [&](int n, float* out) {
+                 float* dy = nullptr;
+                 cudaMalloc(&dy, sizeof(float) * std::size_t(n) * rows);
+                 qwen38bk::Fp8GemvBatchArgs a;
+                 a.w = dw;
+                 a.scale = 0.01f;
+                 a.x = dx;
+                 a.y = dy;
+                 a.rows = rows;
+                 a.cols = cols;
+                 a.n = n;
+                 qwen38bk::fp8_gemv_batch(a, nullptr);
+                 cudaDeviceSynchronize();
+                 cudaMemcpy(out, dy, sizeof(float) * std::size_t(n) * rows, cudaMemcpyDeviceToHost);
+                 cudaFree(dy);
+               },
+               [&](float* out) {
+                 float* dy = nullptr;
+                 cudaMalloc(&dy, sizeof(float) * rows);
+                 ingine::kernels::quant::Fp8GemvArgs g;
+                 g.w = dw;
+                 g.scale = 0.01f;
+                 g.x = dx;
+                 g.y = dy;
+                 g.rows = rows;
+                 g.cols = cols;
+                 ingine::kernels::quant::fp8_gemv(g, nullptr);
+                 cudaDeviceSynchronize();
+                 cudaMemcpy(out, dy, sizeof(float) * rows, cudaMemcpyDeviceToHost);
+                 cudaFree(dy);
+               });
+    cudaFree(dw);
+    cudaFree(dx);
+  }
+  // nvfp4 planes: batch width-invariance + the untested scalar head pair
+  {
+    std::vector<std::uint8_t> w(std::size_t(rows) * (cols / 2));
+    std::vector<std::uint8_t> sc(std::size_t(rows) * (cols / 16));
+    std::vector<float> x(std::size_t(8) * cols);
+    ull sd = 0x4E5A17ull;
+    for (auto& v : w) v = std::uint8_t(lcg(sd) & 0xFFu);
+    for (auto& v : sc) {
+      v = std::uint8_t(lcg(sd) & 0xFFu);
+      if ((v & 0x7Fu) == 0x7Fu) v ^= 0x08u;  // finite e4m3
+    }
+    for (auto& v : x) v = (float(lcg(sd) % 2001u) - 1000.0f) / 500.0f;
+    std::uint8_t *dw = nullptr, *dsc = nullptr;
+    float* dx = nullptr;
+    cudaMalloc(&dw, w.size());
+    cudaMalloc(&dsc, sc.size());
+    cudaMalloc(&dx, sizeof(float) * x.size());
+    cudaMemcpy(dw, w.data(), w.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(dsc, sc.data(), sc.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(dx, x.data(), sizeof(float) * x.size(), cudaMemcpyHostToDevice);
+    width_bits("nvfp4", rows,
+               [&](int n, float* out) {
+                 float* dy = nullptr;
+                 cudaMalloc(&dy, sizeof(float) * std::size_t(n) * rows);
+                 qwen38bk::Nvfp4GemvBatchArgs a;
+                 a.w = dw;
+                 a.scales = dsc;
+                 a.scale = 0.5f;
+                 a.x = dx;
+                 a.y = dy;
+                 a.rows = rows;
+                 a.cols = cols;
+                 a.n = n;
+                 qwen38bk::nvfp4_gemv_batch(a, nullptr);
+                 cudaDeviceSynchronize();
+                 cudaMemcpy(out, dy, sizeof(float) * std::size_t(n) * rows, cudaMemcpyDeviceToHost);
+                 cudaFree(dy);
+               },
+               [&](float* out) {
+                 float* dy = nullptr;
+                 cudaMalloc(&dy, sizeof(float) * rows);
+                 ingine::kernels::quant::Nvfp4GemvArgs g;
+                 g.w = dw;
+                 g.scales = dsc;
+                 g.scale = 0.5f;
+                 g.x = dx;
+                 g.y = dy;
+                 g.rows = rows;
+                 g.cols = cols;
+                 ingine::kernels::quant::nvfp4_gemv(g, nullptr);
+                 cudaDeviceSynchronize();
+                 cudaMemcpy(out, dy, sizeof(float) * rows, cudaMemcpyDeviceToHost);
+                 cudaFree(dy);
+               });
+    cudaFree(dw);
+    cudaFree(dsc);
+    cudaFree(dx);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -179,6 +357,7 @@ int main() {
     for (int n = 1; n <= 8; ++n) bf16_case(s.rows, s.cols, n);
     for (int n = 1; n <= 8; ++n) fp8_case(s.rows / 2, s.cols / 2, n);
   }
+  width_arms();
   std::printf(failures == 0 ? "ALL PASS\n" : "FAILURES\n");
   return failures == 0 ? 0 : 1;
 }

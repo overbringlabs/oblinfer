@@ -12,6 +12,7 @@
 
 #include <cuda_runtime.h>
 
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -74,9 +75,13 @@ void ingest(qwen::TextArena& arena, const std::vector<int>& ids, int max_pos, bo
   qwen::Decoder dec;
   if (!dec.init(arena, max_pos, error)) return;
   int nx = -1;
+  const auto t0 = std::chrono::steady_clock::now();
   if (!dec.prefill(ids.data(), int(ids.size()), 0, &nx, error)) return;
+  const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
   cudaDeviceSynchronize();
   *seed_out = nx;  // the head's verdict — the gate's actual product, never compared until now
+  std::printf("INFO %s ingest: %d ids in %.2f s = %.1f tok/s (seed %d)\n", chunk ? "chunk" : "batch",
+              int(ids.size()), sec, ids.size() / sec, nx);
 }
 
 }  // namespace
@@ -136,10 +141,15 @@ int main(int argc, char** argv) {
   }
   const int max_pos = n_ids + 64;
   int seed_batch = -1, seed_chunk = -1;
-  ingest(arena, ids, max_pos, false, &error, &seed_batch);
-  ingest(arena, ids, max_pos, true, &error, &seed_chunk);
-  std::printf("INFO seeds: batch=%d chunk=%d %s\n", seed_batch, seed_chunk,
-              seed_batch == seed_chunk ? "MATCH" : "HEAD-DIVERGE");
+  // QWEN38_AUDIT_ONLY=chunk|batch runs a single ingest (profiling rows; comparison needs both).
+  const char* only = std::getenv("QWEN38_AUDIT_ONLY");
+  const bool do_batch = !only || std::strcmp(only, "chunk") != 0;
+  const bool do_chunk = !only || std::strcmp(only, "batch") != 0;
+  if (do_batch) ingest(arena, ids, max_pos, false, &error, &seed_batch);
+  if (do_chunk) ingest(arena, ids, max_pos, true, &error, &seed_chunk);
+  if (do_batch && do_chunk)
+    std::printf("INFO seeds: batch=%d chunk=%d %s\n", seed_batch, seed_chunk,
+                seed_batch == seed_chunk ? "MATCH" : "HEAD-DIVERGE");
   if (!error.empty()) {
     std::printf("FAIL ingest: %s\n", error.c_str());
     return 1;
