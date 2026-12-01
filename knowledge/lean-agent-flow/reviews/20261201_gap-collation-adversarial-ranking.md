@@ -240,6 +240,13 @@ E=3.33). CONSEQUENCE: every k/accept number measured on this window (75.85 "cham
 turn-boundary artifact. Corrected protocol: re-run the curve at ids-mid.bin (prefix 60,048, verified
 plain-token content) — e-k4mid/e-k3mid queued; only after that does the serve-default k get decided.
 
+### shared-window curve FROZEN (c-k3/c-k4, one binary, all identity ALL PASS)
+k=2 53.22 (E1.51, ~28 ms/round) | k=3 **75.95** (E2.64, ~34.8) | k=4 53.72 (E2.28, ~42.4).
+Mechanics: on this turn-boundary window the 4th draft never lands, so w=4 pays +7.6 ms/round of GEMV
+rows for zero accepts. On the 1k harness the same k=4 reaches E=3.33 (alpha[3]=0.74) -> k choice is
+REGIME-DEPENDENT, not global; the mid-window rows decide the serving default (window-aware k is the
+fallback if regimes stay split).
+
 ### b-b1-depth (item 5 slice 1, verified 75ae97d)
 QWEN38_DECODE_BATCH1=1 at 117k: ALL PASS; greedy (batch n=1, eager) 47.28 tok/s vs 36.77 graphed
 scalar (+28.6%); spec 53.72/E2.28 with the tally IDENTICAL to scalar-baseline runs (22/29,15/29,0/28)
