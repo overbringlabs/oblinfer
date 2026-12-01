@@ -33,6 +33,7 @@ question: What is pending
 ## Active
 
 | **Split topology** | 🔴 | Ranked: hybrid 111 / EP 91 / PP 61. EP + 3/8 KV split implemented (decode, chunked prefill); open until the supra tok/s numbers land. | `todo/20261124_split-topology.md` |
+| **Layer-mode remainder (qwen35moe)** | ⚪ | Four triggers: packed export on a layer arena; spec rollback's span-keyed recording; MTP tables on layer; graphs refused until role-snapshot is capture-safe. | `todo/20261201_qwen35moe-layer-mode-remaining.md` |
 
 ## Phase B of the speed push (2026-11-26)
 

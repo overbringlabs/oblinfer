@@ -75,10 +75,15 @@ Falsified by measurement this session:
 | # | step | state | evidence |
 |---|---|---|---|
 | 1 | layer-0 audit | DONE | `[dl0]` print: every conv arg on d0 except `conv_state_` = **d1**; NOEXEC run faults `fused moe dev0: misaligned address` at layer 0 |
-| 2 | root-cause + fix | DONE | three defects, see below; `model_qwen35moe_step_batch` SPLIT_MODE=layer ALL PASS (n=1 logits byte-identical, worst rel 2.8e-07, ids identical n=2/4/8), supra |
-| 3 | ep/tp regression gates | RUNNING | decoder ep + step_batch ep + placement + capacity queued `/tmp/gates-driver.log` |
-| 4 | wire `chunk_trunk` for layer mode | READY | next step after gates land |
+| 2 | root-cause + fix | DONE (1df05ff) | three defects, see below; `model_qwen35moe_step_batch` SPLIT_MODE=layer ALL PASS (n=1 logits byte-identical, worst rel 2.8e-07, ids identical n=2/4/8), supra |
+| 3 | ep/tp regression gates | DONE | step_batch/decoder ep + placement + capacity ALL PASS (panel2-4, supra); no ep/tp behaviour change |
+| 3b | layer determinism (decoder test a==b) | 🔴 OPEN | eager: two instances diverge (idx4 271-vs-198) and flip across processes; CUDA_LAUNCH_BLOCKING makes a==b agree → ordering race in the layer decode path, hidden by blocking. Bindings printed clean (all per-span). ep a==b passes on the same binary. Dump-state ep/layer comparison + initcheck running (panels queued, gpu lock) |
+| 4 | wire `chunk_trunk` for layer mode | READY | next step after 3b lands |
 | 5 | spec/MTP gates in layer mode | BLOCKED-BY-4 | mtp tables unverified in layer mode (recorded below) |
+
+Note: ep and layer mode differ on the first generated token (1879 vs 2468 on this checkpoint) and layer
+reproduces the 2026-11-30 handoff anchor exactly. That is a legitimate reduction-order difference — ep
+merges the top-8 expert partials across two cards, layer sums them in one fused pass — not the bug in 3b.
 
 ### What the audit found (all three fixed)
 
@@ -101,12 +106,10 @@ Falsified by measurement this session:
 
 ### Known, deferred
 
-- `record_linear_layer(0, ...)` hardcodes span 0: with `linear_record_` on (spec audit), span-1 layers
-  record to the wrong buffers. `chunk_trunk` still throws for layer mode (step 4 removes the throw).
-- MTP expert tables: unverified under the layer arena; the step_batch test prints its own skip for tp
-  arenas. Spec gates come after chunk wiring.
-- NOEXEC A/B semantics after fix 2: the ep executor on a layer arena still faults from layer 20 up
-  (dense weights of span-1 layers read by card-0 kernels) — correct diagnostic behaviour, not a bug.
+→ `todo/20261201_qwen35moe-layer-mode-remaining.md` (T-20261201-03): packed-export arena gap (fails
+clean at init), `record_linear_layer` span-0 hardcode, MTP tables unverified in layer mode, graph
+capture vs the collapsed roles. NOEXEC A/B after fix 2: the ep executor on a layer arena faults from
+layer 20 up (span-1 dense weights read by card-0 kernels) — correct diagnostic behaviour, not a bug.
 
 ## Commits
 

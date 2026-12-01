@@ -14,13 +14,18 @@ released: Task 13 at 488561a
 ```
 
 ```
-## agent: qwen35moe-layersplit   since: 2026-12-01T00:31+02
-plan:    knowledge/lean-agent-flow/plans/20261130_qwen35moe-handoff.md
-writing: native/src/arch/qwen35moe/model/decoder.cu (parked [b20] dbg block is mine to continue)
-         native/tests/model/** (qwen35moe arms only), knowledge ledgers
-next:    layer-0 audit (x_/h2_/qkv_/conv_state_/span_of_) -> fix layer-mode prefill fault -> wire chunk_trunk
-aware:   qwen38-parity claim stale-deleted (all its work committed 9ec223b, 23:17). supra cards idle now;
-         gpu-run.sh flock per run, never kill owner llama-server if it appears.
+## agent: qwen35moe-layersplit   since: 2026-12-01T00:31+02 (updated 03:15)
+landed:  1df05ff — layer-mode prefill faults resolved (band-loop device restore, span-true expert
+         tables + 16-aligned stride_span, per-span logits/argmax/tables/reseed). step_batch LAYER
+         ALL PASS; ep/tp/placement/capacity green. L-20261201-01 lesson; T-20261201-03 parked.
+writing: native/src/arch/qwen35moe/model/decoder.{cu,h}, tests qwen35moe arms, knowledge ledgers
+open:    3b — decoder LAYER eager nondeterminism (two instances diverge at idx4; CUDA_LAUNCH_BLOCKING
+         makes them agree). Bindings printed clean. initcheck + 4 dump-state runs queued on the gpu
+         lock (sanitizer holding ~40 min; logs /tmp/san-init.log, /tmp/st-*.bin on supra).
+next:    localize from dumps -> instrument the divergent stage -> fix -> re-gate -> plan step 4
+         (chunk_trunk wiring for layer mode).
+aware:   qwen38-parity + nemotron-h-full claims live; my paths disjoint; flock per run; llama-swap
+         entries outrank everything (never kill).
 ```
 
 ```
