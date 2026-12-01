@@ -229,6 +229,17 @@ alphas at 1k):
 Discriminator: if d-k4 shows W[3] plausible-but-different from m[2] in most rounds -> (a)/(b) at the
 drafter; if W[3] is frequently equal to m[3] instead of m[2] -> index off-by-one (b), a one-line fix.
 
+### d-k4 VERDICT: indices correct; the 117k window is pathologically tie-choked
+Rounds dump W/m triples: round 1 W=[248046,198,248044,248045] m=[198,248045,248045,248046] — W[3]==m[2]
+would hit at the NEXT round's offset, but the prefix rule kills the run on a one-special miss at
+position 1 (248044 vs 248045). Round 2: W[2]==m[1] AND W[3]==m[2] exactly, lost purely because W[1]=846
+missed m[0]=248044. The whole 64-token window lives in the end-of-turn cluster {248044,248045,248046,
+198,2} — the prompt ends at a turn boundary and the model's own answers there are 1e-4 ties. a3=0/28
+is a prefix-run statistic through tie chaos, NOT dead depth-3 drafts (1k alphas 0.82/0.85/0.74/0.57,
+E=3.33). CONSEQUENCE: every k/accept number measured on this window (75.85 "champion" included) is a
+turn-boundary artifact. Corrected protocol: re-run the curve at ids-mid.bin (prefix 60,048, verified
+plain-token content) — e-k4mid/e-k3mid queued; only after that does the serve-default k get decided.
+
 ### b-b1-depth (item 5 slice 1, verified 75ae97d)
 QWEN38_DECODE_BATCH1=1 at 117k: ALL PASS; greedy (batch n=1, eager) 47.28 tok/s vs 36.77 graphed
 scalar (+28.6%); spec 53.72/E2.28 with the tally IDENTICAL to scalar-baseline runs (22/29,15/29,0/28)
