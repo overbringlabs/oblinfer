@@ -195,6 +195,19 @@ for plain decode deletes axis A by construction AND measured +30% raw decode rat
 ungrephed) — item 5 pays twice. Axis B needs attention width-uniformity (per-query verify cuts /
 n=1-mma-first per R4).
 
+### unify5 — the divergences are ties, not corruption
+12 printed triples: every id a plausible vocab token; no uninitialized-int signatures. The set splits
+exactly along the two axes: A-vs-B-only rows (t=171,224,230,324,409,452: scalar step vs batch —
+B==C, both widths agree) and B-vs-C-only rows (t=264,290,318,319,406,432: A==B, width n=4 answer
+differs). Families are canonical near-ties for this corpus (whitespace variants 1817/391, 6472/2374;
+special-vs-letter at session edges 248068/16, 61586/31). Counts match base rates (14/600=2.3%,
+11/600=1.8%). Verdict: two independent 1e-4-class perturbation sources flipping margins at turn
+boundaries — NOT pointer/aliasing bugs. Confirms the item-5 decomposition: axis A dies by adopting
+batch for plain decode (+30% rate dividend); axis B dies by attention width-uniformity. Definitive
+margin-top2 readout optional (the bimodal split already isolates the mechanisms).
+k=4 tally running (lock-held) to close the E(3)>E(4) story: prediction is alpha_1(k4) != 22/25
+(stream branches early via width flips); equal alpha_1 would mean a round-accounting bug instead.
+
 ### mb-M4 (measured, supersedes the residual fits) — chunk-64 Ffma prefill @117k, 1828 chunks
 `prefill-only: 116,984 ids in 751.72 s = 155.6 tok/s` (my prefill-only~207 guess: WRONG, depth costs;
 `R11's flash=+3-4%: REFUTED by measurement`). Stage totals (event-pair, serialized run):
