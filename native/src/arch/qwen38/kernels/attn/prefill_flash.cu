@@ -306,7 +306,7 @@ __global__ __launch_bounds__(32 * WARPS, WARPS == 8 ? 2 : 1) void prefill_flash_
   // The column grid is cut from (pos0, n, splits) alone, so a band and the whole cache agree on where every
   // split begins; a band clips the column to the rows it holds and the combine merges whatever is left.
   const int count = args.pos0 + args.n;
-  const int per_split = (count + args.splits - 1) / args.splits;
+  const int per_split = (args.max_pos + args.splits - 1) / args.splits;  // slice-2 absolute bands
   const int begin = split * per_split;
   const int end = min(count, begin + per_split);
   const int lo = max(begin, args.pos_begin);
@@ -442,7 +442,7 @@ __global__ __launch_bounds__(kMmaThreads, 1) void prefill_flash_mma_kernel(Prefi
   }
 
   const int count = args.pos0 + args.n;
-  const int per_split = (count + args.splits - 1) / args.splits;
+  const int per_split = (args.max_pos + args.splits - 1) / args.splits;  // slice-2 absolute bands
   const int begin = split * per_split;
   const int end = min(count, begin + per_split);
   const int lo = max(begin, args.pos_begin);

@@ -2,6 +2,7 @@
 
 #include <cmath>
 #include <cstddef>
+#include <cstdlib>
 #include <vector>
 
 #include "arch/qwen38/kernels/batch/attn_mma.cuh"
@@ -335,22 +336,25 @@ __global__ __launch_bounds__(kDim, 2) void batch_verify_kernel(const BatchAttnAr
   const int d0 = (lane % kPosLanes) * kLaneDims;  // this lane's sixteen dims, the same in both streams
   const std::uint64_t cache_values = std::uint64_t(args.cache_rows) * args.kv_heads * kDim;
 
-  // The column grid is cut from pos and splits alone, as the single-token kernel cuts it, so the splits a
-  // caller asks for mean the same thing here as there. A band runs only the part of its column it holds, and
-  // its states merge with the other band's through the combine kernel's log-sum-exp, exactly as two splits do.
+  // Slice-2 (reviews/20261201, T-20261130-02): bands are ABSOLUTE — per_split derives from max_pos,
+  // never from the window end. count=pos0+n used to move every boundary when n changed, which made
+  // row answers width-dependent (unify4's 11/600, the E(3)/E(4) incomparability). The row clip below
+  // keeps causality; the band grid is a property of the cache, shared by decode, verify and flash.
   const int count = args.pos0 + args.n;  // cache positions 0..pos0+n-1 are in scope
-  const int per_split = (count + args.splits - 1) / args.splits;
+  const int per_split = (args.max_pos + args.splits - 1) / args.splits;
   const int begin = split * per_split;
   const int end = min(count, begin + per_split);
   const int lo = max(begin, args.pos_begin);
   const int hi = min(end, args.pos_begin + args.cache_rows);
   const int col_end = args.col_end < 0 ? args.splits : args.col_end;
 
-  // Two queries per block above n = 1, one query over two positions at n = 1 (the decode shape). `t` is the
-  // query this stream verifies; an odd n pads the last pair with a stream that verifies nothing and writes the
-  // empty state the combine skips.
-  const int pair = args.n > 1 ? int(blockIdx.z) * kStreams : 0;
-  const int t = args.n > 1 ? pair + sub : 0;
+  // Slice-2: ONE shape for all widths. n = 1 used to run the decode two-halves-of-one-query interleaving
+  // (different column walk + a tail shuffle merge: the last width-dependent residue, ~1e-6 recombination,
+  // unit-proved non-bitwise vs n>1). Now n = 1 is the n>1 walk with stream 1 dead: row t's accumulation is
+  // a property of (block, split) alone, bitwise for any n — this is what makes plain (n=1) and committed
+  // verify rows share bits, the contract D-20261130-01 needs.
+  const int pair = int(blockIdx.z) * kStreams;
+  const int t = pair + sub;
   const bool dead = t >= args.n;
 
   // The states this block writes: one per (head of the block, split), all n queries inside each.
@@ -399,7 +403,8 @@ __global__ __launch_bounds__(kDim, 2) void batch_verify_kernel(const BatchAttnAr
   const int rows = hi - lo;
   const int visible = max(0, min(rows, args.pos0 - lo));
   KvStage stage;
-  if (args.n > 1) {
+  {
+    // Slice-2: the single shape for every n (was `if (args.n > 1)`, with a decode-shape else for n=1).
     // A lane here carries one query, so a warp step advances one row; two rows are staged before either is used
     // so a step's waits overlap the arithmetic of the row already loaded, the way the decode shape's two
     // position streams do. The rows are applied in the same order as one at a time, so the sums are unchanged.
@@ -423,24 +428,6 @@ __global__ __launch_bounds__(kDim, 2) void batch_verify_kernel(const BatchAttnAr
       load_kv<TK, TV>(cache_values, args.pos_begin, kh, args.kv_heads, d0, p, args.k_cache, args.v_cache, stage);
       stream_step<TK, TV, PAIR>(stage, !dead && p <= args.pos0 + t, scale, s);
     }
-  } else {
-    // Two cache positions per warp, the decode shape: the second stream can run past the column on the last
-    // step, so it reads the last real row and its contribution is selected away.
-    int i = warp * kStreams;
-    for (; i < visible; i += kStepPos) {
-      const int row = i + sub;
-      const bool in = row < rows;
-      load_kv<TK, TV>(cache_values, args.pos_begin, kh, args.kv_heads, d0, lo + (in ? row : rows - 1),
-                      args.k_cache, args.v_cache, stage);
-      stream_step<TK, TV, PAIR>(stage, in, scale, s);
-    }
-    for (; i < rows; i += kStepPos) {
-      const int row = i + sub;
-      const bool in = row < rows;
-      load_kv<TK, TV>(cache_values, args.pos_begin, kh, args.kv_heads, d0, lo + (in ? row : rows - 1),
-                      args.k_cache, args.v_cache, stage);
-      stream_step<TK, TV, PAIR>(stage, in && lo + row <= args.pos0, scale, s);
-    }
   }
 
   __shared__ float s_m[PAIR][kWarps];
@@ -448,32 +435,12 @@ __global__ __launch_bounds__(kDim, 2) void batch_verify_kernel(const BatchAttnAr
   __shared__ float s_max[PAIR], s_total[PAIR];
   __shared__ float s_acc[PAIR][kWarps][kDim];
 
-  // At n = 1 the two streams are two halves of the same query and merge through a lane-width shuffle, as they
-  // do in the single-token kernel. Above n = 1 they are two queries and each keeps its own state, so the block
-  // merges one stream at a time through the same shared stage.
-  if (args.n == 1) {
-    StreamState<PAIR>& own = s;
-#pragma unroll
-    for (int hh = 0; hh < PAIR; ++hh) {
-      const float m_p = __shfl_xor_sync(0xffffffffu, own.m[hh], kPosLanes);
-      const float l_p = __shfl_xor_sync(0xffffffffu, own.l[hh], kPosLanes);
-      const float m_warp = fmaxf(own.m[hh], m_p);
-      const float w_own = m_warp == -INFINITY ? 0.0f : exp_fast(own.m[hh] - m_warp);
-      const float w_partner = m_warp == -INFINITY ? 0.0f : exp_fast(m_p - m_warp);
-      own.m[hh] = m_warp;
-      own.l[hh] = own.l[hh] * w_own + l_p * w_partner;
-#pragma unroll
-      for (int j = 0; j < kLaneDims; ++j) {
-        own.acc[hh][j] = own.acc[hh][j] * w_own +
-                         __shfl_xor_sync(0xffffffffu, own.acc[hh][j], kPosLanes) * w_partner;
-      }
-    }
-  }
-
-  const int rounds = args.n > 1 ? kStreams : 1;
-  for (int rr = 0; rr < rounds; ++rr) {
-    const int tt = args.n > 1 ? pair + rr : 0;
-    const bool writer = args.n > 1 ? (sub == rr) : (sub == 0);
+  // Slice-2: every width merges the same way. Each stream is one query (or dead), so the block merges one
+  // stream at a time through the shared stage. The old n = 1 half-query shuffle merge is gone — it was the
+  // last width-dependent recombination in this kernel.
+  for (int rr = 0; rr < kStreams; ++rr) {
+    const int tt = pair + rr;
+    const bool writer = (sub == rr);
 #pragma unroll
     for (int hh = 0; hh < PAIR; ++hh) {
       if (writer && lane == rr * kPosLanes) {
@@ -785,7 +752,7 @@ __global__ __launch_bounds__(kDim, 1) void batch_verify4_kernel(const BatchAttnA
   const std::uint64_t cache_values = std::uint64_t(args.cache_rows) * args.kv_heads * kDim;
 
   const int count = args.pos0 + args.n;
-  const int per_split = (count + args.splits - 1) / args.splits;
+  const int per_split = (args.max_pos + args.splits - 1) / args.splits;  // slice-2 absolute bands
   const int begin = split * per_split;
   const int end = min(count, begin + per_split);
   const int lo = max(begin, args.pos_begin);
@@ -952,7 +919,7 @@ __global__ __launch_bounds__(kDim) void batch_verify_mma_kernel(const BatchAttnA
   // The column grid is cut exactly as the FFMA verify shapes cut it, so a switch of shape never moves a
   // split boundary: same count, same per_split, same band clip.
   const int count = args.pos0 + args.n;
-  const int per_split = (count + args.splits - 1) / args.splits;
+  const int per_split = (args.max_pos + args.splits - 1) / args.splits;  // slice-2 absolute bands
   const int begin = split * per_split;
   const int end = min(count, begin + per_split);
   const int lo = max(begin, args.pos_begin);
@@ -1365,7 +1332,13 @@ constexpr int kVerify4Max = 4;
 constexpr int kVerify4Depth = 131072;
 
 bool four_query_shape(const BatchAttnArgs& args) {
-  return args.n >= kVerify4Min && args.n <= kVerify4Max && head_pairing(args) == 2 &&
+  // Slice-2 (reviews/20261201): shape switches are OFF by default. Under the absolute band grid a
+  // row's answer must be BITWISE-identical across verify widths (that is the whole point — E(k)
+  // comparability and the structural ids contract), and the four/mma shapes reduce in their own
+  // lane patterns: same bands, different sums. QWEN38_VERIFY_SHAPES=1 restores them as a pure
+  // performance opt (the +13% mma row measured at depth) with an explicit stream re-anchor.
+  static const bool enabled = std::getenv("QWEN38_VERIFY_SHAPES") != nullptr;
+  return enabled && args.n >= kVerify4Min && args.n <= kVerify4Max && head_pairing(args) == 2 &&
          args.pos0 + args.n >= kVerify4Depth;
 }
 
@@ -1379,7 +1352,8 @@ bool four_query_shape(const BatchAttnArgs& args) {
 constexpr int kVerifyMmaDepth = 16384;
 
 bool mma_shape(const BatchAttnArgs& args) {
-  return args.n >= kVerify4Min && args.n <= kVerify4Max && args.head_begin % kGroup == 0 &&
+  static const bool enabled = std::getenv("QWEN38_VERIFY_SHAPES") != nullptr;  // slice-2, see above
+  return enabled && args.n >= kVerify4Min && args.n <= kVerify4Max && args.head_begin % kGroup == 0 &&
          args.head_count % kGroup == 0 && args.pos0 + args.n >= kVerifyMmaDepth;
 }
 
@@ -1404,10 +1378,10 @@ cudaError_t store_rows(const BatchAttnArgs& args, cudaStream_t stream) {
   return cudaGetLastError();
 }
 
-// The pair shape's verify: one z block per two queries, one z block in total at n = 1 (two positions).
+// The pair shape's verify: one z block per two queries. n = 1 pads to one pair with stream 1 dead.
 cudaError_t verify_pair(const BatchAttnArgs& args, cudaStream_t stream) {
   const int pairing = head_pairing(args);
-  const int pairs = args.n > 1 ? (args.n + kStreams - 1) / kStreams : 1;  // query pairs per verify step
+  const int pairs = (args.n + kStreams - 1) / kStreams;  // query pairs per verify step (slice-2: all n)
   const dim3 grid(args.head_count / pairing, args.splits, pairs);
   const KvType tk = args.kv_type_k;
   const KvType tv = args.kv_type_v;

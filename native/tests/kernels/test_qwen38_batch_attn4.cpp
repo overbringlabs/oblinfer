@@ -32,6 +32,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <string>
 #include <vector>
@@ -595,6 +596,45 @@ void rate() {
 
 }  // namespace
 
+// Slice-2 acceptance (reviews/20261201): on the ABSOLUTE band grid the pair shape must return the
+// BITWISE same answer for a given row no matter how many rows share the block — that is what makes
+// verify rows comparable across k and plain (n=1) steps bit-identical to committed verify rows.
+// Positions straddle the band edge of max_pos 262144 at 23 splits (B = ceil(262144/23) = 11399).
+void width_identity() {
+  Planes p;
+  p.tk = bk::KvType::Q8_0;
+  p.tv = bk::KvType::Q4_0;
+  p.rows = kDepth;
+  p.k = make_plane(p.tk, p.rows, 0, 0xC0FFEE11ull);
+  p.v = make_plane(p.tv, p.rows, 0, 0xBADB005Eull);
+  Fixture f;
+  f.upload(p, 0x51A7E5ull);
+  const int pos0s[4] = {4096, 11390, 11400, 131072};
+  for (int pos0 : pos0s) {
+    const std::vector<float> o1 = f.run(1, pos0, kSplits, 1);
+    const std::vector<float> o2 = f.run(2, pos0, kSplits, 1);
+    const std::vector<float> o4 = f.run(4, pos0, kSplits, 1);
+    bool ok14 = true, ok24 = true;
+    double mx = 0.0;
+    int first = -1;
+    for (int i = 0; i < H * D; ++i) {
+      if (std::memcmp(&o1[i], &o4[i], 4) != 0) {
+        ok14 = false;
+        const double e = std::fabs(static_cast<double>(o1[i]) - o4[i]);
+        if (e > mx) mx = e;
+        if (first < 0) first = i;
+      }
+    }
+    for (int i = 0; i < 2 * H * D; ++i) ok24 = ok24 && std::memcmp(&o2[i], &o4[i], 4) == 0;
+    if (!ok14)
+      std::printf("note n1-vs-n4 row0: max diff %.3e at idx %d (head %d dim %d) o1=%.6f o4=%.6f\n", mx,
+                  first, first / D, first % D, first >= 0 ? o1[first] : 0.f, first >= 0 ? o4[first] : 0.f);
+    check(ok14, "pair row0 bitwise n=1 vs n=4 @pos0 " + std::to_string(pos0));
+    check(ok24, "pair rows0-1 bitwise n=2 vs n=4 @pos0 " + std::to_string(pos0));
+  }
+  f.release();
+}
+
 int main() {
   if (skip_without_gpu()) return kSkip;
   if (!have_sm120()) return kSkip;
@@ -603,6 +643,7 @@ int main() {
   correctness_small();
   correctness_tail();
   depth_exactness_and_flip();
+  width_identity();
   rate();
 
   std::printf("\n%d checks, %s\n", int(checks_run), ok_all ? "all passed" : "FAILURES");

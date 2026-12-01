@@ -540,7 +540,7 @@ __global__ __launch_bounds__(kDim) void decode_split_kernel(DecodeAttnArgs args)
   // writes the same states that launch would. A column past the query is empty and writes the empty state the
   // combine kernel skips, which is what keeps a stale column out of the merge.
   const int col = args.col_begin + int(blockIdx.y);
-  const int per_split = (args.pos + 1 + args.splits - 1) / args.splits;
+  const int per_split = (args.max_pos + args.splits - 1) / args.splits;  // slice-2 absolute bands
   const int begin = col * per_split;
   const int end = min(args.pos + 1, begin + per_split);
   const std::size_t row0 = std::size_t(blockIdx.x) * HPAIR * std::size_t(args.splits) + std::size_t(col);
@@ -744,7 +744,7 @@ cudaError_t decode_split(const DecodeAttnArgs& args, int band_splits, cudaStream
   if (!head_range_valid(args) || !band_valid(args)) return cudaErrorInvalidValue;
   if (args.pos < 0 || args.pos >= args.max_pos) return cudaErrorInvalidValue;
   // A column must sit wholly inside the cache the launch is handed: the kernel indexes it band-locally.
-  const int per_split = (args.pos + 1 + args.splits - 1) / args.splits;
+  const int per_split = (args.max_pos + args.splits - 1) / args.splits;  // slice-2 absolute bands
   const int first = args.col_begin * per_split;
   const int last = std::min(args.pos + 1, first + band_splits * per_split);
   if (first < args.pos_begin || last > args.pos_begin + kv_cache_rows(args)) return cudaErrorInvalidValue;

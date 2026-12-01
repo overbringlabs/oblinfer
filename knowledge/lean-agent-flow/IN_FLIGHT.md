@@ -20,16 +20,18 @@ todo/20261201 items 2, 3 and 5 open. Nothing of mine left dirty in native/src/ar
 ```
 
 ```
-## agent: qwen38-parity   since: 2026-11-29T13:55Z (updated 2026-12-01T05:1xZ)
+## agent: qwen38-parity   since: 2026-11-29T13:55Z (updated 2026-12-01T15:2xZ — resumed after crash)
 writing: native/src/arch/qwen38/**  native/tests/{kernels,model}/**  tests CMakeLists (append)  knowledge ledgers
 landed:  M-batch + adversarial review closed (reviews/20261201_*, R-20261201-01). Shipped: case-3 dispatch
          (k=3@117k 40.85->75.95), gateup Output-axis split (tg 53.82 > 49.90 A/B-window; pp 121->247
          short), batch1 decode switch (+28.6% eager at depth), unify probe + accept tallies, k decision
          = serve 4 (mid-window 73.81). Bar settled REAL (1760 = cold 116,984 tensor-split).
-next:    item 5 slice 2 (absolute-block attention splits -> structural identity, unblocks MMA prefill +
-         bf16 wire + FP4 gate), then flash-mma + FP4 tile spans for the pp climb; fill-path share (M4)
-         to be profiled alongside. EP/KV-split still await Isaak's go.
-aware:   qwen35moe-layersplit + nemotron blocks live (disjoint paths); llama-swap outranks my rows.
+next:    item 5 slice 2 IN BUILD — absolute bands + n=1 routed through the pair walk (one shape, one
+         merge for all widths); attn4 width_identity unit building on supra now. Then model battery +
+         full re-anchor (bands move the token stream). Then flash-mma + FP4 tile spans for the pp climb.
+         EP/KV-split still await Isaak's go.
+aware:   qwen35moe-chunk4 released, its step 5 may re-claim supra — I take the lock per run only and
+         yield between runs; nemotron block is paper-only. turbo OFF-LIMITS (finetune). llama-swap outranks.
 ```
 
 ```
