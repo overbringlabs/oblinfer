@@ -53,10 +53,11 @@ allocate, wait for it to go rather than competing — and never kill it.
 ```
 
 ```
-## agent: nemotron-h-spec-design   since: 2026-12-01T12:46Z
-writing: knowledge/lean-agent-flow/plans/20261201_nemotron_h-spec-design.md (spec-first design only)
+## agent: nemotron-h-spec-design   since: 2026-12-01T12:46Z (updated 13:0xZ)
+writing: knowledge/lean-agent-flow/plans/20261201_nemotron_h-spec-design.md (approved, committed 5678dae)
+         + knowledge/lean-agent-flow/plans/20261201_nemotron_h-spec.plan.md (implementation plan only)
          + this claim block. No product code, no CUDA, no GPU, no benchmarks.
-scope:   design for DFlash context injection / verification parity; native/** untouched until plan + approval.
+scope:   DFlash context injection / verification parity plan; native/** untouched until execution is approved.
 aware:   qwen35moe and qwen38 blocks are foreign and untouched; llama-swap outranks; GPU dark until Isaak says go.
 ```
 
