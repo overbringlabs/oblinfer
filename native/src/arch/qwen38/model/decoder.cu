@@ -411,11 +411,11 @@ bool Decoder::init(const TextArena& arena, int max_pos, std::string* error) {
     // Ring slots must hold the widest round payload of any driver: the batched MLP block is
     // kBatchMax * 2 * INTERMEDIATE floats; the single-token rounds (max 2 * INTERMEDIATE) use a
     // leading slice. The ring is Decoder-owned host-mapped memory, outside the arena plan.
-    // Slot width must cover the widest round payload: P3b's chunk rounds move kChunkRows-sized blocks
-    // (qgate at 64 x (Q_PROJ_ROWS + 2*KV_DIM) is the widest), so the ring is sized off the chunk, not
-    // the batch. Pinned cost: slots x 2 directions x this width x 4B (~7.5 MB) — trivial on 62 GB.
-    const int ring_cols = std::max(kChunkRows * (Q_PROJ_ROWS + 2 * S::KV_DIM),
-                                   kChunkRows * 2 * S::INTERMEDIATE);
+    // Slot width must cover the widest round payload — post-gateup-split (66d4f4f) that is qkvz at
+    // LIN_CONV_DIM + LIN_VALUE_DIM_TOT = 16384 floats/row, sized off the chunk width not the batch.
+    // Pinned: kDefaultSlots x 2 directions x this width x 4B = ~25 MB (the pre-split formula sized
+    // the deleted gateup round and said 7.5 MB on a 62 GB host — both stale, L5 review 2026-12-01).
+    const int ring_cols = kChunkRows * (S::LIN_CONV_DIM + S::LIN_VALUE_DIM_TOT);
     if (!ring_.init(dev0_, dev1_, ring_cols, ExchangeRing::kDefaultSlots, &ring_error)) {
       if (error) *error = ring_error;
       return false;
@@ -1354,12 +1354,9 @@ bool Decoder::step_batch(const int* ids, int n, int pos, int* next, std::string*
       for (int d = 0; d < 2; ++d) {
         use(d);
         Decoder::BatchActs& b = batch_[d];
-        const cudaStream_t st = stream(d);
-        for (int j = 0; j < n; ++j) {
-          check(attn::axpy(b.x + std::size_t(j) * S::HIDDEN, b.y + std::size_t(j) * S::HIDDEN, 1.0f,
-                           S::HIDDEN, st), "b attn residual");
-        }
-        check(kernels::rms_norm_rows(b.x, t.post_norm[d], b.h2, n, S::HIDDEN, EPS, st), "b post norm");
+        // one n*HIDDEN axpy == n row axpys on contiguous slabs, bitwise (M6, L6 review)
+        check(attn::axpy(b.x, b.y, 1.0f, std::size_t(n) * S::HIDDEN, stream(d)), "b attn residual");
+        check(kernels::rms_norm_rows(b.x, t.post_norm[d], b.h2, n, S::HIDDEN, EPS, stream(d)), "b post norm");
       }
       // MLP (R2 output-split gate/up): each card computes its row-half locally (pitch INTERMEDIATE:
       // gate at +0, up at +ihalf), the product block lands at down's input-span columns, and the
@@ -1387,12 +1384,9 @@ bool Decoder::step_batch(const int* ids, int n, int pos, int* next, std::string*
       use(1); round(1, batch_[1].y, n * S::HIDDEN);
       for (int d = 0; d < 2; ++d) {
         use(d);
-        Decoder::BatchActs& b = batch_[d];
-        const cudaStream_t st = stream(d);
-        for (int j = 0; j < n; ++j) {
-          check(attn::axpy(b.x + std::size_t(j) * S::HIDDEN, b.y + std::size_t(j) * S::HIDDEN, 1.0f,
-                           S::HIDDEN, st), "b mlp residual");
-        }
+        // one n*HIDDEN axpy == n row axpys on contiguous slabs, bitwise (M6, L6 review)
+        check(attn::axpy(batch_[d].x, batch_[d].y, 1.0f, std::size_t(n) * S::HIDDEN, stream(d)),
+              "b mlp residual");
       }
       if (std::getenv("QWEN38_CHUNK_DUMP")) dump_layers("batch", l, batch_[0].x, pos, n, dev0_);
     }

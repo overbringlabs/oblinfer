@@ -14,6 +14,8 @@
 #include "arch/qwen38/model/mtp.h"
 
 #include <algorithm>
+#include <chrono>
+#include <cstdio>
 
 namespace ingine::arch::qwen38 {
 
@@ -112,9 +114,27 @@ bool Decoder::prefill(const int* ids, int len, int pos, int* next, MtpDrafter* d
       // row 1, so the plane's row 0 holds zeros in the established flow. Match that: skip row 0 of the
       // first chunk (its fc-hidden half would have no defined predecessor anyway).
       const int fstart = (pos + p == 0) ? 1 : 0;
+      // M9 (L7 review): fill-lap timing under QWEN38_CHUNK_TIME — settles the fill's true cost band
+      // (3-8 s model vs the retracted 130-172 s subtraction) without touching anything else.
+      static const bool ftime = std::getenv("QWEN38_CHUNK_TIME") != nullptr;
+      static double fill_ms = 0.0;
+      static int fill_calls = 0;
+      static struct FillAcc {
+        ~FillAcc() {
+          if (fill_calls) {
+            std::printf("[fill-time] %d calls, %.1f ms total\n", fill_calls, fill_ms);
+            std::fflush(stdout);
+          }
+        }
+      } facc;
+      const auto ft0 = std::chrono::steady_clock::now();
       if (n > fstart && !drafter->fill_cache_batch(ids + p + fstart, hs + fstart * Qwen38Shape::HIDDEN,
                                                    n - fstart, pos + p + fstart, error))
         return false;
+      if (ftime) {
+        fill_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ft0).count();
+        ++fill_calls;
+      }
     }
     p += n;
     // Wide chunks seed exactly one row — scratch[0]. The unconditional last = n - 1 read

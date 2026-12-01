@@ -541,12 +541,10 @@ bool Decoder::step_chunk(const int* ids, int n, int pos, int* next, std::string*
       for (int d = 0; d < 2; ++d) {
         use(d);
         ChunkActs& c = chunk_[d];
-        const cudaStream_t st = stream(d);
-        for (int j = 0; j < n; ++j)
-          chk(attn::axpy(c.x + std::size_t(j) * S::HIDDEN, c.y + std::size_t(j) * S::HIDDEN, 1.0f,
-                         S::HIDDEN, st),
-              "chunk attn residual");
-        norm_rows_any(c.x, t.post_norm[d], c.h2, n, S::HIDDEN, EPS, st);
+        // one n*HIDDEN axpy == n row axpys on contiguous slabs, bitwise (M6, L6 review)
+        chk(attn::axpy(c.x, c.y, 1.0f, std::size_t(n) * S::HIDDEN, stream(d)),
+            "chunk attn residual");
+        norm_rows_any(c.x, t.post_norm[d], c.h2, n, S::HIDDEN, EPS, stream(d));
       }
       for (int d = 0; d < 2; ++d) {
         use(d);
@@ -576,12 +574,9 @@ bool Decoder::step_chunk(const int* ids, int n, int pos, int* next, std::string*
       }
       for (int d = 0; d < 2; ++d) {
         use(d);
-        ChunkActs& c = chunk_[d];
-        const cudaStream_t st = stream(d);
-        for (int j = 0; j < n; ++j)
-          chk(attn::axpy(c.x + std::size_t(j) * S::HIDDEN, c.y + std::size_t(j) * S::HIDDEN, 1.0f,
-                         S::HIDDEN, st),
-              "chunk mlp residual");
+        // one n*HIDDEN axpy == n row axpys on contiguous slabs, bitwise (M6, L6 review)
+        chk(attn::axpy(chunk_[d].x, chunk_[d].y, 1.0f, std::size_t(n) * S::HIDDEN, stream(d)),
+            "chunk mlp residual");
       }
       if (std::getenv("QWEN38_CHUNK_DUMP")) dump_layers_chunk(l, chunk_[0].x, pos, n, dev0_);
       lap(ct.g[4]);  // mlp group end
@@ -629,8 +624,8 @@ bool Decoder::step_chunk(const int* ids, int n, int pos, int* next, std::string*
       const int win = batch_[1].next_val_host[0] > batch_[0].next_val_host[0] ? 1 : 0;
       *next = batch_[win].next_host[0] + (win ? head_.rows[0] : 0);
     }
+    lap(ct.g[5]);  // head group end (was after `return true` — never recorded, L6 review 2026-12-01)
     return true;
-    lap(ct.g[5]);  // head group end
   } catch (const std::exception& e) {
     if (error) *error = e.what();
     return false;
