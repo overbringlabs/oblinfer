@@ -48,3 +48,17 @@ reviewer's arithmetic; file:lines are theirs, spot-verified where load-bearing.
 - The tg story after corrections: raw +10-13% (#5) and verify-round -8..-17% (#2 then #6) stack to roughly **150-170 tok/s spec-on @251k** vs llama.cpp 137.4 — passing them is plausible without any new physics; the k-policy needs no change (#7 is measurement hygiene).
 - The pp story: no single lever closes 0.75x. #3/#8/#9/#10 each address the same measured anatomy (dense-on-card-0 + attention at ~55% roofline + wire 21 ms); order them by the two cheap benches (#3's attribution run, #9's ep-vs-layer row) before writing kernels.
 - Cross-reviewer disagreements are named in-line (#4, #9) — each resolves with one existing-binary run; none blocks another.
+
+## Measured correction: the E-saturation claim (#7), static
+
+The T5 reviewer's "harness cannot rank k>=5" is right in conclusion, wrong in mechanism, and there is no
+rounds-accounting bug. `spec_generate` emits two tokens before the first verify round — the seed (`mtp.h:484`)
+and the forced plain first step (`:513`, `first_round` -> k=0) — while the sweep prints `E = s.tokens / s.rounds`
+(`test_qwen35moe_mtp_accept.cpp:739`). With gen=32 that is exactly `32/5 = 6.40` for k=5 AND k=6 (both finish in
+5 rounds: 1+1+6x5 vs 1+1+7x4+2), independent of acceptance; the reviewer's "E must equal k+1 at alpha=1.0"
+ignores the truncated last round. Fix for the k-measurement step, in priority order:
+1. sweep rows print `E' = (s.tokens - 2) / s.rounds` and the run uses gen >= 128 so the window stops dominating;
+2. re-read the k=5..7 rows — if E' at k=7 still sits ~6.4 with alpha_7 < 1, the saturation is REAL drafter decay
+   and kmax beyond ~6 buys only cost; if E' climbs with k, the original table was pure window artifact;
+3. no change to `choose_drafts` (it already re-maximizes E/T from measured widths; over-drafts only).
+
