@@ -184,6 +184,17 @@ same-binary k=3/k=4 interleaved re-run. The tg champion claim (1.52x bar) stands
 either way; the curve's SHAPE decides whether per-width state continuation (verify n=3 vs n=4
 snapshot semantics, kSnapWin=4) is the culprit.
 
+### unify4 (full N=600, post-split) — the fragility, quantified
+A-vs-B (scalar step vs batch n=1): **14/600 = 2.3%** per-position argmax divergence.
+B-vs-C (batch n=1 vs batch n=4 answers): **11/600 = 1.8%** verify-WIDTH dependence (count=pos0+n).
+Reading: (a) spec-vs-plain identity today rides a ~2%/token flip base rate — every ALL PASS row is
+margin luck on this corpus (tie clusters at code-block/EOS boundaries); the structural fix is
+required, putting numbers on D-20261130-01's direction. (b) The E(3)>E(4) anomaly is explained:
+verify answers are width-dependent at 1e-4, so cross-k E was never comparable. (c) Adopting batch
+for plain decode deletes axis A by construction AND measured +30% raw decode rate (56.2 vs 43.0
+ungrephed) — item 5 pays twice. Axis B needs attention width-uniformity (per-query verify cuts /
+n=1-mma-first per R4).
+
 ### mb-M4 (measured, supersedes the residual fits) — chunk-64 Ffma prefill @117k, 1828 chunks
 `prefill-only: 116,984 ids in 751.72 s = 155.6 tok/s` (my prefill-only~207 guess: WRONG, depth costs;
 `R11's flash=+3-4%: REFUTED by measurement`). Stage totals (event-pair, serialized run):
