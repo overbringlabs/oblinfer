@@ -783,6 +783,7 @@ class Decoder {
   bool ba_alt_ready_ = false;
   int phys_[2] = {0, 0};                 // the physical device behind each logical role
   cudaStream_t streams_[2] = {nullptr, nullptr};
+  cudaStream_t layer_streams_[2] = {nullptr, nullptr};  // private per-card streams, layer mode only
   void* layer_stage_ = nullptr;          // pinned bridge for the one residual handoff
   bool layer_roles_ready_ = false;
   void activate_layer(int layer, int rows, bool batch);

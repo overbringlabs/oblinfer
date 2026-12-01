@@ -7,15 +7,12 @@ This file is a whiteboard, not a ledger.
 
 ```
 ## agent: qwen35moe-layersplit   since: 2026-12-01T00:31+02 (updated 03:15)
-landed:  1df05ff — layer-mode prefill faults resolved (band-loop device restore, span-true expert
-         tables + 16-aligned stride_span, per-span logits/argmax/tables/reseed). step_batch LAYER
-         ALL PASS; ep/tp/placement/capacity green. L-20261201-01 lesson; T-20261201-03 parked.
+landed:  1df05ff c2e3ed2 + 3b fix (this commit) — layer-mode prefill faults AND the eager nondeterminism
+         resolved (private per-card streams, L-20261201-02). All LAYER gates ALL PASS, layer ids == ep
+         bitwise; ep/tp regression green. supra GPU lock left FREE.
 writing: native/src/arch/qwen35moe/model/decoder.{cu,h}, tests qwen35moe arms, knowledge ledgers
-open:    3b — decoder LAYER eager nondeterminism, fully bisected (plan 20261130_qwen35moe-handoff
-         status table): layout/tables/teardown cleared; card-1 tail read-visibility or an in-allocation
-         uninitialized read. initcheck running on supra now (~1 h more, holds gpu lock; /tmp/san2.log).
-next:    read initcheck -> apply fix (candidate: private per-card streams for the whole layer path,
-         plan §Next-moves-2) -> re-gate decoder LAYER x2 eager -> step 4 (chunk_trunk wiring).
+next:    plan step 4 — wire chunk_trunk for layer mode (its pinned bridge rides the same streams; the
+         activate_layer rows>kPrefillRows throw marks where the chunk bridge goes in).
 aware:   qwen38-parity + nemotron-h-full claims live; my paths disjoint; flock per run; llama-swap
          entries outrank everything (never kill).
 ```

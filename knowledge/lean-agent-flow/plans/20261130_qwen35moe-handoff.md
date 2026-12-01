@@ -77,28 +77,25 @@ Falsified by measurement this session:
 | 1 | layer-0 audit | DONE | `[dl0]` print: every conv arg on d0 except `conv_state_` = **d1**; NOEXEC run faults `fused moe dev0: misaligned address` at layer 0 |
 | 2 | root-cause + fix | DONE (1df05ff) | three defects, see below; `model_qwen35moe_step_batch` SPLIT_MODE=layer ALL PASS (n=1 logits byte-identical, worst rel 2.8e-07, ids identical n=2/4/8), supra |
 | 3 | ep/tp regression gates | DONE | step_batch/decoder ep + placement + capacity ALL PASS (panel2-4, supra); no ep/tp behaviour change |
-| 3b | layer determinism (decoder test a==b) | 🔴 OPEN | Evidence: pre-probe build eager → a/b id flip; LAUNCH_BLOCKING → a==b agree; per-layer DUMP pair diverged at layer 21's file with layers 0-20 bitwise equal; per-stage HASH pair found ALL of layer 21 identical (h/qkv/qkv2/hist/gout/y + router ids/rlogits/moe_out/shared_out); six eager runs of the probe build → one fingerprint; any per-step device drain silences it. memcheck: no invalid accesses; the ep-vs-legacy sync theory (legacy-stream reads never order against the non-blocking s1_) explains the sensitivity. `initcheck` on supra (`/tmp/san2.log`) is the remaining witness — it names in-allocation uninitialized reads. NOT layout, tables, or teardown |
+| 3b | layer determinism (decoder test a==b) | DONE (this commit) | root cause: `ensure_layer_roles` captured `streams_[0] = s_` = NULL (legacy default stream) while card 1 rode non-blocking `s1_` — a per-device alias, not an order. Fix: private per-card streams used consistently (reseed re-asserts `s_` every step; step() resets it to nullptr). Gates: decoder LAYER eager x2 ALL PASS with ids equal to ep bitwise (`1879 314 3377 13 271 71093 3237 198`), step_batch LAYER ALL PASS (n=1 byte-identical, worst 3.1e-07), decoder+step_batch EP unchanged ALL PASS. Lesson L-20261201-02 |
 | 4 | wire `chunk_trunk` for layer mode | READY | next step after 3b lands |
 | 5 | spec/MTP gates in layer mode | BLOCKED-BY-4 | mtp tables unverified in layer mode (recorded below) |
 
-Note on ids: layer mode's first generated token flips between the ep stream (1879…) and the 2026-11-30
-anchor stream (2468…) depending on run conditions — under memcheck's serialization it matched ep
-exactly. So the ep-vs-layer id difference is probably the same 3b instability at a near-tie, not a
-legitimate reduction-order effect; treat "layer == ep ids" as the acceptance bar once 3b is fixed.
+Note on ids: with 3b fixed, layer mode equals the ep stream bitwise (`1879 314 3377 13 271 71093 3237
+198`). The earlier 2468-family ids — including the 2026-11-30 handoff anchor line — were instances of
+the legacy-stream race, not a reduction-order effect. Acceptance bar for layer mode: layer == ep ids.
 
-### Next moves for 3b (handoff-ready)
+### How 3b was closed
 
-1. Read `/tmp/san2.log` on supra when initcheck finishes (started 2026-12-01 ~05:05, may take ~1 h;
-   kill-safe: it holds the gpu lock). Any "Uninitialized ... read" names the buffer directly.
-2. If initcheck is clean, the remaining structural suspect is the legacy-stream aliasing of `streams_[0]`
-   (= captured `s_` = NULL at role-arm): every card-0 sync rides the legacy default stream while card 1
-   rides the non-blocking `s1_`. Replace the capture with one real private stream per card **and** move
-   all card-0 launches onto it (the earlier attempt set `streams_[0]` to a private stream but left
-   step-0 layers 0-19 on legacy — the mismatch, not the idea, broke the tolerance check).
-3. Repro recipe: `QWEN35MOE_SPLIT_MODE=layer QWEN35MOE_HASH=1 model_qwen35moe_decoder --quick` twice,
-   diff the `[hash]` lines (`md5sum`); the pre-probe build (commit `1df05ff`) flakes visibly, the probe
-   build serializes the window. Bisect knob: `QWEN35MOE_DRAIN=1|2|3` (per-card device syncs at step
-   entry); per-layer witness files via `QWEN35MOE_DUMP=1` (`qwen_x_layer_*.bin`, `qwen_xm_layer_*.bin`).
+Root cause: the legacy default stream is a per-device alias. `ensure_layer_roles` had captured
+`streams_[0] = s_` = NULL while card 1 rode non-blocking `s1_`; when roles swapped cards mid-step,
+handoff syncs couldn't order work that was never on the synced stream — ids and logits hashes flipped
+per process from step 0. Fix (L-20261201-02): `layer_streams_[2]` private streams, created at role-arm,
+re-asserted into `s_` by `reseed_span0` every step, destroyed per-card in the dtor. The earlier
+half-migration (private span 1 only) failed step_batch tolerance at 1.3e-1 — consistency is the fix.
+Bisection instruments kept env-gated: `QWEN35MOE_HASH` (logits + head-input + stage hashes),
+`QWEN35MOE_DUMP` (per-layer/mid-iteration residual files), `QWEN35MOE_DRAIN=1|2|3` (per-card step-entry
+device syncs), `QWEN35MOE_LAYERDBG` (per-layer pointer-ownership lines).
 
 ### What the audit found (all three fixed)
 

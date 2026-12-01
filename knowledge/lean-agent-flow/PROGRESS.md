@@ -11,13 +11,23 @@ get here".
 
 ## In flight
 
-- `qwen35moe` layer-split: prefill faults resolved (see the 2026-12-01 entry); gate panel rerunning on
-  supra, then step 4 of the plan (wire `chunk_trunk` for layer mode). Agent qwen35moe-layersplit, board
-  claim live.
+- `qwen35moe` layer-split: faults resolved and gated (see the 2026-12-01 entry); step 3b (decoder-gate
+  nondeterminism) open with repro + next moves in the plan. Agent qwen35moe-layersplit, board claim live.
 - `qwen38` parity: P3b CLOSED + flash ported (see the 2026-11-30 entry). Next ready step: T-20261130-02
   (verify-vs-step bitwise) inventory — it unblocks the MMA prefill, the bf16 wire, and flash-mma tiles.
 
 ## Last completed
+
+- 2026-12-01 (early): `qwen35moe` **layer-split prefill unblocked** (1df05ff, c2e3ed2). The handoff's
+  layer-0 fault was a device leak in init (`cudaMalloc` following the band loop onto card 1), not the
+  split; plus span-vs-ep expert-table offsets (NOEXEC misalign) and five card-0 singletons in the wired
+  executor (fused/batch tables, logits+argmax per-span, GDN rollback span-aware, embedding reseed).
+  step_batch LAYER ALL PASS (n=1 byte-identical, worst 2.8e-07), ep/tp/placement/capacity unchanged.
+  Lesson L-20261201-01; T-20261201-03 parked. **3b closed the same session** (L-20261201-02): the eager
+  id-flip was legacy-stream aliasing — `streams_[0]` captured NULL while card 1 rode non-blocking s1_;
+  fixed with per-card private streams used consistently. decoder LAYER eager x2 ALL PASS, ids equal to
+  ep bitwise (`1879 314 3377 13 271 71093 3237 198`); step_batch LAYER byte-identical at n=1, worst
+  3.1e-07; ep gates unchanged. Ready: plan step 4 (chunk_trunk wiring for layer mode).
 
 - 2026-12-01: `nemotron_h` Task 14 parity harness landed with seven printed rows. **No parity claim**: the real
   matrix is incomplete and the engines got different prompts (llama.cpp raw token ids; ingine renders its Jinja

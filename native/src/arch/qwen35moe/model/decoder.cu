@@ -1087,6 +1087,12 @@ Decoder::~Decoder() {
     }
     if (fused_[d].device) cudaFree(fused_[d].device);
   }
+  for (int d = 0; d < 2; ++d) {
+    if (!layer_streams_[d]) continue;
+    cudaSetDevice(phys_[d]);
+    cudaStreamDestroy(layer_streams_[d]);
+    layer_streams_[d] = nullptr;
+  }
   // Layer mode collapses the role pair; the peer exchange objects exist whenever init saw two cards.
   if (dev1_ != dev0_ || layer_split_) {
     if (pinned_) cudaFreeHost(pinned_);
@@ -2289,11 +2295,17 @@ void Decoder::ensure_layer_roles() {
   layer_roles_ready_ = true;
   phys_[0] = dev0_;
   phys_[1] = dev1_;
-  // Span 0 runs on the member stream so the legacy ordering holds: work issued on s_ before the first
-  // handoff must be ordered against the pinned copies, and a private non-blocking stream does not get
-  // implicit ordering with the legacy stream (measured: batch-vs-step drift 1.3e-1).
-  streams_[0] = s_;
-  streams_[1] = s1_ != nullptr ? s1_ : s_;
+  // Private non-blocking streams per physical card, used consistently: the legacy default stream aliases
+  // per current-device, which silently mixes the two cards' work when the roles swap mid-step. All card-0
+  // launches move here too (s_ below), so no path rides the legacy stream in layer mode.
+  for (int d = 0; d < 2; ++d) {
+    check(cudaSetDevice(phys_[d]), "layer stream device");
+    check(cudaStreamCreateWithFlags(&layer_streams_[d], cudaStreamNonBlocking), "layer stream");
+  }
+  streams_[0] = layer_streams_[0];
+  streams_[1] = layer_streams_[1];
+  if (active_span_ == 0 && s_ == nullptr) s_ = streams_[0];
+  check(cudaSetDevice(phys_[0]), "layer stream restore");
   if (layer_stage_ == nullptr) {
     check(cudaHostAlloc(&layer_stage_, std::size_t(kPrefillRows) * HIDDEN * 4, cudaHostAllocDefault),
           "layer stage");
@@ -2310,6 +2322,7 @@ void Decoder::reseed_span0() {
   if (!layer_split_) return;
   ensure_layer_roles();
   if (active_span_ == 0) {
+    s_ = streams_[0];  // step() resets s_ to the legacy stream every call; the private one is the role's
     check(cudaSetDevice(dev0_), "reseed device");
     return;
   }
