@@ -328,6 +328,10 @@ class Decoder {
   const PlacedTensor* plane(const std::string& name, int span) const;
   void* span_base(int span) const;
   const float* f32_on(const std::string& name, bool plus_one, int span);
+  // The chunk path's FP32 view of a small tensor. Under tp and the dense mirror a shard reads its own span's
+  // plane; under the layer split a tensor has one plane, on the card that owns its layer, which is the running
+  // one, so it resolves by name the way the step path does.
+  const float* chunk_f32(const std::string& name, bool plus_one, int shard_card);
   void build_tp_tables();
   TpMatmul tp_matmul(const std::string& base, int rows, int cols, bool nvfp4);
   void alloc_span_acts(int d);
@@ -541,6 +545,10 @@ class Decoder {
   void chunk_split_plan(int n);
   // One card's shard of the chunk: the rows it owns, empty when the balanced path is not in use.
   Shard shard(int card) const;
+  // The chunk buffer set a shard runs on — `ca_`, `cm_`, `batch_`, `chunk_partial_` are indexed by this. Under the
+  // row split the shard index is the card; under the layer split the shards collapse to one (no row crosses) and
+  // that shard runs on the layer's owner, whose sets live at `active_span_`.
+  int chunk_set(int card) const { return layer_split_ ? active_span_ : card; }
   // The two-card staging of the fast path, one slot per parity of the layer index; `[dir]` is the card that
   // posts it. A round is: the poster's device-to-host copy, its ready event, the peer's wait and host-to-device
   // copy. The parity keeps a layer's staging out of its successor's way.
@@ -786,7 +794,10 @@ class Decoder {
   cudaStream_t layer_streams_[2] = {nullptr, nullptr};  // private per-card streams, layer mode only
   void* layer_stage_ = nullptr;          // pinned bridge for the one residual handoff
   bool layer_roles_ready_ = false;
-  void activate_layer(int layer, int rows, bool batch);
+  // Which residual stream crosses `layer_stage_` when a layer's owner changes: the single-token members, the
+  // verify block's pair, or the prefill chunk's per-card sets. All three are `rows` x HIDDEN floats.
+  enum Residual : int { kStepResidual = 0, kBatchResidual = 1, kChunkResidual = 2 };
+  void activate_layer(int layer, int rows, int residual);
   void ensure_layer_roles();
   void reseed_span0();
   void rebind_acts(int span);
