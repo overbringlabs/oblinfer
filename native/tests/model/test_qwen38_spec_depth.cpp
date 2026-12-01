@@ -122,6 +122,12 @@ int main(int argc, char** argv) {
   std::vector<int> greedy;
   double greedy_s = 0.0;
   const bool samepass = std::getenv("QWEN38_MTP_SAMEPASS") != nullptr;
+  // QWEN38_MTP_NORESTORE=1: the spec loop's forced per-round checkpoint_gdn() would clobber the
+  // samepass boundary snapshot (the comment at the boundary checkpoint relies on k<=4 never calling
+  // it — measured 2026-12-01: greedy resumed at the last round's state, corrupt idx1). In norestore
+  // mode the greedy arm therefore runs FIRST, on the pristine post-prefill state, and the boundary
+  // checkpoint — still intact — restores before the spec loop. Default path ordering is unchanged.
+  const bool norestore = std::getenv("QWEN38_MTP_NORESTORE") != nullptr;
   {
     qwen::Decoder dec;
     if (!dec.init(arena, max_pos, &error)) {
@@ -155,6 +161,31 @@ int main(int argc, char** argv) {
         return 1;
       }
       dec.checkpoint_gdn();
+    }
+    // The samepass greedy arm, shared by both arm orderings (norestore runs it BEFORE the spec loop,
+    // because the loop's forced checkpointing clobbers this boundary snapshot).
+    auto run_greedy_arm = [&](int gseed) {
+      greedy.push_back(gseed);
+      int gtok = gseed;
+      const auto t1 = std::chrono::steady_clock::now();
+      for (int i = 0; i < gen; ++i) {
+        int next = -1;
+        if (!dec.step(gtok, L + i + 1, &next, &error)) {
+          std::printf("FAIL samepass greedy step %d: %s\n", i, error.c_str());
+          return false;
+        }
+        greedy.push_back(next);
+        gtok = next;
+      }
+      greedy_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count();
+      std::printf("INFO greedy (samepass): %zu tokens in %.2f s = %.2f tok/s at depth %d\n", greedy.size(),
+                  greedy_s, double(greedy.size()) / (greedy_s > 0 ? greedy_s : 1.0), L);
+      std::fflush(stdout);
+      return true;
+    };
+    if (samepass && norestore) {
+      if (!run_greedy_arm(seed)) return 1;
+      dec.restore_gdn();  // boundary snapshot still pristine; spec loop may clobber it from here on
     }
 
     float* stash[2] = {nullptr, nullptr};
@@ -209,8 +240,7 @@ int main(int argc, char** argv) {
       const int w = int(W.size());
       // QWEN38_MTP_NORESTORE=1: skip the row-snapshot rewind and force checkpoint+replay instead —
       // isolates snapshot-extraction bits from live-sequential state (the mid-idx35 suspect after
-      // the unify hidden-bits leg showed pair rows are width-bitwise 0/600).
-      static const bool norestore = std::getenv("QWEN38_MTP_NORESTORE") != nullptr;
+      // the unify hidden-bits leg showed pair rows are width-bitwise 0/600). Flag declared above.
       const bool ckpt_needed = w > 5 || norestore;
       if (ckpt_needed) {
         if (!dec.ensure_checkpoint(&error)) {
@@ -218,6 +248,7 @@ int main(int argc, char** argv) {
           return 1;
         }
         dec.checkpoint_gdn();
+        cudaDeviceSynchronize();  // probe ordering: ckpt copy must see every prior stream's writes
       }
       std::vector<int> m(std::size_t(w), -1);
       if (!dec.step_batch(W.data(), w, p, m.data(), &error)) {
@@ -247,6 +278,9 @@ int main(int argc, char** argv) {
         dr.restore_rows(p, w);
         if (norestore || !dec.restore_gdn_row(a)) {
           dec.restore_gdn();
+          cudaDeviceSynchronize();  // probe ordering: restore before replay reads the state; also
+                                    // drains the verify window so the replay cannot reuse an in-flight
+                                    // exchange slot (decoder.cu:494 keys slots on the pair index)
           std::vector<int> sub(W.begin(), W.begin() + a + 1);
           std::vector<int> msub(std::size_t(a + 1), -1);
           if (!dec.step_batch(sub.data(), a + 1, p, msub.data(), &error)) {
@@ -275,7 +309,7 @@ int main(int argc, char** argv) {
       if (p >= max_pos - k) break;
     }
     spec_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    if (samepass) {
+    if (samepass && !norestore) {
       dec.restore_gdn();  // back to the post-prefill boundary; KV rows >= L get overwritten before reads
       const int gseed = seed;
       greedy.push_back(gseed);
