@@ -208,6 +208,18 @@ margin-top2 readout optional (the bimodal split already isolates the mechanisms)
 k=4 tally running (lock-held) to close the E(3)>E(4) story: prediction is alpha_1(k4) != 22/25
 (stream branches early via width flips); equal alpha_1 would mean a round-accounting bug instead.
 
+### E(3)>E(4) RESOLVED — monotonicity assumed the very property item 5 removes
+E(k) monotone in k requires the verify row answers m[] to be WIDTH-invariant. step_batch computes
+m[] with count=pos0+w (split boundaries move with window width) -> width-4 m[j] != width-3 m[j] at
+the 1e-4 class = exactly the measured B-vs-C axis in unify4 (11/600 = 1.8% of answers flip with
+verify width). A flipped m[j] changes accept counts per round; the two runs' round streams diverge
+while EACH stays internally consistent (spec==its greedy, 64/64 both rows: k=3 25 rounds E=2.64,
+k=4 29 rounds E=2.28). So R7/R8's "impossible sweep" was correct arithmetic over a false premise —
+cross-k E comparison is meaningless until width-uniform m[] lands (item 5 slice 2). The k=3 champion
+row stands; the k optimum must be re-derived AFTER width-uniform verify, in one sweep.
+(Note: an intermediate "k=4 70.77/E2.79" monitor row was retracted — the file proved mid-run at
+read time; the genuine rerun is in flight and becomes the canonical post-split k=4 row.)
+
 ### mb-M4 (measured, supersedes the residual fits) — chunk-64 Ffma prefill @117k, 1828 chunks
 `prefill-only: 116,984 ids in 751.72 s = 155.6 tok/s` (my prefill-only~207 guess: WRONG, depth costs;
 `R11's flash=+3-4%: REFUTED by measurement`). Stage totals (event-pair, serialized run):
