@@ -239,3 +239,11 @@ ingine_add_test(NAME model_qwen38_chunk_audit SOURCES test_qwen38_chunk_audit.cp
   LIBS qwen38_decoder qwen38_prefill qwen38_batch qwen38_uploader qwen38_collective qwen38_attn qwen38_placement qwen38_names
        ingine_core ingine_kernels_gdn ingine_kernels_quant ingine_kernels_dense_ops CUDA::cudart
   GPU MODEL TIMEOUT 3600)
+
+# Item-5 acceptance probe (M5/R4): teacher-forced divergence counts + rates across scalar step(),
+# step_batch(n=1), and step_batch(n=4) verify windows — decides whether path unification is plumbing
+# or numerics work. Sequential triple load.
+ingine_add_test(NAME model_qwen38_unify_probe SOURCES test_qwen38_unify_probe.cpp
+  LIBS qwen38_decoder qwen38_prefill qwen38_batch qwen38_uploader qwen38_collective qwen38_attn qwen38_placement qwen38_names
+       ingine_core ingine_kernels_gdn ingine_kernels_quant ingine_kernels_dense_ops CUDA::cudart
+  GPU MODEL TIMEOUT 1200)

@@ -118,6 +118,7 @@ int main(int argc, char** argv) {
   std::vector<int> specStream;  // element i = token at position L+i
   double spec_s = 0.0;
   int spec_rounds = 0, e_hits = 0;
+  int acc_att[8] = {0}, acc_hit[8] = {0};  // R8 per-depth acceptance tally
   std::vector<int> greedy;
   double greedy_s = 0.0;
   const bool samepass = std::getenv("QWEN38_MTP_SAMEPASS") != nullptr;
@@ -222,6 +223,14 @@ int main(int argc, char** argv) {
       int a = 0;
       while (a + 1 < w && W[size_t(a + 1)] == m[size_t(a)]) ++a;
       e_hits += a + 1;
+      // R8 tally: per-draft-position attempt/hit counts, so alpha_1..alpha_k are comparable across
+      // runs and the E(3)>E(4) monotonicity flag can be localized to a position (or to the verify
+      // width itself: step_batch attention cuts at count=pos0+n, so m[] differs 1e-4-class between
+      // window widths — accept rates across k are only same-run comparable until item 5 lands).
+      for (int i = 0; i + 1 < w && i < 7; ++i) {
+        ++acc_att[i];
+        if (a > i) ++acc_hit[i];
+      }
       for (int j = 0; j <= a && int(specStream.size()) < gen + 1; ++j) specStream.push_back(W[size_t(j)]);
       if (a + 1 < w) {
         dr.restore_rows(p, w);
@@ -326,6 +335,10 @@ int main(int argc, char** argv) {
   std::printf("INFO spec: %d tokens in %d rounds, %.2f tok/s at depth %d (E=%.2f)\n", gen, spec_rounds,
               double(gen + 1) / (spec_s > 0 ? spec_s : 1.0), L,
               spec_rounds ? double(e_hits) / spec_rounds : 0.0);
+  std::printf("INFO accept tally (per draft position):");
+  for (int i = 0; i < 7; ++i)
+    if (acc_att[i]) std::printf(" a%d=%d/%d", i + 1, acc_hit[i], acc_att[i]);
+  std::printf(" | e_hits=%d rounds=%d\n", e_hits, spec_rounds);
   check(bad < 0, "spec stream identical to greedy at depth (first diverge: " + std::to_string(bad) + ")");
   std::printf(ok_all ? "ALL PASS\n" : "FAILURES\n");
   qwen::free_text_arena(&arena);
