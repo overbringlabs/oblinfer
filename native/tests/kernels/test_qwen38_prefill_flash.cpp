@@ -802,8 +802,12 @@ int bench_mode(int impl = attn::kAttnFfma) {
       for (int q : (impl == attn::kAttnMma ? std::vector<int>{NARROW} : std::vector<int>{WIDE, NARROW})) {
         const int tile = q;
         const int tiles = (n + tile - 1) / tile;
+        // L4-review fix: the mma launch grid is (head groups, 16-row tiles, splits), NOT one block per
+        // head — pricing it with H*tiles over-filled the wave filter and rejected every mma plan.
+        const bool is_mma = impl == attn::kAttnMma;
+        const int mma_blocks = is_mma ? (H / (H / KV)) * ((n + 15) / 16) : 0;
         for (int splits : {1, 2, 4, 8, 16, 32}) {
-          const int blocks = H * tiles * splits;
+          const int blocks = is_mma ? mma_blocks * splits : H * tiles * splits;
           // A plan under one wave leaves SMs idle; past eight waves the columns are too short to be worth it.
           if (blocks < sms || blocks > 8 * sms) continue;
           if (std::size_t(H) * n * splits > partial.count) continue;

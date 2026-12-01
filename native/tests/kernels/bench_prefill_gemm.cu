@@ -708,6 +708,22 @@ void prod_dense(const char* name, pk::PrefillWeight type, int n, int k, int reps
     const double ms_f = time_ms([&] { CHECK(pk::prefill_gemm(a, 0)); }, reps);
     a.mode = pk::PrefillGemm::MmaF16;
     const double ms_m = time_ms([&] { CHECK(pk::prefill_gemm(a, 0)); }, reps);
+    // M2 (round-2 review L1): the dense Fp4Mma column — the shape the grouped-table label never covered.
+    double ms_4 = -1.0, d4 = -1.0;
+    if (type == pk::PrefillWeight::Nvfp4 && !g_sanitize) {
+      a.mode = pk::PrefillGemm::Fp4Mma;
+      a.input_scale = 1.0f;
+      ms_4 = time_ms([&] { CHECK(pk::prefill_gemm(a, 0)); }, reps);
+      const int cm4 = m < 8 ? m : 8;
+      gemv_rows(cm4, ref);
+      a.m = cm4;
+      CHECK(cudaMemset(y, 0, std::size_t(cm4) * n * 4));
+      CHECK(pk::prefill_gemm(a, 0));
+      CHECK(cudaDeviceSynchronize());
+      d4 = rel_diff(y, ref, std::size_t(cm4) * n);
+      a.m = m;
+      a.mode = pk::PrefillGemm::MmaF16;
+    }
     // The reference pass is still resident: compare one tile's worth of rows for exactness.
     const int cmp_m = m < 8 ? m : 8;
     gemv_rows(cmp_m, ref);
@@ -726,6 +742,9 @@ void prod_dense(const char* name, pk::PrefillWeight type, int n, int k, int reps
                 m, ms_g / m, ms_f, m / (ms_f / 1e3), flops / (ms_f / 1e3) / 1e12,
                 (wbytes + sbytes) / (ms_f / 1e3) / 1e9, 100.0 * ms_d / ms_f, ms_m, m / (ms_m / 1e3),
                 flops / (ms_m / 1e3) / 1e12, 100.0 * ms_d / ms_m, cmp_m, db, dm);
+    if (ms_4 >= 0)
+      std::printf("       |   fp4 %7.3f %7.0f tok/s %6.1f TFLOP/s  %3.0f%% flr  (chk %.1e)\n", ms_4,
+                  m / (ms_4 / 1e3), flops / (ms_4 / 1e3) / 1e12, 100.0 * ms_d / ms_4, d4);
   }
   CHECK(cudaFree(w));
   if (s) CHECK(cudaFree(s));
@@ -1208,6 +1227,8 @@ int main() {
   if (want("in_proj_qkv")) prod_dense("gdn in_proj_qkv", pk::PrefillWeight::Fp8, 8192, 2048, reps);
   if (want("o_proj")) prod_dense("attn o_proj", pk::PrefillWeight::Fp8, 2048, 4096, reps);
   if (want("router")) prod_dense("mlp gate (router)", pk::PrefillWeight::Bf16, 256, 2048, reps);
+  if (want("mlp_up")) prod_dense("mlp up", pk::PrefillWeight::Nvfp4, 17408, 5120, reps);
+  if (want("mlp_down")) prod_dense("mlp down", pk::PrefillWeight::Nvfp4, 5120, 17408, reps);
   if (want("lm_head")) prod_dense("lm_head", pk::PrefillWeight::Nvfp4, 248320, 2048, reps);
   if (want("narrow")) prod_narrow(reps);
   if (want("moe")) prod_moe(reps);
