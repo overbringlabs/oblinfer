@@ -97,27 +97,6 @@ aware:   qwen38-parity + nemotron blocks foreign and untouched; native/src/arch/
          dirty by someone else — left alone. llama-swap outranks; nothing pushed.
 ```
 
-```
-## agent: lfm3-eval   since: 2026-12-02T00:1xZ (local)
-writing: knowledge/lean-agent-flow/{IN_FLIGHT.md,PROGRESS.md,TODO.md,DECISIONS.md,todo/20261202_lfm3-pack-build.md,
-         decisions/20261202_lfm3-eval-go.md,plans/20261202_lfm3-eval.md}
-         ~/git/llama.cpp-51ab45e (fresh sm_120 build of current mainline) + /tmp/lfm3/*.json
-         (NOTE: this workstation IS turbo — hostname verified; no ssh hop needed)
-next:    (only native/src/arch/lfm3/** + tests/model lfm3 files — no shared surfaces)
-scope:   eval DONE (4437fec). OPERATOR GO 2026-12-02 (Isaak, ruling A + addendum): build arch/lfm3,
-         GGUF-FIRST MULTI-QUANT (Q8_0 + NVFP4), single-card, on THIS box (D-20261202-02).
-         Steps 0-7 DONE: ids gate PASSED — q8 short 64/64, q8 32k soft (near-tie flip at gen25,
-         anchor id at engine rank 1), nvfp4 report-only. Two convention fixes landed: q8_gemv ->
-         llama q8_1 W8A8 numerics (quantize.cu/vecdotq.cuh) and rope_freqs = FACTOR tensor
-         (divide; partial baked as 1e30 mask). Lesson L-20261202-02 banked. Fast suite 6/6 + tree
-         build clean. Step 8 in flight: graphable kernels DONE (device pos/token cells; raw capture
-         idiom like inkling, not core DecodeGraph; split-K flash-decode — 32k tg within 14 % of
-         depth-400); vectorized dp4a q8_gemv DONE (238-271 GB/s); loader group-fusion (qkv, gate|up)
-         built. RUNS PARALLEL per Isaak's ruling: bench GPU0 (= banked llama rows' card), ids GPU1.
-         Logs /tmp/bench-gpu0.log + /tmp/ids-gpu1.log. Plan: plans/20261202_lfm3-pack.md.
-aware:   leverexec released supra cards — this slice stays on turbo anyway (operator named it).
-         turbo llama-swap outranks, never kill; bench runs held per-run on GPU0 (G0 desktop card), <=5 min each.
-```
 
 ```
 ## agent: inkling-ep-verify   since: 2026-12-02T~now

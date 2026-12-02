@@ -41,6 +41,14 @@ std::vector<T> fetch_as(const void* p, std::size_t elems) {
     return o;
 }
 
+// device int cell for the graphable pos argument
+int* dcell(int v) {
+    int* d = nullptr;
+    cudaMalloc(&d, sizeof(int));
+    cudaMemcpy(d, &v, sizeof(int), cudaMemcpyHostToDevice);
+    return d;
+}
+
 double rms_norm_ref(const float* x, const float* w, int d, double* out) {  // returns ms
     double ss = 0;
     for (int i = 0; i < HEAD_DIM; ++i) ss += double(x[i]) * x[i];
@@ -103,8 +111,9 @@ void test_norm_rope() {
     cudaMalloc(&dfr, fr.size() * 4); cudaMemcpy(dfr, fr.data(), fr.size() * 4, cudaMemcpyHostToDevice);
     cudaMalloc(&dqo, q.size() * 4);
     cudaMalloc(&dkc, (std::size_t(pos) + 1) * KV_HEADS * HEAD_DIM * 4);
-    CHECK(norm_rope_store(dq, dk, nullptr, dqn, dkn, dfr, float(ts_full), EPS, pos, dqo,
-                          dkc + std::size_t(pos) * 512, nullptr, 0) == cudaSuccess);
+    int* dpos = dcell(pos);
+    CHECK(norm_rope_store(dq, dk, nullptr, dqn, dkn, dfr, float(ts_full), EPS, dpos, 0, dqo, dkc,
+                          nullptr, 0) == cudaSuccess);
     CHECK(cudaDeviceSynchronize() == cudaSuccess);
 
     std::vector<float> q_gpu(q.size()), k_gpu(k.size());
@@ -116,14 +125,15 @@ void test_norm_rope() {
 
     // swa path: no factor tensor, theta_scale of 1e4
     for (int h = 0; h < HEADS; ++h) norm_rope_oracle(&q[h * HEAD_DIM], qn.data(), ts_swa, nullptr, pos, &q_ref[h * HEAD_DIM]);
-    CHECK(norm_rope_store(dq, dk, nullptr, dqn, dkn, nullptr, float(ts_swa), EPS, pos, dqo,
-                          dkc + std::size_t(pos) * 512, nullptr, 0) == cudaSuccess);
+    CHECK(norm_rope_store(dq, dk, nullptr, dqn, dkn, nullptr, float(ts_swa), EPS, dpos, 0, dqo, dkc,
+                          nullptr, 0) == cudaSuccess);
     CHECK(cudaDeviceSynchronize() == cudaSuccess);
     cudaMemcpy(q_gpu.data(), dqo, q.size() * 4, cudaMemcpyDeviceToHost);
     const double ws = worst_rel(q_gpu, q_ref);
     CHECK(ws < 2e-4);
     std::fprintf(stderr, "norm_rope swa(runtime theta): q %.2e\n", ws);
 
+    cudaFree(dpos);
     cudaFree(dq); cudaFree(dk); cudaFree(dqn); cudaFree(dkn); cudaFree(dfr); cudaFree(dqo); cudaFree(dkc);
 }
 
@@ -183,7 +193,12 @@ void test_decode(int n_valid, int pos, bool ring) {
     cudaMalloc(&dv, vcache.size() * 4); cudaMemcpy(dv, vcache.data(), vcache.size() * 4, cudaMemcpyHostToDevice);
     cudaMalloc(&dg, gate.size() * 4); cudaMemcpy(dg, gate.data(), gate.size() * 4, cudaMemcpyHostToDevice);
     cudaMalloc(&dy, q.size() * 4);
-    CHECK(attn_decode(dq, dk, dv, dg, n_valid, pos, ring ? SWA_WINDOW : 0, dy, 0) == cudaSuccess);
+    int* dpos = dcell(pos);
+    const int maxch = (std::max(pos + 1, n_valid) + ATTN_CHUNK - 1) / ATTN_CHUNK + 1;
+    float *sm, *sl, *so;
+    cudaMalloc(&sm, HEADS * maxch * 4); cudaMalloc(&sl, HEADS * maxch * 4);
+    cudaMalloc(&so, std::size_t(HEADS) * maxch * HEAD_DIM * 4);
+    CHECK(attn_decode(dq, dk, dv, dg, dpos, ring ? SWA_WINDOW : 0, sm, sl, so, maxch, dy, 0) == cudaSuccess);
     CHECK(cudaDeviceSynchronize() == cudaSuccess);
     std::vector<float> y_gpu(q.size());
     cudaMemcpy(y_gpu.data(), dy, q.size() * 4, cudaMemcpyDeviceToHost);
@@ -191,6 +206,8 @@ void test_decode(int n_valid, int pos, bool ring) {
     const double w = worst_rel(y_gpu, y_f);
     CHECK(w < 5e-5);
     std::fprintf(stderr, "attn_decode n=%d pos=%d ring=%d: %.2e\n", n_valid, pos, int(ring), w);
+    cudaFree(sm); cudaFree(sl); cudaFree(so);
+    cudaFree(dpos);
     cudaFree(dq); cudaFree(dk); cudaFree(dv); cudaFree(dg); cudaFree(dy);
 }
 
@@ -212,6 +229,10 @@ void real_chain(Lfm3Weights& W, int il, bool swa) {
 
     std::mt19937 rng(808 + il);
     std::uniform_real_distribution<float> uf(-1.f, 1.f);
+    float* sm2 = nullptr;
+    float* sl2 = nullptr;
+    float* so2 = nullptr;
+    int mc2 = 0;
 
     // host plane copies for the cpu chain
     auto q8 = [&](const Entry& e) {
@@ -244,6 +265,7 @@ void real_chain(Lfm3Weights& W, int il, bool swa) {
     cudaMalloc(&dx, HIDDEN * 4);
     cudaMalloc(&dzq, HEADS * HEAD_DIM * 4); cudaMalloc(&dzk, KV_HEADS * HEAD_DIM * 4);
     cudaMalloc(&dzv, KV_HEADS * HEAD_DIM * 4); cudaMalloc(&dzc, HEADS * 4);
+    int* dpos_dev = dcell(0);
 
     // host accumulators for the oracle chain
     std::vector<std::vector<float>> hq(2), hk(2), hv(2), hg(2), hout(2);
@@ -263,10 +285,11 @@ void real_chain(Lfm3Weights& W, int il, bool swa) {
         CHECK(q8_gemv(a, 0) == cudaSuccess);
         a.rows = wg.rows; a.cols = wg.cols; a.w = static_cast<const std::int8_t*>(wg.data); a.sc = static_cast<const std::uint16_t*>(wg.scales); a.y = dzc;
         CHECK(q8_gemv(a, 0) == cudaSuccess);
-        const std::size_t row_off = std::size_t(swa ? (t % SWA_WINDOW) : t) * KV_HEADS * HEAD_DIM;
         const float ts = swa ? powf(ROPE_THETA_SWA, -2.0f / HEAD_DIM) : powf(ROPE_THETA_FULL, -2.0f / HEAD_DIM);
-        CHECK(norm_rope_store(dzq, dzk, dzv, dqn, dkn, swa ? nullptr : dfr, ts, EPS, t,
-                              dq, dqc + row_off, dvc + row_off, 0) == cudaSuccess);
+        const int tv = t;
+        cudaMemcpy(dpos_dev, &tv, sizeof(int), cudaMemcpyHostToDevice);  // row from the cell (ring math in-kernel)
+        CHECK(norm_rope_store(dzq, dzk, dzv, dqn, dkn, swa ? nullptr : dfr, ts, EPS, dpos_dev,
+                              swa ? SWA_WINDOW : 0, dq, dqc, dvc, 0) == cudaSuccess);
         CHECK(cudaDeviceSynchronize() == cudaSuccess);
 
         // host mirror of this step
@@ -279,10 +302,16 @@ void real_chain(Lfm3Weights& W, int il, bool swa) {
         h.rows = wv.rows; h.w = v8w.data(); h.sc = v8s.data(); h.y = hv[t].data(); q8_gemv_cpu(h);
         h.rows = wg.rows; h.w = g8w.data(); h.sc = g8s.data(); h.y = hg[t].data(); q8_gemv_cpu(h);
 
-        // GPU second token needs attention over the accumulated cache
+        // GPU second token needs attention over the accumulated cache (dpos_dev already holds 1)
         if (t == 1) {
-            const int nvalid = swa ? 2 : 2;  // two tokens both ways (window 256 >> 2)
-            CHECK(attn_decode(dq, dqc, dvc, dzc, nvalid, 1, swa ? SWA_WINDOW : 0, dy, 0) == cudaSuccess);
+            if (!sm2) {  // split-K scratch, one pair per decoder is fine in this serial test
+              const int maxch2 = (SWA_WINDOW + ATTN_CHUNK - 1) / ATTN_CHUNK + 1;
+              cudaMalloc(&sm2, HEADS * maxch2 * 4); cudaMalloc(&sl2, HEADS * maxch2 * 4);
+              cudaMalloc(&so2, std::size_t(HEADS) * maxch2 * HEAD_DIM * 4);
+              mc2 = maxch2;
+            }
+            CHECK(attn_decode(dq, dqc, dvc, dzc, dpos_dev, swa ? SWA_WINDOW : 0, sm2, sl2, so2, mc2,
+                              dy, 0) == cudaSuccess);
             CHECK(cudaDeviceSynchronize() == cudaSuccess);
             std::vector<float> y_gpu(HEADS * HEAD_DIM);
             cudaMemcpy(y_gpu.data(), dy, y_gpu.size() * 4, cudaMemcpyDeviceToHost);
@@ -328,6 +357,8 @@ void real_chain(Lfm3Weights& W, int il, bool swa) {
         }
     }
 
+    cudaFree(dpos_dev);
+    cudaFree(sm2); cudaFree(sl2); cudaFree(so2);
     cudaFree(dq); cudaFree(dk); cudaFree(dv); cudaFree(dgate); cudaFree(dqn); cudaFree(dkn);
     if (!swa) cudaFree(dfr);
     cudaFree(dqc); cudaFree(dvc); cudaFree(dy); cudaFree(dwo);

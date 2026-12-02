@@ -7,6 +7,7 @@
 #include "arch/lfm3/model/model_data.h"
 #include "core/gguf.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -86,10 +87,26 @@ Lfm3Weights::Lfm3Weights(const std::filesystem::path& gguf) {
     throw std::runtime_error(std::move(msg));
   }
 
-  // plan the arena; .scale scalars attach to their base entry, .input_scale never loads
+  // plan the arena; .scale scalars attach to their base entry, .input_scale never loads.
+  // Group placement (step 8): q|k|v|gate and gate|up members get adjacent cluster keys so their
+  // planes land back-to-back (all sizes are 256-multiples -> bump allocation = zero padding gaps).
   std::vector<Plan> plans;
   std::map<long, float> scales;
   std::size_t total = 0;
+  int seq = 0;
+  const auto cluster_key = [](const TensorKey& ck, int ord) {
+    const int l = ck.layer;
+    switch (ck.role) {
+      case Role::AttnQ: return 100000 + 4 * l + 0;
+      case Role::AttnK: return 100000 + 4 * l + 1;
+      case Role::AttnV: return 100000 + 4 * l + 2;
+      case Role::AttnGate: return 100000 + 4 * l + 3;
+      case Role::FfnGate: return 200000 + 2 * l + 0;
+      case Role::FfnUp: return 200000 + 2 * l + 1;
+      default: return 300000 + ord;
+    }
+  };
+  std::vector<std::pair<int, Plan>> ordered;
   for (const auto& gt : f.tensors()) {
     const auto ck = *classify(gt.name);
     if (ck.role == Role::InputScale) continue;
@@ -120,6 +137,11 @@ Lfm3Weights::Lfm3Weights(const std::filesystem::path& gguf) {
       default:
         throw std::runtime_error("lfm3 loader: unsupported tensor type for " + gt.name);
     }
+    ordered.emplace_back(cluster_key(ck, seq++), p);
+  }
+  std::stable_sort(ordered.begin(), ordered.end(),
+                   [](const auto& a, const auto& b) { return a.first < b.first; });
+  for (auto& [kord, p] : ordered) {
     p.data_off = total;
     total = align256(total + p.data_bytes);
     if (p.scale_bytes) {
@@ -187,6 +209,48 @@ Lfm3Weights::Lfm3Weights(const std::filesystem::path& gguf) {
     e.scales = p.scale_bytes ? out + p.scale_off : nullptr;
     if (const auto sit = scales.find(key(p.key.role, p.key.layer)); sit != scales.end()) e.scale = sit->second;
     t_.insert_or_assign(key(p.key.role, p.key.layer), e);
+  }
+
+  // group descriptors (q8-only bundles; contiguity re-checked, not assumed)
+  const auto data_bytes = [](const Entry& e) {
+    switch (e.stored) {
+      case Stored::F32: return std::size_t(e.rows) * e.cols * 4;
+      case Stored::Q8: return std::size_t(e.rows) * e.cols;
+      case Stored::Nvfp4: return std::size_t(e.rows) * e.cols / 2;
+    }
+    return std::size_t(0);
+  };
+  const auto scale_bytes = [](const Entry& e) {
+    switch (e.stored) {
+      case Stored::Q8: return std::size_t(e.rows) * e.cols / 32 * 2;
+      case Stored::Nvfp4: return std::size_t(e.rows) * e.cols / 16;
+      default: return std::size_t(0);
+    }
+  };
+  const auto next_eq = [&](const Entry& a, const Entry& b) {
+    return (const std::uint8_t*)b.data == (const std::uint8_t*)a.data + data_bytes(a) &&
+           a.cols == b.cols && a.stored == b.stored &&
+           (scale_bytes(a) == 0 ||
+            (const std::uint8_t*)b.scales == (const std::uint8_t*)a.scales + scale_bytes(a));
+  };
+  qkv_.assign(LAYERS, Group{});
+  gateup_.assign(LAYERS, Group{});
+  for (int l = 0; l < LAYERS; ++l) {
+    if (!is_attn_layer(l)) continue;
+    const Entry& q = at(Role::AttnQ, l);
+    const Entry& k = at(Role::AttnK, l);
+    const Entry& v = at(Role::AttnV, l);
+    const Entry& g = at(Role::AttnGate, l);
+    if (q.stored == Stored::Q8 && next_eq(q, k) && next_eq(k, v) && next_eq(v, g)) {
+      qkv_[l] = {q.data, q.scales, q.rows + k.rows + v.rows + g.rows, q.cols};
+    }
+  }
+  for (int l = 0; l < LAYERS; ++l) {
+    const Entry& gg = at(Role::FfnGate, l);
+    const Entry& uu = at(Role::FfnUp, l);
+    if (gg.stored == Stored::Q8 && uu.stored == Stored::Q8 && gg.cols == uu.cols && next_eq(gg, uu)) {
+      gateup_[l] = {gg.data, gg.scales, gg.rows + uu.rows, gg.cols};
+    }
   }
 
   load_ms_ = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();

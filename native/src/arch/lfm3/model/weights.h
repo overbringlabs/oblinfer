@@ -28,6 +28,17 @@ namespace ingine::arch::lfm3 {
 
 enum class Stored : std::uint8_t { F32, Q8, Nvfp4 };
 
+// Contiguous same-cols plane bundle executed as ONE q8 GEMV (step 8 launch-count fusion):
+//   qkv_group(l)   = attn_q | attn_k | attn_v | attn_gate  (rows 2048+512+512+16, cols 2048)
+//   gateup_group(l)= ffn_gate | ffn_up                     (rows 7680+7680, cols 2048; q8 files only)
+// The loader places members back-to-back and validates byte contiguity at construction.
+struct Group {
+  const void* data = nullptr;
+  const void* scales = nullptr;
+  int rows = 0;
+  int cols = 0;
+};
+
 struct Entry {
   Stored stored;
   const void* data = nullptr;   // F32: float[ne]; Q8: int8[r,c]; Nvfp4: uint8[r,c/2]
@@ -49,11 +60,14 @@ class Lfm3Weights {
 
   [[nodiscard]] const Entry& at(Role role, int layer = -1) const;  // throws when absent
   [[nodiscard]] bool has(Role role, int layer = -1) const;
+  [[nodiscard]] const Group& qkv_group(int layer) const { return qkv_[layer]; }   // valid rows>0
+  [[nodiscard]] const Group& gateup_group(int layer) const { return gateup_[layer]; }
   [[nodiscard]] std::size_t device_bytes() const noexcept { return bytes_; }
   [[nodiscard]] double load_ms() const noexcept { return load_ms_; }
 
  private:
   std::map<long, Entry> t_;  // key = role * 64 + (layer + 1)
+  std::vector<Group> qkv_, gateup_;  // indexed by layer
   void* dev_ = nullptr;
   std::size_t bytes_ = 0;
   double load_ms_ = 0.0;

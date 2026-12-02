@@ -1,7 +1,7 @@
-// Eager decoder: see decoder.h for the pinned op order. Every unit below carries its own fp64-oracle
-// gate (q8/nvfp4 gemv, shortconv, norm_rope_store, attn_decode); this file is wiring plus three tiny
-// kernels (q8 embedding gather, residual add, swiglu). Logits go to the host every step (also feeds
-// the debug/KL path); the step-8 graph restructures that.
+// Eager + graph decoder. See decoder.h for the pinned conventions. launch_step() is the single
+// source of truth for the per-token sequence: eager steps and the captured graph execute exactly it,
+// reading token/pos from d_ctl_. Everything runs on s_ (capture forbids the legacy stream);
+// readback memcpys target pinned staging so they are legal inside the graph.
 
 #include "model/decoder.h"
 
@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <stdexcept>
 
 namespace ingine::arch::lfm3 {
@@ -24,11 +25,15 @@ namespace {
 
 std::size_t align256(std::size_t v) { return (v + 255) & ~std::size_t(255); }
 
+// d_ctl: [0]=token (advance writes argmax here), [1]=pos, [2]=argmax out
+__global__ void advance_kernel(int* ctl) { ctl[0] = ctl[2]; ctl[1] += 1; }
+
 __global__ void emb_gather_kernel(const std::int8_t* __restrict__ w, const std::uint16_t* __restrict__ sc,
-                                  int tok, float* __restrict__ out) {
+                                  const int* tok, float* __restrict__ out) {
   const int d = blockIdx.x * 256 + threadIdx.x;
-  const float s = __half2float(*reinterpret_cast<const __half*>(&sc[std::size_t(tok) * (HIDDEN / 32) + d / 32]));
-  out[d] = s * float(w[std::size_t(tok) * HIDDEN + d]);
+  const int t = *tok;
+  const float s = __half2float(*reinterpret_cast<const __half*>(&sc[std::size_t(t) * (HIDDEN / 32) + d / 32]));
+  out[d] = s * float(w[std::size_t(t) * HIDDEN + d]);
 }
 
 __global__ void add_kernel(float* __restrict__ x, const float* __restrict__ y) {
@@ -42,13 +47,13 @@ __global__ void swiglu_kernel(const float* __restrict__ g, const float* __restri
   a[i] = (g[i] / (1.0f + expf(-g[i]))) * u[i];
 }
 
-void sync_or_throw(const char* where) {
-  const cudaError_t e = cudaDeviceSynchronize();
+void sync_or_throw(const char* where, cudaStream_t s) {
+  const cudaError_t e = cudaStreamSynchronize(s);
   if (e != cudaSuccess) throw std::runtime_error(std::string("lfm3 decoder: ") + where + ": " +
                                                  cudaGetErrorString(e));
 }
 
-// llama.cpp host math: theta_scale = powf(freq_base, -2.0f/n_dims), n_dims = HEAD_DIM (128)
+// llama.cpp host math: theta_scale = powf(base, -2.0f/n_dims), n_dims = HEAD_DIM (128)
 float tscale(float base) { return powf(base, -2.0f / float(HEAD_DIM)); }
 
 } // namespace
@@ -67,24 +72,24 @@ Lfm3Decoder::Lfm3Decoder(const std::filesystem::path& gguf, int max_ctx, int dev
     ws = align256(ws + bytes);
     return at;
   };
+  // qkv slice layout (group-fused GEMV output): q[2048] | k[512] | v[512] | gate[16]
+  constexpr int QKV_ROWS = HEADS * HEAD_DIM + 2 * KV_HEADS * HEAD_DIM + HEADS;  // 3088
   const std::size_t o_x = take(HIDDEN * 4), o_n1 = take(HIDDEN * 4), o_h = take(HIDDEN * 4),
-                    o_q = take(HEADS * HEAD_DIM * 4), o_k = take(KV_HEADS * HEAD_DIM * 4),
-                    o_v = take(KV_HEADS * HEAD_DIM * 4), o_g = take(HEADS * 4), o_z = take(3 * HIDDEN * 4),
-                    o_y = take(HIDDEN * 4), o_fg = take(FFN * 4), o_fu = take(FFN * 4),
-                    o_act = take(FFN * 4), o_log = take(std::size_t(VOCAB) * 4);
+                    o_q = take(QKV_ROWS * 4), o_z = take(3 * HIDDEN * 4), o_y = take(HIDDEN * 4),
+                    o_gu = take(2 * FFN * 4), o_act = take(FFN * 4), o_log = take(std::size_t(VOCAB) * 4);
   if (cudaMalloc(&ws_, ws) != cudaSuccess) throw std::runtime_error("lfm3 decoder: workspace alloc failed");
   auto* base = static_cast<std::uint8_t*>(ws_);
   x_ = reinterpret_cast<float*>(base + o_x);
   n1_ = reinterpret_cast<float*>(base + o_n1);
   h_ = reinterpret_cast<float*>(base + o_h);
-  q_ = reinterpret_cast<float*>(base + o_q);
-  kraw_ = reinterpret_cast<float*>(base + o_k);
-  vraw_ = reinterpret_cast<float*>(base + o_v);
-  g_ = reinterpret_cast<float*>(base + o_g);
+  q_ = reinterpret_cast<float*>(base + o_q);  // qkv group output: 3088 contiguous rows
+  kraw_ = q_ + HEADS * HEAD_DIM;
+  vraw_ = kraw_ + KV_HEADS * HEAD_DIM;
+  g_ = vraw_ + KV_HEADS * HEAD_DIM;
   z_ = reinterpret_cast<float*>(base + o_z);
   y_ = reinterpret_cast<float*>(base + o_y);
-  fg_ = reinterpret_cast<float*>(base + o_fg);
-  fu_ = reinterpret_cast<float*>(base + o_fu);
+  fg_ = reinterpret_cast<float*>(base + o_gu);  // gate|up group output: 2*FFN rows
+  fu_ = fg_ + FFN;
   act_ = reinterpret_cast<float*>(base + o_act);
   logits_ = reinterpret_cast<float*>(base + o_log);
   hl_.assign(VOCAB, 0.f);
@@ -104,6 +109,17 @@ Lfm3Decoder::Lfm3Decoder(const std::filesystem::path& gguf, int max_ctx, int dev
     cudaFree(vc_);
     throw std::runtime_error("lfm3 decoder: conv state alloc failed");
   }
+  maxch_ = (max_ctx + ATTN_CHUNK - 1) / ATTN_CHUNK + 1;
+  if (cudaMalloc(&sm_, std::size_t(HEADS) * maxch_ * 4) != cudaSuccess ||
+      cudaMalloc(&sl_, std::size_t(HEADS) * maxch_ * 4) != cudaSuccess ||
+      cudaMalloc(&so_, std::size_t(HEADS) * maxch_ * HEAD_DIM * 4) != cudaSuccess)
+    throw std::runtime_error("lfm3 decoder: attn scratch alloc");
+  if (cudaMalloc(&d_ctl_, 3 * sizeof(int)) != cudaSuccess) throw std::runtime_error("lfm3 decoder: ctl alloc");
+  if (cudaMallocHost(&h_ctl_, 3 * sizeof(int)) != cudaSuccess) throw std::runtime_error("lfm3 decoder: ctl pin");
+  if (cudaMallocHost(&pin_log_, std::size_t(VOCAB) * 4) != cudaSuccess ||
+      cudaMallocHost(&pin_hid_, HIDDEN * 4) != cudaSuccess)
+    throw std::runtime_error("lfm3 decoder: readback pin");
+  if (cudaStreamCreate(&s_) != cudaSuccess) throw std::runtime_error("lfm3 decoder: stream");
 
   attn_slot_.assign(LAYERS, -1);
   int fs = 0, ss = 0;
@@ -116,10 +132,19 @@ Lfm3Decoder::Lfm3Decoder(const std::filesystem::path& gguf, int max_ctx, int dev
 }
 
 Lfm3Decoder::~Lfm3Decoder() {
+  if (exec_) cudaGraphExecDestroy(exec_);
+  if (s_) cudaStreamDestroy(s_);
+  cudaFree(sm_);
+  cudaFree(sl_);
+  cudaFree(so_);
   cudaFree(ws_);
   cudaFree(kc_);
   cudaFree(vc_);
   cudaFree(st_);
+  cudaFree(d_ctl_);
+  cudaFreeHost(h_ctl_);
+  cudaFreeHost(pin_log_);
+  cudaFreeHost(pin_hid_);
 }
 
 void Lfm3Decoder::reset() {
@@ -127,7 +152,13 @@ void Lfm3Decoder::reset() {
   cudaMemset(kc_, 0, kv_full_bytes_ + kv_swa_bytes_);
   cudaMemset(vc_, 0, kv_full_bytes_ + kv_swa_bytes_);
   cudaMemset(st_, 0, conv_bytes_);
+  if (exec_) {
+    cudaGraphExecDestroy(exec_);
+    exec_ = nullptr;
+  }
 }
+
+void Lfm3Decoder::set_readback(bool on) { readback_ = on; }
 
 float* Lfm3Decoder::k_base(int slot) const {
   return slot < NUM_FULL ? kc_ + std::size_t(slot) * max_ctx_ * KV_HEADS * HEAD_DIM
@@ -148,7 +179,7 @@ void Lfm3Decoder::gemv(const Entry& e, const float* in, float* out) {
     a.y = out;
     a.rows = e.rows;
     a.cols = e.cols;
-    if (q8_gemv(a, 0) != cudaSuccess) throw std::runtime_error("lfm3 decoder: q8_gemv launch");
+    if (q8_gemv(a, s_) != cudaSuccess) throw std::runtime_error("lfm3 decoder: q8_gemv launch");
   } else if (e.stored == Stored::Nvfp4) {
     kernels::quant::Nvfp4GemvArgs a;
     a.w = static_cast<const std::uint8_t*>(e.data);
@@ -158,73 +189,149 @@ void Lfm3Decoder::gemv(const Entry& e, const float* in, float* out) {
     a.y = out;
     a.rows = e.rows;
     a.cols = e.cols;
-    if (kernels::quant::nvfp4_gemv(a, 0) != cudaSuccess) throw std::runtime_error("lfm3 decoder: nvfp4_gemv launch");
+    if (kernels::quant::nvfp4_gemv(a, s_) != cudaSuccess)
+      throw std::runtime_error("lfm3 decoder: nvfp4_gemv launch");
   } else {
     throw std::runtime_error("lfm3 decoder: gemv on an f32-stored role");
   }
 }
 
-std::int32_t Lfm3Decoder::step(const std::int32_t token) {
-  const auto t0 = std::chrono::steady_clock::now();
-  const int pos = pos_;
-  if (pos >= max_ctx_) throw std::runtime_error("lfm3 decoder: position beyond max_ctx");
-
+void Lfm3Decoder::launch_step() {
+  const int* dpos = d_ctl_ + 1;
   const Entry& emb = w_.at(Role::TokEmb);
-  if (emb.stored != Stored::Q8) throw std::runtime_error("lfm3 decoder: q8 embedding assumed");
-  emb_gather_kernel<<<HIDDEN / 256, 256>>>(static_cast<const std::int8_t*>(emb.data),
-                                           static_cast<const std::uint16_t*>(emb.scales), token, x_);
+  emb_gather_kernel<<<HIDDEN / 256, 256, 0, s_>>>(static_cast<const std::int8_t*>(emb.data),
+                                                  static_cast<const std::uint16_t*>(emb.scales), d_ctl_, x_);
 
   int conv_slot = 0;
   for (int l = 0; l < LAYERS; ++l) {
-    const float* attn_norm_w = static_cast<const float*>(w_.at(Role::AttnNorm, l).data);
-    kernels::dense::rms_norm(x_, attn_norm_w, n1_, HIDDEN, EPS, 0);
+    kernels::dense::rms_norm(x_, static_cast<const float*>(w_.at(Role::AttnNorm, l).data), n1_, HIDDEN, EPS, s_);
 
     if (is_conv_layer(l)) {
-      const float* st = static_cast<float*>(st_) + std::size_t(conv_slot) * HIDDEN * 6;
+      float* st = static_cast<float*>(st_) + std::size_t(conv_slot) * HIDDEN * 6;
       gemv(w_.at(Role::ConvIn, l), n1_, z_);
-      shortconv_decode(z_, static_cast<const float*>(w_.at(Role::ConvKernel, l).data),
-                       const_cast<float*>(st), y_, 0);
+      shortconv_decode(z_, static_cast<const float*>(w_.at(Role::ConvKernel, l).data), st, y_, s_);
       gemv(w_.at(Role::ConvOut, l), y_, h_);
       ++conv_slot;
     } else {
       const int slot = attn_slot_[l];
       const bool swa = is_swa_layer(l);
-      gemv(w_.at(Role::AttnQ, l), n1_, q_);
-      gemv(w_.at(Role::AttnK, l), n1_, kraw_);
-      gemv(w_.at(Role::AttnV, l), n1_, vraw_);
-      gemv(w_.at(Role::AttnGate, l), n1_, g_);
-      const int row = swa ? (pos % SWA_WINDOW) : pos;
-      float* krow = k_base(slot) + std::size_t(row) * KV_HEADS * HEAD_DIM;
-      float* vrow = v_base(slot) + std::size_t(row) * KV_HEADS * HEAD_DIM;
+      const Group& qg = w_.qkv_group(l);
+      if (qg.rows > 0) {
+        gemv_group(qg, n1_, q_);  // one launch: q|k|v|gate rows land in the qkv_ slices
+      } else {
+        gemv(w_.at(Role::AttnQ, l), n1_, q_);
+        gemv(w_.at(Role::AttnK, l), n1_, kraw_);
+        gemv(w_.at(Role::AttnV, l), n1_, vraw_);
+        gemv(w_.at(Role::AttnGate, l), n1_, g_);
+      }
       const float* fr = swa ? nullptr : static_cast<const float*>(w_.at(Role::RopeFreqs).data);
       norm_rope_store(q_, kraw_, vraw_, static_cast<const float*>(w_.at(Role::QNorm, l).data),
                       static_cast<const float*>(w_.at(Role::KNorm, l).data), fr,
-                      swa ? theta_scale_swa() : theta_scale_full(), EPS, pos, q_, krow, vrow, 0);
-      const int n_valid = swa ? (pos + 1 < SWA_WINDOW ? pos + 1 : SWA_WINDOW) : pos + 1;
-      attn_decode(q_, k_base(slot), v_base(slot), g_, n_valid, pos, swa ? SWA_WINDOW : 0, y_, 0);
+                      swa ? theta_scale_swa() : theta_scale_full(), EPS, dpos, swa ? SWA_WINDOW : 0, q_,
+                      k_base(slot), v_base(slot), s_);
+      attn_decode(q_, k_base(slot), v_base(slot), g_, dpos, swa ? SWA_WINDOW : 0, sm_, sl_, so_, maxch_,
+                  y_, s_);
       gemv(w_.at(Role::AttnO, l), y_, h_);
     }
 
-    kernels::dense::rms_norm(h_, static_cast<const float*>(w_.at(Role::PostAttnNorm, l).data), n1_, HIDDEN, EPS, 0);
-    add_kernel<<<HIDDEN / 256, 256>>>(x_, n1_);
+    kernels::dense::rms_norm(h_, static_cast<const float*>(w_.at(Role::PostAttnNorm, l).data), n1_, HIDDEN,
+                             EPS, s_);
+    add_kernel<<<HIDDEN / 256, 256, 0, s_>>>(x_, n1_);
 
-    kernels::dense::rms_norm(x_, static_cast<const float*>(w_.at(Role::FfnNorm, l).data), n1_, HIDDEN, EPS, 0);
-    gemv(w_.at(Role::FfnGate, l), n1_, fg_);
-    gemv(w_.at(Role::FfnUp, l), n1_, fu_);
-    swiglu_kernel<<<FFN / 256, 256>>>(fg_, fu_, act_);
+    kernels::dense::rms_norm(x_, static_cast<const float*>(w_.at(Role::FfnNorm, l).data), n1_, HIDDEN, EPS, s_);
+    const Group& ggu = w_.gateup_group(l);
+    if (ggu.rows > 0) {
+      gemv_group(ggu, n1_, fg_);  // gate rows then up rows -> fg_/fu_ are adjacent slices
+    } else {
+      gemv(w_.at(Role::FfnGate, l), n1_, fg_);
+      gemv(w_.at(Role::FfnUp, l), n1_, fu_);
+    }
+    swiglu_kernel<<<FFN / 256, 256, 0, s_>>>(fg_, fu_, act_);
     gemv(w_.at(Role::FfnDown, l), act_, h_);
-    kernels::dense::rms_norm(h_, static_cast<const float*>(w_.at(Role::PostFfnNorm, l).data), n1_, HIDDEN, EPS, 0);
-    add_kernel<<<HIDDEN / 256, 256>>>(x_, n1_);
+    kernels::dense::rms_norm(h_, static_cast<const float*>(w_.at(Role::PostFfnNorm, l).data), n1_, HIDDEN,
+                             EPS, s_);
+    add_kernel<<<HIDDEN / 256, 256, 0, s_>>>(x_, n1_);
   }
 
-  kernels::dense::rms_norm(x_, static_cast<const float*>(w_.at(Role::OutNorm).data), n1_, HIDDEN, EPS, 0);
-  cudaMemcpy(hh_.data(), n1_, HIDDEN * 4, cudaMemcpyDeviceToHost);  // pre-logit fingerprint
+  kernels::dense::rms_norm(x_, static_cast<const float*>(w_.at(Role::OutNorm).data), n1_, HIDDEN, EPS, s_);
+  if (readback_) cudaMemcpyAsync(pin_hid_, n1_, HIDDEN * 4, cudaMemcpyDeviceToHost, s_);
   gemv(emb, n1_, logits_);  // tied output: same q8 planes
-  cudaMemcpy(hl_.data(), logits_, std::size_t(VOCAB) * 4, cudaMemcpyDeviceToHost);
-  sync_or_throw("step");
+  if (readback_) cudaMemcpyAsync(pin_log_, logits_, std::size_t(VOCAB) * 4, cudaMemcpyDeviceToHost, s_);
+  kernels::dense::argmax(logits_, VOCAB, d_ctl_ + 2, nullptr, s_);
+  advance_kernel<<<1, 1, 0, s_>>>(d_ctl_);
+}
 
-  const std::int32_t next = std::int32_t(std::max_element(hl_.begin(), hl_.end()) - hl_.begin());
-  pos_ = pos + 1;
+void Lfm3Decoder::gemv_group(const Group& g, const float* in, float* out) {
+  Q8GemvArgs a;
+  a.w = static_cast<const std::int8_t*>(g.data);
+  a.sc = static_cast<const std::uint16_t*>(g.scales);
+  a.x = in;
+  a.y = out;
+  a.rows = g.rows;
+  a.cols = g.cols;
+  if (q8_gemv(a, s_) != cudaSuccess) throw std::runtime_error("lfm3 decoder: group gemv launch");
+}
+
+std::int32_t Lfm3Decoder::step(const std::int32_t token) {
+  const auto t0 = std::chrono::steady_clock::now();
+  if (pos_ >= max_ctx_) throw std::runtime_error("lfm3 decoder: position beyond max_ctx");
+  h_ctl_[0] = token;
+  h_ctl_[1] = pos_;
+  cudaMemcpyAsync(d_ctl_, h_ctl_, 2 * sizeof(int), cudaMemcpyHostToDevice, s_);
+  launch_step();
+  sync_or_throw("step", s_);
+  cudaMemcpy(h_ctl_, d_ctl_, 2 * sizeof(int), cudaMemcpyDeviceToHost);  // post-advance cells
+  if (readback_) {
+    std::memcpy(hl_.data(), pin_log_, std::size_t(VOCAB) * 4);
+    std::memcpy(hh_.data(), pin_hid_, HIDDEN * 4);
+  }
+  const std::int32_t next = h_ctl_[0];
+  pos_ = h_ctl_[1];
+  step_ms_ = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  return next;
+}
+
+void Lfm3Decoder::capture() {
+  if (exec_) {
+    cudaGraphExecDestroy(exec_);
+    exec_ = nullptr;
+  }
+  cudaStreamSynchronize(s_);  // warm-up work complete before capture begins
+  cudaGraph_t graph = nullptr;
+  if (cudaStreamBeginCapture(s_, cudaStreamCaptureModeThreadLocal) != cudaSuccess)
+    throw std::runtime_error("lfm3 decoder: begin capture");
+  try {
+    launch_step();
+  } catch (...) {
+    cudaStreamEndCapture(s_, &graph);
+    if (graph) cudaGraphDestroy(graph);
+    throw;
+  }
+  if (cudaStreamEndCapture(s_, &graph) != cudaSuccess || !graph)
+    throw std::runtime_error("lfm3 decoder: end capture");
+  if (cudaGraphInstantiate(&exec_, graph, nullptr, nullptr, 0) != cudaSuccess) {
+    cudaGraphDestroy(graph);
+    throw std::runtime_error("lfm3 decoder: instantiate");
+  }
+  cudaGraphDestroy(graph);
+}
+
+std::int32_t Lfm3Decoder::step_graph(const std::int32_t token) {
+  const auto t0 = std::chrono::steady_clock::now();
+  if (!exec_) throw std::runtime_error("lfm3 decoder: no graph captured");
+  if (pos_ >= max_ctx_) throw std::runtime_error("lfm3 decoder: position beyond max_ctx");
+  h_ctl_[0] = token;
+  h_ctl_[1] = pos_;
+  cudaMemcpyAsync(d_ctl_, h_ctl_, 2 * sizeof(int), cudaMemcpyHostToDevice, s_);
+  if (cudaGraphLaunch(exec_, s_) != cudaSuccess) throw std::runtime_error("lfm3 decoder: graph launch");
+  sync_or_throw("step_graph", s_);
+  cudaMemcpy(h_ctl_, d_ctl_, 2 * sizeof(int), cudaMemcpyDeviceToHost);
+  if (readback_) {
+    std::memcpy(hl_.data(), pin_log_, std::size_t(VOCAB) * 4);
+    std::memcpy(hh_.data(), pin_hid_, HIDDEN * 4);
+  }
+  const std::int32_t next = h_ctl_[0];
+  pos_ = h_ctl_[1];
   step_ms_ = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
   return next;
 }

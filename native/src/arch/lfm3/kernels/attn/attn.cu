@@ -10,25 +10,31 @@ namespace {
 // llama.cpp rope_neox math (ggml-cuda/rope.cu:294): theta_scale = powf(base, -2/n_dims) on the host;
 // angle = (pos * powf(theta_scale, d)) / (factors ? factors[d] : 1). The GGUF rope_freqs tensor holds
 // FACTORS (1.0 for the rotated pairs, 1e30 to pass-through the rest — that IS the partial rotary).
+// pos is a DEVICE cell; the cache row derives from it in-kernel (graph-replayable, step 8).
 __global__ void norm_rope_store_kernel(const float* __restrict__ q, const float* __restrict__ k,
                                        const float* __restrict__ v, const float* __restrict__ qn,
                                        const float* __restrict__ kn, const float* __restrict__ factors,
-                                       float theta_scale, float eps, int pos, float* __restrict__ qo,
-                                       float* __restrict__ k_row, float* __restrict__ v_row) {
+                                       float theta_scale, float eps, const int* pos, int ring_size,
+                                       float* __restrict__ qo, float* __restrict__ k_base,
+                                       float* __restrict__ v_base) {
   const int b = blockIdx.x;
   const int d = threadIdx.x;  // 128 lanes, one head dim each
+  const int p = *pos;
 
   const bool is_q = b < HEADS;
   const bool is_k = !is_q && b < HEADS + KV_HEADS;
   const bool is_v = !is_q && !is_k;
 
-  if (is_v && !v_row) return;
+  if (is_v && !v_base) return;
+
+  const int row = ring_size ? (p % ring_size) : p;
 
   __shared__ float sm[HEAD_DIM];
   __shared__ float red[4];
 
   if (is_v) {  // plain store to cache row
-    v_row[(b - HEADS - KV_HEADS) * HEAD_DIM + d] = v[(b - HEADS - KV_HEADS) * HEAD_DIM + d];
+    v_base[(std::size_t(row) * KV_HEADS + (b - HEADS - KV_HEADS)) * HEAD_DIM + d] =
+        v[(b - HEADS - KV_HEADS) * HEAD_DIM + d];
     return;
   }
 
@@ -47,11 +53,11 @@ __global__ void norm_rope_store_kernel(const float* __restrict__ q, const float*
   sm[d] = xn;
   __syncthreads();
 
-  float* dst = is_q ? (qo + b * HEAD_DIM) : (k_row + (b - HEADS) * HEAD_DIM);
+  float* dst = is_q ? (qo + b * HEAD_DIM) : (k_base + std::size_t(row) * (KV_HEADS * HEAD_DIM) + (b - HEADS) * HEAD_DIM);
   if (d < HEAD_DIM / 2) {  // NeoX pair (d, d+64); only the low lane writes both sides
     const float a = sm[d];
     const float c = sm[d + HEAD_DIM / 2];
-    float ang = float(pos) * powf(theta_scale, float(d));
+    float ang = float(p) * powf(theta_scale, float(d));
     if (factors) ang /= factors[d];  // 1e30 factors => angle ~ 0 => pass-through (llama's exact math)
     const float co = cosf(ang);  // precise: llama.cpp rope uses sinf/cosf, not the fast intrinsics
     const float si = sinf(ang);
@@ -60,30 +66,36 @@ __global__ void norm_rope_store_kernel(const float* __restrict__ q, const float*
   }
 }
 
-// ---------------- attn_decode: one warp per query head, online softmax, gated epilogue --------------
+// ---------------- attn_decode: split-K flash-decode (k1 chunks, k2 merge + gate) -------------------
 
 constexpr float SCALE = 0.08838834764831845f;  // 1/sqrt(128), matches llama.cpp build_attn scale
 
-__global__ void attn_decode_kernel(const float* __restrict__ q, const float* __restrict__ kc,
-                                   const float* __restrict__ vc, const float* __restrict__ gate,
-                                   int n_valid, int pos, int ring_mod, float* __restrict__ y) {
-  const int h = blockIdx.x;
+__global__ void attn_split_kernel(const float* __restrict__ q, const float* __restrict__ kc,
+                                  const float* __restrict__ vc, const int* pos, int ring_size,
+                                  float* __restrict__ sm, float* __restrict__ sl,
+                                  float* __restrict__ so, int max_chunks) {
+  const int h = blockIdx.x % HEADS;
+  const int c = blockIdx.x / HEADS;
   const int lane = threadIdx.x;
+  const int p = *pos;
+
+  const int t_begin = ring_size ? (p - ring_size + 1 > 0 ? p - ring_size + 1 : 0) : 0;
+  const int n = p - t_begin + 1;
+  if (c * ATTN_CHUNK >= n) return;
+  const int t0 = t_begin + c * ATTN_CHUNK;
+  const int t1 = min(t0 + ATTN_CHUNK, p + 1);
 
   float ql[4];
 #pragma unroll
   for (int j = 0; j < 4; ++j) ql[j] = q[h * HEAD_DIM + lane + j * 32];
 
-  const int t_begin = pos - n_valid + 1;
-
   float m = -INFINITY;
   float l = 0.f;
   float o[4] = {0.f, 0.f, 0.f, 0.f};
+  const int kvb = h / (HEADS / KV_HEADS);
 
-  const int kvb = h / (HEADS / KV_HEADS);  // GQA 4:1 group share
-
-  for (int t = t_begin; t <= pos; ++t) {
-    const int row = ring_mod ? (t % ring_mod) : (t - t_begin);
+  for (int t = t0; t < t1; ++t) {
+    const int row = ring_size ? (t % ring_size) : t;
     const float* kr = kc + (std::size_t(row) * KV_HEADS + kvb) * HEAD_DIM;
     float part = 0.f;
 #pragma unroll
@@ -101,25 +113,58 @@ __global__ void attn_decode_kernel(const float* __restrict__ q, const float* __r
     for (int j = 0; j < 4; ++j) o[j] = o[j] * corr + w * vr[lane + j * 32];
   }
 
-  const float g = 1.0f / (1.0f + expf(-gate[h]));
+  const std::size_t cell = std::size_t(h) * max_chunks + c;
+  if (lane == 0) {
+    sm[cell] = m;
+    sl[cell] = l;
+  }
 #pragma unroll
-  for (int j = 0; j < 4; ++j) y[h * HEAD_DIM + lane + j * 32] = (o[j] / l) * g;
+  for (int j = 0; j < 4; ++j) so[cell * HEAD_DIM + lane + j * 32] = o[j];
+}
+
+__global__ void attn_merge_kernel(const float* __restrict__ sm, const float* __restrict__ sl,
+                                  const float* __restrict__ so, const float* __restrict__ gate,
+                                  const int* pos, int ring_size, int max_chunks,
+                                  float* __restrict__ y) {
+  const int h = blockIdx.x;
+  const int d = threadIdx.x;  // 128 dims
+  const int p = *pos;
+  const int t_begin = ring_size ? (p - ring_size + 1 > 0 ? p - ring_size + 1 : 0) : 0;
+  const int n = p - t_begin + 1;
+  const int nch = (n + ATTN_CHUNK - 1) / ATTN_CHUNK;
+
+  float mstar = -INFINITY;
+  for (int c = 0; c < nch; ++c) mstar = fmaxf(mstar, sm[std::size_t(h) * max_chunks + c]);
+  float l = 0.f;
+  for (int c = 0; c < nch; ++c) l += sl[std::size_t(h) * max_chunks + c] * expf(sm[std::size_t(h) * max_chunks + c] - mstar);
+
+  float acc = 0.f;
+  for (int c = 0; c < nch; ++c) {
+    const std::size_t cell = std::size_t(h) * max_chunks + c;
+    acc += so[cell * HEAD_DIM + d] * expf(sm[cell] - mstar);
+  }
+  const float g = 1.0f / (1.0f + expf(-gate[h]));
+  y[h * HEAD_DIM + d] = (acc / l) * g;
 }
 
 } // namespace
 
 cudaError_t norm_rope_store(const float* q_in, const float* k_in, const float* v_in, const float* qn,
-                            const float* kn, const float* factors, float theta_scale, float eps, int pos,
-                            float* q_out, float* k_row, float* v_row, cudaStream_t stream) {
+                            const float* kn, const float* factors, float theta_scale, float eps, const int* pos,
+                            int ring_size, float* q_out, float* k_base, float* v_base, cudaStream_t stream) {
   norm_rope_store_kernel<<<HEADS + 2 * KV_HEADS, HEAD_DIM, 0, stream>>>(
-      q_in, k_in, v_in, qn, kn, factors, theta_scale, eps, pos, q_out, k_row, v_row);
+      q_in, k_in, v_in, qn, kn, factors, theta_scale, eps, pos, ring_size, q_out, k_base, v_base);
   return cudaGetLastError();
 }
 
 cudaError_t attn_decode(const float* q_rot, const float* kc, const float* vc, const float* gate_logits,
-                        int n_valid, int pos, int ring_mod, float* y, cudaStream_t stream) {
-  if (n_valid <= 0) return cudaErrorInvalidValue;
-  attn_decode_kernel<<<HEADS, 32, 0, stream>>>(q_rot, kc, vc, gate_logits, n_valid, pos, ring_mod, y);
+                        const int* pos, int ring_size, float* scratch_m, float* scratch_l,
+                        float* scratch_o, int max_chunks, float* y, cudaStream_t stream) {
+  if (max_chunks < 1) return cudaErrorInvalidValue;
+  attn_split_kernel<<<HEADS * max_chunks, 32, 0, stream>>>(q_rot, kc, vc, pos, ring_size, scratch_m,
+                                                           scratch_l, scratch_o, max_chunks);
+  attn_merge_kernel<<<HEADS, HEAD_DIM, 0, stream>>>(scratch_m, scratch_l, scratch_o, gate_logits, pos,
+                                                    ring_size, max_chunks, y);
   return cudaGetLastError();
 }
 

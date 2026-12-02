@@ -156,6 +156,11 @@ ingine_add_test(NAME model_lfm3_ids SOURCES test_lfm3_ids.cpp
   LIBS lfm3_decoder lfm3_attn lfm3_shortconv lfm3_gemv lfm3_weights lfm3_names
        ingine_kernels_quant ingine_kernels_dense_ops ingine_core CUDA::cudart GPU MODEL TIMEOUT 3600)
 
+# Step-8: graph-vs-eager id parity (hard) + tg at depths 400/8k/32k, both quant files.
+ingine_add_test(NAME model_lfm3_bench SOURCES test_lfm3_bench.cpp
+  LIBS lfm3_decoder lfm3_attn lfm3_shortconv lfm3_gemv lfm3_weights lfm3_names
+       ingine_kernels_quant ingine_kernels_dense_ops ingine_core CUDA::cudart GPU MODEL TIMEOUT 1800)
+
 # The qwen38 placement planner: the tensor-parallel two-span arena from the derived (and, with a
 # names file argument, the real) inventory sizes. The spans' byte totals must be equal, the split
 # must cover every tensor, the 333-tensor vision tower is skipped, and the per-token reduction

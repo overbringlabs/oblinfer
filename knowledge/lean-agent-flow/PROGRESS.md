@@ -26,21 +26,22 @@ get here".
   A (batch1 default, one margin audit away), C (EP/KV-split). 18 commits unpushed since the last push.
   Note: `kernels_qwen35moe_batch_chain` fails to LINK in the supra tree (qwen35moe agent's surface, not
   mine) — full-tree builds there are red until they fix it.
-- `lfm3` (agent lfm3-eval): eval CLOSED (4437fec): llama.cpp 51ab45e3c on turbo's 5060 Ti —
-  NVFP4 tg 223.9 / pp 20.8k, Q8_0 tg 154.7 / pp 15.1k (b12851 cross-check held); llama.cpp runs at
-  65-73 % of the DRAM floor. **PACK GO ruled 2026-12-02 (Isaak, D-20261202-02): A + GGUF-first
-  multi-quant (Q8_0 + NVFP4), single-card, on this box** — plan `plans/20261202_lfm3-pack.md`.
-  Quant gate CLOSED (wikitext-2-test PPL): Q8_0 17.79, W4A16 (fp4-grid bf16) 18.60 = +4.6 %,
-  llama.cpp W4A4 19.26 = +8.3 % — half the 4-bit loss is their activation quant; Q8_0 default stands.
-  Steps 0-7 DONE: reader/scaffold/loader/gemv/shortconv/attn unit gates, then the eager decoder
-  (`model/decoder.cu`) PASSED the llama.cpp anchors: **q8 short 64/64 exact ids, q8 32k soft-pass**
-  (flip at gen25 = ordering near-tie, anchor id at engine rank 1), nvfp4 report-only (fp4-FFN
-  quality gap, as measured +4.6 % PPL). Reaching it required two convention fixes — q8_gemv now
-  replicates llama's q8_1 W8A8 activation quant, and rope_freqs is a divide-FACTOR tensor (the
-  HF partial-rotary is baked as a 1e30 pass-through mask; lesson L-20261202-02). Fast suite 6/6,
-  tree clean. Next: step 8 CUDA graphs + bench vs the banked llama rows + KV dtype call.
 
 ## Last completed
+
+- 2026-12-02: `lfm3` **pack slice CLOSED steps 0-9** (agent lfm3-eval, D-20261202-02; 8 commits
+  4437fec..+pending). Plan `plans/20261202_lfm3-pack.md`. Built: core GGUF reader (both real files
+  pinned, L-20261202-01), loader with plane-split + qkv/gateup group fusion (1.84 GB in 1.8 s),
+  q8_gemv (llama-exact q8_1 W8A8 convention), shared nvfp4 on split planes, fused shortconv,
+  split-K flash-decode attention, eager + CUDA-graph decoder. Gates: every unit <=5e-7 vs raw-block
+  fp64; **q8 greedy ids 64/64 vs llama.cpp GPU anchor** (short), 32k soft-pass (near-tie, anchor at
+  rank 1), graph==eager 0/63 both files. Quant gate: W4A16 = +4.6 % PPL, ids-collapse at token 1 ->
+  Q8_0 serving quant stands. SPEED VERDICT: Q8 tg 92 @400 / 80 @32k (NVFP4 104/89) vs llama's
+  155/224 on the same card — the crush thesis fails at 1.7B fully-resident (llama mmvq already
+  ~80 % DRAM floor; its NVFP4 row rides the W4A4 tensor path rejected on quality). Depth-flatness
+  (32k = +14 %) + conventions (L-20261202-02) + GGUF groundwork banked; PDL/mega-step/q8-KV listed
+  as unpursued levers; serve integration parked. Bench parallelized across both 5060 Ti per
+  operator ruling (model stays single-card: TP over PCIe without P2P is a loss at this size).
 
 - 2026-12-02: `inkling` **EP verify switch wired** (agent inkling-ep-verify). qwen38 "knob sweep +
   wire fusion" does not port (split is 64-or-omit; kv-split is fit; 7.08 tok/verify caps threshold;

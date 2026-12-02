@@ -36,7 +36,7 @@ question: What is pending
 | **Layer-mode remainder (qwen35moe)** | ⚪ | Four triggers: packed export on a layer arena; spec rollback's span-keyed recording; MTP tables on layer; graphs refused until role-snapshot is capture-safe. | `todo/20261201_qwen35moe-layer-mode-remaining.md` |
 | **qwen35moe lever execution picks** | 🟡 | Ranked verdict-corrected map exists (4 cheap now, 6 re-priced levers, 5 kills). Isaak picks the execution subset/order; the two settle-runs (#4 head A/B, #9 ep-vs-layer) need one gated bench each. | `reviews/20261201_qwen35moe-pp-tg-lever-map.md` |
 | **Lever-exec open defects** | 🔴 | mtp_accept depth-1024 anchor FAIL (isolate first; gates k-sweep + step 5); chunk layer row-0 flake 1-in-3 (gates layer-prefill adoption); P5a alignment; bench fp4 contract calibration. | `todo/20261202_lever-exec-open-defects.md` |
-| **LFM3-1.7B pack build** | 🔴 | GO ruled (D-20261202-02): GGUF multi-quant pack on turbo, plan `plans/20261202_lfm3-pack.md`; serving-quant sub-call (Q8_0 vs W4A16) waits the ppl gate. | `todo/20261202_lfm3-pack-build.md` |
+
 | **inkling EP verify switch** | ⚪ | Code landed. Unpark when supra cards free: `tools/inkling/ep_verify_sweep.sh` (switch vs readback A/B + model_ep_spec + 250k vs 311.5). | `todo/20261202_inkling-ep-verify-switch.md` |
 
 ## Phase B of the speed push (2026-11-26)
@@ -54,6 +54,7 @@ Ordered. Each row names its prerequisite; none is free to start out of order.
 | **bf16 exchange wire (qwen38)** | 🟡 | Owner parity-vs-speed call; unpark after Phase 4 + the staged-ring port, if the 4.3 ms term still hurts. | `todo/20261128_bf16-wire-decision.md` |
 | **Host sync at verify width (qwen38)** | ⚪ | Measure when the n=4 verify step exists; graphs alone proved the n=1 step ~99% GPU-busy. | `todo/20261128_graph-undershoot-host-sync.md` |
 | **Spec draft collapse (qwen38 4-C speed)** | ✅ | Resolved: trunk-rooted round seeds, live draft1 18/22, spec 46.7 tok/s ids-exact; replay tax → 4-D. | `todo/20261128_spec-draft-collapse.md` |
+| **LFM3-1.7B pack build** | ✅ | Built + gated (Q8 ids 64/64 vs llama GPU, split-K depth-flat), but tg 92/80 vs llama 155/224 — speed thesis failed at this size class; pack kept as validated GGUF-consumer groundwork, serve integration parked. | `todo/20261202_lfm3-pack-build.md` |
 | **MMA verify attention (qwen38)** | 🔴 | The depth lever after attn4's 0.926x FFMA win: port qwen35moe `attn_mma.cuh` (head-dim 256, ready) to batch verify; target <=0.5x pair at 262144. | `todo/20261129_mma-verify-kernel.md` |
 | **qwen38 Phase 5 real prefill** | 🔴 | pp parity (779 bar) + the honest depth alpha every 258k claim waits on; routes settled by house precedent (70d1145/6570722). | `todo/20261129_qwen38-prefill-phase5.md` |
 | **Stream/context teardown errors (qwen38)** | 🟡 | 34 memcheck API errors in step/step_batch/~Decoder teardown; no invalid accesses; fix when a teardown-hygiene pass runs. | `todo/20261129_stream-context-teardown-errors.md` |

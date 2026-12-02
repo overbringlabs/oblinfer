@@ -1,13 +1,15 @@
-// LFM3 attention kernels: (1) per-head q/k RMSNorm + NeoX rope with direct K/V row stores,
-// (2) warp-per-head flash-decode over the GQA cache with the per-head sigmoid gate folded into the
-// output epilogue. Caller owns cache geometry (rows passed explicitly; ring slots by ring_mod).
+// LFM3 attention kernels (graphable, step 8): (1) per-head q/k RMSNorm + NeoX rope with K/V row
+// stores, (2) SPLIT-K flash-decode over the GQA cache with the per-head sigmoid gate in the merge.
 //
-// Semantics pinned from llama.cpp 51ab45e3c lfm3.cpp/lfm-base.cpp on 2026-12-02:
-//   norm BEFORE rope; RMS over the full 128 head dims, eps = lfm3.attention.layer_norm_rms_epsilon;
-//   rope rotates ALL 128 head dims (lfm3.rope.dimension_count=128 — HF's partial_rotary_factor 0.5 is
-//   baked into the shipped rope_freqs tensor, not the graph), NeoX pairing (i, i+64), 64 pairs;
-//   full layers: freqs[i] = rope_freqs tensor (loaded); swa: freqs[i] = 1/base_swa^(i/64) at runtime;
-//   scale = 1/sqrt(128); no softcap; gate = sigmoid(cur . wqkv_gate) applied per-head pre-wo.
+// Semantics pinned from llama.cpp 51ab45e3c lfm3.cpp/lfm-base.cpp + ggml-cuda (rope.cu:294,
+// quantize.cu:54) on 2026-12-02 — see plan findings, step 6/7:
+//   norm BEFORE rope; RMS over the full 128 head dims, eps = layer_norm_rms_epsilon;
+//   rope: NeoX pairs (d, d+64) over the dimension_count=128 span; angle =
+//   pos * (freq_base^(-2/128))^d / FACTORS[d]. The GGUF rope_freqs tensor holds FACTORS
+//   (32x1.0 + 32x1e30): the 1e30 entries divide the angle to ~0 — THAT is HF
+//   partial_rotary_factor=0.5 in the graph (only the first 32 pairs actually turn);
+//   swa layers: no factor tensor, freq_base = 1e4;
+//   scale = 1/sqrt(128); no softcap; gate = sigmoid(cur . wqkv_gate) per-head, applied pre-wo.
 #pragma once
 
 #include <cuda_runtime.h>
@@ -16,20 +18,28 @@
 
 namespace ingine::arch::lfm3 {
 
+// Positions/token arrive as DEVICE CELLS; rows derive from *pos in-kernel, so one graph capture
+// replays at every position.
+
 // One launch per (layer, token). q/k/v: raw GEMV rows; qn/kn: f32[128]; eps: rms epsilon;
-// pos: absolute position. llama.cpp rope math: angle = pos * theta_scale^d / factors[d], where
-// theta_scale = powf(base, -2/HEAD_DIM) (host), factors = the loaded rope_freqs FACTOR tensor
-// (nullptr -> all 1.0, i.e. swa layers). 1e30 factors pass dims through unrotated.
-// q_out [2048]; k_row/v_row [512] destination rows (null v_row skips the v copy).
+// pos: device int (absolute position). factors: loaded rope_freqs (nullptr -> all 1.0, swa).
+// k_base/v_base: LAYER cache base; destination row: ring_size ? *pos % ring_size : *pos.
+// q_out [2048]; v_base null skips the v copy (v_in ignored then).
 cudaError_t norm_rope_store(const float* q_in, const float* k_in, const float* v_in,
                             const float* qn, const float* kn, const float* factors, float theta_scale,
-                            float eps, int pos, float* q_out, float* k_row, float* v_row,
-                            cudaStream_t stream);
+                            float eps, const int* pos, int ring_size, float* q_out, float* k_base,
+                            float* v_base, cudaStream_t stream);
 
-// Decode attention for the token at absolute position pos over n_valid live rows:
-//   row(t_abs) = ring_mod ? t_abs % ring_mod : (t_abs - (pos - n_valid + 1));
-//   kc/vc = layer cache base (row 0 for full). gate_logits [HEADS] pre-sigmoid. y [HEADS*128].
+// Split-K decode attention for the token at *pos over the layer cache base:
+//   live window: ring_size ? [max(0,*pos-ring_size+1), *pos] : [0,*pos]; row = ring t%ring : t.
+//   k1: HEADS*max_chunks blocks (fixed grid for graph replay; out-of-range chunks exit after
+//   reading *pos), online (m,l,o) per chunk into scratch; k2: HEADS blocks merge + sigmoid gate.
+//   scratch m/l: [HEADS*max_chunks] each; scratch o: [HEADS*max_chunks*HEAD_DIM]. Caller-owned
+//   (per-layer reuse is safe — the stream serializes). gate_logits [HEADS] pre-sigmoid.
 cudaError_t attn_decode(const float* q_rot, const float* kc, const float* vc, const float* gate_logits,
-                        int n_valid, int pos, int ring_mod, float* y, cudaStream_t stream);
+                        const int* pos, int ring_size, float* scratch_m, float* scratch_l,
+                        float* scratch_o, int max_chunks, float* y, cudaStream_t stream);
+
+inline constexpr int ATTN_CHUNK = 1024;  // positions per split chunk (70-SM fill at depth)
 
 } // namespace ingine::arch::lfm3
