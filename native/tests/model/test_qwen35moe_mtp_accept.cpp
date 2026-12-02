@@ -708,7 +708,8 @@ bool spec_depth_case(qwen::Decoder& decoder, qwen::MtpDrafter& drafter, const st
 
   if (sweep) {
     std::printf("  fixed-k curve at %d (one round = one verify of k+1 rows; E is measured as tokens/round):\n", depth);
-    std::printf("   k   n   rounds  E(tok/round)  tok/s   ms/token | draft  verify  ckpt  rollback | alpha1..k\n");
+    std::printf("   k   n   rounds  E(tok/round)  E'(tok/round)  tok/s   ms/token | "
+                "draft  verify  ckpt  rollback | alpha1..k\n");
     for (int k = 1; k <= std::min(qwen::kMtpChainMax, qwen::kernels::BATCH_MAX - 1); ++k) {
       if (!decoder.restore_anchor_gdn(error)) return false;
       qwen::SpecOptions fixed;
@@ -737,9 +738,13 @@ bool spec_depth_case(qwen::Decoder& decoder, qwen::MtpDrafter& drafter, const st
         return false;
       }
       const double e = s.rounds ? double(s.tokens) / s.rounds : 0.0;
-      std::printf("  %2d  %2d   %6lld   %12.2f  %6.2f   %8.2f | %6.1f  %6.1f  %5.1f  %8.1f |", k, k + 1, s.rounds, e,
-                  gen / (sms / 1000.0), sms / gen, s.draft_ms / s.rounds, s.verify_ms / s.rounds,
-                  s.checkpoint_ms / s.rounds, s.rollback_ms / std::max<long long>(1, s.rollbacks));
+      // E counts the seed and the forced plain first step (model/mtp.h:484/:513), which are not a round's work;
+      // E' removes them so the column is the round's own yield.
+      const double e_prime = s.rounds ? double(s.tokens - 2) / double(s.rounds) : 0.0;
+      std::printf("  %2d  %2d   %6lld   %12.2f  %12.2f  %6.2f   %8.2f | %6.1f  %6.1f  %5.1f  %8.1f |", k, k + 1,
+                  s.rounds, e, e_prime, gen / (sms / 1000.0), sms / gen, s.draft_ms / s.rounds,
+                  s.verify_ms / s.rounds, s.checkpoint_ms / s.rounds,
+                  s.rollback_ms / std::max<long long>(1, s.rollbacks));
       for (int i = 0; i < k; ++i) std::printf(" %.3f", s.alpha(i));
       std::printf("\n");
     }
