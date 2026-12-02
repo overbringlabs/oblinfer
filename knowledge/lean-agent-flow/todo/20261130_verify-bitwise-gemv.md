@@ -133,7 +133,16 @@ need plain==verify same-chain bitwise INCLUDING the spec harness asymmetries —
 curiosity; no shipped config depends on it. Batch1 ship decision (slice 3) must run THIS audit on
 b1xmma before defaulting.
 
-## Route A gate cleared 2026-12-02: batch1 default-ready
+## Route A CLOSED 2026-12-02: batch1 is the serving default, grid fully re-banked
+
+Clean-rebuild rerun (h-k4mid, timeout-wrapped) reproduced the pre-hang values EXACTLY
+(72.37 / 48.32 / 138.6 s / ALL PASS) => the 13h spin was stale-object ABI skew from incremental
+rebuild after the Decoder member add, NOT an engine defect (lesson addendum updated). Final grid:
+battery all green incl. P1 rows post step_residual(); pp 398 @117k / 432 @60k; tg 55.5 @117k /
+72.4 @60k; margins 0.23/1.13 (~10x the family delta). Slice 3 remainder = P1 chain-family stats
+audit (drafter seed provenance only, non-blocking). Route C (inkling EP baseline) in flight.
+
+### Gate evidence (kept for the record)
 
 b1-margins (production defaults, zero pins beyond ids, QWEN38_DECODE_BATCH1=1, mid): ALL PASS
 identity -1; spec min margin 0.0369 / plain 0.0547 at L+35 (2-3x the ~0.02 deep family delta);
