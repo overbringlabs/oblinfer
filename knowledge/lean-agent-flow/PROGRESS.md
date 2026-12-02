@@ -32,10 +32,10 @@ get here".
   multi-quant (Q8_0 + NVFP4), single-card, on this box** — plan `plans/20261202_lfm3-pack.md`.
   Quant gate CLOSED (wikitext-2-test PPL): Q8_0 17.79, W4A16 (fp4-grid bf16) 18.60 = +4.6 %,
   llama.cpp W4A4 19.26 = +8.3 % — half the 4-bit loss is their activation quant; Q8_0 default stands.
-  Steps 0-4 DONE: gguf reader + scaffold + `q8_gemv` + plane-splitting loader (`Lfm3Weights`):
-  Q8 file loads 1838 MB in 1.8 s, NVFP4 1272 MB in 1.6 s; real-tensor gemv gates <=3e-7 against a
-  raw-block fp64 oracle (shared nvfp4 kernel unchanged, fed by the loader's split planes).
-  4/4 ctest green, full tree build clean. Next: step 5 fused shortconv.
+  Steps 0-5 DONE: gguf reader + scaffold + `q8_gemv`/loader (Q8 1838 MB/1.8 s, NVFP4 1272 MB/1.6 s,
+  gates <=3e-7 vs raw-block fp64) + fused `shortconv` (7-tap, shift-left state; decode 2.2e-7 vs
+  fp64, chunk==decode bitwise, real blk.0 in_proj->conv->out_proj 1.5e-8). 5/5 ctest, tree clean.
+  Next: step 6 attention (SWA/full, dual-theta partial rope, head gate, q/k RMS).
 
 ## Last completed
 

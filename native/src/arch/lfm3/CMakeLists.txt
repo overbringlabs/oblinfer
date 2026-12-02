@@ -22,6 +22,13 @@ ingine_cuda_target(lfm3_gemv)
 target_include_directories(lfm3_gemv PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(lfm3_gemv PRIVATE lfm3_data CUDA::cudart)
 
+# Fused shortconv (b*x -> 7-tap depthwise causal conv with per-channel [6] state -> c gate), the
+# pack's one genuinely new op. Semantics copied from llama.cpp 51ab45e3c's lfm-base + CPU ssm_conv.
+add_library(lfm3_shortconv OBJECT kernels/shortconv.cu)
+ingine_cuda_target(lfm3_shortconv)
+target_include_directories(lfm3_shortconv PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(lfm3_shortconv PRIVATE lfm3_data CUDA::cudart)
+
 # GGUF -> device planes loader (host code + cudart memcpy; single-card arena). Needs the core reader.
 add_library(lfm3_weights OBJECT model/weights.cpp)
 target_include_directories(lfm3_weights PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})

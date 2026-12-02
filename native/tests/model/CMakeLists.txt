@@ -134,6 +134,12 @@ ingine_add_test(NAME model_lfm3_data_check SOURCES test_lfm3_data_check.cpp
 ingine_add_test(NAME model_lfm3_gemv SOURCES test_lfm3_gemv.cpp
   LIBS lfm3_gemv lfm3_weights lfm3_names ingine_kernels_quant ingine_core CUDA::cudart GPU TIMEOUT 600)
 
+# Step-5 gate: fused shortconv decode/chunk vs fp64 oracle + bitwise self-consistency, and the
+# real-file in_proj->conv->out_proj composition chain.
+ingine_add_test(NAME model_lfm3_shortconv SOURCES test_lfm3_shortconv.cpp
+  LIBS lfm3_shortconv lfm3_gemv lfm3_weights lfm3_names ingine_kernels_quant ingine_core CUDA::cudart
+  GPU TIMEOUT 600)
+
 # The qwen38 placement planner: the tensor-parallel two-span arena from the derived (and, with a
 # names file argument, the real) inventory sizes. The spans' byte totals must be equal, the split
 # must cover every tensor, the 333-tensor vision tower is skipped, and the per-token reduction

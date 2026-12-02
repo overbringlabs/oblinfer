@@ -100,11 +100,11 @@ writing: knowledge/lean-agent-flow/{IN_FLIGHT.md,PROGRESS.md,TODO.md,DECISIONS.m
 next:    (nothing in native/** — this slice is measurement + ledgers only)
 scope:   eval DONE (4437fec). OPERATOR GO 2026-12-02 (Isaak, ruling A + addendum): build arch/lfm3,
          GGUF-FIRST MULTI-QUANT (Q8_0 + NVFP4), single-card, on THIS box (D-20261202-02).
-         Steps 0-4 DONE (e683ad0, f0f6888, 4975293): ppl gate Q8 17.79/W4A16 18.60/W4A4 19.26; GGUF
-         reader; scaffold+inventory; step 4 = q8_gemv + plane-splitting loader, 4/4 ctest, real-file
-         gates <=3e-7 (oracle trap repeat caught + broadened L-20261202-01). NOW: step 5 — fused
-         shortconv kernel (src/arch/lfm3/kernels/shortconv.*). GPU0 per-run holds.
-         Plan: plans/20261202_lfm3-pack.md.
+         Steps 0-5 DONE (e683ad0, f0f6888, 4975293, 915936f): ppl gate; gguf reader; scaffold; q8_gemv
+         + plane-splitting loader; fused shortconv (decode 2.2e-7 vs fp64, chunk==decode bitwise,
+         real blk.0 composed chain 1.5e-8). 5/5 ctest, tree clean. NOW: step 6 — attention: SWA-256 +
+         full, partial rope dual-theta, sigmoid head gate, per-head q/k RMS (reuse qwen38 pair/mma
+         shape at head_dim 128). GPU0 per-run holds. Plan: plans/20261202_lfm3-pack.md.
 aware:   leverexec released supra cards — this slice stays on turbo anyway (operator named it).
          turbo llama-swap outranks, never kill; bench runs held per-run on GPU0 (G0 desktop card), <=5 min each.
 ```
