@@ -171,10 +171,11 @@ int main(int argc, char** argv) {
     CHECK(plan->total_bytes_span[0] == plan->total_bytes_span[1]);
     CHECK(plan->model_bytes_span[0] == plan->model_bytes_span[1]);
     CHECK(plan->gdn_state_bytes_span[0] == plan->gdn_state_bytes_span[1]);
-    // One cross-card sum per split matmul, the Phase 1 step's shape: the GDN trio (qkv, z, out_proj
-    // = 144), the attention quartet on 16 trunk layers plus the MTP block (68), the MLP triple on 64
-    // layers plus MTP (195), and mtp.fc on the native variant only (+1).
-    CHECK(plan->reductions == (grafted ? 407 : 408));
+    // One cross-card sum per split matmul: the GDN out_proj on 48 linear layers (48), the attention
+    // quartet on 16 trunk layers plus the MTP block (68), the down_proj on 64 layers plus MTP (65),
+    // and mtp.fc on the native variant only (+1). gate/up left the count when R2 moved them to the
+    // Output split (reviews/20261201), and the GDN trio left two members with QWEN38_GDN_SPLIT=1.
+    CHECK(plan->reductions == (grafted ? 277 : 278));
     // The vision tower is classified and skipped, never placed.
     CHECK(plan->skipped_vision == 2);
     // Per-layer slot counts: a linear layer carries 29 tensors (FP8 GDN projections) or 32
@@ -209,6 +210,42 @@ int main(int argc, char** argv) {
     // embed_tokens is plain bf16 (2 bytes per value), lm_head NVFP4 (two values per byte).
     CHECK(embed == static_cast<std::uint64_t>(qwen::VOCAB) * qwen::Qwen38Shape::HIDDEN * 2);
     CHECK(head == static_cast<std::uint64_t>(qwen::VOCAB) * qwen::Qwen38Shape::HIDDEN / 2);
+  }
+
+  // GDN head split (QWEN38_GDN_SPLIT, plans/20261202_gdn-head-split.md): InQkv/Conv1d go to
+  // OutputHead (plane-run row halves gathered contiguous at upload), InZ/InA/InB/ALog/DtBias to
+  // Output (contiguous row halves at the head-halved planes), OutProj KEEPS its Input split (the
+  // column half is exactly the card's v-head block), and GdnNorm stays REPLICATED — the weight is
+  // one shared [v_dim] vector (kernels/gdn/gates.h), an Output split would halve the 128 values.
+  // Reductions drop by the two GDN members of every linear layer (96); spans stay equal per plane.
+  for (const bool grafted : {false, true}) {
+    const std::vector<std::string> all = names(grafted, grafted);
+    std::string error;
+    const auto sizes = qwen::derived_tensor_sizes(all, &error);
+    CHECK(sizes.has_value());
+    const auto plan = qwen::plan_placement(
+        std::span<const qwen::TensorSize>(sizes->data(), sizes->size()), &error, true);
+    CHECK(plan.has_value());
+    CHECK(plan->total_bytes_span[0] == plan->total_bytes_span[1]);
+    CHECK(plan->reductions == (grafted ? 277 - 96 : 278 - 96));
+    for (const qwen::LayerPlan& lp : plan->layers) {
+      if (lp.layer % 4 == 3 || lp.layer == qwen::Qwen38Shape::LAYERS) continue;  // not a GDN layer
+      auto axis = [&lp](qwen::Projection pr) {
+        for (const qwen::TensorSlot& s : lp.slots)
+          if (s.parsed.projection == pr && s.parsed.artifact == qwen::Artifact::Weight) return s.axis;
+        std::fprintf(stderr, "placement(%d): GDN projection slot missing\n", int(pr));
+        std::exit(1);
+      };
+      CHECK(axis(qwen::Projection::InQkv) == qwen::SplitAxis::OutputHead);
+      CHECK(axis(qwen::Projection::Conv1d) == qwen::SplitAxis::OutputHead);
+      CHECK(axis(qwen::Projection::InZ) == qwen::SplitAxis::Output);
+      CHECK(axis(qwen::Projection::InA) == qwen::SplitAxis::Output);
+      CHECK(axis(qwen::Projection::InB) == qwen::SplitAxis::Output);
+      CHECK(axis(qwen::Projection::ALog) == qwen::SplitAxis::Output);
+      CHECK(axis(qwen::Projection::DtBias) == qwen::SplitAxis::Output);
+      CHECK(axis(qwen::Projection::GdnNorm) == qwen::SplitAxis::Replicated);
+      CHECK(axis(qwen::Projection::OutProj) == qwen::SplitAxis::Input);
+    }
   }
 
   // The derived sizes are the gate's arithmetic. The text-only arena must land near the

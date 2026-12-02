@@ -83,8 +83,11 @@ SplitAxis axis_of(const TensorName& n, bool gdn_split) {
       case Projection::InA:
       case Projection::InB:
       case Projection::ALog:
-      case Projection::DtBias:
-      case Projection::GdnNorm: return SplitAxis::Output;
+      case Projection::DtBias: return SplitAxis::Output;
+      // GdnNorm stays REPLICATED: the weight is [LIN_VALUE_DIM] — one vector shared by every
+      // value head (derived_tensor_sizes + kernels/gdn/gates.h), not per-head rows. An Output
+      // split would hand each card 64 of 128 values and the norm reads weight[0..127].
+      // (Half-1 defect, caught at the half-3 read-through; the plan's touch list never listed it.)
       default: break;
     }
   }
