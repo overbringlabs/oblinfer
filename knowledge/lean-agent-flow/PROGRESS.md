@@ -35,6 +35,14 @@ get here".
 
 ## Last completed
 
+- 2026-12-02: `qwen35moe` **lever map executed** — panel (agent leverexec, 22d2a31) + isolation + ship (2d3dce3).
+  Shipped: case-3 dispatch (verify step @258048 **-16.6%**, n=3 pricing honest), verify-pair grid on x
+  (-1.5..-4.8% at depth, ids bitwise), test links + cost-loop truth. Killed by measurement: batch-at-1
+  (0.80x — its own fixed test killed it), drafter-head split (0.380 already), N=8 spill (ptxas: 0 spills).
+  Inverted finding: layer-serial prefill **1.88x ep @32k / 1.55x @131k** — the pipeline lever is superseded;
+  adoption gated by the row-0 chunk flake + mtp_accept anchor FAIL isolate, both in
+  todo/20261202_lever-exec-open-defects.md (P5a CP-ring parked on the 4-byte e4m3 alignment).
+
 - 2026-12-01 (post-crash): `qwen38` **item 5 slice 2 CLOSED + mma default shipped + ship-config grid
   re-banked** (c27af75, 088c6c6, eb17c2c; 26 commits unpushed). Slice 2: absolute bands in all four
   attention sites, n=1 routed through the pair walk, shape switches env-gated; attn4 84/84 bitwise

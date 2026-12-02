@@ -35,6 +35,7 @@ question: What is pending
 | **Split topology** | 🔴 | Ranked: hybrid 111 / EP 91 / PP 61. EP + 3/8 KV split implemented (decode, chunked prefill); open until the supra tok/s numbers land. | `todo/20261124_split-topology.md` |
 | **Layer-mode remainder (qwen35moe)** | ⚪ | Four triggers: packed export on a layer arena; spec rollback's span-keyed recording; MTP tables on layer; graphs refused until role-snapshot is capture-safe. | `todo/20261201_qwen35moe-layer-mode-remaining.md` |
 | **qwen35moe lever execution picks** | 🟡 | Ranked verdict-corrected map exists (4 cheap now, 6 re-priced levers, 5 kills). Isaak picks the execution subset/order; the two settle-runs (#4 head A/B, #9 ep-vs-layer) need one gated bench each. | `reviews/20261201_qwen35moe-pp-tg-lever-map.md` |
+| **Lever-exec open defects** | 🔴 | mtp_accept depth-1024 anchor FAIL (isolate first; gates k-sweep + step 5); chunk layer row-0 flake 1-in-3 (gates layer-prefill adoption); P5a alignment; bench fp4 contract calibration. | `todo/20261202_lever-exec-open-defects.md` |
 | **LFM3-1.7B pack build** | 🔴 | GO ruled (D-20261202-02): GGUF multi-quant pack on turbo, plan `plans/20261202_lfm3-pack.md`; serving-quant sub-call (Q8_0 vs W4A16) waits the ppl gate. | `todo/20261202_lfm3-pack-build.md` |
 
 ## Phase B of the speed push (2026-11-26)

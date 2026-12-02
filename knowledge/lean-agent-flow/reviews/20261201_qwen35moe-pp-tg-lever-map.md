@@ -49,6 +49,24 @@ reviewer's arithmetic; file:lines are theirs, spot-verified where load-bearing.
 - The pp story: no single lever closes 0.75x. #3/#8/#9/#10 each address the same measured anatomy (dense-on-card-0 + attention at ~55% roofline + wire 21 ms); order them by the two cheap benches (#3's attribution run, #9's ep-vs-layer row) before writing kernels.
 - Cross-reviewer disagreements are named in-line (#4, #9) — each resolves with one existing-binary run; none blocks another.
 
+## Measured (2026-12-02, agent leverexec + parent) — verdicts against the claims
+
+| lever | claim | measured | disposition |
+|---|---|---|---|
+| #1 T6 case-3 | width-3 ~-39% | verify step @258048 **25.59 -> 21.34 ms (-16.6%)**, lm_head@n=3 1.364 -> 0.526 ms, n=3<n=4 inversion gone | SHIPPED (2d3dce3) |
+| #2 T1a pair-grid | cheap L2 falsifier | verify **-1.6% @32k .. -4.8% @262k**, ids bitwise | SHIPPED (2d3dce3) |
+| #3 P5a CP=2 ring | 1 template arg | **fault**: cp_async8 vs 4-aligned e4m3 bases — every chunked prefill traps | REVERTED, parked (T-20261202-01.3) |
+| #4 T3a head A/B | settle 0.608-vs-0.370 | **0.380 ms @ 753 GB/s** — vectorized side right | KILLED |
+| #5 T2 batch-at-1 | +10-13% | **0.80x** — batch kernels are SLOWER at n=1 once the cost loop stops lying | KILLED by its own test |
+| #6 T1b MMA verify attn | -8..-17% | #2 banked the L2 share (-1.5..-4.8%); the remaining FMA-bound share needs the 64-row smem rework | PARKED behind profile evidence |
+| #9 P2 layer-prefill pipeline | 1.16-1.61x after rework | **layer-SERIAL already 1.88x ep @32k, 1.55x @131k** (FP4=0, 3x repeats, spread <=0.2%); the recorded 4737 row reproduces at FP4=1 | SUPERSEDED — adopt serial layer prefill, gated by the row-0 flake (T-20261202-01.2) |
+
+Panel side-effects now open: `model_qwen35moe_mtp_accept` FAILS at depth 1024 ("anchor save state:
+invalid argument", pre-existing, isolate per T-20261202-01.1 — it gates the k-sweep #7 and step 5),
+and the bench's fp4 first-block contract line reads as a regression but is a calibration artifact.
+Net to the ranked plan: tg gains banked so far = case-3 + pair-grid; T2/T3/T4 dead; the pp story
+inverts — the pipeline was never the prize, serial layer prefill already beats ep 1.55-1.88x.
+
 ## Measured correction: the E-saturation claim (#7), static
 
 The T5 reviewer's "harness cannot rank k>=5" is right in conclusion, wrong in mechanism, and there is no
