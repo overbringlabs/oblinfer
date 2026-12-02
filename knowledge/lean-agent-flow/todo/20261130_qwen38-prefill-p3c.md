@@ -75,6 +75,12 @@ Order per D-20261201-02 (B->A->C, operator GO). Landed tonight:
    (zero pins: f-ses4/f-k4mid) chained -> FINAL-DONE. pp @117k progress: 179 -> 389 tok/s (2.17x);
    llama.cpp 1760 remains 4.5x ahead; next B candidates: Fp4Mma probe (nvfp4 direct, skips fp16
    staging), bf16 wire re-price (post-gateup), gdn recurrence (76 s, width-flat, now top non-mlp).
+6. PRODUCTION VERDICT (2026-12-02, zero-env, exactly what the server executes): f-ses4 294.2 s =
+   **pp 398 tok/s @117k**, tg 55.50, identity -1, margins 0.23 spec / 1.09 plain (10x the family
+   delta); f-k4mid 138.9 s = **pp 432 @60k**, tg 72.47 E2.75, ALL PASS. Cumulative tonight: pp
+   179 -> 398 (2.22x) with the ids contract FIXED on the shipped path. Remaining B queue: Fp4Mma
+   probe (mode-2 env extension in prefill.cu + b-audit awareness it breaks chunk-vs-batch bitwise),
+   bf16 wire re-price on the 3-rounds/token exchange, gdn recurrence next.
 
 ## Flash verdict 2026-12-01: PARKED for pp (net -4.6%)
 
