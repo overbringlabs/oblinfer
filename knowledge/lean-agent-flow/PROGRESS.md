@@ -17,11 +17,13 @@ get here".
   Update (agent qwen35moe-chunk4, same day): **step 4 landed** — chunked prefill runs in layer mode and is
   gated; step 5 (spec/MTP in layer mode) is the next ready step, blockers todo/20261201 items 2, 3 and 5.
   No board claim live on `native/src/arch/qwen35moe/**`.
-- `qwen38` parity: **operator GO 2026-12-01: order B -> A -> C (D-20261201-02)**. B = close the 9.6x
-  pp gap (bf16 wire re-price; FP4/e4m3 mlp/qkv tile spans; stage budget mlp 46.6 / qkv 27.2 / gdn
-  19.7 / attn 6.2 pct). A = batch1 default after its b1xmma margin audit + P1 stats. C = EP then
-  KV-split. Ship config now: mma-ON default (088c6c6), tg 52.47 vs llama.cpp 49.90 @117k, pp
-  179-184 vs 1760 — pp is the open hole. leverexec holds the cards; my runs short + yielding.
+- `qwen38` parity: route B STRIKES LAND (D-20261201-02, B->A->C). pp @117k **179 -> 389 tok/s (2.17x)**
+  via mma chunk tiles (236) + flash-mma L4 flip (335) + kChunkRows 128 (389); tg **56.34 vs llama.cpp
+  49.90 (+12.9%)**; all gates + margins green at flipped defaults. PRODUCT BUG fixed (3293a42): the
+  shipped server ran the 8-row default ingest — ids-violating at 117k (w-ses4 diverge@5) and tile-less;
+  wide chunk is now the default. In flight: legacy-mid confirmation + zero-pin production rows
+  (f-ses4/f-k4mid -> FINAL-DONE). Next B: Fp4Mma probe, bf16 wire re-price, gdn recurrence. Then
+  A (batch1 default, one margin audit away), C (EP/KV-split). 18 commits unpushed since the last push.
   Note: `kernels_qwen35moe_batch_chain` fails to LINK in the supra tree (qwen35moe agent's surface, not
   mine) — full-tree builds there are red until they fix it.
 - `lfm3` (agent lfm3-eval): eval CLOSED (4437fec): llama.cpp 51ab45e3c on turbo's 5060 Ti —

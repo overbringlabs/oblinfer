@@ -64,6 +64,17 @@ Order per D-20261201-02 (B->A->C, operator GO). Landed tonight:
 4. Rows: ses 56.40 tg (llama 49.90, +13%) ALL PASS; mid 70.77 tg ALL PASS; margins 0.037/0.055.
    Defaults flipped (MMA + flash + flash-mma ON, opt-outs preserved); full battery + k-rows
    chained as e-ses4f/e-k4midf -> FLIP-DONE.
+5. WIDTH STRIKE + PRODUCT BUG (3293a42): kChunkRows 128 (mlp -20/qkv -11/attn -23 pct, bitwise
+   invariant holds at 128, breaks at 256 = diverge@5 + 3x slower, pinned as the cap). CRITICAL:
+   prefill.cu's DEFAULT ingest was kBatchMax=8 (step_batch chain) and NO serving launcher injects
+   env — the shipped server had always run the 8-row path, which w-ses4 proved violates spec-vs-plain
+   identity at 117k (diverge@5, deep A-vs-B family-tie class) and never got the tile gains.
+   Default now = wide chunk (kChunkRows) with 8 pinned only as escape/bisection. Battery re-verdict:
+   all 8 pinned rows green at the flipped defaults (b-gate/gate64/audit/depth64/gate64gb/rate +
+   e-ses4f 342 s pp / 56.34 tg / ALL PASS; e-k4midf 159.9 s pp / 72.11 tg). Production-default rows
+   (zero pins: f-ses4/f-k4mid) chained -> FINAL-DONE. pp @117k progress: 179 -> 389 tok/s (2.17x);
+   llama.cpp 1760 remains 4.5x ahead; next B candidates: Fp4Mma probe (nvfp4 direct, skips fp16
+   staging), bf16 wire re-price (post-gateup), gdn recurrence (76 s, width-flat, now top non-mlp).
 
 ## Flash verdict 2026-12-01: PARKED for pp (net -4.6%)
 

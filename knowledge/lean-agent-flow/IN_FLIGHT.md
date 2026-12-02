@@ -19,12 +19,11 @@ landed:  M-batch + adversarial review closed (reviews/20261201_*, R-20261201-01)
          (k=3@117k 40.85->75.95), gateup Output-axis split (tg 53.82 > 49.90 A/B-window; pp 121->247
          short), batch1 decode switch (+28.6% eager at depth), unify probe + accept tallies, k decision
          = serve 4 (mid-window 73.81). Bar settled REAL (1760 = cold 116,984 tensor-split).
-next:    OPERATOR GO 2026-12-01 (Isaak): order B -> A -> C. B = pp route: bf16 wire re-price
-         (bench_exchange, block re-pin in bytes) then FP4/e4m3 mlp/qkv tile spans (bench_prefill_gemm
-         arms ready). A = batch1 default after b1xmma margin audit. C = EP then KV-split.
-         Pair-hunt closed (f2a9036: margins 0.0046 pair / 0.033 mma @L+35 vs ~1e-2 family delta).
-         leverexec holds the lock now — CPU-side prep only until it frees; my runs are short bench
-         cycles (<=10 min) + the 117k re-prices, per-run lock, will yield between them.
+next:    Route B strikes banked: pp @117k 179 -> 389 tok/s (2.17x: mma chunk tiles, flash-mma L4
+         flip, kChunkRows 128); tg 56.34 vs llama 49.90. PRODUCT BUG fixed (3293a42): shipped server
+         ran 8-row default ingest = ids-violating at both banked windows — wide chunk is now default.
+         Chained (markers fresh): f-ses4/f-k4mid zero-pin production rows -> FINAL-DONE. Then bf16
+         wire re-price + Fp4Mma probe; then A (batch1 default: margin audit on b1xmma), C (EP/KV).
 aware:   qwen35moe-chunk4 released, its step 5 may re-claim supra — I take the lock per run only and
          yield between runs; nemotron block is paper-only. turbo OFF-LIMITS (finetune). llama-swap outranks.
          leverexec: noticed kernels_qwen35moe_prefill_gemm (17:5x) running UNWRAPPED by /tmp/gpu-run.sh
@@ -95,10 +94,12 @@ writing: knowledge/lean-agent-flow/{IN_FLIGHT.md,PROGRESS.md,TODO.md,DECISIONS.m
 next:    (nothing in native/** — this slice is measurement + ledgers only)
 scope:   eval DONE (4437fec). OPERATOR GO 2026-12-02 (Isaak, ruling A + addendum): build arch/lfm3,
          GGUF-FIRST MULTI-QUANT (Q8_0 + NVFP4), single-card, on THIS box (D-20261202-02).
-         Steps 0-3 DONE: ppl gate (Q8 17.79 / W4A16 18.60 / W4A4 19.26); GGUF reader core/gguf.*
-         (L-20261202-01); arch/lfm3 scaffold + name grammar + inventory checker — 3/3 ctest PASS on
-         both real files, full-tree inkling build clean. NOW: step 4 weights/GEMVs — writing
-         native/src/arch/lfm3/{kernels,model} + host gemv tests. Plan: plans/20261202_lfm3-pack.md.
+         Steps 0-3 DONE (e683ad0, f0f6888, 4975293): ppl gate Q8 17.79/W4A16 18.60/W4A4 19.26; GGUF
+         reader; scaffold + inventory checker 3/3 ctest, inkling tree build clean. NOW: step 4 —
+         writing native/src/arch/lfm3/kernels/quant/* (q8_0 + ggml-block nvfp4 GEMVs) +
+         src/arch/lfm3/model/weights.* (single-card arena loader); test model_lfm3_gemv in
+         tests/model (NOT tests/kernels — leverexec's dirty file). GPU0 here, per-run holds.
+         Plan: plans/20261202_lfm3-pack.md.
 aware:   leverexec released supra cards — this slice stays on turbo anyway (operator named it).
          turbo llama-swap outranks, never kill; bench runs held per-run on GPU0 (G0 desktop card), <=5 min each.
 ```
