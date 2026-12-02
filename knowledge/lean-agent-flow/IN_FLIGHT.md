@@ -63,6 +63,9 @@ writing: knowledge/lean-agent-flow/plans/20261201_nemotron_h-spec-design.md (app
 done:    alignment fix committed 36f357f: generator anchors the draft block on the unstepped `next` at `pos`,
          emits it as a bonus, and verifies draft i at `pos+1+i` (llama's layout). Host test
          model_nemotron_h_spec_round passes; pack + ingine-serve build; non-GPU nemotron_h ctest 5/5.
+         Counters + trace committed f7b2b29: spec_drafted is the serve `draft_n` (old accepted+rounds
+         understated drafts by the block width, so prior ingine acceptance ratios are inflated);
+         NEMOTRON_H_SPEC_TRACE writes one JSONL line per round; rows carry prompt_source/prompt_comparable.
 next:    blocked on Isaak's GPU greenlight for one 1k spec row (Task 2 of the plan). Context-window work (Task 3)
          stays unwritten until that row's acceptance is known.
 aware:   qwen35moe, qwen38 and lfm3 blocks are foreign and untouched; llama-swap outranks; GPU dark.
