@@ -24,6 +24,8 @@ struct Q8GemvArgs {
   int cols = 0;  // multiple of 32
 };
 
+// LFM3_Q8_GEMV_MODE: unset/"qonce" (default, quantize x once into smem) | "baseline" | "w4".
+// qonce won 2026-12-03 A/B (plan 20261203 step 4): 353 vs 262 GB/s cold, e2e 121 vs 93 tok/s, ids 64/64.
 cudaError_t q8_gemv(const Q8GemvArgs& args, cudaStream_t stream);
 void q8_gemv_cpu(const Q8GemvArgs& args);  // same semantics, fp64 sum-of-exact-int-partials
 

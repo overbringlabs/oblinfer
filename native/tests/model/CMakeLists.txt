@@ -161,6 +161,10 @@ ingine_add_test(NAME model_lfm3_bench SOURCES test_lfm3_bench.cpp
   LIBS lfm3_decoder lfm3_attn lfm3_shortconv lfm3_gemv lfm3_weights lfm3_names
        ingine_kernels_quant ingine_kernels_dense_ops ingine_core CUDA::cudart GPU MODEL TIMEOUT 1800)
 
+# Cold-stream q8_gemv GB/s (LFM3_Q8_GEMV_MODE=baseline|w4|qonce). No model file.
+ingine_add_test(NAME model_lfm3_gemv_perf SOURCES test_lfm3_gemv_perf.cpp
+  LIBS lfm3_gemv CUDA::cudart GPU TIMEOUT 180)
+
 # The qwen38 placement planner: the tensor-parallel two-span arena from the derived (and, with a
 # names file argument, the real) inventory sizes. The spans' byte totals must be equal, the split
 # must cover every tensor, the 333-tensor vision tower is skipped, and the per-token reduction

@@ -43,7 +43,7 @@ nsys, not as 4.4 ms closers on paper.
 | 1 | Measure copy BW on GPU0 (do not trust 448) | /tmp/lfm3-bw.log | 0 | DONE — cudaMemcpy ~176 GB/s is the copy engine; clocks idle at 7 GHz mem |
 | 2 | Re-bench llama Q8 tg128 + engine graph @400 (same card, same hour) | /tmp/lfm3-beat/*.log | 1 | DONE |
 | 3 | nsys llama decode and engine bench; `--cuda-graph-trace=node` | /tmp/lfm3-beat/*.nsys-rep | 2 | DONE |
-| 4 | Hill-climb `q8_gemv` for **cold** streams on sm_120 (occupancy, x in smem, quantize-once as ILP) | `native/src/arch/lfm3/kernels/quant/**` | 3 | READY |
+| 4 | Hill-climb `q8_gemv` for **cold** streams on sm_120 (occupancy, x in smem, quantize-once as ILP) | `native/src/arch/lfm3/kernels/quant/**` | 3 | DONE — qonce default. w4 killed (lost on 2048-col). e2e 93→121 eager |
 | 5 | Drain tails (PDL) only after gemv GB/s matches llama | lfm3 decoder + gemv | 4 | pending |
 | 6 | Fold tiny rms/add/swiglu into GEMV epilogue only if nsys says they are ≥10% | lfm3 decoder | 5 | KILL for now (engine tiny = 5% of kernel time) |
 | 7 | T-row prefill driver (pp). Separate slice | lfm3 prefill | 3 | pending (pp track) |
@@ -63,6 +63,18 @@ llama nsys (`--cuda-graph-trace=node`, decode): GEMVs **~350 GB/s in-chain**. fu
 engine nsys: `q8_gemv_kernel` **77%** of kernel time, 48 µs med. Tiny rms/add/swiglu/conv **~5%**. attn_split 18% is the 32k rows in this capture. 5060 Ti is **36 SMs** (ATTN_CHUNK comment said 70).
 
 **The hole is `q8_gemv` cold-stream rate vs llama mmvq, not leftover fusion/PDL/q8-KV.** 1.846 GB at llama's 350 GB/s = **5.3 ms = 189 tok/s**, which beats 163.
+
+## Step 4 A/B (2026-12-03, GPU0 perf / GPU1 numeric+ids)
+
+Cold GB/s (250 MB `128000x2048` is the L2-honest row; 15–30 MB tiles sit in 32 MB L2):
+
+| mode | 15360×2048 | 2048×7680 | 128000×2048 | e2e eager | ids |
+|---|---:|---:|---:|---:|---|
+| baseline | 263 | 203 | 262 | 93.2 | — |
+| w4 | 181 | 258 | 171 | — | unit PASS |
+| **qonce** | 642 (L2) | 681 (L2) | **353** | **121.2** | 64/64 short, 32k soft |
+
+w4 killed. qonce is the default. Remaining vs llama 162.7: 8.25 vs 6.15 ms. Next is drain tails (step 5), not more fusion of the 5% tiny kernels.
 
 Bar: Q8 tg @400 **> 154.7** and still ids-gated (graph==eager, short 64/64).
 Stretch: 180. pp bar: beat 15.1k @2048 after step 7.

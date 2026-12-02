@@ -6,27 +6,36 @@ A claim older than ~15 minutes with no matching fresh write is stale — delete 
 This file is a whiteboard, not a ledger.
 
 ```
-## agent: qwen35moe-defectclose   since: 2026-12-02T21:56Z
-writing: native/src/arch/qwen35moe/model/mtp.h  native/src/arch/qwen35moe/model/decoder.cu
-         native/tests/model/test_qwen35moe_mtp_accept.cpp
-         knowledge/lean-agent-flow/{IN_FLIGHT.md,PROGRESS.md,todo/20261202_lever-exec-open-defects.md,
-         reviews/20261201_qwen35moe-pp-tg-lever-map.md}
-mission: T-20261202-01 items — defect A (fixed-k spec arm breaks ids) then defect B (layer-mode row-0
-         race at 258048). Bar: decoder ids bitwise `1879 314 3377 13 271 71093 3237 198`.
-gpu:     taking supra per-invocation via /tmp/gpu-run.sh; build tree /home/tisaak/work/ob-lay/native
-         (mirrors HEAD, rsync my files before each build).
-aware:   qwen38 works in this repo on other files; staging only my paths, never `git add -A`.
+## agent: qwen35moe-defectclose   since: 2026-12-02T21:56Z (updated 2026-12-03T00:58Z)
+writing: native/src/arch/qwen35moe/model/decoder.cu  native/tests/model/test_qwen35moe_mtp_accept.cpp
+         native/src/arch/qwen35moe/kernels/batch/*.cu (read-only audit so far)
+         knowledge/lean-agent-flow/{IN_FLIGHT.md,PROGRESS.md,LESSONS_LEARNED.md,lessons_learned/20261203_*,
+         todo/20261202_lever-exec-open-defects.md,reviews/20261201_qwen35moe-pp-tg-lever-map.md}
+done:    DEFECT A CLOSED as root-cause-only (92e4cf9): the verify path is not a bitwise decode; the loop's ids
+         break at the first logit near-tie (prose_weather token 32 = pos 164) in every arm and in the new
+         batch-path-only control. No numeric change made — ruling requested (todo item 1). Lesson L-20261203-01.
+         Gates green: decoder ep+layer ids 1879 314 3377 13 271 71093 3237 198, step_batch ep+layer,
+         chunk parity 4096+16384, mtp_accept spec default.
+doing:   DEFECT B (todo item 2, row-0 race, layer mode, max ctx). Blind tally so far: 4 full-length 258048
+         runs + 13 fast runs (DEPTHS=1024 MAXPOS=258064, layout-identical init lines) = 0 fails.
+         Now running 16-trials-per-process soaks on the depth loop's first-block byte gate.
+gpu:     supra per-invocation via /tmp/gpu-run.sh; build tree /home/tisaak/work/ob-lay/native mirrors HEAD
+         plus my two edited files (md5-verified).
+aware:   qwen38 is running model_qwen38_* on the same lock — my runs queue behind theirs.
 ```
 
 ```
 ## agent: lfm3-beat-llama   since: 2026-12-03T~now
-writing: knowledge/lean-agent-flow/plans/20261203_lfm3-beat-llamacpp.md
-         knowledge/lean-agent-flow/{IN_FLIGHT.md,PROGRESS.md,TODO.md}
-         knowledge/lean-agent-flow/todo/20261202_lfm3-speed-measurements.md
-next:    steps 1-3 DONE. q8_gemv cold-stream hill-climb is READY (native/src/arch/lfm3/kernels/quant/**).
-         GPU released. llama-swap empty.
+writing: native/src/arch/lfm3/kernels/quant/q8_gemv.cu
+         native/src/arch/lfm3/kernels/quant/q8_gemv.h
+         native/tests/model/test_lfm3_gemv_perf.cpp
+         native/tests/model/CMakeLists.txt
+         knowledge/lean-agent-flow/plans/20261203_lfm3-beat-llamacpp.md
+         knowledge/lean-agent-flow/IN_FLIGHT.md
+next:    step 4 DONE — qonce is default (122 tok/s eager). step 5 drain tails READY.
+         GPU released. llama-swap empty. Desktop on GPU0, do not kill.
 aware:   qwen35moe-defectclose holds supra + qwen35moe/** — foreign.
-gpu-window: none (measurements done)
+gpu-window: turbo GPU0+GPU1, per-run, two cards in parallel
 ```
 
 ```
@@ -45,8 +54,11 @@ landed:  2d05eab 3a placement+GdnNorm defect fix | 84aaf1e 3b batch/chunk <24,8>
          ids BITWISE-equal to default, mtp spec==greedy PASS. ONE RED: spec_depth @117k diverge@5 —
          the w-ses4 family-gap razor slot (margins 0.12/0.56 flagged vs 0.23/1.13 default: luck-
          bounded BOTH configs, the split re-rolls ulp ties; it is the same ulp story as the +10%).
-next:    awaiting Isaak A/B/C on todo/20261203_gdn-split-ship-bar.md; then half 4 (buffer trims,
-         ~2.6 GB/card VRAM, b-m3 wire rows + h-rows re-anchor).
+next:    C IS GO (Isaak 2026-12-03): margin battery running now — spec_depth x {ids-mid 60k,
+         ids-tail56, ids-2k} x {default, flag}, per-run lock + yield-on-busy, logs M-*.log in
+         /home/tisaak/qwen38-par/, marker GDNM-DONE. Expected total hold ~20 min fragmented
+         (6 runs x <=3 min each, lock released between). spec_depth gained a streamhash line
+         (greedy+spec djb2) as the cross-config h-row re-anchor instrument.
 released: all supra runs CLOSED (GDN{DEF,FLAG}, GDNBENCH_*, GDNMTP_* logs + DONE markers in
          /home/tisaak/qwen38-par/). Cards FREE; native write-set has no uncommitted bytes.
 aware:   defectclose owns the qwen35moe mtp_accept break I stepped on (their 124bd72, they're in it);
