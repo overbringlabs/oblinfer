@@ -60,3 +60,30 @@ rows. Ship as default only on bitwise battery; opt-out kept for bisection.
 
 The attention qgate round (attn layers keep their shape — Q heads already per-card, the qgate
 round is input-split partials over 7168 rows: same trick applies LATER, one layer class at a time).
+
+## STATE 2026-12-02 ~19:3x — halves 1+2 LANDED (22d0d46, 3149128), half 3 = the model sweep
+
+Done: SplitAxis::OutputHead + plane-run gather (uploader q:k:v = R/5,R/5,3R/5 row runs into one
+contiguous card block) + build_matmul view (rows/2, full cols) + shared env flag
+placement.h::gdn_split_enabled() + gdn_step_kernel<24,8> + CPU oracle group=3 for 24.
+Default path compiled+verified green (b-load ALL PASS + determinism); flag path INERT (body not
+yet card-aware) — do not set QWEN38_GDN_SPLIT=1 until half 3 lands.
+
+Half 3 spec (file:what):
+1. decoder.cu gdn_qkv_card(:522): gemv rows -> S::LIN_CONV_DIM/2 and S::LIN_VALUE_DIM_TOT/2 under
+   the flag; z dest offset a.qkvz + LIN_CONV_DIM/2; DELETE round(:528) when flag on.
+2. decoder.cu gdn_body_card(:531): in_a/in_b rows 24 (builder already halves Output rows — pass
+   m.rows not the S:: constant); conv: conv_dim 5120, history stride 5120, same per-lin base;
+   gates heads 24; step q/k/v pointers = card layout offsets (0, 1024, 2048), v_heads 24, state
+   stride lin*24*K*V (buffer stays full-size, stride changes); norm z = qkvz+5120, v_heads 24.
+3. out_proj gemv: x = a.gout with span_begin ZEROED under the flag (x is card-local now) — do it
+   once at build time (decoder.cpp ~:282 block, after build_matmul(t.out_proj...)), NOT per call.
+4. chunk.cu gdn stage: same card dims (find the LIN_* sites ~:300-450; the chunk scan kernel takes
+   heads as args — if it hard-codes 48/32 dispatch like gdn.cu did, add the 24 case there too).
+5. mtp.cpp/its gdn layers: same mapping (they build via the same placement — verify spans).
+6. parity unit test FIRST (no model run): gdn_step_kernel<24,8> on card-24 slice vs full-48 kernel
+   heads 0-23 rows => BITWISE equal state+out; and gated_norm/conv 5120-slice vs 10240-slice.
+7. then h-rows + battery + margins; ids rows expected BITWISE-stable vs h-baseline (same arithmetic,
+   reordered placement); a token flip = hidden cross-head coupling found -> stop + bisect.
+VRAM note for the ship commit: conv_state/gdn_state sized LIN-heads × layers per card — halving is
+half-4 cleanup (buffers intentionally left full in half 3 to shrink the diff).
