@@ -233,11 +233,11 @@ int main(int argc, char** argv) {
         }
         if (margins_on && i + 1 < int(plainM.size())) {  // plain-chain margin at the same slot
           cudaDeviceSynchronize();
-          // Under QWEN38_DECODE_BATCH1 the step routes to step_batch: logits land in the batch
-          // buffers (row 0), acts_ stays stale.
-          const bool pb1 = std::getenv("QWEN38_DECODE_BATCH1") != nullptr;
+          // Route by what step ACTUALLY ran (plain_via_batch_), not by the env: batch1 is the
+          // engine default now and an unset env means batch, not scalar.
           plainM[size_t(i + 1)] =
-              pb1 ? merge_gap(dec.batch_logits(0, 0), dec.batch_logits(1, 0))
+              dec.plain_via_batch_
+                  ? merge_gap(dec.batch_logits(0, 0), dec.batch_logits(1, 0))
                   : merge_gap(dec.step_logits(0), dec.step_logits(1));
         }
       }
@@ -412,11 +412,11 @@ int main(int argc, char** argv) {
         }
         if (margins_on && i + 1 < int(plainM.size())) {  // plain-chain margin at the same slot
           cudaDeviceSynchronize();
-          // Under QWEN38_DECODE_BATCH1 the step routes to step_batch: logits land in the batch
-          // buffers (row 0), acts_ stays stale.
-          const bool pb1 = std::getenv("QWEN38_DECODE_BATCH1") != nullptr;
+          // Route by what step ACTUALLY ran (plain_via_batch_), not by the env: batch1 is the
+          // engine default now and an unset env means batch, not scalar.
           plainM[size_t(i + 1)] =
-              pb1 ? merge_gap(dec.batch_logits(0, 0), dec.batch_logits(1, 0))
+              dec.plain_via_batch_
+                  ? merge_gap(dec.batch_logits(0, 0), dec.batch_logits(1, 0))
                   : merge_gap(dec.step_logits(0), dec.step_logits(1));
         }
       }
