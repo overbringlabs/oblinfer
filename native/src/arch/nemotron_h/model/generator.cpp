@@ -8,6 +8,7 @@
 #include "arch/nemotron_h/model/dflash.h"
 #include "arch/nemotron_h/model/mtp.h"
 #include "arch/nemotron_h/model/prefill.h"
+#include "arch/nemotron_h/model/spec_round.h"
 #include "arch/nemotron_h/model/uploader.h"
 #include "kernels/dense/dense_ops.h"
 
@@ -202,32 +203,28 @@ class NemotronGenerator final : public Generator {
         decoder_->capture_aux(&raw);
         for (int i = 0; i < 12; ++i) aux[static_cast<std::size_t>(i)] = raw[static_cast<std::size_t>(i)];
         if (dflash_) {
-          const int width = std::min(7, max_new_tokens - produced);
+          const int room = max_new_tokens - produced;
+          const int width = std::min(7, room - 1);
           std::vector<int32_t> drafts(static_cast<std::size_t>(width));
-          dflash_->draft_block(aux.data(), token, pos, drafts.data(), width, nullptr);
+          dflash_->draft_block(aux.data(), next, pos, drafts.data(), width, nullptr);
           ++stats.spec_rounds;
-          for (int d : drafts) {
-            const int32_t want = forced(sampling, produced, sampler.draw(logits));
-            if (d != want) {
-              next = want;
-              break;
-            }
-            if (!emit({d})) {
-              next = d;
-              break;
-            }
-            ++stats.spec_accepted;
-            if (produced >= max_new_tokens || stopped(d, stop_ids)) {
-              next = d;
-              break;
-            }
-            std::vector<float> verified;
-            decoder_->step(d, pos, &verified);
-            ++pos;
-            logits = std::move(verified);
-            token = d;
-            next = forced(sampling, produced, sampler.draw(logits));
-          }
+          bool client_stop = false;
+          const DraftRound round = verify_draft_round(
+              drafts, next, pos, room,
+              [&](int32_t tok, std::int64_t at, int output_index) {
+                std::vector<float> verified;
+                decoder_->step(tok, at, &verified);
+                return forced(sampling, output_index, sampler.draw(verified));
+              },
+              [&](int32_t tok) { return stopped(tok, stop_ids); },
+              [&](int32_t tok) {
+                client_stop = !emit({tok});
+                return !client_stop;
+              });
+          stats.spec_accepted += round.accepted;
+          next = round.next;
+          pos += static_cast<std::int64_t>(round.stepped.size());
+          if (client_stop) break;
         } else {
           int32_t draft = 0;
           mtp_->draft(nullptr, aux.data(), token, pos, &draft, nullptr);

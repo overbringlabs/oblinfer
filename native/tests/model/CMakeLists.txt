@@ -1,4 +1,7 @@
 ingine_add_test(NAME model_data SOURCES test_model_data.cpp LIBS ingine_core)
+# the DFlash round's position contract (bonus at pos, draft i at pos + 1 + i, stop tokens never stepped); host only
+ingine_add_test(NAME model_nemotron_h_spec_round SOURCES test_nemotron_h_spec_round.cpp
+                LIBS ingine_core TIMEOUT 60)
 # both Qwen3.6-35B-A3B export dialects map onto one set of typed tensor keys (host only)
 ingine_add_test(NAME model_qwen35moe_names SOURCES test_qwen35moe_names.cpp LIBS qwen35moe_names TIMEOUT 120)
 # dense slots and packed expert blocks from both export dialects (host only)

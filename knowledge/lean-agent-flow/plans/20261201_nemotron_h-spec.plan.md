@@ -60,7 +60,7 @@ under llama's layout the context ends at `pos0-1 = pos-1`, which is exactly the 
 - Modify: `native/src/arch/nemotron_h/model/generator.cpp`
 
 **Interfaces:**
-- Produces: `struct DraftRound { std::vector<int32_t> emitted; std::vector<int64_t> stepped; std::vector<int> sample_indices; int32_t next; int accepted; int rejected_at; };`
+- Produces: `struct DraftRound { std::vector<int32_t> emitted; std::vector<int64_t> stepped; int32_t next; int accepted; int rejected_at; };`
 - Produces: `using SpecStepAndSample = std::function<int32_t(int32_t token, int64_t pos, int output_index)>;`
 - Produces: `DraftRound verify_draft_round(std::span<const int32_t> drafts, int32_t bonus, int64_t bonus_pos, int max_emit, const SpecStepAndSample& step_and_sample, const std::function<bool(int32_t)>& is_stop, const std::function<bool(int32_t)>& emit);`
 
@@ -73,14 +73,14 @@ false to stop; the round never emits outside this callback.
 
 `test_nemotron_h_spec_round.cpp`, bonus `7`, `bonus_pos = 10`, emit appends and returns true:
 
-- accept-all: drafts `{8,9,10}`, step returns `9,10,11`; expect emitted `{7,8,9,10}`, stepped `{10,11,12,13}`,
-  sample indices `{1,2,3}`, `next = 11`, `accepted = 3`, `rejected_at = -1`.
+- accept-all: drafts `{8,9,10}`, steps return `8,9,10,11`; expect emitted `{7,8,9,10}`, stepped `{10,11,12,13}`,
+  sample indices `{1,2,3,4}`, `next = 11`, `accepted = 3`, `rejected_at = -1`.
 - reject-first: drafts `{8}`, step returns `99`; expect emitted `{7}`, stepped `{10}`, `next = 99`,
   `accepted = 0`, `rejected_at = 0`.
 - stop-bonus: `is_stop(7)`; expect emitted `{7}`, stepped empty, `next = 7`, `accepted = 0`, step never called.
-- stop-draft: drafts `{8,9}`, step returns `9`, `is_stop(9)`; expect emitted `{7,8}`, stepped `{10,11}`,
+- stop-draft: drafts `{9}`, step returns `9`, `is_stop(9)`; expect emitted `{7,9}`, stepped `{10}`,
   `next = 9`, `accepted = 1`.
-- room-limited: drafts `{8,9}`, `max_emit = 2`, step returns `9`; expect emitted `{7,8}`, stepped `{10}`,
+- room-limited: drafts `{8,9}`, `max_emit = 2`, step returns `8`; expect emitted `{7,8}`, stepped `{10}`,
   `next = 8`, `accepted = 1`.
 - emit-stop: emit returns false on the first draft; expect emitted `{7,8}`, stepped `{10}`, `next = 8`,
   `accepted = 1`.
