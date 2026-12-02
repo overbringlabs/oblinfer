@@ -29,6 +29,8 @@ get here".
 
 ## Last completed
 
+- 2026-12-03: `lfm3` **beat-llama step 1–3** (agent lfm3-beat-llama). Recalibrated: llama Q8 tg128 **162.7** tonight (PDL=0 159.6 — PDL is +3). Engine eager **92.8**, graph @400 82.2 (graph now a loss). nsys `--cuda-graph-trace=node`: llama GEMVs **~350 GB/s in-chain**, GPU busy; engine `q8_gemv` is 77% of kernel time at 48 µs med. Mission open: 1.846 GB @ 350 GB/s = 189 tok/s > 163. Next is cold-stream `q8_gemv` hill-climb (plan step 4). Logs `/tmp/lfm3-beat/`.
+
 - 2026-12-02: `lfm3` **speed-lever review CLOSED** (agent lfm3-speed-levers). Spark-x4 aborted (23k ctx); extract on turbo Nemotron Lightning x4; grok-4.6 adversary on four levers. Pack leftover PDL/mega-step/q8-KV do **not** close Q8 tg 92→155 (4.40 ms is in-chain tax; q8-KV at depth 400 is 25 µs). Prefill is still `step()` × T. Collation `reviews/20261202_lfm3-llamacpp-levers.md`; measurements parked T-20261202-04. No engine code.
 
 - 2026-12-02: `lfm3` **pack slice CLOSED steps 0-9** (agent lfm3-eval, D-20261202-02; 8 commits

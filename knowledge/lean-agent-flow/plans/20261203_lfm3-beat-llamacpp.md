@@ -1,0 +1,73 @@
+---
+id: P-20261203-01
+date: 2026-12-03
+status: active
+areas: [lfm3, serving, gpu, kernels]
+question: Beat llama.cpp on LFM3-1.7B Q8_0 pp and tg on the 5060 Ti
+---
+
+# Beat llama.cpp on LFM3-1.7B Q8_0
+
+Isaak 2026-12-03: keep pushing; refuse "cannot". Prior review (R-20261202-01)
+killed *copying llama's leftovers as the 92→155 closer*. It did not kill the
+mission. The 155 row is **64% of DRAM spec**, not the floor.
+
+## Ceiling (corrected)
+
+Q8 file 1.846 GB. 5060 Ti spec 448 GB/s. KV at the measured tg row is 15 MB (ignore).
+
+| | GB/s | tok/s at 1.846 GB |
+|---|---:|---:|
+| spec DRAM | 448 | 243 |
+| 90% spec | 403 | 218 |
+| 80% spec | 358 | 194 |
+| llama Q8 tg128 | 287 | **155** (64% spec) |
+| isolated q8_gemv (L2-warm single matrix) | 238–271 | 129–147 — **wrong ceiling** |
+| engine graph @400 | 169 | **92** (38% spec) |
+
+Original pack bar still stands: **engine ≥ 180–215 Q8 tg** (80–90% of spec).
+llama at 155 leaves 36% of spec on the table. Isolated 271 is a warm-cache
+microbench of one tensor; a 1.85 GB step is a cold stream through 32 MB L2.
+
+## What we will not cargo-cult
+
+Copying mmq into `step()`, mega-step, q8-KV-as-the-155-story. Those stay dead
+(R-20261202-01). Quantize-once and PDL stay as *kernel-quality* tools after
+nsys, not as 4.4 ms closers on paper.
+
+## Attack order (one change per experiment)
+
+| # | Step | Write-set | Depends | Status |
+|---|---|---|---|---|
+| 0 | Recalibrate ceiling; claim the 180–215 bar | this plan | — | DONE |
+| 1 | Measure copy BW on GPU0 (do not trust 448) | /tmp/lfm3-bw.log | 0 | DONE — cudaMemcpy ~176 GB/s is the copy engine; clocks idle at 7 GHz mem |
+| 2 | Re-bench llama Q8 tg128 + engine graph @400 (same card, same hour) | /tmp/lfm3-beat/*.log | 1 | DONE |
+| 3 | nsys llama decode and engine bench; `--cuda-graph-trace=node` | /tmp/lfm3-beat/*.nsys-rep | 2 | DONE |
+| 4 | Hill-climb `q8_gemv` for **cold** streams on sm_120 (occupancy, x in smem, quantize-once as ILP) | `native/src/arch/lfm3/kernels/quant/**` | 3 | READY |
+| 5 | Drain tails (PDL) only after gemv GB/s matches llama | lfm3 decoder + gemv | 4 | pending |
+| 6 | Fold tiny rms/add/swiglu into GEMV epilogue only if nsys says they are ≥10% | lfm3 decoder | 5 | KILL for now (engine tiny = 5% of kernel time) |
+| 7 | T-row prefill driver (pp). Separate slice | lfm3 prefill | 3 | pending (pp track) |
+
+## Step 2–3 numbers (2026-12-03, GPU0, mem 13801 MHz P1)
+
+| row | tok/s | ms/tok | source |
+|---|---:|---:|---|
+| llama Q8 tg128 fa+q8KV | **162.7** | 6.15 | llama-bench -p 512 -n 128 -r 3 |
+| llama same, `GGML_CUDA_PDL=0` | 159.6 | 6.27 | -p 0 -n 128 — PDL is **+3 tok/s** |
+| engine eager | **92.8** | 10.78 | model_lfm3_bench |
+| engine graph @400 | 82.2 | 12.16 | graph now *slower* than eager |
+| engine graph @32k | 72.0 | 13.89 | still depth-flat-ish |
+
+llama nsys (`--cuda-graph-trace=node`, decode): GEMVs **~350 GB/s in-chain**. fused mmvq (gate+up+SWIGLU) 35% of kernel time, 83 µs med, 363 GB/s on the 33 MB FFN tile. unfused mmvq 48%, 13 µs med. quantize_q8_1 5%, 1.2 µs med. Kernel time ≈ wall — GPU busy. PDL is not the 163.
+
+engine nsys: `q8_gemv_kernel` **77%** of kernel time, 48 µs med. Tiny rms/add/swiglu/conv **~5%**. attn_split 18% is the 32k rows in this capture. 5060 Ti is **36 SMs** (ATTN_CHUNK comment said 70).
+
+**The hole is `q8_gemv` cold-stream rate vs llama mmvq, not leftover fusion/PDL/q8-KV.** 1.846 GB at llama's 350 GB/s = **5.3 ms = 189 tok/s**, which beats 163.
+
+Bar: Q8 tg @400 **> 154.7** and still ids-gated (graph==eager, short 64/64).
+Stretch: 180. pp bar: beat 15.1k @2048 after step 7.
+
+## GPU
+
+turbo GPU0, flock `/tmp/turbo-gpu.lock` per run. llama-swap empty. Do not kill
+Chrome/Viber. supra is qwen35moe-defectclose — do not touch.

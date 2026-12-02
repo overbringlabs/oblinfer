@@ -1,8 +1,8 @@
 ---
 id: T-20261202-04
 date: 2026-12-02
-status: parked
-trigger: Isaak greens GPU0 for three llama/engine probes in R-20261202-01
+status: resolved
+trigger: closed 2026-12-03 — PDL A/B + nsys both landed in plans/20261203_lfm3-beat-llamacpp.md
 areas: [lfm3, serving, gpu]
 question: Cheap measurements that falsify the leftover LFM3 speed levers before any kernel work
 ---

@@ -6,10 +6,27 @@ A claim older than ~15 minutes with no matching fresh write is stale — delete 
 This file is a whiteboard, not a ledger.
 
 ```
-## agent: lfm3-speed-levers   released 2026-12-02
-plan P-20261202-03 steps 1-4 DONE (research only). Landed:
-reviews/20261202_lfm3-llamacpp-levers.md, plans/20261202_lfm3-speed-levers.md,
-todo/20261202_lfm3-speed-measurements.md. No native/**. GPU dark.
+## agent: qwen35moe-defectclose   since: 2026-12-02T21:56Z
+writing: native/src/arch/qwen35moe/model/mtp.h  native/src/arch/qwen35moe/model/decoder.cu
+         native/tests/model/test_qwen35moe_mtp_accept.cpp
+         knowledge/lean-agent-flow/{IN_FLIGHT.md,PROGRESS.md,todo/20261202_lever-exec-open-defects.md,
+         reviews/20261201_qwen35moe-pp-tg-lever-map.md}
+mission: T-20261202-01 items — defect A (fixed-k spec arm breaks ids) then defect B (layer-mode row-0
+         race at 258048). Bar: decoder ids bitwise `1879 314 3377 13 271 71093 3237 198`.
+gpu:     taking supra per-invocation via /tmp/gpu-run.sh; build tree /home/tisaak/work/ob-lay/native
+         (mirrors HEAD, rsync my files before each build).
+aware:   qwen38 works in this repo on other files; staging only my paths, never `git add -A`.
+```
+
+```
+## agent: lfm3-beat-llama   since: 2026-12-03T~now
+writing: knowledge/lean-agent-flow/plans/20261203_lfm3-beat-llamacpp.md
+         knowledge/lean-agent-flow/{IN_FLIGHT.md,PROGRESS.md,TODO.md}
+         knowledge/lean-agent-flow/todo/20261202_lfm3-speed-measurements.md
+next:    steps 1-3 DONE. q8_gemv cold-stream hill-climb is READY (native/src/arch/lfm3/kernels/quant/**).
+         GPU released. llama-swap empty.
+aware:   qwen35moe-defectclose holds supra + qwen35moe/** — foreign.
+gpu-window: none (measurements done)
 ```
 
 ```
@@ -20,31 +37,19 @@ todo/20261201 items 2, 3 and 5 open. Nothing of mine left dirty in native/src/ar
 ```
 
 ```
-## agent: qwen38-parity   since: 2026-11-29T13:55Z (updated 2026-12-01T15:2xZ — resumed after crash)
-writing: native/src/arch/qwen38/**  native/tests/{kernels,model}/**  tests CMakeLists (append)  knowledge ledgers
-landed:  M-batch + adversarial review closed (reviews/20261201_*, R-20261201-01). Shipped: case-3 dispatch
-         (k=3@117k 40.85->75.95), gateup Output-axis split (tg 53.82 > 49.90 A/B-window; pp 121->247
-         short), batch1 decode switch (+28.6% eager at depth), unify probe + accept tallies, k decision
-         = serve 4 (mid-window 73.81). Bar settled REAL (1760 = cold 116,984 tensor-split).
-next:    B-STRIKE-1 CLOSED (b2ba346): Fp8Mma integrated + bitwise-verified + 2.40x bench ceiling,
-         but zero-pin model run says pp FLAT (stages are overhead-bound at width 128, not gemm-
-         bound) and tg -6.6% (E shift) -> opt-in QWEN38_CHUNK_MODE=FP8, default stays MmaF16.
-         WIRE STRIKE reframed by measurement: model rounds ~26us vs 9.76us lockstep bench => ~2/3
-         PEER-SKEW STALL (every round's result is consumed with zero slack — checked all 5 sites),
-         1/3 payload+protocol. Round-fusion/bf16 would trim only the third (~2-3% tg) — not the
-         strike. Building PUSH-ADD residuals: cards __stwt-add o_proj/gdn-out partials straight into
-         the peer's mapped x copy, fire-and-forget; the consuming phase's dependency hides the PCIe
-         latency. Same fp32 values, reordered adds => margin-gated, ids-exact per rule. If tg moves
-         >5%, extend to the third round; GDN plane re-layout (drop the qkvz round) queued behind.
-         Inkling knob sweep (kv 4/8 needs a 2-line bench flag widening) in gaps.
-aware:   INCIDENT resolved 18:1x: my h-k4mid run spin-hung 04:31->18:14 HOLDING /tmp/supra-gpu.lock —
-         blocked leverexec's model_qwen35moe_bench (flock queue) and my own inkling baseline for the
-         whole afternoon. Killed (mine), rerun queued with timeout 1200 + clean rebuild (suspect:
-         partial-rebuild ABI after a decoder.h member add). Chains I queue now ALWAYS carry a
-         timeout. Sorry for the stolen hours — cards are yours between my runs, say so here.
-gpu-window: ALL my chains complete (markers B1CHECK/B1FIX/INK1/INK2 + hkm DONE; every run now
-         timeout-wrapped post-incident). CARDS FREE — chunk4/leverexec take them at will; if I
-         resume backlog work I will re-claim here first. Unpushed: 41 commits since last push.
+## agent: qwen38-gdn-split   since: 2026-12-02T21:55Z (inherits + retires the stale qwen38-parity
+## block: its listed next-work (GDN plane re-layout) IS this plan; tree state committed 22d0d4c..0522450)
+writing: native/src/arch/qwen38/model/{placement.cpp,decoder.cu,chunk.cu}
+         native/src/arch/qwen38/kernels/batch/batch_gdn.cu
+         native/tests/kernels/test_qwen38_gdn_split.cpp (new) + native/tests/kernels/CMakeLists.txt (append 1)
+         knowledge/lean-agent-flow/{IN_FLIGHT.md,PROGRESS.md,plans/20261202_gdn-head-split.md,lessons_learned/}
+next:    plan half 3 items 1-7 — placement GdnNorm defect fix, batch/chunk kernel <24,8>, parity unit
+         test, eager+batch+chunk card math, out_proj span_begin zero at build, then supra gates.
+gpu-window: supra via /tmp/supra-gpu.lock PER RUN (parity test ~1 min/card, model b-load runs ~10 min
+         each, battery later). Cards observed FREE 21:55Z. Nothing held between runs.
+aware:   foreign dirty: knowledge/.../todo/20261202_lever-exec-open-defects.md (leverexec handback) —
+         untouched. nemotron block holds only knowledge/ plan files, no GPU. qwen35moe/** untouched
+         (its batch_gdn copy is separate and never runs 24 heads).
 ```
 
 ```
@@ -109,5 +114,13 @@ aware:   qwen38-parity + nemotron blocks foreign and untouched; native/src/arch/
 ## agent: inkling-ep-verify   released 2026-12-02
 GPU gate done. Switch FAIL (instantiate SIGSEGV, L-20261202-03); reverted to readback.
 Depth 316.3 tok/s @250k held. Cards FREE. Isolated tree /home/tisaak/work/ob-ink-ep left in place.
+```
+
+```
+## agent: inkling-perf-scout   since: 2026-12-03
+writing: knowledge/lean-agent-flow/IN_FLIGHT.md (own block only)
+         knowledge/lean-agent-flow/reviews/ (append after scouts land)
+next:    sequential read-only scouts on arch/inkling: prefill, decode, spec. No GPU, no engine edits.
+aware:   qwen35moe holds supra. qwen38/** foreign. DESIGN.md EP-eager claim is STALE (child graphs exist).
 ```
 
