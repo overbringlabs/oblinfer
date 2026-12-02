@@ -39,12 +39,16 @@ bool Decoder::prefill(const int* ids, int len, int pos, int* next, MtpDrafter* d
   }
   int scratch[kBatchMax];
   int last = 0;  // the row of the final chunk that carries the prompt's last token
-  // P3b: QWEN38_PREFILL_CHUNK pins the ingest width (8..kChunkRows); the wide path runs step_chunk —
-  // tile-GEMM spans + chunk GDN scan — while the default stays on the proven step_batch chain.
-  int chunk_rows = kBatchMax;
+  // P3b -> default flipped 2026-12-02 (route B): wide chunk ingest IS the serving default. The
+  // 8-row step_batch chain violates the spec-vs-plain ids contract at 117k (w-ses4: diverge@5,
+  // 2026-12-02 — the deep family-gap tie class), never takes the tile-GEMM/flash-mma gains, and the
+  // server injects no env, so the old cautious default shipped the broken path. QWEN38_PREFILL_CHUNK
+  // pins any width 8..kChunkRows (8 = legacy escape hatch, still the bisection instrument).
+  int chunk_rows = kChunkRows;
   if (const char* e = std::getenv("QWEN38_PREFILL_CHUNK")) {
     const int v = std::atoi(e);
     if (v > kBatchMax && v <= kChunkRows) chunk_rows = v;
+    if (v == kBatchMax) chunk_rows = kBatchMax;
   }
   if (drafter) {
     // P1: the carried fc-hidden for the very first chunk. Position pos-1's residual is unknown to a
