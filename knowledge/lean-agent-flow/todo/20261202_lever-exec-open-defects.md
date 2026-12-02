@@ -19,11 +19,14 @@ Four named items from the lever-exec panel (`reviews/20261201_qwen35moe-lever-ex
    mislabeled the failure as older. mtp_accept ALL PASS after the fix; the k-sweep (#7) and step-5
    spec gates are unblocked. Lesson for controls: a pre-existing verdict must control every file the
    error label lives in, not just the session's latest diff.
-2. **chunk_trunk layer-mode row-0 flake, ~1-in-3 runs** (M5, supra): `requested rows` row 0 reads
-   2.0e-01 vs 0.0e+00 with identical KV hash — same shape as the class closed by L-20261201-02,
-   one path shorter (chunk, not step). Must be gated before step 5 or any pipelining: repro
-   `QWEN35MOE_SPLIT_MODE=layer QWEN35MOE_DEPTHS=4096 model_qwen35moe_bench` x6, then instrument
-   the first chunk block's hop/bridge ordering with the proven `[stage]`/`hash` knobs.
+2. **chunk_trunk layer-mode row-0 flake — DOWNGRADED to unreproduced (2026-12-02)**: parent repro panel
+   ran 6x lossless layer bench at 4096 and 4x at 131072 — 10/10 clean, `row 0 0.0e+00`, rows bit-identical
+   across all runs (`/tmp/flake[1-6].log`, `/tmp/fl131_[1-4].log` on supra). Caveat keeping this open:
+   the repro used PREFILL=batch while the panel's flaking runs used PREFILL=both — the per-token arm at
+   131k (~15 min/run) was skipped for cost, so the flaking condition is not byte-for-byte covered.
+   If adoption of layer-serial prefill proceeds, run a soak with the panel's exact command (both arms)
+   before trusting it in serve; the panel observed ~1/3, ten misses put the odds of a same-condition
+   false-alarm reading high but not proven.
 3. **P5a alignment**: the CP ring plumbing is fine but `cp_async8` (`prefill_tile.cuh:207`) needs an
    8-byte global source and e4m3 dense tensor bases are 4-aligned (chain harness prints
    `ALIGN ... align=4`). Two cures, decision needed when someone takes the pp work: (a) align e4m3
