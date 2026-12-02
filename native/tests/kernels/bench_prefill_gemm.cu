@@ -28,6 +28,7 @@
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include <cuda_fp8.h>
 
 #include "arch/qwen35moe/kernels/batch/batch_moe.h"
 #include "arch/qwen35moe/kernels/prefill/prefill_gemm.h"
@@ -290,6 +291,101 @@ __global__ __launch_bounds__(kThreads) void gemm_mma(const std::uint8_t* __restr
   }
 }
 
+// ---- variant E: raw e4m3 mma.sync.m16n8k32 RATE PROBE --------------------------------------------------------
+//
+// Ceiling for the fp8-native staging the qkv/o_proj planes would use: same tile shape as C but weights
+// stage as RAW bytes (no dequant ALU, half the shared traffic) and feed m16n8k32.e4m3 directly. Values are
+// garbage (the activation operand reinterprets fp16 tile bytes as e4m3 codes) — this measures pipe+smem
+// throughput only; integration requires the fragment selftest treatment variant C got. kKT=64 halves =>
+// two mma steps per staged tile.
+__global__ __launch_bounds__(kThreads) void gemm_mma_fp8(const std::uint8_t* __restrict__ w,
+                                                         const __half* __restrict__ x, float* __restrict__ y,
+                                                         int n_total, int k, int mpe, int rows_per_expert) {
+  __shared__ std::uint8_t ws8[kBlockRows][kKT];
+  __shared__ __half xs[16][kPitchH];
+  const int e = blockIdx.z;
+  const int n0 = blockIdx.x * kBlockRows;
+  const int rows = min(kBlockRows, rows_per_expert - n0);
+  const int m0 = blockIdx.y * 16;
+  const int m_count = min(16, mpe - m0);
+  const std::uint8_t* we = w + (std::size_t(e) * rows_per_expert + n0) * k;
+  const __half* xe = x + std::size_t(e * mpe + m0) * k;
+  float* ye = y + std::size_t(e * mpe + m0) * n_total;
+  const int lane = threadIdx.x & 31;
+  const int g = lane >> 2, t = lane & 3;
+  const int row_base = (threadIdx.x >> 5) * 8;
+  float d0 = 0.f, d1 = 0.f, d2 = 0.f, d3 = 0.f;
+  for (int k0 = 0; k0 < k; k0 += kKT) {
+    for (int i = threadIdx.x; i < rows * (kKT / 4); i += kThreads) {
+      const int r = i / (kKT / 4);
+      const int c = (i % (kKT / 4)) * 4;
+      if (r < rows) *reinterpret_cast<uint32_t*>(&ws8[r][c]) = *reinterpret_cast<const uint32_t*>(we + std::size_t(r) * k + k0 + c);
+    }
+    for (int i = threadIdx.x; i < 16 * (kKT / 16); i += kThreads) {  // fp16 tile bytes double-cover the fp8 window
+      const int mt = i / (kKT / 16);
+      const int c = (i % (kKT / 16)) * 8;
+      if (mt < m_count) *reinterpret_cast<uint4*>(&xs[mt][c]) = *reinterpret_cast<const uint4*>(xe + std::size_t(mt) * k + k0 + c);
+      else *reinterpret_cast<uint4*>(&xs[mt][c]) = make_uint4(0, 0, 0, 0);
+    }
+    __syncthreads();
+    auto* xs8 = reinterpret_cast<std::uint8_t*>(&xs[0][0]);
+#pragma unroll
+    for (int kk = 0; kk < kKT; kk += 32) {
+      const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&xs8[g * kPitchH * 2 + kk + 4 * t]);
+      const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&xs8[(g + 8) * kPitchH * 2 + kk + 4 * t]);
+      const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&xs8[g * kPitchH * 2 + kk + 16 + 4 * t]);
+      const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&xs8[(g + 8) * kPitchH * 2 + kk + 16 + 4 * t]);
+      const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&ws8[row_base + g][kk + 4 * t]);
+      const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&ws8[row_base + g][kk + 16 + 4 * t]);
+      asm("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, "
+          "{%0, %1, %2, %3};"
+          : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+          : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+    }
+    __syncthreads();
+  }
+  {
+    const int r0 = n0 + row_base + 2 * t;
+    if (g < m_count) ye[std::size_t(g) * n_total + r0] = d0;
+    if (g < m_count) ye[std::size_t(g) * n_total + r0 + 1] = d1;
+    if (g + 8 < m_count) ye[std::size_t(g + 8) * n_total + r0] = d2;
+    if (g + 8 < m_count) ye[std::size_t(g + 8) * n_total + r0 + 1] = d3;
+  }
+}
+
+// ---- fp8 m16n8k32 fragment self-test (Fp8Mma integration gate, 2026-12-02) -----------------------------------
+//
+// A[16][32] and B[32][8] hold values from the four-bit exact alphabet {0, ±0.5, ±1, ±1.5, ±2, ±3, ±4, ±6}
+// (bench_exchange's trick), so every product and every 32-term sum is EXACT in fp32: the mma result must
+// match a CPU fp32 reference bitwise. Any lane/k-group mixup in the fragment map shows as a wrong number,
+// not a rounding difference.
+__device__ __forceinline__ std::uint8_t e4m3_encode(float v) {
+  return (std::uint8_t)__nv_cvt_float_to_fp8(v, __NV_SATFINITE, __NV_E4M3);
+}
+
+__global__ void fp8_mma_selftest(const std::uint8_t* a8, const std::uint8_t* b8n, float* out) {
+  // a8: [m][k] row-major 16x32. b8n: [n][k] ROW-major (the .col operand transposed into storage order) —
+  // four consecutive k-bytes per fragment register, 4-aligned. (First draft indexed [k][n] and took
+  // misaligned uint32 loads at stride-8 offsets: illegal address — the selftest earned its keep.)
+  const int lane = threadIdx.x & 31;
+  const int g = lane >> 2, t = lane & 3;
+  const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&a8[g * 32 + 4 * t]);
+  const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&a8[(g + 8) * 32 + 4 * t]);
+  const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&a8[g * 32 + 16 + 4 * t]);
+  const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&a8[(g + 8) * 32 + 16 + 4 * t]);
+  const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&b8n[g * 32 + 4 * t]);
+  const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&b8n[g * 32 + 16 + 4 * t]);
+  float d0 = 0.f, d1 = 0.f, d2 = 0.f, d3 = 0.f;
+  asm("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, "
+      "{%0, %1, %2, %3};"
+      : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+  out[g * 8 + 2 * t] = d0;
+  out[g * 8 + 2 * t + 1] = d1;
+  out[(g + 8) * 8 + 2 * t] = d2;
+  out[(g + 8) * 8 + 2 * t + 1] = d3;
+}
+
 // ---- fragment-layout self-test for variant C ----------------------------------------------------------------
 //
 // A one-warp mma with A[m][k] = (k == m) and W[n][k] = 100n + k, so a correct C[m][n] must read 100n + m and
@@ -370,6 +466,44 @@ void mma_layout_probe() {
     }
   }
   CHECK(cudaFree(d));
+
+  // fp8 m16n8k32 map: alphabet values keep every product and 32-term sum exact in fp32, so the kernel
+  // result must equal the host fp32 reference BITWISE (2026-12-02, Fp8Mma gate).
+  {
+    static const float alpha[16] = {0.f, 0.5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f,
+                                    -0.5f, -1.f, -1.5f, -2.f, -3.f, -4.f, -6.f, 0.5f};
+    std::vector<std::uint8_t> ha(16 * 32), hb(8 * 32);
+    std::vector<float> fa(16 * 32), fbt(8 * 32), ref(16 * 8);
+    std::uint32_t s = 0x9e3779b9u;
+    for (auto& v : fa) { s ^= s << 13; s ^= s >> 17; s ^= s << 5; v = alpha[s & 15]; }
+    for (auto& v : fbt) { s ^= s << 13; s ^= s >> 17; s ^= s << 5; v = alpha[s & 15]; }
+    for (std::size_t i = 0; i < fa.size(); ++i) ha[i] = (std::uint8_t)__nv_cvt_float_to_fp8(fa[i], __NV_SATFINITE, __NV_E4M3);
+    for (std::size_t i = 0; i < fbt.size(); ++i) hb[i] = (std::uint8_t)__nv_cvt_float_to_fp8(fbt[i], __NV_SATFINITE, __NV_E4M3);
+    for (int m = 0; m < 16; ++m)
+      for (int n = 0; n < 8; ++n) {
+        float acc = 0.f;
+        for (int kk = 0; kk < 32; ++kk) acc += fa[m * 32 + kk] * fbt[n * 32 + kk];
+        ref[m * 8 + n] = acc;
+      }
+    std::uint8_t *da = nullptr, *db = nullptr;
+    float* dd = nullptr;
+    CHECK(cudaMalloc(&da, ha.size()));
+    CHECK(cudaMalloc(&db, hb.size()));
+    CHECK(cudaMalloc(&dd, ref.size() * 4));
+    CHECK(cudaMemcpy(da, ha.data(), ha.size(), cudaMemcpyHostToDevice));
+    CHECK(cudaMemcpy(db, hb.data(), hb.size(), cudaMemcpyHostToDevice));
+    fp8_mma_selftest<<<1, 32>>>(da, db, dd);
+    CHECK(cudaDeviceSynchronize());
+    std::vector<float> got(ref.size());
+    CHECK(cudaMemcpy(got.data(), dd, got.size() * 4, cudaMemcpyDeviceToHost));
+    int exact = 0;
+    for (std::size_t i = 0; i < ref.size(); ++i) exact += got[i] == ref[i];
+    std::printf("  fp8 m16n8k32 fragment map: %d/128 BITWISE exact%s\n", exact,
+                exact == 128 ? "" : "  <-- layout WRONG, do not integrate Fp8Mma");
+    CHECK(cudaFree(da));
+    CHECK(cudaFree(db));
+    CHECK(cudaFree(dd));
+  }
 }
 
 // ---- variant D: the DRAM floor for the same bytes ------------------------------------------------------------
@@ -555,6 +689,14 @@ void run_shape(const Shape& sh, int m_chunk, int reps) {
   const double ms_c = time_ms([&] { launch_c(mpe, b.y); }, reps);
   std::printf("  C mma-f16        %8.3f ms  %7.1f tok/s  %6.0f GFLOP/s  %4.0f GB/s\n", ms_c,
               m_chunk / (ms_c / 1e3), 2.0 * pairs * sh.n * sh.k / (ms_c / 1e3) / 1e9, wbytes / (ms_c / 1e3) / 1e9);
+  if (sh.type == kFp8) {  // E: fp8-native tile ceiling (rate probe only, see kernel comment)
+    const dim3 ge(tiles, (mpe + 15) / 16, sh.experts);
+    const double ms_e = time_ms(
+        [&] { gemm_mma_fp8<<<ge, kThreads>>>(b.w, b.xh, b.y, sh.n, sh.k, mpe, sh.n); }, reps);
+    std::printf("  E mma-fp8 PROBE  %8.3f ms  %7.1f tok/s  %6.0f GFLOP/s  %4.0f GB/s  (%.2fx C)\n", ms_e,
+                m_chunk / (ms_e / 1e3), 2.0 * pairs * sh.n * sh.k / (ms_e / 1e3) / 1e9,
+                wbytes / (ms_e / 1e3) / 1e9, ms_c / ms_e);
+  }
   std::printf("  D read-only      %8.3f ms for %.1f MB = %.0f GB/s\n", ms_d, wbytes / 1e6, gbs_d);
   (void)yb;
   (void)yc;
@@ -1210,6 +1352,10 @@ int main() {
   const Shape shapes[] = {
       {"gdn in_proj_qkv", kFp8, 8192, 2048, 1, 0},
       {"attn o_proj", kFp8, 2048, 4096, 1, 0},
+      // qwen38 Shape27 per-card planes (e4m3): route B strike 1 — the fp8-native mma ceiling target.
+      {"q38 in_proj_qkvz", kFp8, 8192, 5120, 1, 0},
+      {"q38 in_proj_qgate", kFp8, 3584, 5120, 1, 0},
+      {"q38 o_proj", kFp8, 5120, 3072, 1, 0},
       {"lm_head", kNvfp4, 248320, 2048, 1, 0},
       {"expert gate_up", kNvfp4, 1024, 2048, 256, 16},
       {"expert down", kNvfp4, 2048, 512, 256, 16},
