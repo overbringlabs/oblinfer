@@ -42,6 +42,12 @@ get here".
 
 ## Last completed
 
+- 2026-12-02: `inkling` **EP verify switch wired** (agent inkling-ep-verify). qwen38 "knob sweep +
+  wire fusion" does not port (split is 64-or-omit; kv-split is fit; 7.08 tok/verify caps threshold;
+  192-round wire is qwen38 TP). Real leftover: EP spec still did a per-round width DtoH. Now uses
+  the same `capture_switch` as one-device, `record_step` splices hop children (`kStep`). Fallback
+  `INGINE_EP_VERIFY_READBACK=1`. GPU A/B parked: `tools/inkling/ep_verify_sweep.sh` (T-20261202-03).
+  Compile-only on turbo; no supra cards.
 - 2026-12-02: `inkling-native` **route C baseline VERIFIED at the bar** (agent qwen38-parity). First
   inkling measurement on the symmetric pair, fresh tree (~/work/ob-ingine, isolated build dir).
   Manifest profile (EP 64/64 + KV-head split + DSpark, 262k ctx): **311.5 tok/s user-visible decode

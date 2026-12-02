@@ -14,10 +14,11 @@
 // bound to this loop's device buffers), so a round and the next draft are launched as a whole: one host
 // synchronisation per round, after the acceptance, while the next draft already runs.
 //
-// With experts on the second device the verify step spans two devices and is no switch graph (each width's
-// step is its own graph, the hop a child graph node), so that one step is picked on the host: the width the
-// draft chose is read back (one extra synchronisation) and the step replays as that width's graph. The drafter
-// and its advance graphs stay on this device, so only the verify step differs.
+// With experts on the second device the verify step spans two devices. When every verify width has a
+// captured step graph (hop = child node), the same switch graph as the one-device path is captured:
+// verify_select sets the width, each branch record_save_verify + record_step (kStep). If a width has no
+// graph, capture fails, or INGINE_EP_VERIFY_READBACK=1, generate() reads the width back (one extra host
+// sync) and replays that width's step. The drafter and its advance graphs stay on this device.
 #pragma once
 
 #include "kernels/head/head.h"
@@ -38,8 +39,8 @@ namespace ingine::model {
 class SpecLoop {
  public:
   // Captures the verify graph (verify_select -> switch { save_verify + decode(m) }) for `rt` and `drafter`
-  // (same stream; rt with the verify widths). Both must outlive the loop. With experts on the second device
-  // no switch graph is captured: generate() reads the width back and replays that width's step graph.
+  // (same stream; rt with the verify widths). Both must outlive the loop. EP uses the same switch when every
+  // verify width has a step graph; otherwise generate() reads the width back.
   SpecLoop(Runtime& rt, Drafter& drafter);
   ~SpecLoop();
   SpecLoop(const SpecLoop&) = delete;
