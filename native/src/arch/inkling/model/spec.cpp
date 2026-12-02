@@ -5,8 +5,6 @@
 #include "model/model_kernels.h"
 
 #include <algorithm>
-#include <cstdio>
-#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 
@@ -48,39 +46,19 @@ SpecLoop::SpecLoop(Runtime& rt, Drafter& drafter)
   drafter.reset();
   width_.fill(0);
   const float threshold = rt.options().spec_threshold;
-  bool capture_verify = true;
-  if (rt_.expert_parallel()) {
-    const char* readback = std::getenv("INGINE_EP_VERIFY_READBACK");
-    if (readback && readback[0] == '1') {
-      capture_verify = false;
-    } else {
-      for (int i = 0; i < widths.n; ++i) {
-        if (!rt_.has_decode_graph(widths.w[i])) {
-          capture_verify = false;
-          break;
-        }
-      }
-    }
-  }
-  if (capture_verify) {
-    try {
-      verify_ = rt.capture_switch(
-          [&](cudaStream_t s, cudaGraphConditionalHandle h) {
-            verify_select(draft_.conf, draft_.tokens, threshold, widths, rt_.tokens(),
-                          static_cast<std::int32_t*>(width_.p), h, s);
-          },
-          [&](cudaStream_t s, int m) {
-            rt_.record_save_verify(m, s);
-            rt_.record_step(m, s);
-          });
-      if (rt_.expert_parallel())
-        std::fprintf(stderr, "ingine: EP verify switch captured (no per-round width readback)\n");
-    } catch (const std::exception& e) {
-      if (!rt_.expert_parallel()) throw;
-      std::fprintf(stderr, "ingine: EP verify switch capture failed (%s): width readback\n", e.what());
-      verify_ = GraphExec();
-    }
-  }
+  // EP: do not capture_switch. Splicing the two-device step graph (hop = child node) into a
+  // cudaGraphCondTypeSwitch body instantiates with SIGSEGV on CUDA 13.3 (supra 2026-12-02).
+  // Width is read back each round; the step itself is still graphs_[m] (one launch, hop included).
+  if (!rt_.expert_parallel())
+    verify_ = rt.capture_switch(
+        [&](cudaStream_t s, cudaGraphConditionalHandle h) {
+          verify_select(draft_.conf, draft_.tokens, threshold, widths, rt_.tokens(),
+                        static_cast<std::int32_t*>(width_.p), h, s);
+        },
+        [&](cudaStream_t s, int m) {
+          rt_.record_save_verify(m, s);
+          rt_.record_step(m, s);
+        });
   // where a round's outcome lives on the device: after the acceptance the drafter commits the accepted
   // rows and drafts for the next anchor from these (one graph, no host round trip in between)
   {
@@ -217,11 +195,10 @@ void SpecLoop::generate(std::int32_t token, int max_new_tokens, const Sampling& 
       record_event(0);
     }
     if (!greedy) kh::uniform(kd::GAMMA, rng, scratch.uniforms, stream);
-    if (verify_) {
-      verify_.launch(stream);
-    } else {
-      // EP fallback: no switch graph (a verify width has no step graph, capture failed, or
-      // INGINE_EP_VERIFY_READBACK=1). Read the device-picked width and replay that width's step.
+    if (rt_.expert_parallel()) {
+      // the verify step spans two devices, so it is no switch graph: the width the draft picks on the device
+      // is read back, and that width replays as its captured step (one launch on both devices; the hop is a
+      // child graph node). A width whose capture failed steps eagerly inside run_step.
       verify_width(draft_.conf, draft_.tokens, rt_.options().spec_threshold, widths,
                    rt_.tokens(), static_cast<std::int32_t*>(width_.p), stream);
       CUDA_CHECK(cudaMemcpyAsync(width_host_.data(), width_.p, sizeof(std::int32_t), cudaMemcpyDeviceToHost, stream));
@@ -230,6 +207,8 @@ void SpecLoop::generate(std::int32_t token, int max_new_tokens, const Sampling& 
       const int m = *static_cast<const std::int32_t*>(width_host_.data());
       rt_.record_save_verify(m, stream);
       rt_.run_step(m);
+    } else {
+      verify_.launch(stream);
     }
     accept_.launch(stream);
     if (!greedy) kh::sample_from_probs(scratch.resid, 1, V, V, rng, &record_dev->next, stream);

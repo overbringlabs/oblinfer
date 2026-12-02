@@ -197,8 +197,6 @@ Runtime::~Runtime() {
 
 bool Runtime::has_width(int m) const { return buffers_.count(m) != 0; }
 
-bool Runtime::has_decode_graph(int m) const { return graphs_.count(m) != 0; }
-
 std::span<const int> Runtime::verify_widths() const { return verify_widths_; }
 
 Buffers& Runtime::buffers(int m) {
@@ -458,10 +456,7 @@ void Runtime::rollback(int P, int commit, int m) {
 
 void Runtime::record_step(int m, cudaStream_t stream) {
   if (!graphs_.count(m)) throw std::invalid_argument("record_step: no decode graph for width " + std::to_string(m));
-  // Inside capture_switch the branch is being captured: enqueue the first-device half onto `stream`.
-  // EP hops cannot use the eager event pair there (L-20261125); splice the already-captured hop child.
-  decoder_->decode(buffers(m), pos(), history_.at(m), stream,
-                   ep_ ? Decoder::Capture::kStep : Decoder::Capture::kNone);
+  decoder_->decode(buffers(m), pos(), history_.at(m), stream);
 }
 
 void Runtime::record_save_verify(int m, cudaStream_t stream) {

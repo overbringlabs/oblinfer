@@ -37,7 +37,7 @@ question: What is pending
 | **qwen35moe lever execution picks** | 🟡 | Ranked verdict-corrected map exists (4 cheap now, 6 re-priced levers, 5 kills). Isaak picks the execution subset/order; the two settle-runs (#4 head A/B, #9 ep-vs-layer) need one gated bench each. | `reviews/20261201_qwen35moe-pp-tg-lever-map.md` |
 | **Lever-exec open defects** | 🔴 | mtp_accept depth-1024 anchor FAIL (isolate first; gates k-sweep + step 5); chunk layer row-0 flake 1-in-3 (gates layer-prefill adoption); P5a alignment; bench fp4 contract calibration. | `todo/20261202_lever-exec-open-defects.md` |
 
-| **inkling EP verify switch** | ⚪ | Code landed. Unpark when supra cards free: `tools/inkling/ep_verify_sweep.sh` (switch vs readback A/B + model_ep_spec + 250k vs 311.5). | `todo/20261202_inkling-ep-verify-switch.md` |
+| **inkling EP verify switch** | ⚪ | FAIL: switch instantiate SIGSEGV (L-20261202-03). Depth 316.3 @250k held. Reopen only with a CUDA graph recipe that instantiates. | `todo/20261202_inkling-ep-verify-switch.md` |
 
 ## Phase B of the speed push (2026-11-26)
 

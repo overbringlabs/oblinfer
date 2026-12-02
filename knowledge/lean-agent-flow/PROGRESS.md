@@ -43,12 +43,11 @@ get here".
   as unpursued levers; serve integration parked. Bench parallelized across both 5060 Ti per
   operator ruling (model stays single-card: TP over PCIe without P2P is a loss at this size).
 
-- 2026-12-02: `inkling` **EP verify switch wired** (agent inkling-ep-verify). qwen38 "knob sweep +
-  wire fusion" does not port (split is 64-or-omit; kv-split is fit; 7.08 tok/verify caps threshold;
-  192-round wire is qwen38 TP). Real leftover: EP spec still did a per-round width DtoH. Now uses
-  the same `capture_switch` as one-device, `record_step` splices hop children (`kStep`). Fallback
-  `INGINE_EP_VERIFY_READBACK=1`. GPU A/B parked: `tools/inkling/ep_verify_sweep.sh` (T-20261202-03).
-  Compile-only on turbo; no supra cards.
+- 2026-12-02: `inkling` **EP verify switch FAIL** (agent inkling-ep-verify, supra). Splicing the
+  two-device step graph into a `cudaGraphCondTypeSwitch` body: AddChildGraphNode ok, instantiate
+  SIGSEGV (CUDA 13.3.73). Reverted to width-readback. Depth held: **316.3 tok/s @250k** (banked
+  311.5), prefill 2568, 7.33 tok/verify. 4k smoke 355.5. `model_ep_spec` FAIL 1/16 vs plain
+  (remote-layers 19-23, not the 64/64 serving profile). L-20261202-03. Cards released.
 - 2026-12-02: `inkling-native` **route C baseline VERIFIED at the bar** (agent qwen38-parity). First
   inkling measurement on the symmetric pair, fresh tree (~/work/ob-ingine, isolated build dir).
   Manifest profile (EP 64/64 + KV-head split + DSpark, 262k ctx): **311.5 tok/s user-visible decode

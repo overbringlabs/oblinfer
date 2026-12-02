@@ -26,7 +26,7 @@ hop, which cannot be captured.
 | 1 | `record_step` uses `kStep` under EP | `runtime.cpp` / `runtime.h` (`has_decode_graph`) | — | DONE 2026-12-02 |
 | 2 | EP `SpecLoop` captures the same verify switch; `INGINE_EP_VERIFY_READBACK=1` keeps the old path | `spec.cpp` / `spec.h` | 1 | DONE 2026-12-02 |
 | 3 | Per-run flock sweep script (short A/B + `model_ep_spec` + 250k confirm) | `tools/inkling/ep_verify_sweep.sh` | 2 | DONE 2026-12-02 |
-| 4 | GPU gate on supra when cards free | run script; no code | 3 | PARKED (qwen35moe holds cards) |
+| 4 | GPU gate on supra when cards free | run script; no code | 3 | FAIL 2026-12-02: instantiate SIGSEGV; reverted; depth 316.3 held |
 
 ## GPU gate (step 4)
 
