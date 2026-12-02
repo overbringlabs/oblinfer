@@ -2641,8 +2641,10 @@ bool Decoder::save_anchor_gdn(std::string* error) {
     for (int d = 0; d < spans; ++d) {
       check(cudaSetDevice(layer_split_ ? phys_[d] : (d == 0 ? dev0_ : dev1_)), "anchor device");
       const cudaStream_t st = layer_split_ ? streams_[d] : (d == 0 ? s_ : s1_);
-      const float* from_state = d == 0 || layer_split_ ? acts_[d].gdn_state : acts_[1].gdn_state;
-      const float* from_conv = d == 0 || layer_split_ ? acts_[d].conv_state : acts_[1].conv_state;
+      // Under the layer split both cards' pairs are live in acts_; everywhere else span 0 IS the member pair
+      // (ep never calls alloc_span_acts, so acts_[0] is empty there — reading it handed a nullptr memcpy).
+      const float* from_state = layer_split_ ? acts_[d].gdn_state : (d == 0 ? gdn_state_ : acts_[1].gdn_state);
+      const float* from_conv = layer_split_ ? acts_[d].conv_state : (d == 0 ? conv_state_ : acts_[1].conv_state);
       check(cudaMemcpyAsync(gdn_anchor_[d], from_state, state, cudaMemcpyDeviceToDevice, st), "anchor save state");
       check(cudaMemcpyAsync(conv_anchor_[d], from_conv, conv, cudaMemcpyDeviceToDevice, st), "anchor save conv");
       check(cudaStreamSynchronize(st), "anchor save sync");
@@ -2664,8 +2666,8 @@ bool Decoder::restore_anchor_gdn(std::string* error) {
     for (int d = 0; d < spans; ++d) {
       check(cudaSetDevice(layer_split_ ? phys_[d] : (d == 0 ? dev0_ : dev1_)), "anchor device");
       const cudaStream_t st = layer_split_ ? streams_[d] : (d == 0 ? s_ : s1_);
-      float* to_state = d == 0 || layer_split_ ? acts_[d].gdn_state : acts_[1].gdn_state;
-      float* to_conv = d == 0 || layer_split_ ? acts_[d].conv_state : acts_[1].conv_state;
+      float* to_state = layer_split_ ? acts_[d].gdn_state : (d == 0 ? gdn_state_ : acts_[1].gdn_state);
+      float* to_conv = layer_split_ ? acts_[d].conv_state : (d == 0 ? conv_state_ : acts_[1].conv_state);
       check(cudaMemcpyAsync(to_state, gdn_anchor_[d], state, cudaMemcpyDeviceToDevice, st), "anchor restore state");
       check(cudaMemcpyAsync(to_conv, conv_anchor_[d], conv, cudaMemcpyDeviceToDevice, st), "anchor restore conv");
       check(cudaStreamSynchronize(st), "anchor restore sync");
