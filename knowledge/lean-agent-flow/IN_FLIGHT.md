@@ -74,13 +74,35 @@ aware:   qwen35moe and qwen38 blocks are foreign and untouched; llama-swap outra
 
 
 ```
-## agent: qwen35moe-leverexec   since: 2026-12-01T15:4xZ
+## agent: qwen35moe-leverexec   since: 2026-12-01T15:4xZ (updated 23:2xZ — panel DONE, GPU released)
 writing: native/src/arch/qwen35moe/kernels/batch/{batch_gemv,batch_moe,batch_attn}.cu
          native/src/arch/qwen35moe/kernels/prefill/prefill_gemm.cu
          native/tests/kernels/CMakeLists.txt  native/tests/model/test_qwen35moe_step_batch.cpp
          knowledge/lean-agent-flow/{IN_FLIGHT.md,PROGRESS.md,reviews/20261201_qwen35moe-pp-tg-lever-map.md}
-scope:   gate + measure levers T6/T1a/P5a already in the working tree (parent agent's edits), then commit.
-         One run held at a time via /tmp/gpu-run.sh; long M5 sweep split into short held runs.
-aware:   qwen38-parity + nemotron blocks are foreign and untouched. llama-swap outranks; never kill.
+done:    panel + M1-M5 complete, all GPU runs released (cards free). Note committed: 22d2a31
+         (reviews/20261201_qwen35moe-lever-exec-gates.md). Nothing else committed — gates are RED.
+left dirty (mine to hand back, not to delete): prefill_gemm.cu P5a CP=2 traps on 4-byte-aligned dense
+         e4m3 tensors (cp_async8 needs 8) -> kills every chunked prefill; step_batch unsetenv fix and
+         the two qwen35moe_capacity link lines are green and ready to ship without P5a. PROGRESS.md and
+         the lever map were deliberately NOT edited (Commit B was gated on all-green).
+supra:   /home/tisaak/work/ob-lay mirrors the checkout byte-for-byte and is force-rebuilt from it, so
+         kernels_qwen35moe_prefill_gemm + model_qwen35moe_bench trap there until P5a is fixed/reverted;
+         both variants + all logs in /tmp/levers/ (HEAD copy: prefill_gemm_HEAD.cu).
+aware:   qwen38-parity + nemotron blocks foreign and untouched; native/src/arch/qwen38/model/chunk.cu is
+         dirty by someone else — left alone. llama-swap outranks; nothing pushed.
+```
+
+```
+## agent: lfm3-eval   since: 2026-12-02T00:1xZ (local)
+writing: knowledge/lean-agent-flow/{IN_FLIGHT.md,PROGRESS.md,TODO.md,DECISIONS.md,todo/20261202_lfm3-pack-build.md,
+         decisions/20261202_lfm3-eval-go.md,plans/20261202_lfm3-eval.md}
+         ~/git/llama.cpp-51ab45e (fresh sm_120 build of current mainline) + /tmp/lfm3/*.json
+         (NOTE: this workstation IS turbo — hostname verified; no ssh hop needed)
+next:    (nothing in native/** — this slice is measurement + ledgers only)
+scope:   OPERATOR GO 2026-12-02 (Isaak): measure the LFM3-1.7B llama.cpp baseline on TURBO's 5060 Ti pair
+         (llama-bench on the NVFP4 + Q8_0 GGUFs, serving-mirroring flags) vs the DRAM floor. The
+         arch/lfm3 pack build is a SEPARATE decision after the numbers land (plans/20261202_lfm3-eval.md).
+aware:   leverexec released supra cards — this slice stays on turbo anyway (operator named it).
+         turbo llama-swap outranks, never kill; bench runs held per-run on GPU0 (G0 desktop card), <=5 min each.
 ```
 

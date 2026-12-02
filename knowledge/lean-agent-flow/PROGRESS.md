@@ -24,6 +24,11 @@ get here".
   179-184 vs 1760 — pp is the open hole. leverexec holds the cards; my runs short + yielding.
   Note: `kernels_qwen35moe_batch_chain` fails to LINK in the supra tree (qwen35moe agent's surface, not
   mine) — full-tree builds there are red until they fix it.
+- `lfm3` eval (D-20261202-01, agent lfm3-eval): operator GO to benchmark LFM3-1.7B on turbo's quiet
+  5060 Ti pair (plan `plans/20261202_lfm3-eval.md`). Turbo's llama.cpp trees are stale (Oct sm_89 /
+  Sept prism, no lfm3) — building current mainline `llama-bench` (51ab45e3c) on turbo, then NVFP4 +
+  Q8_0 grids vs the DRAM floor. Banked cross-check: b12851 Q8_0 pp 14.7-15.6k / tg 162-172 (config.yaml).
+  Pack build is a separate ruling after the numbers.
 
 ## Last completed
 
