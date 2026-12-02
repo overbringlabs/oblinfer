@@ -43,10 +43,13 @@ writing: native/src/arch/qwen38/model/{placement.cpp,decoder.cu,chunk.cu}
          native/src/arch/qwen38/kernels/batch/batch_gdn.cu
          native/tests/kernels/test_qwen38_gdn_split.cpp (new) + native/tests/kernels/CMakeLists.txt (append 1)
          knowledge/lean-agent-flow/{IN_FLIGHT.md,PROGRESS.md,plans/20261202_gdn-head-split.md,lessons_learned/}
-next:    plan half 3 items 1-7 — placement GdnNorm defect fix, batch/chunk kernel <24,8>, parity unit
-         test, eager+batch+chunk card math, out_proj span_begin zero at build, then supra gates.
-gpu-window: supra via /tmp/supra-gpu.lock PER RUN (parity test ~1 min/card, model b-load runs ~10 min
-         each, battery later). Cards observed FREE 21:55Z. Nothing held between runs.
+landed:  2d05eab (3a placement GdnNorm defect + placement-test re-anchor 278/277 + flag checks),
+         84aaf1e (3b batch/chunk <24,8> + parity test kernels_qwen38_gdn_split — ALL PASS 44/44,
+         siblings green), 68b14ca (3c card math on eager/batch/chunk, build-time span_begin zero).
+next:    plan item 7 — supra model sweep: b-load default + flag (ids MUST match), ids battery,
+         margins, tg A/B vs 55.5. Then ledger close (PROGRESS + lesson file + plan status).
+gpu-window: supra runs starting now, PER-RUN lock, each <=~15 min, timeout-wrapped. Cards observed
+         FREE 21:55Z. Nothing held between runs.
 aware:   foreign dirty: knowledge/.../todo/20261202_lever-exec-open-defects.md (leverexec handback) —
          untouched. nemotron block holds only knowledge/ plan files, no GPU. qwen35moe/** untouched
          (its batch_gdn copy is separate and never runs 24 heads).

@@ -61,6 +61,23 @@ rows. Ship as default only on bitwise battery; opt-out kept for bisection.
 The attention qgate round (attn layers keep their shape — Q heads already per-card, the qgate
 round is input-split partials over 7168 rows: same trick applies LATER, one layer class at a time).
 
+## STATE 2026-12-02 ~23:5x — half 3 CODED + unit/flagship gates GREEN; spec/bench sweep running
+
+Landed: 3a 2d05eab (placement GdnNorm DEFECT FIXED — the weight is [v_dim] shared, half-1 had given
+it an Output split; flag never ran until now = the lesson L-20261202-04; placement test re-anchored
+278/277 default — the stale 408 predated this plan (R2), bisected aca552d — plus flag-path axis
+checks), 3b 84aaf1e (batch/chunk <24,8> + oracle group-3/pitch guards + kernels_qwen38_gdn_split
+parity test: 44/44 BITWISE incl. snaps rings and the conv/gather csnaps strides; siblings ALL PASS),
+3c 68b14ca (card math eager/batch/chunk + build-time out_proj span_begin zero + rounds() 288),
+3d 3a234d6 (b-load head_plane_case; flagged b-load ALL PASS on supra: greedy ids BITWISE-equal to
+default, determinism PASS, first-token rounds 8832->6624 = exactly the 96 dropped qkvz pairs).
+NOTE: the plan's MTP-GDN assumption was moot — mtp.layers.0 is full-attention, classifier ships no
+linear_attn there (verified at the read-through).
+Running: model_qwen38_spec_depth pair (default vs flag, pppma2 recipe, /home/tisaak/qwen38-par/
+GDN{DEF,FLAG}.log, marker GDN-SPEC-DONE) — ids streams MUST be identical; then tg A/B @117k vs
+55.5 and the mtp/battery rows. VRAM delta: DEFERRED (half 4 shrinks buffers — by design).
+Gate list now includes model_qwen38_placement every wave (L-20261202-04).
+
 ## STATE 2026-12-02 ~19:3x — halves 1+2 LANDED (22d0d46, 3149128), half 3 = the model sweep
 
 Done: SplitAxis::OutputHead + plane-run gather (uploader q:k:v = R/5,R/5,3R/5 row runs into one
