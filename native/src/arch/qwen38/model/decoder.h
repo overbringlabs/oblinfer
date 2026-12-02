@@ -135,7 +135,7 @@ class Decoder {
 
   // Rounds enqueued by the steps so far (a property of the call sites, reported once per run).
   // A replayed graph never calls round(), so its fixed per-token count is added here instead.
-  int rounds() const { return rounds_ + graph_replays_ * kRoundsPerToken; }
+  int rounds() const { return rounds_ + graph_replays_ * (gdn_split_ ? kRoundsPerTokenSplit : kRoundsPerToken); }
   int attn_splits() const { return attn_splits_; }
   kernels::KvType kv_type_k() const { return kv_type_k_; }
   kernels::KvType kv_type_v() const { return kv_type_v_; }
@@ -380,6 +380,8 @@ class Decoder {
   bool step_trace_ = false;  // QWEN38_STEP_TRACE=1: per-layer progress and a per-layer drain
   bool nocoll_ = false;      // QWEN38_NOCOLL=1: rounds become no-ops (wrong math, isolates faults)
   bool mtp_fp8_ = false;     // QWEN38_MTP_FP8=1: the MTP matrices were stored e4m3 by the uploader
+  bool gdn_split_ = false;   // QWEN38_GDN_SPLIT=1: per-card GDN head halves (plans/20261202_gdn-head-split.md);
+                             // MUST agree with the uploader's placement.gdn_split_enabled() read
 
   // Flash decode columns: one wave of split blocks per card. Each column of this pack's 12-head range
   // costs 3 blocks (HPAIR=4 pairing), so the column count is SMs/3 — fixed for the whole context, which
@@ -408,6 +410,10 @@ class Decoder {
   static constexpr int kGraphCapturePos = 2;      // any in-cache pos; the replay patches it
   static constexpr int kRoundsPerToken = 2 * Qwen38Shape::LAYERS * 3;  // round() calls per step
   // (R2: gate/up are output-split — 3 round pairs per layer: qkv/qgate, o_proj, down)
+  // GDN head split: the qkvz pair is gone on the 48 linear layers (2 round pairs there, 3 on the
+  // 16 attention layers) — reporting only; the ring slot math never reads these.
+  static constexpr int kRoundsPerTokenSplit =
+      2 * (Qwen38Shape::NUM_LINEAR_LAYERS * 2 + Qwen38Shape::NUM_FULL_LAYERS * 3);
 
   // Init-time conversions (FP32 views of BF16 planes) and their owner device, freed by the destructor.
   std::vector<std::pair<int, void*>> owned_;

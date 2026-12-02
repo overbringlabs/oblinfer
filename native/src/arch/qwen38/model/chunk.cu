@@ -237,7 +237,16 @@ bool Decoder::step_chunk(const int* ids, int n, int pos, int* next, std::string*
     // batch_ready_. Calling it unguarded per chunk leaked 614 MB per call (memdiag, 2026-11-30).
     if (!batch_ready_ && !ensure_batch_scratch(error)) return false;
     if (!ensure_chunk_scratch(error)) return false;
-    const int WQKV = S::LIN_CONV_DIM + S::LIN_VALUE_DIM_TOT;
+    // GDN head split card constants (plans/20261202_gdn-head-split.md): the GDN stage walks the
+    // card block [q_h|k_h|v_h|z_h]; scratch buffers stay full-size (half-4 trims them).
+    const bool gs = gdn_split_;
+    const int vheads = gs ? S::LIN_VALUE_HEADS / 2 : S::LIN_VALUE_HEADS;
+    const int kheads = gs ? LIN_KEY_HEADS / 2 : LIN_KEY_HEADS;
+    const int kdim_tot = gs ? LIN_KEY_DIM_TOT / 2 : LIN_KEY_DIM_TOT;
+    const int convd = gs ? S::LIN_CONV_DIM / 2 : S::LIN_CONV_DIM;
+    const int vdim_tot = gs ? S::LIN_VALUE_DIM_TOT / 2 : S::LIN_VALUE_DIM_TOT;
+    const int WQKV = gs ? (S::LIN_CONV_DIM + S::LIN_VALUE_DIM_TOT) / 2
+                        : S::LIN_CONV_DIM + S::LIN_VALUE_DIM_TOT;
     const int WQGATE = Q_PROJ_ROWS + 2 * S::KV_DIM;
 
     struct CgView {
@@ -445,13 +454,15 @@ bool Decoder::step_chunk(const int* ids, int n, int pos, int* next, std::string*
       } else {
         for (int d = 0; d < 2; ++d) {
           use(d);
-          spans_gb ? sg(d, t.in_qkv, chunk_[d].h, S::HIDDEN, chunk_[d].qkvz, WQKV, S::LIN_CONV_DIM, n) : cg(d, view(t.in_qkv, d), chunk_[d].h, S::HIDDEN, chunk_[d].qkvz, WQKV, S::LIN_CONV_DIM, n);
-          spans_gb ? sg(d, t.in_z, chunk_[d].h, S::HIDDEN, chunk_[d].qkvz + S::LIN_CONV_DIM, WQKV, S::LIN_VALUE_DIM_TOT, n) : cg(d, view(t.in_z, d), chunk_[d].h, S::HIDDEN, chunk_[d].qkvz + S::LIN_CONV_DIM, WQKV,
-             S::LIN_VALUE_DIM_TOT, n);
+          spans_gb ? sg(d, t.in_qkv, chunk_[d].h, S::HIDDEN, chunk_[d].qkvz, WQKV, convd, n) : cg(d, view(t.in_qkv, d), chunk_[d].h, S::HIDDEN, chunk_[d].qkvz, WQKV, convd, n);
+          spans_gb ? sg(d, t.in_z, chunk_[d].h, S::HIDDEN, chunk_[d].qkvz + convd, WQKV, vdim_tot, n) : cg(d, view(t.in_z, d), chunk_[d].h, S::HIDDEN, chunk_[d].qkvz + convd, WQKV,
+             vdim_tot, n);
         }
-        for (int d = 0; d < 2; ++d) {
-          use(d);
-          round(d, chunk_[d].qkvz, n * WQKV);
+        if (!gs) {  // GDN split: qkvz is card-local end to end — the round disappears (plan half-3)
+          for (int d = 0; d < 2; ++d) {
+            use(d);
+            round(d, chunk_[d].qkvz, n * WQKV);
+          }
         }
         if (std::getenv("QWEN38_CHUNK_DUMP")) dump_layers_chunk(300 + l, chunk_[0].qkvz, pos, n, dev0_, WQKV);
         lap(ct.g[1]);  // linear: qkv group end
@@ -464,25 +475,25 @@ bool Decoder::step_chunk(const int* ids, int n, int pos, int* next, std::string*
             kernels::Bf16GemvBatchArgs ga;
             ga.w = t.in_a[d];
             ga.x = c.h + std::size_t(tb) * S::HIDDEN;
-            ga.y = c.a + std::size_t(tb) * S::LIN_VALUE_HEADS;
-            ga.rows = LIN_VALUE_HEADS;
+            ga.y = c.a + std::size_t(tb) * vheads;
+            ga.rows = vheads;
             ga.cols = S::HIDDEN;
             ga.n = rows;
             ga.x_stride = S::HIDDEN;
-            ga.y_stride = LIN_VALUE_HEADS;
+            ga.y_stride = vheads;
             chk(kernels::bf16_gemv_batch(ga, st), "chunk in_a");
             kernels::Bf16GemvBatchArgs gbb;
             gbb.w = t.in_b[d];
             gbb.x = c.h + std::size_t(tb) * S::HIDDEN;
-            gbb.y = c.b + std::size_t(tb) * S::LIN_VALUE_HEADS;
-            gbb.rows = LIN_VALUE_HEADS;
+            gbb.y = c.b + std::size_t(tb) * vheads;
+            gbb.rows = vheads;
             gbb.cols = S::HIDDEN;
             gbb.n = rows;
             gbb.x_stride = S::HIDDEN;
-            gbb.y_stride = LIN_VALUE_HEADS;
+            gbb.y_stride = vheads;
             chk(kernels::bf16_gemv_batch(gbb, st), "chunk in_b");
           }
-          float* hist = acts_[d].conv_state + std::size_t(lin) * (CONV_K - 1) * S::LIN_CONV_DIM;
+          float* hist = acts_[d].conv_state + std::size_t(lin) * (CONV_K - 1) * convd;
           for (int tb = 0; tb < n; tb += kernels::BATCH_MAX) {
             const int rows = std::min(kernels::BATCH_MAX, n - tb);
             kernels::ConvStepsArgs cv;
@@ -490,8 +501,8 @@ bool Decoder::step_chunk(const int* ids, int n, int pos, int* next, std::string*
             cv.x_stride = WQKV;
             cv.weight = t.conv_w[d];
             cv.history = hist;
-            cv.y = c.qkv2 + std::size_t(tb) * S::LIN_CONV_DIM;
-            cv.conv_dim = S::LIN_CONV_DIM;
+            cv.y = c.qkv2 + std::size_t(tb) * convd;
+            cv.conv_dim = convd;
             cv.n = rows;
             cv.snaps = nullptr;
             cv.snap_end = 0;
@@ -500,26 +511,26 @@ bool Decoder::step_chunk(const int* ids, int n, int pos, int* next, std::string*
           for (int tb = 0; tb < n; tb += kernels::BATCH_MAX) {
             const int rows = std::min(kernels::BATCH_MAX, n - tb);
             kernels::GatherQkvRowsArgs gg;
-            gg.qkv = c.qkv2 + std::size_t(tb) * S::LIN_CONV_DIM;
-            gg.q = c.gq + std::size_t(tb) * LIN_KEY_DIM_TOT;
-            gg.k = c.gk + std::size_t(tb) * LIN_KEY_DIM_TOT;
-            gg.v = c.gv + std::size_t(tb) * S::LIN_VALUE_DIM_TOT;
-            gg.key_heads = LIN_KEY_HEADS;
+            gg.qkv = c.qkv2 + std::size_t(tb) * convd;
+            gg.q = c.gq + std::size_t(tb) * kdim_tot;
+            gg.k = c.gk + std::size_t(tb) * kdim_tot;
+            gg.v = c.gv + std::size_t(tb) * vdim_tot;
+            gg.key_heads = kheads;
             gg.key_dim = LIN_KEY_DIM;
-            gg.value_heads = S::LIN_VALUE_HEADS;
+            gg.value_heads = vheads;
             gg.value_dim = LIN_VALUE_DIM;
             gg.rows = rows;
-            gg.qkv_stride = S::LIN_CONV_DIM;
+            gg.qkv_stride = convd;
             gg.grouped = false;
             chk(kernels::gather_qkv_rows(gg, st), "chunk gather");
             kernels::GdnGatesRowsArgs gt;
-            gt.a = c.a + std::size_t(tb) * S::LIN_VALUE_HEADS;
-            gt.b = c.b + std::size_t(tb) * S::LIN_VALUE_HEADS;
+            gt.a = c.a + std::size_t(tb) * vheads;
+            gt.b = c.b + std::size_t(tb) * vheads;
             gt.dt_bias = t.dt_bias[d];
             gt.a_log = t.a_log[d];
-            gt.beta = c.beta + std::size_t(tb) * S::LIN_VALUE_HEADS;
-            gt.g = c.g + std::size_t(tb) * S::LIN_VALUE_HEADS;
-            gt.heads = S::LIN_VALUE_HEADS;
+            gt.beta = c.beta + std::size_t(tb) * vheads;
+            gt.g = c.g + std::size_t(tb) * vheads;
+            gt.heads = vheads;
             gt.rows = rows;
             chk(kernels::gdn_gates_rows(gt, st), "chunk gates");
           }
@@ -529,21 +540,20 @@ bool Decoder::step_chunk(const int* ids, int n, int pos, int* next, std::string*
           step.v = c.gv;
           step.beta = c.beta;
           step.g = c.g;
-          step.state = acts_[d].gdn_state +
-                       std::size_t(lin) * S::LIN_VALUE_HEADS * LIN_KEY_DIM * LIN_VALUE_DIM;
+          step.state = acts_[d].gdn_state + std::size_t(lin) * vheads * LIN_KEY_DIM * LIN_VALUE_DIM;
           step.out = c.gout;
-          step.v_heads = S::LIN_VALUE_HEADS;
+          step.v_heads = vheads;
           if (gdn_off) {
             // bisection mode: the proven 8-row step form chained (state advances inside each call)
             step.snaps = nullptr;  // the knobs path must zero these too — uninitialized otherwise
             step.snap_end = 0;     // (caused the 1003 illegal-access in the first bisect run)
             for (int tb = 0; tb < n; tb += kernels::BATCH_MAX) {
-              step.q = c.gq + std::size_t(tb) * LIN_KEY_DIM_TOT;
-              step.k = c.gk + std::size_t(tb) * LIN_KEY_DIM_TOT;
-              step.v = c.gv + std::size_t(tb) * S::LIN_VALUE_DIM_TOT;
-              step.beta = c.beta + std::size_t(tb) * S::LIN_VALUE_HEADS;
-              step.g = c.g + std::size_t(tb) * S::LIN_VALUE_HEADS;
-              step.out = c.gout + std::size_t(tb) * S::LIN_VALUE_DIM_TOT;
+              step.q = c.gq + std::size_t(tb) * kdim_tot;
+              step.k = c.gk + std::size_t(tb) * kdim_tot;
+              step.v = c.gv + std::size_t(tb) * vdim_tot;
+              step.beta = c.beta + std::size_t(tb) * vheads;
+              step.g = c.g + std::size_t(tb) * vheads;
+              step.out = c.gout + std::size_t(tb) * vdim_tot;
               step.n = std::min(kernels::BATCH_MAX, n - tb);
               chk(kernels::gdn_recurrent_steps(step, st), "chunk gdn steps");
             }
@@ -552,22 +562,22 @@ bool Decoder::step_chunk(const int* ids, int n, int pos, int* next, std::string*
             step.snaps = nullptr;
             step.snap_end = 0;
             chk(kernels::gdn_recurrent_chunk(step, st), "chunk gdn scan");
-          if (std::getenv("QWEN38_CHUNK_DUMP")) dump_layers_chunk(200 + l, chunk_[0].gout, pos, n, dev0_, S::LIN_VALUE_DIM_TOT);
+          if (std::getenv("QWEN38_CHUNK_DUMP")) dump_layers_chunk(200 + l, chunk_[0].gout, pos, n, dev0_, vdim_tot);
           }
           for (int tb = 0; tb < n; tb += kernels::BATCH_MAX) {
             const int rows = std::min(kernels::BATCH_MAX, n - tb);
             kernels::GatedNormRowsArgs gn;
-            gn.x = c.gout + std::size_t(tb) * S::LIN_VALUE_DIM_TOT;
-            gn.z = c.qkvz + std::size_t(tb) * WQKV + S::LIN_CONV_DIM;
+            gn.x = c.gout + std::size_t(tb) * vdim_tot;
+            gn.z = c.qkvz + std::size_t(tb) * WQKV + convd;
             gn.z_stride = WQKV;
             gn.weight = t.gdn_norm[d];
-            gn.heads = S::LIN_VALUE_HEADS;
+            gn.heads = vheads;
             gn.v_dim = LIN_VALUE_DIM;
             gn.rows = rows;
             gn.eps = EPS;
             chk(kernels::gated_norm_rows(gn, st), "chunk gated norm");
           }
-          spans_gb ? sg(d, t.out_proj, c.gout, S::LIN_VALUE_DIM_TOT, c.y, S::HIDDEN, S::HIDDEN, n) : cg(d, view(t.out_proj, d), c.gout, S::LIN_VALUE_DIM_TOT, c.y, S::HIDDEN, S::HIDDEN, n);
+          spans_gb ? sg(d, t.out_proj, c.gout, vdim_tot, c.y, S::HIDDEN, S::HIDDEN, n) : cg(d, view(t.out_proj, d), c.gout, vdim_tot, c.y, S::HIDDEN, S::HIDDEN, n);
         }
         for (int d = 0; d < 2; ++d) {
           use(d);

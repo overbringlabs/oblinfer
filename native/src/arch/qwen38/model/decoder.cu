@@ -181,6 +181,9 @@ bool Decoder::init(const TextArena& arena, int max_pos, std::string* error) {
   try {
     step_trace_ = std::getenv("QWEN38_STEP_TRACE") != nullptr;
     nocoll_ = std::getenv("QWEN38_NOCOLL") != nullptr;
+    // The shared reader lives in placement.h so the uploader's gather and this body math can never
+    // disagree within a process (the first thing init does after this is the arena build).
+    gdn_split_ = gdn_split_enabled();
     // Optional FP8 storage of the MTP block: uploader.cpp re-encoded the eight big matrices at load,
     // so the drafter GEMVs e4m3 planes. Read before the layer tables because the MTP block's
     // build_matmul resolves its per-tensor scale from the scalar table.
@@ -284,6 +287,13 @@ bool Decoder::init(const TextArena& arena, int max_pos, std::string* error) {
             !build_matmul(lp.slots, p + "linear_attn.out_proj", Projection::OutProj, S::HIDDEN,
                           S::LIN_VALUE_DIM_TOT, &t.out_proj, error))
           return false;
+        if (gdn_split_) {
+          // GDN head split: gout is CARD-LOCAL (24 v-heads, 3072 values), and the card's out_proj
+          // column half is exactly those heads' columns (contiguous halves at the v-plane), so both
+          // spans read x from 0. Set once at build — never per call. (plans/20261202_gdn-head-split.md)
+          t.out_proj.span_begin[0] = 0;
+          t.out_proj.span_begin[1] = 0;
+        }
         for (int d = 0; d < 2; ++d) {
           const TensorSlot* ia = find_slot(lp.slots, Projection::InA, Artifact::Weight);
           const TensorSlot* ib = find_slot(lp.slots, Projection::InB, Artifact::Weight);
@@ -524,6 +534,14 @@ void Decoder::gdn_qkv_card(int d, int l) {
   const TpLayer& t = layers_[l];
   const Acts& a = acts_[d];
   // Group: qkv + z read the same sliced residual; one summed block feeds conv and the gate norm.
+  if (gdn_split_) {
+    // Per-card head halves (plans/20261202_gdn-head-split.md): the planes are card-gathered
+    // [q_h|k_h|v_h] + card z, and the heads this card computes are exactly the rows it holds —
+    // the qkvz exchange round disappears.
+    gemv(d, t.in_qkv, a.h, a.qkvz, S::LIN_CONV_DIM / 2);
+    gemv(d, t.in_z, a.h, a.qkvz + S::LIN_CONV_DIM / 2, S::LIN_VALUE_DIM_TOT / 2);
+    return;
+  }
   gemv(d, t.in_qkv, a.h, a.qkvz, S::LIN_CONV_DIM);
   gemv(d, t.in_z, a.h, a.qkvz + S::LIN_CONV_DIM, S::LIN_VALUE_DIM_TOT);
   round(d, a.qkvz, S::LIN_CONV_DIM + S::LIN_VALUE_DIM_TOT);
@@ -533,17 +551,23 @@ void Decoder::gdn_body_card(int d, int l, int lin) {
   const TpLayer& t = layers_[l];
   const Acts& a = acts_[d];
   const cudaStream_t st = stream(d);
+  // GDN head split card constants (plans/20261202_gdn-head-split.md): a card runs 24 v-heads + 8
+  // k-heads over the gathered plane [q_h 1024 | k_h 1024 | v_h 3072 | z_h 3072]. Buffers stay
+  // full-size — these are STRIDES and ROW COUNTS (shrinking them is half-4 cleanup).
+  const int vheads = gdn_split_ ? S::LIN_VALUE_HEADS / 2 : S::LIN_VALUE_HEADS;
+  const int kdim_tot = gdn_split_ ? S::LIN_KEY_DIM_TOT / 2 : S::LIN_KEY_DIM_TOT;
+  const int convd = gdn_split_ ? S::LIN_CONV_DIM / 2 : S::LIN_CONV_DIM;
   if (step_trace_) std::printf("[host] layer %d d %d body start\n", l, d), std::fflush(stdout);
-  check(dense::gemv_bf16(t.in_a[d], a.h, a.a, S::LIN_VALUE_HEADS, S::HIDDEN, st), "in_proj_a");
-  check(dense::gemv_bf16(t.in_b[d], a.h, a.b, S::LIN_VALUE_HEADS, S::HIDDEN, st), "in_proj_b");
+  check(dense::gemv_bf16(t.in_a[d], a.h, a.a, vheads, S::HIDDEN, st), "in_proj_a");
+  check(dense::gemv_bf16(t.in_b[d], a.h, a.b, vheads, S::HIDDEN, st), "in_proj_b");
   if (step_trace_) std::printf("[host] layer %d d %d gates gemv ok\n", l, d), std::fflush(stdout);
 
   gdn::ConvStepArgs conv;
   conv.x = a.qkvz;
   conv.weight = t.conv_w[d];
-  conv.history = a.conv_state + std::size_t(lin) * (CONV_K - 1) * S::LIN_CONV_DIM;
+  conv.history = a.conv_state + std::size_t(lin) * (CONV_K - 1) * convd;
   conv.y = a.qkv2;
-  conv.conv_dim = S::LIN_CONV_DIM;
+  conv.conv_dim = convd;
   check(gdn::conv_silu_step(conv, st), "conv step");
 
   gdn::GdnGateArgs gates;
@@ -553,26 +577,26 @@ void Decoder::gdn_body_card(int d, int l, int lin) {
   gates.a_log = t.a_log[d];
   gates.beta = a.beta;
   gates.g = a.g;
-  gates.heads = S::LIN_VALUE_HEADS;
+  gates.heads = vheads;
   check(gdn::gdn_gates(gates, st), "gdn gates");
   if (step_trace_) std::printf("[host] layer %d d %d conv+gates ok\n", l, d), std::fflush(stdout);
 
   gdn::GdnStepArgs step;
   step.q = a.qkv2;
-  step.k = a.qkv2 + S::LIN_KEY_DIM_TOT;
-  step.v = a.qkv2 + 2 * S::LIN_KEY_DIM_TOT;
+  step.k = a.qkv2 + kdim_tot;
+  step.v = a.qkv2 + 2 * kdim_tot;
   step.beta = a.beta;
   step.g = a.g;
-  step.state = a.gdn_state + std::size_t(lin) * S::LIN_VALUE_HEADS * LIN_KEY_DIM * LIN_VALUE_DIM;
+  step.state = a.gdn_state + std::size_t(lin) * vheads * LIN_KEY_DIM * LIN_VALUE_DIM;
   step.out = a.gout;
-  step.v_heads = S::LIN_VALUE_HEADS;
+  step.v_heads = vheads;
   check(gdn::gdn_recurrent_step(step, st), "gdn step");
 
   gdn::GatedNormArgs norm;
   norm.x = a.gout;
-  norm.z = a.qkvz + S::LIN_CONV_DIM;
+  norm.z = a.qkvz + convd;
   norm.weight = t.gdn_norm[d];
-  norm.v_heads = S::LIN_VALUE_HEADS;
+  norm.v_heads = vheads;
   norm.v_dim = LIN_VALUE_DIM;
   norm.eps = EPS;
   check(gdn::gated_norm(norm, st), "gdn norm");
@@ -1091,8 +1115,12 @@ void Decoder::restore_gdn() {
 // when a is outside the snapshot window; the caller then falls back to restore_gdn + replay.
 bool Decoder::restore_gdn_row(int a) {
   if (a >= kSnapWin) return false;
-  const std::size_t statelen = std::size_t(S::LIN_VALUE_HEADS) * LIN_KEY_DIM * LIN_VALUE_DIM;
-  const std::size_t convlen = std::size_t((CONV_K - 1) * S::LIN_CONV_DIM);
+  // Card strides under the GDN split — these MUST match the writers (gdn_recurrent_steps/conv use
+  // runtime v_heads/conv_dim) and the per-lin bases in step_batch, or a rollback row lands wrong.
+  const std::size_t statelen = std::size_t(gdn_split_ ? S::LIN_VALUE_HEADS / 2 : S::LIN_VALUE_HEADS) *
+                               LIN_KEY_DIM * LIN_VALUE_DIM;
+  const std::size_t convlen =
+      std::size_t(CONV_K - 1) * (gdn_split_ ? S::LIN_CONV_DIM / 2 : S::LIN_CONV_DIM);
   for (int d = 0; d < 2; ++d) {
     use(d);
     for (int lin = 0; lin < NUM_LINEAR_LAYERS; ++lin) {
@@ -1163,7 +1191,15 @@ bool Decoder::step_batch(const int* ids, int n, int pos, int* next, std::string*
     if (!batch_ready_ && !ensure_batch_scratch(error)) return false;
     capture_hit_ = false;
 
-    constexpr int WQKV = S::LIN_CONV_DIM + S::LIN_VALUE_DIM_TOT;
+    // GDN head split card constants (plans/20261202_gdn-head-split.md): row pitches and head counts
+    // follow the card block [q_h|k_h|v_h|z_h]; scratch buffers stay full-size.
+    const bool gs = gdn_split_;
+    const int vheads = gs ? S::LIN_VALUE_HEADS / 2 : S::LIN_VALUE_HEADS;
+    const int kdim_tot = gs ? S::LIN_KEY_DIM_TOT / 2 : S::LIN_KEY_DIM_TOT;
+    const int convd = gs ? S::LIN_CONV_DIM / 2 : S::LIN_CONV_DIM;
+    const int vdim_tot = gs ? S::LIN_VALUE_DIM_TOT / 2 : S::LIN_VALUE_DIM_TOT;
+    const int WQKV = gs ? (S::LIN_CONV_DIM + S::LIN_VALUE_DIM_TOT) / 2
+                        : S::LIN_CONV_DIM + S::LIN_VALUE_DIM_TOT;
     constexpr int WQGATE = Q_PROJ_ROWS + 2 * S::KV_DIM;
 
     for (int d = 0; d < 2; ++d) {
@@ -1257,11 +1293,13 @@ bool Decoder::step_batch(const int* ids, int n, int pos, int* next, std::string*
         for (int d = 0; d < 2; ++d) {
           use(d);
           Decoder::BatchActs& b = batch_[d];
-          gb(d, t.in_qkv, b.h, S::HIDDEN, b.qkvz, WQKV, S::LIN_CONV_DIM, n);
-          gb(d, t.in_z, b.h, S::HIDDEN, b.qkvz + S::LIN_CONV_DIM, WQKV, S::LIN_VALUE_DIM_TOT, n);
+          gb(d, t.in_qkv, b.h, S::HIDDEN, b.qkvz, WQKV, convd, n);
+          gb(d, t.in_z, b.h, S::HIDDEN, b.qkvz + convd, WQKV, vdim_tot, n);
         }
-        use(0); round(0, batch_[0].qkvz, n * WQKV);
-        use(1); round(1, batch_[1].qkvz, n * WQKV);
+        if (!gs) {  // GDN split: qkvz is card-local end to end — the round disappears (plan half-3)
+          use(0); round(0, batch_[0].qkvz, n * WQKV);
+          use(1); round(1, batch_[1].qkvz, n * WQKV);
+        }
         if (std::getenv("QWEN38_CHUNK_DUMP")) dump_layers("batch", 300 + l, batch_[0].qkvz, pos, n, dev0_, WQKV);
         for (int d = 0; d < 2; ++d) {
           use(d);
@@ -1271,31 +1309,31 @@ bool Decoder::step_batch(const int* ids, int n, int pos, int* next, std::string*
           ga.w = t.in_a[d];
           ga.x = b.h;
           ga.y = b.a;
-          ga.rows = LIN_VALUE_HEADS;
-          ga.cols = S::HIDDEN;  // in_a/in_b are replicated: full columns, no span offset
+          ga.rows = vheads;
+          ga.cols = S::HIDDEN;  // in_a/in_b keep full columns (row split at most, under the flag)
           ga.n = n;
           ga.x_stride = S::HIDDEN;
-          ga.y_stride = LIN_VALUE_HEADS;
+          ga.y_stride = vheads;
           check(kernels::bf16_gemv_batch(ga, st), "b in_a");
           kernels::Bf16GemvBatchArgs gbb;
           gbb.w = t.in_b[d];
           gbb.x = b.h;
           gbb.y = b.b;
-          gbb.rows = LIN_VALUE_HEADS;
+          gbb.rows = vheads;
           gbb.cols = S::HIDDEN;
           gbb.n = n;
           gbb.x_stride = S::HIDDEN;
-          gbb.y_stride = LIN_VALUE_HEADS;
+          gbb.y_stride = vheads;
           check(kernels::bf16_gemv_batch(gbb, st), "b in_b");
           kernels::ConvStepsArgs conv;
           conv.x = b.qkvz;
           conv.x_stride = WQKV;
           conv.weight = t.conv_w[d];
-          conv.history = acts_[d].conv_state + std::size_t(lin) * (CONV_K - 1) * S::LIN_CONV_DIM;
+          conv.history = acts_[d].conv_state + std::size_t(lin) * (CONV_K - 1) * convd;
           conv.y = b.qkv2;
-          conv.conv_dim = S::LIN_CONV_DIM;
+          conv.conv_dim = convd;
           conv.n = n;
-          conv.snaps = b.csnaps + std::size_t(lin) * kSnapWin * (CONV_K - 1) * S::LIN_CONV_DIM;
+          conv.snaps = b.csnaps + std::size_t(lin) * kSnapWin * (CONV_K - 1) * convd;
           conv.snap_end = n - 1 < kSnapWin ? n - 1 : kSnapWin;
           check(kernels::conv_silu_steps(conv, st), "b conv");
           kernels::GatherQkvRowsArgs gg;
@@ -1303,12 +1341,12 @@ bool Decoder::step_batch(const int* ids, int n, int pos, int* next, std::string*
           gg.q = b.gq;
           gg.k = b.gk;
           gg.v = b.gv;
-          gg.key_heads = LIN_KEY_HEADS;
+          gg.key_heads = gs ? LIN_KEY_HEADS / 2 : LIN_KEY_HEADS;
           gg.key_dim = LIN_KEY_DIM;
-          gg.value_heads = S::LIN_VALUE_HEADS;
+          gg.value_heads = vheads;
           gg.value_dim = LIN_VALUE_DIM;
           gg.rows = n;
-          gg.qkv_stride = S::LIN_CONV_DIM;
+          gg.qkv_stride = convd;
           gg.grouped = false;
           check(kernels::gather_qkv_rows(gg, st), "b gather qkv");
           kernels::GdnGatesRowsArgs gates;
@@ -1318,7 +1356,7 @@ bool Decoder::step_batch(const int* ids, int n, int pos, int* next, std::string*
           gates.a_log = t.a_log[d];
           gates.beta = b.beta;
           gates.g = b.g;
-          gates.heads = S::LIN_VALUE_HEADS;
+          gates.heads = vheads;
           gates.rows = n;
           check(kernels::gdn_gates_rows(gates, st), "b gates");
           kernels::GdnStepsArgs step;
@@ -1327,26 +1365,25 @@ bool Decoder::step_batch(const int* ids, int n, int pos, int* next, std::string*
           step.v = b.gv;
           step.beta = b.beta;
           step.g = b.g;
-          step.state = acts_[d].gdn_state +
-                       std::size_t(lin) * S::LIN_VALUE_HEADS * LIN_KEY_DIM * LIN_VALUE_DIM;
+          step.state = acts_[d].gdn_state + std::size_t(lin) * vheads * LIN_KEY_DIM * LIN_VALUE_DIM;
           step.out = b.gout;
-          step.v_heads = S::LIN_VALUE_HEADS;
+          step.v_heads = vheads;
           step.n = n;
-          step.snaps = b.gsnaps + std::size_t(lin) * kSnapWin * S::LIN_VALUE_HEADS * LIN_KEY_DIM * LIN_VALUE_DIM;
+          step.snaps = b.gsnaps + std::size_t(lin) * kSnapWin * vheads * LIN_KEY_DIM * LIN_VALUE_DIM;
           step.snap_end = n - 1 < kSnapWin ? n - 1 : kSnapWin;
           check(kernels::gdn_recurrent_steps(step, st), "b gdn scan");
-          if (std::getenv("QWEN38_CHUNK_DUMP")) dump_layers("batch", 200 + l, batch_[0].gout, pos, n, dev0_, S::LIN_VALUE_DIM_TOT);
+          if (std::getenv("QWEN38_CHUNK_DUMP")) dump_layers("batch", 200 + l, batch_[0].gout, pos, n, dev0_, vdim_tot);
           kernels::GatedNormRowsArgs norm;
           norm.x = b.gout;
-          norm.z = b.qkvz + S::LIN_CONV_DIM;
+          norm.z = b.qkvz + convd;
           norm.z_stride = WQKV;
           norm.weight = t.gdn_norm[d];
-          norm.heads = S::LIN_VALUE_HEADS;
+          norm.heads = vheads;
           norm.v_dim = LIN_VALUE_DIM;
           norm.rows = n;
           norm.eps = EPS;
           check(kernels::gated_norm_rows(norm, st), "b gated norm");
-          gb(d, t.out_proj, b.gout, S::LIN_VALUE_DIM_TOT, b.y, S::HIDDEN, S::HIDDEN, n);
+          gb(d, t.out_proj, b.gout, vdim_tot, b.y, S::HIDDEN, S::HIDDEN, n);
         }
         use(0); round(0, batch_[0].y, n * S::HIDDEN);
         use(1); round(1, batch_[1].y, n * S::HIDDEN);
