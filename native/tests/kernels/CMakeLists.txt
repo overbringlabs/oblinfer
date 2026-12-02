@@ -165,6 +165,12 @@ ingine_add_test(NAME kernels_qwen38_batch_gdn SOURCES test_qwen38_batch_gdn.cpp
 ingine_add_test(NAME kernels_qwen38_gdn_chunk_bits SOURCES test_qwen38_gdn_chunk_bits.cpp
                 LIBS qwen38_batch ingine_kernels_quant ingine_kernels_gdn CUDA::cudart GPU TIMEOUT 300)
 
+# GDN head-split parity (plans/20261202_gdn-head-split.md): every card-24 form BITWISE against the
+# full-48 kernel's head blocks — eager step, verify scan (snapshots), chunk scan, gather mapping,
+# conv (incl. csnaps stride), gated norm — plus the v_heads==24 CPU-oracle guards. One card.
+ingine_add_test(NAME kernels_qwen38_gdn_split SOURCES test_qwen38_gdn_split.cpp
+                LIBS qwen38_batch ingine_kernels_quant ingine_kernels_gdn CUDA::cudart GPU TIMEOUT 300)
+
 # Phase 4 tail: the qwen38 NVFP4 decode GEMV variants against the shared quant GEMV. V2 (constant-LUT
 # decode) and V4 (same decode, read-only tables) must be bitwise-equal row for row, V3 may differ by
 # rounding only; the same run prints the GB/s table against the shared nvfp4 kernel and the shared fp8

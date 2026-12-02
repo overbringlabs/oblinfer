@@ -32,10 +32,13 @@ __device__ __forceinline__ float warp_sum(float v) {
   return v;
 }
 
-template <int V_HEADS>
+// K_HEADS defaults to the whole model's 16; the GDN head split (plans/20261202_gdn-head-split.md)
+// runs a card's <24, 8> — the q/k row pitch is K_HEADS * kK, so a card slice (8 key heads per row)
+// must not be indexed with the full 16-head pitch.
+template <int V_HEADS, int K_HEADS = kKHeadDim>
 __global__ __launch_bounds__(kThreads) void gdn_steps_kernel(const GdnStepsArgs args) {
-  static_assert(V_HEADS % kKHeadDim == 0, "key heads must divide value heads");
-  constexpr int GROUP = V_HEADS / kKHeadDim;
+  static_assert(V_HEADS % K_HEADS == 0, "key heads must divide value heads");
+  constexpr int GROUP = V_HEADS / K_HEADS;
 
   const int h = blockIdx.x;
   const int kh = h / GROUP;
@@ -58,8 +61,8 @@ __global__ __launch_bounds__(kThreads) void gdn_steps_kernel(const GdnStepsArgs 
   // Normalise q and k for every position first: the four warps each cover 32 key dims, so the l2 norm is a
   // warp reduction plus a four-way merge, and the results stay in shared memory for the recurrence.
   for (int p = 0; p < args.n; ++p) {
-    const float* qp = args.q + std::size_t(p) * kKHeadDim * kK + kh * kK;
-    const float* kp = args.k + std::size_t(p) * kKHeadDim * kK + kh * kK;
+    const float* qp = args.q + std::size_t(p) * K_HEADS * kK + kh * kK;
+    const float* kp = args.k + std::size_t(p) * K_HEADS * kK + kh * kK;
     float sq = 0.0f, sk = 0.0f;
 #pragma unroll
     for (int j = 0; j < kRowsPerThread; ++j) {
@@ -154,10 +157,10 @@ __global__ __launch_bounds__(kThreads) void gdn_steps_kernel(const GdnStepsArgs 
 // kernel's, in its order (each lane sums 32 consecutive dims; the four partials are added 0, 1, 2, 3), and the
 // normalised q/k products are rounded the same way, so the state and the output stay bitwise what the BATCH_MAX
 // launches produce.
-template <int V_HEADS>
+template <int V_HEADS, int K_HEADS = kKHeadDim>
 __global__ __launch_bounds__(kThreads) void gdn_chunk_kernel(const GdnStepsArgs args) {
-  static_assert(V_HEADS % kKHeadDim == 0, "key heads must divide value heads");
-  constexpr int GROUP = V_HEADS / kKHeadDim;
+  static_assert(V_HEADS % K_HEADS == 0, "key heads must divide value heads");
+  constexpr int GROUP = V_HEADS / K_HEADS;
   const int h = blockIdx.x;
   const int kh = h / GROUP;
   const int cg = threadIdx.x >> 2;  // value dim of this segment; eight segments per warp
@@ -171,8 +174,8 @@ __global__ __launch_bounds__(kThreads) void gdn_chunk_kernel(const GdnStepsArgs 
   for (int j = 0; j < kRowsPerThread; ++j) sreg[j] = s_head[std::size_t(i0 + j) * kV];
 
   for (int p = 0; p < args.n; ++p) {
-    const float* qp = args.q + std::size_t(p) * kKHeadDim * kK + kh * kK;
-    const float* kp = args.k + std::size_t(p) * kKHeadDim * kK + kh * kK;
+    const float* qp = args.q + std::size_t(p) * K_HEADS * kK + kh * kK;
+    const float* kp = args.k + std::size_t(p) * K_HEADS * kK + kh * kK;
     float sq = 0.0f, sk = 0.0f;
 #pragma unroll
     for (int j = 0; j < kRowsPerThread; ++j) {
@@ -351,6 +354,9 @@ cudaError_t gdn_recurrent_steps(const GdnStepsArgs& args, cudaStream_t stream) {
     gdn_steps_kernel<48><<<grid, kThreads, 0, stream>>>(a2);
   } else if (a2.v_heads == 32) {
     gdn_steps_kernel<32><<<grid, kThreads, 0, stream>>>(a2);
+  } else if (a2.v_heads == 24) {
+    // GDN head split: a card owns 24 v-heads + their 8 k-heads (group 3), mirroring gdn.cu's <24,8>.
+    gdn_steps_kernel<24, 8><<<grid, kThreads, 0, stream>>>(a2);
   } else {
     return cudaErrorInvalidValue;
   }
@@ -362,10 +368,11 @@ cudaError_t gdn_recurrent_chunk(const GdnStepsArgs& args, cudaStream_t stream) {
     return cudaErrorInvalidValue;
   }
   if (args.n < 1 || args.n > GDN_CHUNK_MAX) return cudaErrorInvalidValue;
-  // Shape27 runs 48 value heads, Shape9/4 run 32; the steps kernel already branches the same way.
-  if (args.v_heads != 32 && args.v_heads != 48) return cudaErrorInvalidValue;
+  // Shape27 runs 48 value heads, Shape9/4 run 32, the GDN-split card runs 24 (+8 key heads).
+  if (args.v_heads != 32 && args.v_heads != 48 && args.v_heads != 24) return cudaErrorInvalidValue;
   const dim3 grid(args.v_heads, kColGroups);
   if (args.v_heads == 48) gdn_chunk_kernel<48><<<grid, kThreads, 0, stream>>>(args);
+  else if (args.v_heads == 24) gdn_chunk_kernel<24, 8><<<grid, kThreads, 0, stream>>>(args);
   else gdn_chunk_kernel<32><<<grid, kThreads, 0, stream>>>(args);
   return cudaGetLastError();
 }
@@ -409,23 +416,26 @@ cudaError_t gated_norm_rows(const GatedNormRowsArgs& args, cudaStream_t stream) 
 }
 
 void gdn_recurrent_steps_cpu(const GdnStepsArgs& args, double* state, double* out) {
-  const int group = args.v_heads / gdn::GDN_K_HEADS;
+  // 24 heads only arise from the per-card split (8 key heads, group 3) — same guard as gdn.cu's
+  // oracle: GDN_K_HEADS (16) would truncate the group AND mis-pitch the q/k rows for a card slice.
+  const int kheads = args.v_heads == 24 ? 8 : gdn::GDN_K_HEADS;
+  const int group = args.v_heads / kheads;
   for (int p = 0; p < args.n; ++p) {
     for (int h = 0; h < args.v_heads; ++h) {
       const int kh = h / group;
       double q_hat[gdn::GDN_K_DIM], k_hat[gdn::GDN_K_DIM];
       double q_norm = 0.0, k_norm = 0.0;
       for (int i = 0; i < gdn::GDN_K_DIM; ++i) {
-        const double q = double(args.q[std::size_t(p) * gdn::GDN_K_HEADS * gdn::GDN_K_DIM + kh * gdn::GDN_K_DIM + i]);
-        const double k = double(args.k[std::size_t(p) * gdn::GDN_K_HEADS * gdn::GDN_K_DIM + kh * gdn::GDN_K_DIM + i]);
+        const double q = double(args.q[std::size_t(p) * kheads * gdn::GDN_K_DIM + kh * gdn::GDN_K_DIM + i]);
+        const double k = double(args.k[std::size_t(p) * kheads * gdn::GDN_K_DIM + kh * gdn::GDN_K_DIM + i]);
         q_norm += q * q;
         k_norm += k * k;
       }
       const double q_scale = 1.0 / std::sqrt(q_norm + 1e-6) / std::sqrt(double(gdn::GDN_K_DIM));
       const double k_scale = 1.0 / std::sqrt(k_norm + 1e-6);
       for (int i = 0; i < gdn::GDN_K_DIM; ++i) {
-        q_hat[i] = double(args.q[std::size_t(p) * gdn::GDN_K_HEADS * gdn::GDN_K_DIM + kh * gdn::GDN_K_DIM + i]) * q_scale;
-        k_hat[i] = double(args.k[std::size_t(p) * gdn::GDN_K_HEADS * gdn::GDN_K_DIM + kh * gdn::GDN_K_DIM + i]) * k_scale;
+        q_hat[i] = double(args.q[std::size_t(p) * kheads * gdn::GDN_K_DIM + kh * gdn::GDN_K_DIM + i]) * q_scale;
+        k_hat[i] = double(args.k[std::size_t(p) * kheads * gdn::GDN_K_DIM + kh * gdn::GDN_K_DIM + i]) * k_scale;
       }
       const double decay = std::exp(double(args.g[std::size_t(p) * args.v_heads + h]));
       const double beta = double(args.beta[std::size_t(p) * args.v_heads + h]);
