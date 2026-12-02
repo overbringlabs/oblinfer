@@ -1,5 +1,5 @@
 ---
-id: T-20261202-01
+id: T-20261202-02
 date: 2026-12-02
 status: resolved
 trigger: closed 2026-12-02 — plan executed to step 9; verdict in plans/20261202_lfm3-pack.md
