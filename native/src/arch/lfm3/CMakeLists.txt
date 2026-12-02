@@ -36,6 +36,13 @@ ingine_cuda_target(lfm3_shortconv)
 target_include_directories(lfm3_shortconv PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(lfm3_shortconv PRIVATE lfm3_data CUDA::cudart)
 
+# Eager decoder: the verified units wired into one-token step + tied-vocab argmax (step 7).
+add_library(lfm3_decoder OBJECT model/decoder.cu)
+ingine_cuda_target(lfm3_decoder)
+target_include_directories(lfm3_decoder PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(lfm3_decoder PUBLIC lfm3_attn lfm3_shortconv lfm3_gemv lfm3_weights
+  ingine_kernels_quant ingine_kernels_dense_ops ingine_core PRIVATE lfm3_data CUDA::cudart)
+
 # GGUF -> device planes loader (host code + cudart memcpy; single-card arena). Needs the core reader.
 add_library(lfm3_weights OBJECT model/weights.cpp)
 target_include_directories(lfm3_weights PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})

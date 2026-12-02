@@ -51,12 +51,13 @@ double rms_norm_ref(const float* x, const float* w, int d, double* out) {  // re
     return ms;
 }
 
-// fp64 oracle: per-head norm + rope (freqs given) into dst
-void norm_rope_oracle(const float* src, const float* w, const double* fr64, int pos, float* dst) {
+// fp64 oracle: per-head norm + llama-exact rope (angle = pos * ts^i / factor[i]) into dst
+void norm_rope_oracle(const float* src, const float* w, double ts, const double* fac, int pos, float* dst) {
     double xn[HEAD_DIM];
     rms_norm_ref(src, w, 0, xn);
     for (int i = 0; i < HEAD_DIM / 2; ++i) {
-        const double ang = double(pos) * fr64[i];
+        double ang = double(pos) * std::pow(ts, double(i));
+        if (fac) ang /= fac[i];
         const double c = std::cos(ang), s = std::sin(ang);
         const double a = xn[i], b = xn[i + HEAD_DIM / 2];
         dst[i] = float(a * c - b * s);
@@ -86,11 +87,13 @@ void test_norm_rope() {
     for (auto& x : fr) x = ufr(rng);  // random VALUES pin the tensor path: computing from theta instead fails
 
     const int pos = 137;
-    // host oracle freqs: full path uses the tensor
+    const double ts_full = std::pow(1e6f, -2.0f / HEAD_DIM);  // llama host math (float base)
+    const double ts_swa = std::pow(1e4f, -2.0f / HEAD_DIM);
+    // the tensor holds FACTORS (divided into the angle), not frequencies:
     std::vector<double> fr64(fr.begin(), fr.end());
     std::vector<float> q_ref(HEADS * HEAD_DIM), k_ref(KV_HEADS * HEAD_DIM);
-    for (int h = 0; h < HEADS; ++h) norm_rope_oracle(&q[h * HEAD_DIM], qn.data(), fr64.data(), pos, &q_ref[h * HEAD_DIM]);
-    for (int h = 0; h < KV_HEADS; ++h) norm_rope_oracle(&k[h * HEAD_DIM], kn.data(), fr64.data(), pos, &k_ref[h * HEAD_DIM]);
+    for (int h = 0; h < HEADS; ++h) norm_rope_oracle(&q[h * HEAD_DIM], qn.data(), ts_full, fr64.data(), pos, &q_ref[h * HEAD_DIM]);
+    for (int h = 0; h < KV_HEADS; ++h) norm_rope_oracle(&k[h * HEAD_DIM], kn.data(), ts_full, fr64.data(), pos, &k_ref[h * HEAD_DIM]);
 
     float *dq, *dk, *dqn, *dkn, *dfr, *dqo, *dkc;
     cudaMalloc(&dq, q.size() * 4); cudaMemcpy(dq, q.data(), q.size() * 4, cudaMemcpyHostToDevice);
@@ -100,7 +103,8 @@ void test_norm_rope() {
     cudaMalloc(&dfr, fr.size() * 4); cudaMemcpy(dfr, fr.data(), fr.size() * 4, cudaMemcpyHostToDevice);
     cudaMalloc(&dqo, q.size() * 4);
     cudaMalloc(&dkc, (std::size_t(pos) + 1) * KV_HEADS * HEAD_DIM * 4);
-    CHECK(norm_rope_store(dq, dk, nullptr, dqn, dkn, dfr, 0.f, EPS, pos, false, dqo, dkc, nullptr, 0) == cudaSuccess);
+    CHECK(norm_rope_store(dq, dk, nullptr, dqn, dkn, dfr, float(ts_full), EPS, pos, dqo,
+                          dkc + std::size_t(pos) * 512, nullptr, 0) == cudaSuccess);
     CHECK(cudaDeviceSynchronize() == cudaSuccess);
 
     std::vector<float> q_gpu(q.size()), k_gpu(k.size());
@@ -110,11 +114,10 @@ void test_norm_rope() {
     CHECK(wq < 2e-4 && wk < 2e-4);
     std::fprintf(stderr, "norm_rope full(freqs tensor): q %.2e k %.2e\n", wq, wk);
 
-    // swa path: runtime theta 1e4
-    std::vector<double> fr_swa(HEAD_DIM / 2);
-    for (int i = 0; i < HEAD_DIM / 2; ++i) fr_swa[i] = std::pow(1e4, -double(i) / double(HEAD_DIM / 2));
-    for (int h = 0; h < HEADS; ++h) norm_rope_oracle(&q[h * HEAD_DIM], qn.data(), fr_swa.data(), pos, &q_ref[h * HEAD_DIM]);
-    CHECK(norm_rope_store(dq, dk, nullptr, dqn, dkn, nullptr, 1e4f, EPS, pos, false, dqo, dkc, nullptr, 0) == cudaSuccess);
+    // swa path: no factor tensor, theta_scale of 1e4
+    for (int h = 0; h < HEADS; ++h) norm_rope_oracle(&q[h * HEAD_DIM], qn.data(), ts_swa, nullptr, pos, &q_ref[h * HEAD_DIM]);
+    CHECK(norm_rope_store(dq, dk, nullptr, dqn, dkn, nullptr, float(ts_swa), EPS, pos, dqo,
+                          dkc + std::size_t(pos) * 512, nullptr, 0) == cudaSuccess);
     CHECK(cudaDeviceSynchronize() == cudaSuccess);
     cudaMemcpy(q_gpu.data(), dqo, q.size() * 4, cudaMemcpyDeviceToHost);
     const double ws = worst_rel(q_gpu, q_ref);
@@ -180,7 +183,7 @@ void test_decode(int n_valid, int pos, bool ring) {
     cudaMalloc(&dv, vcache.size() * 4); cudaMemcpy(dv, vcache.data(), vcache.size() * 4, cudaMemcpyHostToDevice);
     cudaMalloc(&dg, gate.size() * 4); cudaMemcpy(dg, gate.data(), gate.size() * 4, cudaMemcpyHostToDevice);
     cudaMalloc(&dy, q.size() * 4);
-    CHECK(attn_decode(dq, dk, dv, dg, n_valid, ring, pos, dy, 0) == cudaSuccess);
+    CHECK(attn_decode(dq, dk, dv, dg, n_valid, pos, ring ? SWA_WINDOW : 0, dy, 0) == cudaSuccess);
     CHECK(cudaDeviceSynchronize() == cudaSuccess);
     std::vector<float> y_gpu(q.size());
     cudaMemcpy(y_gpu.data(), dy, q.size() * 4, cudaMemcpyDeviceToHost);
@@ -260,8 +263,10 @@ void real_chain(Lfm3Weights& W, int il, bool swa) {
         CHECK(q8_gemv(a, 0) == cudaSuccess);
         a.rows = wg.rows; a.cols = wg.cols; a.w = static_cast<const std::int8_t*>(wg.data); a.sc = static_cast<const std::uint16_t*>(wg.scales); a.y = dzc;
         CHECK(q8_gemv(a, 0) == cudaSuccess);
-        CHECK(norm_rope_store(dzq, dzk, dzv, dqn, dkn, swa ? nullptr : dfr, ROPE_THETA_SWA, EPS, t, swa,
-                              dq, dqc, dvc, 0) == cudaSuccess);
+        const std::size_t row_off = std::size_t(swa ? (t % SWA_WINDOW) : t) * KV_HEADS * HEAD_DIM;
+        const float ts = swa ? powf(ROPE_THETA_SWA, -2.0f / HEAD_DIM) : powf(ROPE_THETA_FULL, -2.0f / HEAD_DIM);
+        CHECK(norm_rope_store(dzq, dzk, dzv, dqn, dkn, swa ? nullptr : dfr, ts, EPS, t,
+                              dq, dqc + row_off, dvc + row_off, 0) == cudaSuccess);
         CHECK(cudaDeviceSynchronize() == cudaSuccess);
 
         // host mirror of this step
@@ -277,20 +282,22 @@ void real_chain(Lfm3Weights& W, int il, bool swa) {
         // GPU second token needs attention over the accumulated cache
         if (t == 1) {
             const int nvalid = swa ? 2 : 2;  // two tokens both ways (window 256 >> 2)
-            CHECK(attn_decode(dq, dqc, dvc, dzc, nvalid, swa, 1, dy, 0) == cudaSuccess);
+            CHECK(attn_decode(dq, dqc, dvc, dzc, nvalid, 1, swa ? SWA_WINDOW : 0, dy, 0) == cudaSuccess);
             CHECK(cudaDeviceSynchronize() == cudaSuccess);
             std::vector<float> y_gpu(HEADS * HEAD_DIM);
             cudaMemcpy(y_gpu.data(), dy, y_gpu.size() * 4, cudaMemcpyDeviceToHost);
 
             // oracle: norm+rope the host q/k (both tokens), cache them, naive softmax, gate, wo host gemv
-            std::vector<double> fr64(HEAD_DIM / 2);
-            if (swa) for (int i = 0; i < HEAD_DIM / 2; ++i) fr64[i] = std::pow(double(ROPE_THETA_SWA), -double(i) / (HEAD_DIM / 2));
-            else for (int i = 0; i < HEAD_DIM / 2; ++i) fr64[i] = double(fr[i]);
+            const double ts = swa ? std::pow(double(ROPE_THETA_SWA), -2.0 / HEAD_DIM)
+                                  : std::pow(double(ROPE_THETA_FULL), -2.0 / HEAD_DIM);
+            std::vector<double> fac64;
+            if (!swa) fac64.assign(fr.begin(), fr.end());  // FACTORS from the loaded tensor
+            const double* fac = swa ? nullptr : fac64.data();
             std::vector<float> q1(HEADS * HEAD_DIM), k1(KV_HEADS * HEAD_DIM), q2 = q1, k2 = k1;
-            for (int hh = 0; hh < HEADS; ++hh) norm_rope_oracle(hq[0].data() + hh * HEAD_DIM, qnw.data(), fr64.data(), 0, q1.data() + hh * HEAD_DIM);
-            for (int hh = 0; hh < KV_HEADS; ++hh) norm_rope_oracle(hk[0].data() + hh * HEAD_DIM, knw.data(), fr64.data(), 0, k1.data() + hh * HEAD_DIM);
-            for (int hh = 0; hh < HEADS; ++hh) norm_rope_oracle(hq[1].data() + hh * HEAD_DIM, qnw.data(), fr64.data(), 1, q2.data() + hh * HEAD_DIM);
-            for (int hh = 0; hh < KV_HEADS; ++hh) norm_rope_oracle(hk[1].data() + hh * HEAD_DIM, knw.data(), fr64.data(), 1, k2.data() + hh * HEAD_DIM);
+            for (int hh = 0; hh < HEADS; ++hh) norm_rope_oracle(hq[0].data() + hh * HEAD_DIM, qnw.data(), ts, fac, 0, q1.data() + hh * HEAD_DIM);
+            for (int hh = 0; hh < KV_HEADS; ++hh) norm_rope_oracle(hk[0].data() + hh * HEAD_DIM, knw.data(), ts, fac, 0, k1.data() + hh * HEAD_DIM);
+            for (int hh = 0; hh < HEADS; ++hh) norm_rope_oracle(hq[1].data() + hh * HEAD_DIM, qnw.data(), ts, fac, 1, q2.data() + hh * HEAD_DIM);
+            for (int hh = 0; hh < KV_HEADS; ++hh) norm_rope_oracle(hk[1].data() + hh * HEAD_DIM, knw.data(), ts, fac, 1, k2.data() + hh * HEAD_DIM);
             std::vector<double> q64(q2.begin(), q2.end()), kc64, vc64, g64(hg[1].begin(), hg[1].end());
             // interleaved [t][kvh][d]
             for (int tt = 0; tt < 2; ++tt) {

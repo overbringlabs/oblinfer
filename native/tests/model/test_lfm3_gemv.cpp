@@ -72,15 +72,21 @@ void test_q8_synthetic() {
         std::vector<float> x(cols), y_gpu(rows, -1.f), y_cpu(rows, 0.f), y_ora(rows, 0.f);
         for (auto& v : x) v = xf(rng);
 
-        for (int r = 0; r < rows; ++r) {  // fp64 oracle over the same planes
+        // fp64 oracle in llama's q8_1-activation convention (quantizer + f16-returned d, see
+        // q8_gemv.h): int dot is exact, per-block product accumulated in double.
+        for (int r = 0; r < rows; ++r) {
             double acc = 0.0;
             for (int b = 0; b < cols / 32; ++b) {
-                double p = 0.0;
-                // x MUST appear here: the first version of this oracle omitted it and agreed with
-                // an equally-broken cpu ref for 3 shapes — the self-consistent-reference trap again.
-                for (int j = 0; j < 32; ++j)
-                    p += double(w[std::size_t(r) * cols + b * 32 + j]) * double(x[b * 32 + j]);
-                acc += f16f(sc[std::size_t(r) * cols / 32 + b]) * p;
+                float amax = 0.f;
+                for (int j = 0; j < 32; ++j) amax = fmaxf(amax, fabsf(x[b * 32 + j]));
+                const float d32 = amax / 127.0f;
+                long sumi = 0;  // int64 to stay exact beyond int32 margin (same values)
+                for (int j = 0; j < 32; ++j) {
+                    const int q = amax == 0.f ? 0 : (int)roundf(x[b * 32 + j] / d32);
+                    sumi += (long)w[std::size_t(r) * cols + b * 32 + j] * q;
+                }
+                float dh; __half hi = __float2half_rn(d32); dh = __half2float(hi);
+                acc += double(double(f16f(sc[std::size_t(r) * cols / 32 + b])) * double(dh)) * double(sumi);
             }
             y_ora[r] = float(acc);
         }
@@ -122,12 +128,20 @@ std::vector<float> oracle_from_blocks(GgufFile& f, const GgufTensor& gt, const s
     for (int r = 0; r < nrows; ++r) {
         double acc = 0.0;
         if (gt.type == GgmlType::Q8_0) {
+            // llama q8_1-activation convention over RAW blocks (see q8_gemv.h header)
             const auto* rb = blob.data() + std::size_t(r) * (cols / 32) * 34;
             for (int b = 0; b < cols / 32; ++b) {
                 __half h; std::memcpy(&h, rb + b * 34, 2);
-                double p = 0.0;
-                for (int j = 0; j < 32; ++j) p += double(std::int8_t(rb[b * 34 + 2 + j])) * x[b * 32 + j];
-                acc += double(f16f(*reinterpret_cast<std::uint16_t*>(&h))) * p;
+                float amax = 0.f;
+                for (int j = 0; j < 32; ++j) amax = fmaxf(amax, fabsf(x[b * 32 + j]));
+                const float d32 = amax / 127.0f;
+                long sumi = 0;
+                for (int j = 0; j < 32; ++j) {
+                    const int q = amax == 0.f ? 0 : (int)roundf(x[b * 32 + j] / d32);
+                    sumi += (long)std::int8_t(rb[b * 34 + 2 + j]) * q;
+                }
+                const float dh = __half2float(__float2half_rn(d32));
+                acc += double(double(f16f(*reinterpret_cast<std::uint16_t*>(&h))) * double(dh)) * double(sumi);
             }
         } else {  // NVFP4
             const auto* rb = blob.data() + std::size_t(r) * (cols / 64) * 36;

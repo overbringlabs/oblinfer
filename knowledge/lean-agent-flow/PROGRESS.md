@@ -32,11 +32,13 @@ get here".
   multi-quant (Q8_0 + NVFP4), single-card, on this box** — plan `plans/20261202_lfm3-pack.md`.
   Quant gate CLOSED (wikitext-2-test PPL): Q8_0 17.79, W4A16 (fp4-grid bf16) 18.60 = +4.6 %,
   llama.cpp W4A4 19.26 = +8.3 % — half the 4-bit loss is their activation quant; Q8_0 default stands.
-  Steps 0-6 DONE: gguf reader + scaffold + `q8_gemv`/loader (gates <=3e-7) + fused `shortconv`
-  (real chain 1.5e-8) + attention `norm_rope_store`/`attn_decode` (semantics pinned from llama.cpp
-  source: silu on the GATE branch, rope over all 128 head dims — HF partial factor is baked into
-  the freqs tensor by the converter — norm BEFORE rope, swa runtime theta 1e4; 7 rows <=1e-4, real
-  blk.2/blk.4 two-token chains 5e-7). 6/6 ctest, tree clean. Next: step 7 eager decoder + ids gate.
+  Steps 0-7 DONE: reader/scaffold/loader/gemv/shortconv/attn unit gates, then the eager decoder
+  (`model/decoder.cu`) PASSED the llama.cpp anchors: **q8 short 64/64 exact ids, q8 32k soft-pass**
+  (flip at gen25 = ordering near-tie, anchor id at engine rank 1), nvfp4 report-only (fp4-FFN
+  quality gap, as measured +4.6 % PPL). Reaching it required two convention fixes — q8_gemv now
+  replicates llama's q8_1 W8A8 activation quant, and rope_freqs is a divide-FACTOR tensor (the
+  HF partial-rotary is baked as a 1e30 pass-through mask; lesson L-20261202-02). Fast suite 6/6,
+  tree clean. Next: step 8 CUDA graphs + bench vs the banked llama rows + KV dtype call.
 
 ## Last completed
 

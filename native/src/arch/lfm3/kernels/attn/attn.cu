@@ -5,36 +5,37 @@
 namespace ingine::arch::lfm3 {
 namespace {
 
-// ---------------- norm_rope_store: blocks 0..15 q heads, 16..19 k heads, 20..23 v copies -------------
+// ---------------- norm_rope_store: blocks 0..15 q heads, 16..19 k rows, 20..23 v rows --------------
 
+// llama.cpp rope_neox math (ggml-cuda/rope.cu:294): theta_scale = powf(base, -2/n_dims) on the host;
+// angle = (pos * powf(theta_scale, d)) / (factors ? factors[d] : 1). The GGUF rope_freqs tensor holds
+// FACTORS (1.0 for the rotated pairs, 1e30 to pass-through the rest — that IS the partial rotary).
 __global__ void norm_rope_store_kernel(const float* __restrict__ q, const float* __restrict__ k,
                                        const float* __restrict__ v, const float* __restrict__ qn,
-                                       const float* __restrict__ kn, const float* __restrict__ freqs,
-                                       float theta, float eps, int pos, int swa_ring, float* __restrict__ qo,
-                                       float* __restrict__ kc, float* __restrict__ vc) {
+                                       const float* __restrict__ kn, const float* __restrict__ factors,
+                                       float theta_scale, float eps, int pos, float* __restrict__ qo,
+                                       float* __restrict__ k_row, float* __restrict__ v_row) {
   const int b = blockIdx.x;
   const int d = threadIdx.x;  // 128 lanes, one head dim each
-  const int hd = HEAD_DIM;
+
+  const bool is_q = b < HEADS;
+  const bool is_k = !is_q && b < HEADS + KV_HEADS;
+  const bool is_v = !is_q && !is_k;
+
+  if (is_v && !v_row) return;
 
   __shared__ float sm[HEAD_DIM];
   __shared__ float red[4];
 
-  const bool is_q = b < HEADS;
-  const bool is_k = b >= HEADS && b < HEADS + KV_HEADS;
-
-  const bool is_v = b >= HEADS + KV_HEADS;
-  if (is_v && !v) return;  // before any deref: v blocks may be absent
-
-  const float* src = is_q ? (q + b * hd) : (is_k ? (k + (b - HEADS) * hd) : (v + (b - HEADS - KV_HEADS) * hd));
-  const float* w = is_q ? qn : (is_k ? kn : nullptr);
-
-  float x = src[d];
-
-  if (is_v) {  // v: plain store to cache row
-    const int slot = swa_ring ? (pos % SWA_WINDOW) : pos;
-    vc[(std::size_t(slot) * KV_HEADS + (b - HEADS - KV_HEADS)) * hd + d] = x;
+  if (is_v) {  // plain store to cache row
+    v_row[(b - HEADS - KV_HEADS) * HEAD_DIM + d] = v[(b - HEADS - KV_HEADS) * HEAD_DIM + d];
     return;
   }
+
+  const float* src = (is_q ? q + b * HEAD_DIM : k + (b - HEADS) * HEAD_DIM);
+  const float* w = is_q ? qn : kn;
+
+  const float x = src[d];
 
   // per-head RMS (mean over 128 dims), 4 warps
   float ss = x * x;
@@ -46,28 +47,26 @@ __global__ void norm_rope_store_kernel(const float* __restrict__ q, const float*
   sm[d] = xn;
   __syncthreads();
 
-  float* dst = is_q ? (qo + b * hd)
-                    : (kc + (std::size_t)(swa_ring ? (pos % SWA_WINDOW) : pos) * (KV_HEADS * hd) +
-                       (b - HEADS) * hd);
-  if (d < hd / 2) {  // NeoX pair (d, d+64); only the low lane writes both sides
+  float* dst = is_q ? (qo + b * HEAD_DIM) : (k_row + (b - HEADS) * HEAD_DIM);
+  if (d < HEAD_DIM / 2) {  // NeoX pair (d, d+64); only the low lane writes both sides
     const float a = sm[d];
-    const float c = sm[d + hd / 2];
-    const float f = freqs ? freqs[d] : powf(theta, -float(d) / float(hd / 2));
-    const float ang = float(pos) * f;
+    const float c = sm[d + HEAD_DIM / 2];
+    float ang = float(pos) * powf(theta_scale, float(d));
+    if (factors) ang /= factors[d];  // 1e30 factors => angle ~ 0 => pass-through (llama's exact math)
     const float co = cosf(ang);  // precise: llama.cpp rope uses sinf/cosf, not the fast intrinsics
     const float si = sinf(ang);
     dst[d] = a * co - c * si;
-    dst[d + hd / 2] = c * co + a * si;
+    dst[d + HEAD_DIM / 2] = c * co + a * si;
   }
 }
 
-// ---------------- attn_decode: one warp per query head, online softmax, gated epilogue ----------------
+// ---------------- attn_decode: one warp per query head, online softmax, gated epilogue --------------
 
 constexpr float SCALE = 0.08838834764831845f;  // 1/sqrt(128), matches llama.cpp build_attn scale
 
 __global__ void attn_decode_kernel(const float* __restrict__ q, const float* __restrict__ kc,
-                                   const float* __restrict__ vc, const float* __restrict__ gate, int n_valid,
-                                   int pos, int swa_ring, float* __restrict__ y) {
+                                   const float* __restrict__ vc, const float* __restrict__ gate,
+                                   int n_valid, int pos, int ring_mod, float* __restrict__ y) {
   const int h = blockIdx.x;
   const int lane = threadIdx.x;
 
@@ -84,8 +83,8 @@ __global__ void attn_decode_kernel(const float* __restrict__ q, const float* __r
   const int kvb = h / (HEADS / KV_HEADS);  // GQA 4:1 group share
 
   for (int t = t_begin; t <= pos; ++t) {
-    const int slot = swa_ring ? (t % SWA_WINDOW) : t;
-    const float* kr = kc + (std::size_t(slot) * KV_HEADS + kvb) * HEAD_DIM;
+    const int row = ring_mod ? (t % ring_mod) : (t - t_begin);
+    const float* kr = kc + (std::size_t(row) * KV_HEADS + kvb) * HEAD_DIM;
     float part = 0.f;
 #pragma unroll
     for (int j = 0; j < 4; ++j) part += ql[j] * kr[lane + j * 32];
@@ -97,7 +96,7 @@ __global__ void attn_decode_kernel(const float* __restrict__ q, const float* __r
     const float w = expf(sc - m_new);
     l = l * corr + w;
     m = m_new;
-    const float* vr = vc + (std::size_t(slot) * KV_HEADS + kvb) * HEAD_DIM;
+    const float* vr = vc + (std::size_t(row) * KV_HEADS + kvb) * HEAD_DIM;
 #pragma unroll
     for (int j = 0; j < 4; ++j) o[j] = o[j] * corr + w * vr[lane + j * 32];
   }
@@ -110,18 +109,17 @@ __global__ void attn_decode_kernel(const float* __restrict__ q, const float* __r
 } // namespace
 
 cudaError_t norm_rope_store(const float* q_in, const float* k_in, const float* v_in, const float* qn,
-                            const float* kn, const float* freqs, float theta, float eps, int pos, bool swa_ring,
-                            float* q_out, float* k_cache, float* v_cache, cudaStream_t stream) {
-  norm_rope_store_kernel<<<HEADS + 2 * KV_HEADS, HEAD_DIM, 0, stream>>>(q_in, k_in, v_in, qn, kn, freqs, theta,
-                                                                        eps, pos, swa_ring ? 1 : 0, q_out,
-                                                                        k_cache, v_cache);
+                            const float* kn, const float* factors, float theta_scale, float eps, int pos,
+                            float* q_out, float* k_row, float* v_row, cudaStream_t stream) {
+  norm_rope_store_kernel<<<HEADS + 2 * KV_HEADS, HEAD_DIM, 0, stream>>>(
+      q_in, k_in, v_in, qn, kn, factors, theta_scale, eps, pos, q_out, k_row, v_row);
   return cudaGetLastError();
 }
 
 cudaError_t attn_decode(const float* q_rot, const float* kc, const float* vc, const float* gate_logits,
-                        int n_valid, bool swa_ring, int pos, float* y, cudaStream_t stream) {
+                        int n_valid, int pos, int ring_mod, float* y, cudaStream_t stream) {
   if (n_valid <= 0) return cudaErrorInvalidValue;
-  attn_decode_kernel<<<HEADS, 32, 0, stream>>>(q_rot, kc, vc, gate_logits, n_valid, pos, swa_ring ? 1 : 0, y);
+  attn_decode_kernel<<<HEADS, 32, 0, stream>>>(q_rot, kc, vc, gate_logits, n_valid, pos, ring_mod, y);
   return cudaGetLastError();
 }
 

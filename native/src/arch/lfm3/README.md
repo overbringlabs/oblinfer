@@ -9,8 +9,11 @@ Status (2026-12-02, plan `knowledge/lean-agent-flow/plans/20261202_lfm3-pack.md`
   loader (Q8 file 1.8 s); `q8_gemv` + shared `nvfp4_gemv` on split planes; fused shortconv (7-tap,
   shift-left state); attention `norm_rope_store` + `attn_decode` (warp-per-head, gated epilogue).
   Gates: `model_lfm3_{names,data_check,gemv,shortconv,attn}` all PASS incl. real-file chains <=5e-7.
-- NOT YET: eager decoder assembly + llama.cpp greedy-ids gate (7), CUDA-graph decode + bench +
-  KV-dtype decision (8).
+- DONE (step 7): eager decoder + llama.cpp greedy-ids gate — q8 short 64/64 EXACT, q8 32k
+  soft-pass (ordering near-tie), nvfp4 report-only. Numerics replicate llama's q8_1-activation
+  GEMV and the factor-division rope (both pinned from llama.cpp source, see README notes in
+  kernels/quant/q8_gemv.h and kernels/attn/attn.h).
+- NOT YET: CUDA-graph decode + bench + KV-dtype decision (8).
 
 Quant policy (D-20261202-02): Q8_0 is the serving default — the NVFP4 repack costs +4.6 % PPL at
 W4A16 vs Q8 (plan step-0 rows); the NVFP4 path stays compilable and runnable for experiments. The

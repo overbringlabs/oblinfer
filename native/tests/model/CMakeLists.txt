@@ -146,6 +146,16 @@ ingine_add_test(NAME model_lfm3_attn SOURCES test_lfm3_attn.cpp
   LIBS lfm3_attn lfm3_gemv lfm3_weights lfm3_names ingine_kernels_quant ingine_core CUDA::cudart
   GPU TIMEOUT 600)
 
+# Step-7 gate: eager decoder greedy ids vs llama.cpp anchors (tools/lfm3/anchor.py captures).
+# Short context demands 64/64 (engine replicates llama GPU's q8_1-activation GEMV numerics).
+# The 32k case is a soft criterion (first_div >= 20 AND a near-tie at divergence): fp32 sums at
+# that depth reorder differently between backends — llama's own CPU backend flips its GPU argmax
+# at pos-0 (311 vs 442), so strict identity there would test accumulation ORDER, not the model.
+# NVFP4-vs-Q8 reports the W4A16 divergence profile. Needs -L model to run (long eager prefills).
+ingine_add_test(NAME model_lfm3_ids SOURCES test_lfm3_ids.cpp
+  LIBS lfm3_decoder lfm3_attn lfm3_shortconv lfm3_gemv lfm3_weights lfm3_names
+       ingine_kernels_quant ingine_kernels_dense_ops ingine_core CUDA::cudart GPU MODEL TIMEOUT 3600)
+
 # The qwen38 placement planner: the tensor-parallel two-span arena from the derived (and, with a
 # names file argument, the real) inventory sizes. The spans' byte totals must be equal, the split
 # must cover every tensor, the 333-tensor vision tower is skipped, and the per-token reduction

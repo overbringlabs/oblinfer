@@ -1,8 +1,12 @@
-// Q8_0 decode GEMV over the loader-normalized planes (see weights.h for the conversion):
-//   W int8 [rows, cols] + block scales f16 [rows, cols / 32];  y = sum_j sc[b(j)] * W[i,j] * x[j]
-// One warp per row; each lane owns one 32-element block per step (four 16-byte loads, aligned because
-// rows, cols and the block stride are all multiples of 32 for every lfm3 shape). Activations are full
-// precision (W8A16-style fp32 math); no input scales exist for q8_0.
+// Q8_0 decode GEMV over loader planes, EXACTLY reproducing llama.cpp's CUDA mmvq numerics
+// (quantize.cu quantize_q8_1 + vecdotq.cuh vec_dot_q8_0_q8_1, read 2026-12-02):
+//   per 32-elem block: amax = max|x| (f32), d32 = amax/127.0f, q = amax==0 ? 0 : roundf(x/d32),
+//                      ds stores d as f16 -> the product scale is dx = f32(f16(d32))
+//   block result: (dw * dx) * (float)sum_i(wq_i * xq_i)   [int32-exact dot; f16 dw from the block]
+//   row = sum of block results (this lane's strided subset, then warp fold).
+// Activations therefore take the same W8A8 rounding as llama's decode/prefill (mmq quantizes to
+// q8_1 with identical d/q rules) — greedy-id parity with the serving reference requires it;
+// the previous W8A16 exact-dequant variant measured 0.17-0.45 logit drift vs llama GPU.
 #pragma once
 
 #include <cuda_runtime.h>
@@ -12,15 +16,15 @@
 namespace ingine::arch::lfm3 {
 
 struct Q8GemvArgs {
-  const std::int8_t* w = nullptr;   // [rows, cols]
+  const std::int8_t* w = nullptr;     // [rows, cols]
   const std::uint16_t* sc = nullptr;  // f16 [rows, cols / 32]
-  const float* x = nullptr;         // [cols]
-  float* y = nullptr;               // [rows]
+  const float* x = nullptr;           // [cols]
+  float* y = nullptr;                 // [rows]
   int rows = 0;
   int cols = 0;  // multiple of 32
 };
 
 cudaError_t q8_gemv(const Q8GemvArgs& args, cudaStream_t stream);
-void q8_gemv_cpu(const Q8GemvArgs& args);  // same planes, fp32 order-free reference
+void q8_gemv_cpu(const Q8GemvArgs& args);  // same semantics, fp64 sum-of-exact-int-partials
 
 } // namespace ingine::arch::lfm3

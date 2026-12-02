@@ -8,6 +8,7 @@
 #include "core/gguf.h"
 
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <stdexcept>
@@ -56,6 +57,17 @@ Lfm3Weights::Lfm3Weights(const std::filesystem::path& gguf) {
   need("lfm3.attention.head_count", HEADS);
   need("lfm3.attention.key_length", HEAD_DIM);
   need("lfm3.attention.sliding_window", SWA_WINDOW);
+  {  // swa rope theta must equal the compiled constant (f32 KV value, compared as double)
+    const auto* v = f.meta("lfm3.rope.freq_base_swa");
+    if (!v) throw std::runtime_error("lfm3 loader: missing lfm3.rope.freq_base_swa");
+    const double got = v->as_double();
+    if (std::fabs(got - double(ROPE_THETA_SWA)) > 1e-3) {
+      char buf[192];
+      std::snprintf(buf, sizeof(buf), "lfm3 loader: freq_base_swa = %g, pack compiled for %g", got,
+                    double(ROPE_THETA_SWA));
+      throw std::runtime_error(buf);
+    }
+  }
 
   // inventory gate first
   std::vector<RawTensor> raw;
