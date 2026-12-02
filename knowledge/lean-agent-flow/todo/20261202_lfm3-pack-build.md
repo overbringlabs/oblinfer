@@ -1,8 +1,8 @@
 ---
 id: T-20261202-01
 date: 2026-12-02
-status: open
-trigger: plans/20261202_lfm3-eval.md step 5 verdict + Isaak's ruling on the pack
+status: in-progress
+trigger: D-20261202-02 pack GO (2026-12-02, Isaak ruling A) — executing plans/20261202_lfm3-pack.md
 areas: [lfm3, serving]
 question: Build the arch/lfm3 pack (single-card fused decode of LFM3-1.7B NVFP4)?
 ---

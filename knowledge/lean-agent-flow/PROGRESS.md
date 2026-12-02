@@ -24,11 +24,14 @@ get here".
   179-184 vs 1760 — pp is the open hole. leverexec holds the cards; my runs short + yielding.
   Note: `kernels_qwen35moe_batch_chain` fails to LINK in the supra tree (qwen35moe agent's surface, not
   mine) — full-tree builds there are red until they fix it.
-- `lfm3` eval (D-20261202-01, agent lfm3-eval): operator GO to benchmark LFM3-1.7B on turbo's quiet
-  5060 Ti pair (plan `plans/20261202_lfm3-eval.md`). Turbo's llama.cpp trees are stale (Oct sm_89 /
-  Sept prism, no lfm3) — building current mainline `llama-bench` (51ab45e3c) on turbo, then NVFP4 +
-  Q8_0 grids vs the DRAM floor. Banked cross-check: b12851 Q8_0 pp 14.7-15.6k / tg 162-172 (config.yaml).
-  Pack build is a separate ruling after the numbers.
+- `lfm3` (agent lfm3-eval): eval CLOSED (4437fec): llama.cpp 51ab45e3c on turbo's 5060 Ti —
+  NVFP4 tg 223.9 / pp 20.8k, Q8_0 tg 154.7 / pp 15.1k (b12851 cross-check held); llama.cpp runs at
+  65-73 % of the DRAM floor. **PACK GO ruled 2026-12-02 (Isaak, D-20261202-02): A + GGUF-first
+  multi-quant (Q8_0 + NVFP4), single-card, on this box** — plan `plans/20261202_lfm3-pack.md`.
+  Quant gate CLOSED (wikitext-2-test PPL): Q8_0 17.79, W4A16 (fp4-grid bf16) 18.60 = +4.6 %,
+  llama.cpp W4A4 19.26 = +8.3 % — half the 4-bit loss is their activation quant; Q8_0 default stands.
+  Steps 0-2 DONE: `src/core/gguf.{h,cpp}` + `core_gguf` ALL PASS pinned to gguf-py ground truth on
+  both real files (caught STRING=4->8 enum bug, L-20261202-01). Next: step 3 pack scaffold.
 
 ## Last completed
 

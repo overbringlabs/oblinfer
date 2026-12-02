@@ -35,7 +35,7 @@ question: What is pending
 | **Split topology** | 🔴 | Ranked: hybrid 111 / EP 91 / PP 61. EP + 3/8 KV split implemented (decode, chunked prefill); open until the supra tok/s numbers land. | `todo/20261124_split-topology.md` |
 | **Layer-mode remainder (qwen35moe)** | ⚪ | Four triggers: packed export on a layer arena; spec rollback's span-keyed recording; MTP tables on layer; graphs refused until role-snapshot is capture-safe. | `todo/20261201_qwen35moe-layer-mode-remaining.md` |
 | **qwen35moe lever execution picks** | 🟡 | Ranked verdict-corrected map exists (4 cheap now, 6 re-priced levers, 5 kills). Isaak picks the execution subset/order; the two settle-runs (#4 head A/B, #9 ep-vs-layer) need one gated bench each. | `reviews/20261201_qwen35moe-pp-tg-lever-map.md` |
-| **LFM3-1.7B pack build** | 🟡 | Awaits llama.cpp NVFP4/Q8 rows + DRAM-floor gap verdict (plan 20261202_lfm3-eval step 5); GO only if llama.cpp sits far under floor. Cheapest pack if built. | `todo/20261202_lfm3-pack-build.md` |
+| **LFM3-1.7B pack build** | 🔴 | GO ruled (D-20261202-02): GGUF multi-quant pack on turbo, plan `plans/20261202_lfm3-pack.md`; serving-quant sub-call (Q8_0 vs W4A16) waits the ppl gate. | `todo/20261202_lfm3-pack-build.md` |
 
 ## Phase B of the speed push (2026-11-26)
 
