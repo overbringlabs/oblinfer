@@ -61,6 +61,23 @@ rows. Ship as default only on bitwise battery; opt-out kept for bisection.
 The attention qgate round (attn layers keep their shape — Q heads already per-card, the qgate
 round is input-split partials over 7168 rows: same trick applies LATER, one layer class at a time).
 
+## STATE 2026-12-03 ~00:4x — half 3 SWEEP DONE: gates green except the deep-row luck-bounded flip
+
+Numbers (supra, same recipes): spec tg @116,984 55.61 -> 61.40 (+10.4%), pp 117k 348.0 -> 307.9 s
+(+13.1%), eager tg @117k (bench) 41.9 -> 43.4 (+3.6%), rounds/token 384 -> 288, first-token round
+calls 8832 -> 6624 (= the 96 dropped qkvz pairs). Unit: kernels_qwen38_gdn_split 44/44 BITWISE;
+b-load flagged ids BITWISE-equal; mtp flagged 65-token greedy stream BITWISE-equal to default +
+spec==greedy + teacher-forced rows ALL PASS.
+THE ONE RED: spec_depth @117k spec-vs-plain diverge@5 flagged. The slot is the w-ses4 family-gap
+razor edge (DEF margins there 0.23/1.13, FLAG 0.12/0.56, elsewhere 1.4-21): the gate is luck-bounded
+BOTH configs — the house batch-scan-vs-single-row contract is "agreement within fp32 rounding, not
+bitwise" (test_qwen38_batch_gdn header), and the split reorders the qkv GEMV (full-row dot vs
+half-column partials summed at the round) so the dice get re-rolled. The plan's "h-rows expected
+BITWISE-stable" premise was wrong at input projections: heads independent in the BODY, not in the
+GEMV accumulation. Ship-bar decision (opt-in vs default-after-margin-quantification) at operator.
+DEFERRED: half 4 buffer trims (state/qkvz/gout sizes -> the ~2.6 GB decode-state VRAM recovery),
+b-m3 wire rows re-price, margin quantification across the k-window battery if default ship chosen.
+
 ## STATE 2026-12-02 ~23:5x — half 3 CODED + unit/flagship gates GREEN; spec/bench sweep running
 
 Landed: 3a 2d05eab (placement GdnNorm DEFECT FIXED — the weight is [v_dim] shared, half-1 had given

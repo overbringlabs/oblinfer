@@ -29,6 +29,16 @@ get here".
 
 ## Last completed
 
+- 2026-12-03: `qwen38` **GDN head-split half 3 swept** (agent qwen38-gdn-split, plan
+  `plans/20261202_gdn-head-split.md`; commits 2d05eab..unpushed). Card heads live behind
+  `QWEN38_GDN_SPLIT=1`: **spec tg @117k 55.61 -> 61.40 (+10.4%), pp +13.1%, eager +3.6%,
+  rounds/token 384 -> 288**. Gates: parity suite 44/44 bitwise, b-load + mtp ids BITWISE-equal to
+  default, spec==greedy PASS at 1k. One red: spec_depth @117k diverge@5 — the w-ses4 family-gap
+  razor slot (margins 0.12-0.56 vs the default's 0.23 there; luck-bounded BOTH configs, not a path
+  bug). Half-1's GdnNorm split defect found + fixed (L-20261202-04). MTP has no GDN layer (plan
+  note corrected). Awaiting operator: opt-in vs default-ship decision (T-20261203-01), then half-4
+  buffer trims (~2.6 GB/card VRAM recovery deferred by design).
+
 - 2026-12-03: `inkling` **leftover scouts CLOSED** (R-20261203-01). Decode 316 tok/s is near its
   own ceiling; remaining tg is CS=8 attn grid (+8–15% modelled) and a PDL-capture check. Prefill
   2568 is the real hole: 64/64 hop returns 113 MB/visit × 48. Spec pack is done (7.33/8). Next is

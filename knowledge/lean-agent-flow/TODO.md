@@ -36,6 +36,7 @@ question: What is pending
 | **Layer-mode remainder (qwen35moe)** | ⚪ | Four triggers: packed export on a layer arena; spec rollback's span-keyed recording; MTP tables on layer; graphs refused until role-snapshot is capture-safe. | `todo/20261201_qwen35moe-layer-mode-remaining.md` |
 | **qwen35moe lever execution picks** | 🟡 | Ranked verdict-corrected map exists (4 cheap now, 6 re-priced levers, 5 kills). Isaak picks the execution subset/order; the two settle-runs (#4 head A/B, #9 ep-vs-layer) need one gated bench each. | `reviews/20261201_qwen35moe-pp-tg-lever-map.md` |
 | **Lever-exec open defects** | 🔴 | mtp_accept depth-1024 anchor FAIL (isolate first; gates k-sweep + step 5); chunk layer row-0 flake 1-in-3 (gates layer-prefill adoption); P5a alignment; bench fp4 contract calibration. | `todo/20261202_lever-exec-open-defects.md` |
+| **GDN split ship bar (qwen38)** | 🟡 | The plan's bitwise-battery condition is unreachable by construction (the split re-rolls ulp ties at the known deep family-gap slot; +10.4% tg is the same ulp story). Isaak picks: opt-in / flip-default / margin-quant-first. | `todo/20261203_gdn-split-ship-bar.md` |
 
 | **inkling EP verify switch** | ⚪ | FAIL: switch instantiate SIGSEGV (L-20261202-03). Depth 316.3 @250k held. Reopen only with a CUDA graph recipe that instantiates. | `todo/20261202_inkling-ep-verify-switch.md` |
 | **inkling leftover nsys** | ⚪ | Prefill hop-return 113 MB/visit and CS=16 attn probe. Unpark when supra free. Do not code until nsys. | `todo/20261203_inkling-perf-nsys.md` |

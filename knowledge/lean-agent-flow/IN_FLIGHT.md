@@ -37,22 +37,20 @@ todo/20261201 items 2, 3 and 5 open. Nothing of mine left dirty in native/src/ar
 ```
 
 ```
-## agent: qwen38-gdn-split   since: 2026-12-02T21:55Z (inherits + retires the stale qwen38-parity
-## block: its listed next-work (GDN plane re-layout) IS this plan; tree state committed 22d0d4c..0522450)
-writing: native/src/arch/qwen38/model/{placement.cpp,decoder.cu,chunk.cu}
-         native/src/arch/qwen38/kernels/batch/batch_gdn.cu
-         native/tests/kernels/test_qwen38_gdn_split.cpp (new) + native/tests/kernels/CMakeLists.txt (append 1)
-         knowledge/lean-agent-flow/{IN_FLIGHT.md,PROGRESS.md,plans/20261202_gdn-head-split.md,lessons_learned/}
-landed:  2d05eab (3a placement GdnNorm defect + placement-test re-anchor 278/277 + flag checks),
-         84aaf1e (3b batch/chunk <24,8> + parity test kernels_qwen38_gdn_split — ALL PASS 44/44,
-         siblings green), 68b14ca (3c card math on eager/batch/chunk, build-time span_begin zero).
-next:    plan item 7 — supra model sweep: b-load default + flag (ids MUST match), ids battery,
-         margins, tg A/B vs 55.5. Then ledger close (PROGRESS + lesson file + plan status).
-gpu-window: supra runs starting now, PER-RUN lock, each <=~15 min, timeout-wrapped. Cards observed
-         FREE 21:55Z. Nothing held between runs.
-aware:   foreign dirty: knowledge/.../todo/20261202_lever-exec-open-defects.md (leverexec handback) —
-         untouched. nemotron block holds only knowledge/ plan files, no GPU. qwen35moe/** untouched
-         (its batch_gdn copy is separate and never runs 24 heads).
+## agent: qwen38-gdn-split   since: 2026-12-02T21:55Z (updated 2026-12-03T01:0xZ — half 3 SWEEP DONE)
+landed:  2d05eab 3a placement+GdnNorm defect fix | 84aaf1e 3b batch/chunk <24,8> + parity test 44/44
+         bitwise | 68b14ca 3c card math eager/batch/chunk + build-time span_begin zero | 3a234d6 3d
+         b-load flag-aware provenance | bb3eada ledgers. Sweep (supra): spec tg @117k 55.61->61.40
+         (+10.4%), pp 348->308 s (+13.1%), bench tg 41.9->43.4, rounds/token 384->288; b-load + mtp
+         ids BITWISE-equal to default, mtp spec==greedy PASS. ONE RED: spec_depth @117k diverge@5 —
+         the w-ses4 family-gap razor slot (margins 0.12/0.56 flagged vs 0.23/1.13 default: luck-
+         bounded BOTH configs, the split re-rolls ulp ties; it is the same ulp story as the +10%).
+next:    awaiting Isaak A/B/C on todo/20261203_gdn-split-ship-bar.md; then half 4 (buffer trims,
+         ~2.6 GB/card VRAM, b-m3 wire rows + h-rows re-anchor).
+released: all supra runs CLOSED (GDN{DEF,FLAG}, GDNBENCH_*, GDNMTP_* logs + DONE markers in
+         /home/tisaak/qwen38-par/). Cards FREE; native write-set has no uncommitted bytes.
+aware:   defectclose owns the qwen35moe mtp_accept break I stepped on (their 124bd72, they're in it);
+         lfm3-beat-llama holds TODO.md — I appended one row only. Foreign dirty todo untouched.
 ```
 
 ```
@@ -120,10 +118,7 @@ Depth 316.3 tok/s @250k held. Cards FREE. Isolated tree /home/tisaak/work/ob-ink
 ```
 
 ```
-## agent: inkling-perf-scout   since: 2026-12-03
-writing: knowledge/lean-agent-flow/IN_FLIGHT.md (own block only)
-         knowledge/lean-agent-flow/reviews/ (append after scouts land)
-next:    sequential read-only scouts on arch/inkling: prefill, decode, spec. No GPU, no engine edits.
-aware:   qwen35moe holds supra. qwen38/** foreign. DESIGN.md EP-eager claim is STALE (child graphs exist).
+## agent: inkling-perf-scout   released 2026-12-03
+three read-only scouts done. Review R-20261203-01. GPU dark. No engine edits.
 ```
 
