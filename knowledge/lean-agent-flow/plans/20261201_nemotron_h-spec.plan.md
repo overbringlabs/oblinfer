@@ -181,7 +181,14 @@ carries the target samples in `samples`. `parity.sh` writes it next to the repor
 `measure.py` rows carry `prompt_source` (`token_ids` for llama, `chat_text` for ingine) and
 `prompt_comparable` (true only for token-id rows), so a mixed-engine comparison cannot silently pass.
 
-- [ ] **Step 4: Gates and commit**
+- [ ] **Step 4: Read the trace without another GPU run**
+
+`tools/nemotron_h/spec_trace.py <trace>` prints acceptance plus the offset test: how often `drafts[i]` equals
+`targets[i]`, `targets[i+1]`, `targets[i-1]`. Same-index hits mean the drafter is aligned; one-ahead-only hits mean
+the rows are still one position late; no hit at any offset points at the checkpoint or the feature path instead.
+`--selftest` pins the three verdicts on synthetic traces. `parity.sh` runs it after an ingine spec row.
+
+- [ ] **Step 5: Gates and commit**
 
 `cmake --build native/build-nh --target model_nemotron_h_spec_round nemotron_h_model ingine-serve`,
 `ctest -R '^model_nemotron_h_spec_round$'`, `bash -n tools/nemotron_h/parity.sh`,

@@ -176,3 +176,4 @@ TOKENIZER_ARG=()
     --base-url "http://$HOST:$PORT" --out "$OUT" "${TOKENIZER_ARG[@]}" "${TRACE_ARGS[@]}"
 
 echo "parity.sh: wrote $OUT"
+[[ ${#TRACE_ARGS[@]} -eq 0 || ! -s $SPEC_TRACE ]] || "$PYTHON" "$HERE/spec_trace.py" "$SPEC_TRACE"
