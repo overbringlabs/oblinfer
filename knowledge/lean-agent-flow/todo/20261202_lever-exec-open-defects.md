@@ -12,13 +12,13 @@ Four named items from the lever-exec panel (`reviews/20261201_qwen35moe-lever-ex
 `reviews/20261201_qwen35moe-pp-tg-lever-map.md`). Order matters: 1 gates all spec work,
 2 gates step 5 and any pipeline idea, 3 gates the last pp lever, 4 is a test-design debt.
 
-1. **mtp_accept fails at depth 1024 with "anchor save state: invalid argument" (`decoder.cu:2646`)** —
-   reproduced identically with all three batch kernels at HEAD, so NOT caused by the lever subset.
-   Attribution open: it may be older, or a side effect of the 3b-era `save_anchor_gdn` span edits
-   (static analysis says ep paths are untouched: `layer_split_` false collapses every ternary to the
-   old expression). Decisive isolate: build `model_qwen35moe_mtp_accept` from a clean HEAD-tree copy
-   (`/home/tisaak/work/ob-lay-head` needs re-syncing to current HEAD) and run depth 1024 once.
-   Blocks: the k-sweep measurement (#7 of the lever map) and all spec gates in layer mode (step 5).
+1. **CLOSED (1b59c49) — mtp_accept depth-1024 "anchor save state: invalid argument" was MY regression**,
+   not pre-existing: the 3b-era anchor generalization (`6298e1f`) read `acts_[0].gdn_state`
+   unconditionally, but ep never calls `alloc_span_acts`, so `save/restore_anchor_gdn` issued a
+   nullptr-source memcpy. The panel's HEAD-control swap only covered the three batch kernels, so it
+   mislabeled the failure as older. mtp_accept ALL PASS after the fix; the k-sweep (#7) and step-5
+   spec gates are unblocked. Lesson for controls: a pre-existing verdict must control every file the
+   error label lives in, not just the session's latest diff.
 2. **chunk_trunk layer-mode row-0 flake, ~1-in-3 runs** (M5, supra): `requested rows` row 0 reads
    2.0e-01 vs 0.0e+00 with identical KV hash — same shape as the class closed by L-20261201-02,
    one path shorter (chunk, not step). Must be gated before step 5 or any pipelining: repro
