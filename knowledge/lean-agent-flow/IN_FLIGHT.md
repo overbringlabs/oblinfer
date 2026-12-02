@@ -94,9 +94,10 @@ writing: knowledge/lean-agent-flow/{IN_FLIGHT.md,PROGRESS.md,TODO.md,DECISIONS.m
 next:    (nothing in native/** — this slice is measurement + ledgers only)
 scope:   eval DONE (4437fec). OPERATOR GO 2026-12-02 (Isaak, ruling A + addendum): build arch/lfm3,
          GGUF-FIRST MULTI-QUANT (Q8_0 + NVFP4), single-card, on THIS box (D-20261202-02).
-         ppl gate DONE: Q8 17.79 / W4A16(fp4-grid bf16) 18.60 (+4.6%) / W4A4 19.26 (+8.3%).
-         Steps 0-2 DONE: reader core/gguf.{h,cpp} gated on both real files (STRING=8 enum bug caught,
-         L-20261202-01). Plan: plans/20261202_lfm3-pack.md; NEXT: step 3 scaffold native/src/arch/lfm3/.
+         Steps 0-3 DONE: ppl gate (Q8 17.79 / W4A16 18.60 / W4A4 19.26); GGUF reader core/gguf.*
+         (L-20261202-01); arch/lfm3 scaffold + name grammar + inventory checker — 3/3 ctest PASS on
+         both real files, full-tree inkling build clean. NOW: step 4 weights/GEMVs — writing
+         native/src/arch/lfm3/{kernels,model} + host gemv tests. Plan: plans/20261202_lfm3-pack.md.
 aware:   leverexec released supra cards — this slice stays on turbo anyway (operator named it).
          turbo llama-swap outranks, never kill; bench runs held per-run on GPU0 (G0 desktop card), <=5 min each.
 ```

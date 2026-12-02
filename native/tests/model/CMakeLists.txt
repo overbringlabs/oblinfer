@@ -119,6 +119,12 @@ ingine_add_test(NAME model_qwen35moe_dflash SOURCES test_qwen35moe_dflash.cpp
 # model files.
 ingine_add_test(NAME model_qwen38_names SOURCES test_qwen38_names.cpp LIBS qwen38_names TIMEOUT 120)
 
+# The lfm3 GGUF name grammar + inventory checker (host-only), and its real-file pass over the two
+# LFM3 GGUFs through the core reader (needs the files on this box; skips cleanly without them).
+ingine_add_test(NAME model_lfm3_names SOURCES test_lfm3_names.cpp LIBS lfm3_names TIMEOUT 120)
+ingine_add_test(NAME model_lfm3_data_check SOURCES test_lfm3_data_check.cpp
+  LIBS lfm3_names ingine_core TIMEOUT 300)
+
 # The qwen38 placement planner: the tensor-parallel two-span arena from the derived (and, with a
 # names file argument, the real) inventory sizes. The spans' byte totals must be equal, the split
 # must cover every tensor, the 333-tensor vision tower is skipped, and the per-token reduction

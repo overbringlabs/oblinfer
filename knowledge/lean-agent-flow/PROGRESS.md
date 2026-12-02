@@ -30,8 +30,10 @@ get here".
   multi-quant (Q8_0 + NVFP4), single-card, on this box** — plan `plans/20261202_lfm3-pack.md`.
   Quant gate CLOSED (wikitext-2-test PPL): Q8_0 17.79, W4A16 (fp4-grid bf16) 18.60 = +4.6 %,
   llama.cpp W4A4 19.26 = +8.3 % — half the 4-bit loss is their activation quant; Q8_0 default stands.
-  Steps 0-2 DONE: `src/core/gguf.{h,cpp}` + `core_gguf` ALL PASS pinned to gguf-py ground truth on
-  both real files (caught STRING=4->8 enum bug, L-20261202-01). Next: step 3 pack scaffold.
+  Steps 0-3 DONE: `src/core/gguf.{h,cpp}` + `core_gguf` pinned to gguf-py truth on both real files
+  (caught STRING=4->8 enum bug, L-20261202-01); `src/arch/lfm3/**` scaffold — LayerKind[24] table,
+  GGUF name grammar + whole-file inventory check, real files clean (287/431), tree build green.
+  Next: step 4 weights + Q8_0/NVFP4 GEMVs.
 
 ## Last completed
 
