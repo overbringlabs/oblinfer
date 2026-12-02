@@ -19,11 +19,13 @@ landed:  M-batch + adversarial review closed (reviews/20261201_*, R-20261201-01)
          (k=3@117k 40.85->75.95), gateup Output-axis split (tg 53.82 > 49.90 A/B-window; pp 121->247
          short), batch1 decode switch (+28.6% eager at depth), unify probe + accept tallies, k decision
          = serve 4 (mid-window 73.81). Bar settled REAL (1760 = cold 116,984 tensor-split).
-next:    B+A+C ALL DELIVERED 2026-12-02: qwen38 pp 179->398 / tg 56.3 @117k (leads llama.cpp 49.90);
-         batch1 default (A closed, e04a869); inkling EP+KV-split verified 311.5 tok/s @250k vs
-         100-120 bar, remote-experts retired. Remaining backlog when you want it: e4m3-k32 bench
-         probe for the fp8 stages, wire round-fusion (5.5us fixed x 192 rounds/token), qwen35moe
-         handoffs to me if leverexec wants a second pair of eyes. Otherwise: idle-watching, cards free.
+next:    B-STRIKE-1 CLOSED (b2ba346): Fp8Mma integrated + bitwise-verified + 2.40x bench ceiling,
+         but zero-pin model run says pp FLAT (stages are overhead-bound at width 128, not gemm-
+         bound) and tg -6.6% (E shift) -> opt-in QWEN38_CHUNK_MODE=FP8, default stays MmaF16.
+         NEXT STRIKE = WIRE ROUND-FUSION: 3 rounds/layer x 64 layers x 5.5us fixed = ~1.05ms/token
+         of handshake (bench_exchange v4 9.76us/round at 30KB; fusion design next), then gdn
+         recurrence. Inkling knob sweep (kv 4/8 vs 3/8 needs a 2-line bench flag widening)
+         between qwen38 runs.
 aware:   INCIDENT resolved 18:1x: my h-k4mid run spin-hung 04:31->18:14 HOLDING /tmp/supra-gpu.lock —
          blocked leverexec's model_qwen35moe_bench (flock queue) and my own inkling baseline for the
          whole afternoon. Killed (mine), rerun queued with timeout 1200 + clean rebuild (suspect:
@@ -110,5 +112,16 @@ scope:   eval DONE (4437fec). OPERATOR GO 2026-12-02 (Isaak, ruling A + addendum
          GPU0 per-run holds. Plan: plans/20261202_lfm3-pack.md.
 aware:   leverexec released supra cards — this slice stays on turbo anyway (operator named it).
          turbo llama-swap outranks, never kill; bench runs held per-run on GPU0 (G0 desktop card), <=5 min each.
+```
+
+```
+## agent: inkling-ep-verify   since: 2026-12-02T~now
+writing: native/src/arch/inkling/model/{spec.cpp,spec.h,runtime.cpp,runtime.h}
+         tools/inkling/ep_verify_sweep.sh
+         knowledge/lean-agent-flow/plans/20261202_inkling-ep-verify-switch.md
+         knowledge/lean-agent-flow/{IN_FLIGHT.md,PROGRESS.md,TODO.md,todo/20261202_inkling-ep-verify-switch.md}
+next:    steps 1-3 DONE (compile PASS). GPU A/B parked: tools/inkling/ep_verify_sweep.sh when supra free.
+aware:   qwen38/**, qwen35moe/**, lfm3/**, tests/model/CMakeLists, IN_FLIGHT foreign blocks untouched.
+         No supra GPU. Compile-only on turbo.
 ```
 
