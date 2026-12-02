@@ -525,6 +525,15 @@ int main(int argc, char** argv) {
       std::printf("  idx%zu spec=%d greedy=%d\n", i, specStream[i], greedy[i]);
     std::fflush(stdout);
   }
+  // Stream hashes, printed on PASS too: cross-CONFIG equality of the greedy stream is the h-row
+  // re-anchor instrument (a window's ids match a baseline run iff these match).
+  auto djb2 = [](const std::vector<int>& v) {
+    unsigned long long h = 5381;
+    for (int x : v) h = (h << 5) + h + unsigned(x);
+    return h;
+  };
+  std::printf("INFO streamhash: greedy=%llx spec=%llx\n",
+              static_cast<unsigned long long>(djb2(greedy)), static_cast<unsigned long long>(djb2(specStream)));
   std::printf("INFO spec: %d tokens in %d rounds, %.2f tok/s at depth %d (E=%.2f)\n", gen, spec_rounds,
               double(gen + 1) / (spec_s > 0 ? spec_s : 1.0), L,
               spec_rounds ? double(e_hits) / spec_rounds : 0.0);
