@@ -269,9 +269,54 @@ bool input_plane_case(const qwen::TextArena& arena, const SafetensorsModel& mode
   return ok;
 }
 
-bool output_plane_case(const qwen::TextArena& arena, const SafetensorsModel& model,
-                       const std::string& name, const char* tag) {
+// OutputHead (QWEN38_GDN_SPLIT, plans/20261202_gdn-head-split.md): card d's contiguous block is the
+// plane runs [q | k | v] at q:k:v = 1:1:3 of the front dim — run d*(R/10) of each plane, gathered at
+// upload. First and last row of every run must equal the file's, on both spans.
+bool head_plane_case(const qwen::TextArena& arena, const SafetensorsModel& model,
+                     const std::string& name, const char* tag) {
   const SafetensorsRef ref = model.find(name);
+  const std::vector<std::byte> file = model.read(name);
+  PlaneView pv;
+  if (!find_plane(arena, name, &pv) || pv.slot->axis != qwen::SplitAxis::OutputHead) {
+    std::printf("FAIL %s: expected an output-head device plane\n", tag);
+    return false;
+  }
+  const std::uint64_t R = std::uint64_t(ref->shape[0]);
+  const std::uint64_t row_bytes = ref->bytes / R;
+  const std::uint64_t qk_half = R / 10, qk_tot = R / 5, v_half = 3 * R / 10;
+  bool ok = true;
+  for (int d = 0; d < 2; ++d) {
+    const std::uint64_t run_beg[3] = {std::uint64_t(d) * qk_half, qk_tot + std::uint64_t(d) * qk_half,
+                                      2 * qk_tot + std::uint64_t(d) * v_half};
+    const std::uint64_t run_cnt[3] = {qk_half, qk_half, v_half};
+    std::vector<std::byte> got(std::size_t(pv.slot->bytes_span[std::size_t(d)]));
+    cudaSetDevice(arena.spans[d].cuda_device);
+    if (cudaMemcpy(got.data(), static_cast<std::byte*>(arena.spans[d].device) + pv.abs[d], got.size(),
+                   cudaMemcpyDeviceToHost) != cudaSuccess) {
+      std::printf("FAIL %s: readback span %d\n", tag, d);
+      return false;
+    }
+    std::uint64_t dst = 0;
+    for (int r = 0; r < 3; ++r) {
+      for (std::uint64_t rr : {std::uint64_t(0), run_cnt[r] - 1}) {
+        const std::size_t gs = std::size_t(dst + rr * row_bytes);
+        const std::size_t fs = std::size_t((run_beg[r] + rr) * row_bytes);
+        if (gs + row_bytes > got.size() || fs + row_bytes > file.size() ||
+            std::memcmp(got.data() + gs, file.data() + fs, std::size_t(row_bytes)) != 0) {
+          std::printf("FAIL %s: span %d run %d row %llu\n", tag, d, r,
+                      static_cast<unsigned long long>(rr));
+          ok = false;
+        }
+      }
+      dst += run_cnt[r] * row_bytes;
+    }
+  }
+  std::printf("%s %s: plane runs gathered per card\n", ok ? "PASS" : "FAIL", tag);
+  return ok;
+}
+
+bool output_plane_case(const qwen::TextArena& arena, const SafetensorsModel& model,
+                       const std::string& name, const char* tag) {  const SafetensorsRef ref = model.find(name);
   const std::vector<std::byte> file = model.read(name);
   PlaneView pv;
   if (!find_plane(arena, name, &pv) || pv.slot->axis != qwen::SplitAxis::Output) {
@@ -374,8 +419,18 @@ bool upload_checks(const qwen::TextArena& arena, const SafetensorsModel& model, 
               arena.scalars.size(), zero_dim);
   ok &= scalars;
 
-  ok &= input_plane_case(arena, model, "model.language_model.layers.1.linear_attn.in_proj_qkv.weight",
-                         "fp8 in_proj_qkv plane");
+  if (qwen::gdn_split_enabled()) {
+    // GDN head split: in_proj_qkv and conv1d are plane-run GATHERS, in_z is a plain row half.
+    ok &= head_plane_case(arena, model, "model.language_model.layers.1.linear_attn.in_proj_qkv.weight",
+                          "gdn-split in_proj_qkv head plane");
+    ok &= head_plane_case(arena, model, "model.language_model.layers.1.linear_attn.conv1d.weight",
+                          "gdn-split conv1d head plane");
+    ok &= output_plane_case(arena, model, "model.language_model.layers.1.linear_attn.in_proj_z.weight",
+                            "gdn-split in_z row-half plane");
+  } else {
+    ok &= input_plane_case(arena, model, "model.language_model.layers.1.linear_attn.in_proj_qkv.weight",
+                           "fp8 in_proj_qkv plane");
+  }
   // R2 (reviews/20261201): gate/up are OUTPUT-split — card spans hold contiguous row ranges.
   ok &= output_plane_case(arena, model, "model.language_model.layers.1.mlp.gate_proj.weight",
                           "nvfp4 gate plane (output rows)");
