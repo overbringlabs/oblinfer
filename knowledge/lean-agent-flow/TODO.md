@@ -38,6 +38,7 @@ question: What is pending
 | **Lever-exec open defects** | 🔴 | mtp_accept depth-1024 anchor FAIL (isolate first; gates k-sweep + step 5); chunk layer row-0 flake 1-in-3 (gates layer-prefill adoption); P5a alignment; bench fp4 contract calibration. | `todo/20261202_lever-exec-open-defects.md` |
 
 | **inkling EP verify switch** | ⚪ | FAIL: switch instantiate SIGSEGV (L-20261202-03). Depth 316.3 @250k held. Reopen only with a CUDA graph recipe that instantiates. | `todo/20261202_inkling-ep-verify-switch.md` |
+| **inkling leftover nsys** | ⚪ | Prefill hop-return 113 MB/visit and CS=16 attn probe. Unpark when supra free. Do not code until nsys. | `todo/20261203_inkling-perf-nsys.md` |
 
 ## Phase B of the speed push (2026-11-26)
 
