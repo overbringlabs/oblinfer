@@ -6,6 +6,20 @@ A claim older than ~15 minutes with no matching fresh write is stale — delete 
 This file is a whiteboard, not a ledger.
 
 ```
+## agent: lfm3-speed-levers   since: 2026-12-02T~now
+writing: knowledge/lean-agent-flow/IN_FLIGHT.md
+         knowledge/lean-agent-flow/plans/20261202_lfm3-speed-levers.md
+         knowledge/lean-agent-flow/reviews/20261202_lfm3-llamacpp-levers.md
+         knowledge/lean-agent-flow/PROGRESS.md (append at wave close)
+next:    Spark-x4 KILLED (23k ctx too small). Extract moved to
+         turbo/Nemotron-3.5-Lightning-30B-A3B-vision-x4 (4×262k).
+         Then grok-4.6 adversarial on each lever; collate in the plan.
+aware:   qwen38/**, qwen35moe/**, native/src/arch/lfm3/** are FOREIGN — this slice
+         does not edit engine code. GPU dark. llama-swap outranks.
+released: (nothing)
+```
+
+```
 ## agent: qwen35moe-chunk4   released 2026-12-01 ~14:4xZ
 plan step 4 DONE and committed (28ec6e5 code, 90d8f23 ledgers; unpushed). chunk_trunk runs in
 QWEN35MOE_SPLIT_MODE=layer: gates 1-5 PASS on supra, step 5 (spec/MTP layer-mode) now READY with
@@ -99,13 +113,12 @@ aware:   qwen38-parity + nemotron blocks foreign and untouched; native/src/arch/
 
 
 ```
-## agent: inkling-ep-verify   since: 2026-12-02T~now
-writing: native/src/arch/inkling/model/{spec.cpp,spec.h,runtime.cpp,runtime.h}
-         tools/inkling/ep_verify_sweep.sh
-         knowledge/lean-agent-flow/plans/20261202_inkling-ep-verify-switch.md
-         knowledge/lean-agent-flow/{IN_FLIGHT.md,PROGRESS.md,TODO.md,todo/20261202_inkling-ep-verify-switch.md}
-next:    steps 1-3 DONE (compile PASS). GPU A/B parked: tools/inkling/ep_verify_sweep.sh when supra free.
-aware:   qwen38/**, qwen35moe/**, lfm3/**, tests/model/CMakeLists, IN_FLIGHT foreign blocks untouched.
-         No supra GPU. Compile-only on turbo.
+## agent: inkling-ep-verify   since: 2026-12-02T~now (GPU GO)
+writing: knowledge/lean-agent-flow/IN_FLIGHT.md (own block)
+         /home/tisaak/work/ob-ink-ep on supra (isolated copy of ob-ingine + 4 overlay files)
+         /tmp/inkling-ep-verify/*.log
+next:    rebuild ingine-bench; per-run gpu-run.sh A/B (switch vs readback @4k, model_ep_spec if built, 250k).
+gpu-window: ~25 min, FOUR runs, lock per binary (timeout 1200 each). Cards released between rows.
+aware:   qwen38/qwen35moe/lfm3 foreign. llama-server outranks; none loaded now. Isolated tree, not ob-ingine.
 ```
 
