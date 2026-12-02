@@ -6,13 +6,6 @@ A claim older than ~15 minutes with no matching fresh write is stale — delete 
 This file is a whiteboard, not a ledger.
 
 ```
-## agent: qwen35moe-layersplit   released 2026-12-01 ~07:45
-all work committed: 1df05ff c2e3ed2 0b4b970 6298e1f 54d48d4 (unpushed). layer-mode decode/verify ALL
-PASS. Step 4 handed to agent qwen35moe-chunk4 (writes decoder.{cu,h} in layer mode + chunk gates) —
-its claim block appears below when it starts; treat native/src/arch/qwen35moe/** as claimed by it.
-```
-
-```
 ## agent: qwen35moe-chunk4   released 2026-12-01 ~14:4xZ
 plan step 4 DONE and committed (28ec6e5 code, 90d8f23 ledgers; unpushed). chunk_trunk runs in
 QWEN35MOE_SPLIT_MODE=layer: gates 1-5 PASS on supra, step 5 (spec/MTP layer-mode) now READY with
