@@ -76,7 +76,12 @@ class Decoder {
   // The chunk's trunk residual rows [n, HIDDEN] on one span (the drafter fill's hidden feed).
   const float* chunk_residual(int d) const { return chunk_[d].x; }
 
-  static constexpr int kChunkRows = 64;
+  // Route B width strike 2026-12-02: 64 -> 128. Weight-streaming stages amortize (mlp -20 pct, qkv
+  // -11, attn -23; pp @117k 342 -> 301 s = 389 tok/s), and the P3b chunk==batch bitwise INVARIANT
+  // HOLDS at 128 (identity -1) but BREAKS at 256 (diverge@5, and 3x slower — past the scan's tile
+  // cap; its own comment names 128). 256 is not a free knob: the wide form must stay bitwise to the
+  // step walk or the ids contract dies.
+  static constexpr int kChunkRows = 128;
   // Split-K columns one flash call runs (chunk.cu); the partial buffer sizes to this.
   static constexpr int kFlashSplits = 8;
   // ---- the graph hooks of decode_graph.h (the capture module drives enqueue on one card's stream;
