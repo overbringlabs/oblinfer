@@ -43,6 +43,8 @@ get here".
   own ceiling; remaining tg is CS=8 attn grid (+8–15% modelled) and a PDL-capture check. Prefill
   2568 is the real hole: 64/64 hop returns 113 MB/visit × 48. Spec pack is done (7.33/8). Next is
   nsys, not code (T-20261203-01).
+- 2026-12-03: `lfm3` **PDL + q8_gemm** (agent lfm3-beat-llama). `LFM3_PDL=1` tg **+0** (126.1 vs 125.9); ids 64/64. `q8_gemm` M=16 gateup: 80 GB/s, 7.8 ms vs 16 sequential gemvs 15 ms (2×), numeric y0 match. Not yet 350 GB/s — occupancy/M next, then decoder prefill. Llama tg 163 / pp 14k still the bar.
+
 - 2026-12-03: `lfm3` **qonce GEMV default** (agent lfm3-beat-llama, step 4). Quantize x once into smem: cold 250 MB **353 GB/s** (was 262); e2e eager **122 tok/s** (was 93), graph @400 117, @32k 98. w4 occupancy killed (lost on 2048-col). Ids 64/64 short, 32k soft-pass, graph==eager, gemv unit ALL PASS. Llama still 162.7. Next: drain tails (step 5). GPU0 perf / GPU1 numeric.
 
 - 2026-12-03: `lfm3` **beat-llama step 1–3** (agent lfm3-beat-llama). Recalibrated: llama Q8 tg128 **162.7** tonight (PDL=0 159.6 — PDL is +3). Engine eager **92.8**, graph @400 82.2 (graph now a loss). nsys `--cuda-graph-trace=node`: llama GEMVs **~350 GB/s in-chain**, GPU busy; engine `q8_gemv` is 77% of kernel time at 48 µs med. Mission open: 1.846 GB @ 350 GB/s = 189 tok/s > 163. Next is cold-stream `q8_gemv` hill-climb (plan step 4). Logs `/tmp/lfm3-beat/`.

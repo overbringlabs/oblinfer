@@ -44,9 +44,9 @@ nsys, not as 4.4 ms closers on paper.
 | 2 | Re-bench llama Q8 tg128 + engine graph @400 (same card, same hour) | /tmp/lfm3-beat/*.log | 1 | DONE |
 | 3 | nsys llama decode and engine bench; `--cuda-graph-trace=node` | /tmp/lfm3-beat/*.nsys-rep | 2 | DONE |
 | 4 | Hill-climb `q8_gemv` for **cold** streams on sm_120 (occupancy, x in smem, quantize-once as ILP) | `native/src/arch/lfm3/kernels/quant/**` | 3 | DONE — qonce default. w4 killed (lost on 2048-col). e2e 93→121 eager |
-| 5 | Drain tails (PDL) only after gemv GB/s matches llama | lfm3 decoder + gemv | 4 | pending |
+| 5 | Drain tails (PDL) only after gemv GB/s matches llama | lfm3 decoder + gemv | 4 | DONE — LFM3_PDL=1 is +0 (126.1 vs 125.9). Leave opt-in. |
 | 6 | Fold tiny rms/add/swiglu into GEMV epilogue only if nsys says they are ≥10% | lfm3 decoder | 5 | KILL for now (engine tiny = 5% of kernel time) |
-| 7 | T-row prefill driver (pp). Separate slice | lfm3 prefill | 3 | pending (pp track) |
+| 7 | T-row prefill driver (pp). Separate slice | lfm3 prefill | 3 | IN FLIGHT — q8_gemm M=16 exists: 80 GB/s, 7.8 ms vs 16×gemv 15 ms on gateup. Next: occupancy (M=8) then wire decoder prefill |
 
 ## Step 2–3 numbers (2026-12-03, GPU0, mem 13801 MHz P1)
 

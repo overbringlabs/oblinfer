@@ -4,6 +4,7 @@
 
 #include <cstdlib>
 #include <cstring>
+#include <utility>
 
 namespace ingine::arch::lfm3 {
 namespace {
@@ -11,6 +12,9 @@ namespace {
 constexpr int kThreads = 256;
 constexpr int kRowsPerBlock = kThreads / 32;
 constexpr int kW4Warps = 4;
+
+__device__ __forceinline__ void pdl_trigger() { asm volatile("griddepcontrol.launch_dependents;"); }
+__device__ __forceinline__ void pdl_wait() { asm volatile("griddepcontrol.wait;" ::: "memory"); }
 
 __device__ __forceinline__ float warp_sum(float v) {
   for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffffu, v, off);
@@ -106,12 +110,14 @@ __global__ void q8_gemv_kernel_w4(const std::int8_t* __restrict__ w, const std::
 // Quantize x once into smem; 8 rows/block then dp4a against that. Same 256-thread occupancy as baseline.
 __global__ void q8_gemv_kernel_qonce(const std::int8_t* __restrict__ w, const std::uint16_t* __restrict__ sc,
                                      const float* __restrict__ x, float* __restrict__ y, int rows, int cols) {
+  pdl_trigger();
   extern __shared__ char sm[];
   int* qwords = reinterpret_cast<int*>(sm);                    // [cols/4]
   float* dxs = reinterpret_cast<float*>(qwords + cols / 4);    // [cols/32]
 
   const int tid = threadIdx.x;
   const int nblk = cols / 32;
+  pdl_wait();  // x is a producer write; W/sc are immutable and may already be in flight
   for (int b = tid; b < nblk; b += blockDim.x) {
     int q[8];
     float dx;
@@ -150,6 +156,79 @@ int gemv_mode() {
   return 2;
 }
 
+bool pdl_on() {
+  const char* e = std::getenv("LFM3_PDL");
+  return e && e[0] == '1';
+}
+
+template <class Kernel, class... Args>
+cudaError_t launch_k(Kernel k, dim3 grid, dim3 block, std::size_t smem, cudaStream_t stream, Args&&... args) {
+  if (pdl_on()) {
+    cudaLaunchConfig_t cfg{};
+    cfg.gridDim = grid;
+    cfg.blockDim = block;
+    cfg.dynamicSmemBytes = smem;
+    cfg.stream = stream;
+    cudaLaunchAttribute attr[1];
+    attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    attr[0].val.programmaticStreamSerializationAllowed = 1;
+    cfg.attrs = attr;
+    cfg.numAttrs = 1;
+    return cudaLaunchKernelEx(&cfg, k, std::forward<Args>(args)...);
+  }
+  k<<<grid, block, smem, stream>>>(std::forward<Args>(args)...);
+  return cudaGetLastError();
+}
+
+// y[m, row] = W[row] · x[m]. Quantize all M x-rows into smem once (one syncthreads), then stream W.
+template <int M>
+__global__ void q8_gemm_kernel(const std::int8_t* __restrict__ w, const std::uint16_t* __restrict__ sc,
+                               const float* __restrict__ x, float* __restrict__ y, int rows, int cols) {
+  extern __shared__ char sm[];
+  const int nblk = cols / 32;
+  int* qwords = reinterpret_cast<int*>(sm);                      // [M][cols/4]
+  float* dxs = reinterpret_cast<float*>(qwords + M * (cols / 4));  // [M][nblk]
+
+  const int tid = threadIdx.x;
+  const int lane = tid & 31;
+  const int row = blockIdx.x * kRowsPerBlock + (tid >> 5);
+
+  for (int i = tid; i < M * nblk; i += blockDim.x) {
+    const int m = i / nblk;
+    const int b = i - m * nblk;
+    int q[8];
+    float dx;
+    quant_x_block(x + std::size_t(m) * cols + b * 32, q, dx);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) qwords[(m * nblk + b) * 8 + j] = q[j];
+    dxs[m * nblk + b] = dx;
+  }
+  __syncthreads();
+
+  if (row >= rows) return;
+  const std::int8_t* wr = w + std::size_t(row) * cols;
+  const std::uint16_t* sr = sc + std::size_t(row) * nblk;
+  float acc[M];
+#pragma unroll
+  for (int m = 0; m < M; ++m) acc[m] = 0.f;
+  for (int b = lane; b < nblk; b += 32) {
+    const int* wb = reinterpret_cast<const int*>(wr + b * 32);
+    const float dw = __half2float(*reinterpret_cast<const __half*>(&sr[b]));
+#pragma unroll
+    for (int m = 0; m < M; ++m) {
+      int q[8];
+#pragma unroll
+      for (int j = 0; j < 8; ++j) q[j] = qwords[(m * nblk + b) * 8 + j];
+      acc[m] += dot_q8_block(wb, q, dw, dxs[m * nblk + b]);
+    }
+  }
+#pragma unroll
+  for (int m = 0; m < M; ++m) {
+    acc[m] = warp_sum(acc[m]);
+    if (lane == 0) y[std::size_t(m) * rows + row] = acc[m];
+  }
+}
+
 }  // namespace
 
 cudaError_t q8_gemv(const Q8GemvArgs& args, cudaStream_t stream) {
@@ -159,19 +238,49 @@ cudaError_t q8_gemv(const Q8GemvArgs& args, cudaStream_t stream) {
   const int mode = gemv_mode();
   if (mode == 1) {
     dim3 block(32, kW4Warps);
-    q8_gemv_kernel_w4<<<args.rows, block, 0, stream>>>(args.w, args.sc, args.x, args.y, args.rows,
-                                                       args.cols);
-  } else if (mode == 2) {
+    return launch_k(q8_gemv_kernel_w4, dim3(args.rows), block, 0, stream, args.w, args.sc, args.x, args.y,
+                    args.rows, args.cols);
+  }
+  if (mode == 2) {
     const int nblk = args.cols / 32;
     const std::size_t smem = std::size_t(args.cols) + std::size_t(nblk) * sizeof(float);
     const int blocks = (args.rows + kRowsPerBlock - 1) / kRowsPerBlock;
-    q8_gemv_kernel_qonce<<<blocks, kThreads, smem, stream>>>(args.w, args.sc, args.x, args.y, args.rows,
-                                                             args.cols);
-  } else {
-    const int blocks = (args.rows + kRowsPerBlock - 1) / kRowsPerBlock;
-    q8_gemv_kernel<<<blocks, kThreads, 0, stream>>>(args.w, args.sc, args.x, args.y, args.rows, args.cols);
+    return launch_k(q8_gemv_kernel_qonce, dim3(blocks), dim3(kThreads), smem, stream, args.w, args.sc, args.x,
+                    args.y, args.rows, args.cols);
   }
-  return cudaGetLastError();
+  const int blocks = (args.rows + kRowsPerBlock - 1) / kRowsPerBlock;
+  return launch_k(q8_gemv_kernel, dim3(blocks), dim3(kThreads), 0, stream, args.w, args.sc, args.x, args.y,
+                  args.rows, args.cols);
+}
+
+cudaError_t q8_gemm(const Q8GemmArgs& args, cudaStream_t stream) {
+  if (!args.w || !args.sc || !args.x || !args.y || args.rows <= 0 || args.cols <= 0 || args.cols % 32 ||
+      args.M <= 0 || args.M > 32) {
+    return cudaErrorInvalidValue;
+  }
+  const int nblk = args.cols / 32;
+  const std::size_t smem =
+      std::size_t(args.M) * (std::size_t(args.cols) + std::size_t(nblk) * sizeof(float));
+  if (smem > 48 * 1024) {
+    cudaFuncSetAttribute(reinterpret_cast<const void*>(q8_gemm_kernel<8>),
+                         cudaFuncAttributeMaxDynamicSharedMemorySize, 64 * 1024);
+    cudaFuncSetAttribute(reinterpret_cast<const void*>(q8_gemm_kernel<16>),
+                         cudaFuncAttributeMaxDynamicSharedMemorySize, 160 * 1024);
+    cudaFuncSetAttribute(reinterpret_cast<const void*>(q8_gemm_kernel<32>),
+                         cudaFuncAttributeMaxDynamicSharedMemorySize, 160 * 1024);
+  }
+  const int blocks = (args.rows + kRowsPerBlock - 1) / kRowsPerBlock;
+  const dim3 grid(blocks), block(kThreads);
+  if (args.M == 8)
+    return launch_k(q8_gemm_kernel<8>, grid, block, smem, stream, args.w, args.sc, args.x, args.y, args.rows,
+                    args.cols);
+  if (args.M == 16)
+    return launch_k(q8_gemm_kernel<16>, grid, block, smem, stream, args.w, args.sc, args.x, args.y, args.rows,
+                    args.cols);
+  if (args.M == 32)
+    return launch_k(q8_gemm_kernel<32>, grid, block, smem, stream, args.w, args.sc, args.x, args.y, args.rows,
+                    args.cols);
+  return cudaErrorInvalidValue;
 }
 
 void q8_gemv_cpu(const Q8GemvArgs& args) {
@@ -192,6 +301,19 @@ void q8_gemv_cpu(const Q8GemvArgs& args) {
       acc += double((dw * dx)) * double(sumi);
     }
     args.y[r] = float(acc);
+  }
+}
+
+void q8_gemm_cpu(const Q8GemmArgs& args) {
+  for (int m = 0; m < args.M; ++m) {
+    Q8GemvArgs v;
+    v.w = args.w;
+    v.sc = args.sc;
+    v.x = args.x + std::size_t(m) * args.cols;
+    v.y = args.y + std::size_t(m) * args.rows;
+    v.rows = args.rows;
+    v.cols = args.cols;
+    q8_gemv_cpu(v);
   }
 }
 

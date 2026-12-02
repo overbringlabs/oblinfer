@@ -16,7 +16,10 @@
 
 namespace {
 
+using ingine::arch::lfm3::Q8GemmArgs;
 using ingine::arch::lfm3::Q8GemvArgs;
+using ingine::arch::lfm3::q8_gemm;
+using ingine::arch::lfm3::q8_gemm_cpu;
 using ingine::arch::lfm3::q8_gemv;
 using ingine::arch::lfm3::q8_gemv_cpu;
 
@@ -148,5 +151,93 @@ int main() {
       {128000, 2048, 20},  // tied lm_head, definitely cold
   };
   for (const auto& s : shapes) bench_shape(s.rows, s.cols, s.iters);
+
+  // Prefill GEMM vs M sequential GEMVs: same W bytes, M times fewer streams.
+  {
+    const int rows = 15360, cols = 2048, M = 16, iters = 20;
+    std::vector<std::int8_t> w;
+    std::vector<std::uint16_t> sc;
+    std::vector<float> x1;
+    fill_planes(rows, cols, w, sc, x1);
+    std::vector<float> x(std::size_t(M) * cols), y(std::size_t(M) * rows), yc(std::size_t(M) * rows);
+    for (int m = 0; m < M; ++m)
+      std::memcpy(x.data() + std::size_t(m) * cols, x1.data(), cols * 4);
+
+    std::int8_t* dw = nullptr;
+    std::uint16_t* dsc = nullptr;
+    float *dx = nullptr, *dy = nullptr;
+    cudaMalloc(&dw, w.size());
+    cudaMalloc(&dsc, sc.size() * 2);
+    cudaMalloc(&dx, x.size() * 4);
+    cudaMalloc(&dy, y.size() * 4);
+    cudaMemcpy(dw, w.data(), w.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(dsc, sc.data(), sc.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice);
+
+    Q8GemmArgs g;
+    g.w = dw;
+    g.sc = dsc;
+    g.x = dx;
+    g.y = dy;
+    g.rows = rows;
+    g.cols = cols;
+    g.M = M;
+    Q8GemmArgs hc = g;
+    hc.w = w.data();
+    hc.sc = sc.data();
+    hc.x = x.data();
+    hc.y = yc.data();
+    q8_gemm_cpu(hc);
+    CHECK(q8_gemm(g, 0) == cudaSuccess);
+    CHECK(cudaDeviceSynchronize() == cudaSuccess);
+    cudaMemcpy(y.data(), dy, y.size() * 4, cudaMemcpyDeviceToHost);
+    double worst = 0;
+    for (std::size_t i = 0; i < y.size(); ++i) {
+      const double den = std::max(1e-6, std::fabs(double(yc[i])));
+      worst = std::max(worst, std::fabs(double(y[i]) - double(yc[i])) / den);
+    }
+    std::printf("  gemm numeric M=%d %dx%d maxrel %.2e  y0 %.5f cpu %.5f\n", M, rows, cols, worst, y[0], yc[0]);
+    CHECK(worst < 2e-3);
+
+    cudaEvent_t s, e;
+    cudaEventCreate(&s);
+    cudaEventCreate(&e);
+    cudaEventRecord(s);
+    for (int i = 0; i < iters; ++i) CHECK(q8_gemm(g, 0) == cudaSuccess);
+    cudaEventRecord(e);
+    CHECK(cudaEventSynchronize(e) == cudaSuccess);
+    float ms = 0;
+    cudaEventElapsedTime(&ms, s, e);
+    const double gbs = (double(w.size()) * iters / 1e9) / (ms / 1e3);
+    const double tok_s = double(M) * iters / (ms / 1e3);
+    std::printf("  gemm M=%d %dx%d  %.2f ms / %d  %.1f GB/s  %.0f tok/s-equiv\n", M, rows, cols, ms, iters, gbs,
+                tok_s);
+
+    Q8GemvArgs v;
+    v.w = dw;
+    v.sc = dsc;
+    v.x = dx;
+    v.y = dy;
+    v.rows = rows;
+    v.cols = cols;
+    cudaEventRecord(s);
+    for (int i = 0; i < iters; ++i)
+      for (int m = 0; m < M; ++m) {
+        v.x = dx + std::size_t(m) * cols;
+        v.y = dy + std::size_t(m) * rows;
+        CHECK(q8_gemv(v, 0) == cudaSuccess);
+      }
+    cudaEventRecord(e);
+    CHECK(cudaEventSynchronize(e) == cudaSuccess);
+    cudaEventElapsedTime(&ms, s, e);
+    const double gbs_v = (double(w.size()) * M * iters / 1e9) / (ms / 1e3);
+    std::printf("  gemv x%d %dx%d  %.2f ms / %d  %.1f GB/s (W reread M times)\n", M, rows, cols, ms, iters, gbs_v);
+    cudaEventDestroy(s);
+    cudaEventDestroy(e);
+    cudaFree(dw);
+    cudaFree(dsc);
+    cudaFree(dx);
+    cudaFree(dy);
+  }
   return failures ? 1 : 0;
 }
