@@ -89,13 +89,14 @@ bool Decoder::build_matmul(const std::vector<TensorSlot>& slots, const std::stri
     if (error) *error = base + ": weight slot missing from the plan";
     return false;
   }
-  if (w->axis != SplitAxis::Input && w->axis != SplitAxis::Output) {
+  if (w->axis != SplitAxis::Input && w->axis != SplitAxis::Output && w->axis != SplitAxis::OutputHead) {
     if (error) *error = base + ": expected a split weight";
     return false;
   }
-  if (w->axis == SplitAxis::Output) {
+  if (w->axis == SplitAxis::Output || w->axis == SplitAxis::OutputHead) {
     // gate/up (R2): the span holds a contiguous ROW range at full columns. Present the view so the
     // existing gemv/cg/sg primitives need no offset logic: span rows, full cols, x untouched.
+    // OutputHead (GDN split): same view — the card's head rows were gathered contiguous at upload.
     out->rows = rows / 2;
     out->cols = cols;
     out->span_cols = cols;

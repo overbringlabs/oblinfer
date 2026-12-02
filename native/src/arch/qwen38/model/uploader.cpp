@@ -68,7 +68,8 @@ bool upload_text_model(const std::filesystem::path& snapshot_dir, TextArena* out
   }
 
   std::string plan_error;
-  const auto planned = plan_placement(std::span<const TensorSize>(sizes.data(), sizes.size()), &plan_error);
+  const auto planned = plan_placement(std::span<const TensorSize>(sizes.data(), sizes.size()), &plan_error,
+                                      gdn_split_enabled());
   if (!planned) return fail(error, "placement: " + plan_error);
   const PlacementPlan& plan = *planned;
 
@@ -121,6 +122,30 @@ bool upload_text_model(const std::filesystem::path& snapshot_dir, TextArena* out
       float value = 0.0f;
       ref.file->read_range(ref->offset, 4, &value);
       arena.scalars.emplace(slot.source, value);
+      return true;
+    }
+    if (slot.axis == SplitAxis::OutputHead) {
+      // GDN head split (plans/20261202_gdn-head-split.md): the [q|k|v] planes cut at HEAD halves —
+      // card d gets rows [q d*Q/2 | k d*Q/2 | v d*V/2] of the plane-concatenated source, gathered
+      // into one contiguous card block in the same [q_h|k_h|v_h] order the card-local body reads.
+      // q:k:v = 1:1:3 of the front dim (LIN_CONV_DIM), so qk_tot = R/5, v_tot = 3R/5.
+      const std::uint64_t R = ref->shape[0];
+      if (R % 10 != 0 || slot.bytes_span[0] != ref->bytes / 2 || slot.bytes_span[1] != ref->bytes / 2)
+        return fail(error, slot.source + ": plane and stored sizes disagree");
+      const std::uint64_t rows = R, row_bytes = ref->bytes / rows;
+      const std::uint64_t qk_half = rows / 10, v_half = 3 * rows / 10, qk_tot = rows / 5;
+      for (int d = 0; d < 2; ++d) {
+        const std::uint64_t run_beg[3] = {std::uint64_t(d) * qk_half, qk_tot + std::uint64_t(d) * qk_half,
+                                          2 * qk_tot + std::uint64_t(d) * v_half};
+        const std::uint64_t run_cnt[3] = {qk_half, qk_half, v_half};
+        std::uint64_t dst_off = 0;
+        for (int r = 0; r < 3; ++r) {
+          requests[d].push_back({ref.file, ref->offset + run_beg[r] * row_bytes, run_cnt[r] * row_bytes,
+                                 base(d) + slot.span_offset[d] + dst_off});
+          dst_off += run_cnt[r] * row_bytes;
+        }
+        placed_bytes += slot.bytes_span[d];
+      }
       return true;
     }
     if (slot.axis != SplitAxis::Input) {

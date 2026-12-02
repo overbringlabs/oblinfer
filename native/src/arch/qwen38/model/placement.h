@@ -35,6 +35,7 @@
 #pragma once
 
 #include <cstdint>
+#include <cstdlib>
 #include <optional>
 #include <span>
 #include <string>
@@ -53,7 +54,17 @@ struct TensorSize {
   std::vector<std::uint64_t> shape;
 };
 
-enum class SplitAxis : std::uint8_t { Replicated, Output, Input };
+enum class SplitAxis : std::uint8_t { Replicated, Output, Input, OutputHead };
+
+// QWEN38_GDN_SPLIT=1 (plans/20261202_gdn-head-split.md): one reader for uploader AND decoder — the
+// placement and the body math MUST agree or the model computes garbage, so the flag lives here.
+inline bool gdn_split_enabled() {
+  static const bool on = [] {
+    const char* e = std::getenv("QWEN38_GDN_SPLIT");
+    return e && e[0] == '1';
+  }();
+  return on;
+}
 
 struct TensorSlot {
   std::string source;
@@ -86,7 +97,8 @@ struct PlacementPlan {
 // Nullopt on a malformed inventory; `error` then names the offending tensor. Checks: every name
 // classifies, no duplicates, every trunk layer present, the MTP block present. The two spans'
 // totals must be equal; a plan that violates it is a defect, not a result.
-std::optional<PlacementPlan> plan_placement(std::span<const TensorSize> tensors, std::string* error);
+std::optional<PlacementPlan> plan_placement(std::span<const TensorSize> tensors, std::string* error,
+                                            bool gdn_split = false);
 
 // The Phase 0 sizes for a whole inventory: shape from the shape's dimensions, bytes from the
 // artifacts the tensors ship (weight_scale_2 marks NVFP4, weight_scale alone FP8) and the stored

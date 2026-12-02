@@ -68,7 +68,26 @@ std::uint64_t align_up(std::uint64_t v, std::uint64_t a) { return (v + a - 1) & 
 // and run the full recurrence over their own copy of the state; a head-aligned plane is a Phase 3
 // choice, priced by the reduction count. lm_head keeps its vocab rows split: whole rows are
 // contiguous, and each card argmaxes its own half, so the merge is two host floats and no round.
-SplitAxis axis_of(const TensorName& n) {
+SplitAxis axis_of(const TensorName& n, bool gdn_split) {
+  // GDN head split (plans/20261202_gdn-head-split.md): with the flag, the GDN planes go per-card
+  // HEADS — q/k/v/z row halves align at the 3:1 v:k head ratio (48->24, 16->8 per card), so card d
+  // owns whole delta-rule heads end to end. InQkv/Conv1d need the plane-aware row gather
+  // (OutputHead); the single-plane ones are plain contiguous row halves (Output). OutProj keeps
+  // its Input split: its column half is exactly the card's v-head block. The old "uneven cut" note
+  // applied to splitting the 16384-row CONCAT; per-plane runs never cut a head.
+  if (gdn_split) {
+    switch (n.projection) {
+      case Projection::InQkv:
+      case Projection::Conv1d: return SplitAxis::OutputHead;
+      case Projection::InZ:
+      case Projection::InA:
+      case Projection::InB:
+      case Projection::ALog:
+      case Projection::DtBias:
+      case Projection::GdnNorm: return SplitAxis::Output;
+      default: break;
+    }
+  }
   switch (n.projection) {
     case Projection::QProj:
     case Projection::KProj:
@@ -176,7 +195,8 @@ std::optional<std::vector<TensorSize>> derived_tensor_sizes(std::span<const std:
   return out;
 }
 
-std::optional<PlacementPlan> plan_placement(std::span<const TensorSize> tensors, std::string* error) {
+std::optional<PlacementPlan> plan_placement(std::span<const TensorSize> tensors, std::string* error,
+                                            bool gdn_split) {
   auto fail = [&](std::string what, std::string reason) {
     if (error) *error = std::move(what) + ": " + std::move(reason);
     return std::optional<PlacementPlan>{};
@@ -234,11 +254,13 @@ std::optional<PlacementPlan> plan_placement(std::span<const TensorSize> tensors,
     slot.parsed = *e.parsed;
     slot.bytes = ts.bytes;
     // A scale with a stored matrix follows its weight's split; a scalar scale replicates.
-    slot.axis = axis_of(slot.parsed);
+    slot.axis = axis_of(slot.parsed, gdn_split);
     if (slot.parsed.artifact != Artifact::Weight && ts.shape.size() < 2) slot.axis = SplitAxis::Replicated;
     if (slot.axis == SplitAxis::Replicated || ts.shape.empty()) {
       slot.bytes_span[0] = slot.bytes_span[1] = ts.bytes;
-    } else if (slot.axis == SplitAxis::Output) {
+    } else if (slot.axis == SplitAxis::Output || slot.axis == SplitAxis::OutputHead) {
+      // OutputHead halves the ROW count too — the difference is only WHICH rows (plane runs), applied
+      // by the uploader's gather.
       if (ts.shape.front() % 2 != 0) return false;
       slot.bytes_span[0] = slot.bytes_span[1] = ts.bytes / 2;
     } else {
