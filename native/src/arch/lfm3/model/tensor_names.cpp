@@ -56,42 +56,72 @@ bool same_shape(const RawTensor& t, const ShapeType& e) {
 } // namespace
 
 std::optional<TensorKey> classify(std::string_view name) {
-  if (name == "token_embd.weight") return TensorKey{Role::TokEmb, -1};
-  if (name == "output_norm.weight") return TensorKey{Role::OutNorm, -1};
-  if (name == "rope_freqs.weight") return TensorKey{Role::RopeFreqs, -1};
+  if (name == "token_embd.weight") return TensorKey{Role::TokEmb, Role::TokEmb, -1};
+  if (name == "output_norm.weight") return TensorKey{Role::OutNorm, Role::OutNorm, -1};
+  if (name == "rope_freqs.weight") return TensorKey{Role::RopeFreqs, Role::RopeFreqs, -1};
 
   std::string_view rest = name;
   int layer = -1;
   if (!starts_blk(rest, layer)) return std::nullopt;
 
-  static const std::map<std::string_view, Role> table = {
-    {"attn_norm.weight", Role::AttnNorm},
-    {"ffn_norm.weight", Role::FfnNorm},
-    {"post_attention_norm.weight", Role::PostAttnNorm},
-    {"post_ffw_norm.weight", Role::PostFfnNorm},
-    {"attn_q.weight", Role::AttnQ},
-    {"attn_k.weight", Role::AttnK},
-    {"attn_v.weight", Role::AttnV},
-    {"attn_output.weight", Role::AttnO},
-    {"attn_gate.weight", Role::AttnGate},
-    {"attn_q_norm.weight", Role::QNorm},
-    {"attn_k_norm.weight", Role::KNorm},
-    {"shortconv.conv.weight", Role::ConvKernel},
-    {"shortconv.in_proj.weight", Role::ConvIn},
-    {"shortconv.out_proj.weight", Role::ConvOut},
-    {"ffn_gate.weight", Role::FfnGate},
-    {"ffn_up.weight", Role::FfnUp},
-    {"ffn_down.weight", Role::FfnDown},
-    {"ffn_gate.scale", Role::Scale},
-    {"ffn_up.scale", Role::Scale},
-    {"ffn_down.scale", Role::Scale},
-    {"ffn_gate.input_scale", Role::InputScale},
-    {"ffn_up.input_scale", Role::InputScale},
-    {"ffn_down.input_scale", Role::InputScale},
+  // {role, base}: base identifies the projection for .scale/.input_scale companions.
+  static const std::map<std::string_view, std::pair<Role, Role>> table = {
+    {"attn_norm.weight", {Role::AttnNorm, Role::AttnNorm}},
+    {"ffn_norm.weight", {Role::FfnNorm, Role::FfnNorm}},
+    {"post_attention_norm.weight", {Role::PostAttnNorm, Role::PostAttnNorm}},
+    {"post_ffw_norm.weight", {Role::PostFfnNorm, Role::PostFfnNorm}},
+    {"attn_q.weight", {Role::AttnQ, Role::AttnQ}},
+    {"attn_k.weight", {Role::AttnK, Role::AttnK}},
+    {"attn_v.weight", {Role::AttnV, Role::AttnV}},
+    {"attn_output.weight", {Role::AttnO, Role::AttnO}},
+    {"attn_gate.weight", {Role::AttnGate, Role::AttnGate}},
+    {"attn_q_norm.weight", {Role::QNorm, Role::QNorm}},
+    {"attn_k_norm.weight", {Role::KNorm, Role::KNorm}},
+    {"shortconv.conv.weight", {Role::ConvKernel, Role::ConvKernel}},
+    {"shortconv.in_proj.weight", {Role::ConvIn, Role::ConvIn}},
+    {"shortconv.out_proj.weight", {Role::ConvOut, Role::ConvOut}},
+    {"ffn_gate.weight", {Role::FfnGate, Role::FfnGate}},
+    {"ffn_up.weight", {Role::FfnUp, Role::FfnUp}},
+    {"ffn_down.weight", {Role::FfnDown, Role::FfnDown}},
+    {"ffn_gate.scale", {Role::Scale, Role::FfnGate}},
+    {"ffn_up.scale", {Role::Scale, Role::FfnUp}},
+    {"ffn_down.scale", {Role::Scale, Role::FfnDown}},
+    {"ffn_gate.input_scale", {Role::InputScale, Role::FfnGate}},
+    {"ffn_up.input_scale", {Role::InputScale, Role::FfnUp}},
+    {"ffn_down.input_scale", {Role::InputScale, Role::FfnDown}},
   };
   const auto it = table.find(rest);
   if (it == table.end()) return std::nullopt;
-  return TensorKey{it->second, layer};
+  return TensorKey{it->second.first, it->second.second, layer};
+}
+
+std::string name_of(Role role, int layer) {
+  const std::string p = layer >= 0 ? "blk." + std::to_string(layer) + "." : "";
+  switch (role) {
+    case Role::TokEmb: return "token_embd.weight";
+    case Role::OutNorm: return "output_norm.weight";
+    case Role::RopeFreqs: return "rope_freqs.weight";
+    case Role::AttnNorm: return p + "attn_norm.weight";
+    case Role::FfnNorm: return p + "ffn_norm.weight";
+    case Role::PostAttnNorm: return p + "post_attention_norm.weight";
+    case Role::PostFfnNorm: return p + "post_ffw_norm.weight";
+    case Role::AttnQ: return p + "attn_q.weight";
+    case Role::AttnK: return p + "attn_k.weight";
+    case Role::AttnV: return p + "attn_v.weight";
+    case Role::AttnO: return p + "attn_output.weight";
+    case Role::AttnGate: return p + "attn_gate.weight";
+    case Role::QNorm: return p + "attn_q_norm.weight";
+    case Role::KNorm: return p + "attn_k_norm.weight";
+    case Role::ConvKernel: return p + "shortconv.conv.weight";
+    case Role::ConvIn: return p + "shortconv.in_proj.weight";
+    case Role::ConvOut: return p + "shortconv.out_proj.weight";
+    case Role::FfnGate: return p + "ffn_gate.weight";
+    case Role::FfnUp: return p + "ffn_up.weight";
+    case Role::FfnDown: return p + "ffn_down.weight";
+    case Role::Scale:
+    case Role::InputScale: return "";
+  }
+  return "";
 }
 
 std::string_view role_name(Role r) {

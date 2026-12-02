@@ -35,11 +35,14 @@ enum class Role : std::uint8_t {
 
 struct TensorKey {
   Role role;
-  int layer = -1;  // -1 for globals
+  Role base = role;  // for Scale/InputScale: the projection the triple hangs off (FfnGate/Up/Down)
+  int layer = -1;    // -1 for globals
 };
 
 // Parses one GGUF tensor name; nullopt for anything outside the grammar above.
 std::optional<TensorKey> classify(std::string_view name);
+// The GGUF name a (role, layer) occupies in a valid file; "" for Scale/InputScale (ambiguous base).
+std::string name_of(Role role, int layer);
 std::string_view role_name(Role r);
 
 // One file entry as the checker sees it (decoupled from the core reader's types on purpose).

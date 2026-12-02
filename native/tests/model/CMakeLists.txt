@@ -128,6 +128,12 @@ ingine_add_test(NAME model_lfm3_names SOURCES test_lfm3_names.cpp LIBS lfm3_name
 ingine_add_test(NAME model_lfm3_data_check SOURCES test_lfm3_data_check.cpp
   LIBS lfm3_names ingine_core TIMEOUT 300)
 
+# Step-4 gate: q8 gemv device-vs-fp64 on synthetic planes, and the loader's converted planes of the
+# REAL ggufs (raw-block fp64 oracle + shared nvfp4 kernel vs its CPU reference). Needs a GPU and the
+# files; skips cleanly without them.
+ingine_add_test(NAME model_lfm3_gemv SOURCES test_lfm3_gemv.cpp
+  LIBS lfm3_gemv lfm3_weights lfm3_names ingine_kernels_quant ingine_core CUDA::cudart GPU TIMEOUT 600)
+
 # The qwen38 placement planner: the tensor-parallel two-span arena from the derived (and, with a
 # names file argument, the real) inventory sizes. The spans' byte totals must be equal, the split
 # must cover every tensor, the 333-tensor vision tower is skipped, and the per-token reduction

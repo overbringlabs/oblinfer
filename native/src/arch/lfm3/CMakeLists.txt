@@ -14,3 +14,15 @@ target_link_libraries(lfm3_data_check PRIVATE lfm3_data)
 add_library(lfm3_names OBJECT model/tensor_names.cpp)
 target_include_directories(lfm3_names PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(lfm3_names PRIVATE lfm3_data)
+
+# Q8_0 decode GEMV over loader planes (the NVFP4 path reuses kernels/quant nvfp4_gemv on the
+# loader-split planes; no new fp4 math here by design). Compiled on every build.
+add_library(lfm3_gemv OBJECT kernels/quant/q8_gemv.cu)
+ingine_cuda_target(lfm3_gemv)
+target_include_directories(lfm3_gemv PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(lfm3_gemv PRIVATE lfm3_data CUDA::cudart)
+
+# GGUF -> device planes loader (host code + cudart memcpy; single-card arena). Needs the core reader.
+add_library(lfm3_weights OBJECT model/weights.cpp)
+target_include_directories(lfm3_weights PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(lfm3_weights PUBLIC ingine_core PRIVATE lfm3_names lfm3_data CUDA::cudart)

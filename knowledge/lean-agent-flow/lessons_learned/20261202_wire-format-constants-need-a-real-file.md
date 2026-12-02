@@ -24,3 +24,12 @@ themselves ("143 nvfp4 tensors" guessed; truth 72, caught by `Counter` dump befo
 
 Evidence: fix in `native/src/core/gguf.{h,cpp}` first commit; `core_gguf` ALL PASS both real files;
 287/431 tensors + type histograms pinned (`native/tests/core/test_gguf.cpp`).
+
+Same-day repeat in the oracle direction (step 4): the q8 GEMV device kernel was correct, but BOTH
+the pack's `q8_gemv_cpu` reference and the test's fp64 oracle omitted the activation multiply
+(`sum(w)` instead of `sum(w*x)`) — agreeing perfectly (0.00e+00) while disagreeing with the kernel
+by 3-70x. Two references written from the same mental model are one reference. Guard added: a GEMV
+test needs at least one input-varying anchor (oracle must consume x; a constant-x degenerate case
+would not have caught this). Rule stands broadened: fixtures AND references are claims — pin at
+least one against an artifact that cannot share the assumption (real file, independent decoder,
+or a value whose shape forces the missing factor to show).
