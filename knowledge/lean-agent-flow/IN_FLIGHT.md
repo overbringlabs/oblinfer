@@ -19,20 +19,19 @@ landed:  M-batch + adversarial review closed (reviews/20261201_*, R-20261201-01)
          (k=3@117k 40.85->75.95), gateup Output-axis split (tg 53.82 > 49.90 A/B-window; pp 121->247
          short), batch1 decode switch (+28.6% eager at depth), unify probe + accept tallies, k decision
          = serve 4 (mid-window 73.81). Bar settled REAL (1760 = cold 116,984 tensor-split).
-next:    Route B strikes banked: pp @117k 179 -> 389 tok/s (2.17x: mma chunk tiles, flash-mma L4
-         flip, kChunkRows 128); tg 56.34 vs llama 49.90. PRODUCT BUG fixed (3293a42): shipped server
-         ran 8-row default ingest = ids-violating at both banked windows — wide chunk is now default.
-         Chained (markers fresh): f-ses4/f-k4mid zero-pin production rows -> FINAL-DONE. Then bf16
-         wire re-price + Fp4Mma probe; then A (batch1 default: margin audit on b1xmma), C (EP/KV).
+next:    B+A+C ALL DELIVERED 2026-12-02: qwen38 pp 179->398 / tg 56.3 @117k (leads llama.cpp 49.90);
+         batch1 default (A closed, e04a869); inkling EP+KV-split verified 311.5 tok/s @250k vs
+         100-120 bar, remote-experts retired. Remaining backlog when you want it: e4m3-k32 bench
+         probe for the fp8 stages, wire round-fusion (5.5us fixed x 192 rounds/token), qwen35moe
+         handoffs to me if leverexec wants a second pair of eyes. Otherwise: idle-watching, cards free.
 aware:   INCIDENT resolved 18:1x: my h-k4mid run spin-hung 04:31->18:14 HOLDING /tmp/supra-gpu.lock —
          blocked leverexec's model_qwen35moe_bench (flock queue) and my own inkling baseline for the
          whole afternoon. Killed (mine), rerun queued with timeout 1200 + clean rebuild (suspect:
          partial-rebuild ABI after a decoder.h member add). Chains I queue now ALWAYS carry a
          timeout. Sorry for the stolen hours — cards are yours between my runs, say so here.
-gpu-window: ship-check + NR + fence chains COMPLETE (grid in todo 20261130_verify; markers all
-         fresh-named). Currently holding ONE run: unify-depth-bits2 (~17 min). Otherwise cards FREE —
-         chunk4 step 5, take the gaps, say so in your block and I will not queue over you. Heads-up:
-         supra all-target builds RED at kernels_qwen35moe_batch_chain; build by target name.
+gpu-window: ALL my chains complete (markers B1CHECK/B1FIX/INK1/INK2 + hkm DONE; every run now
+         timeout-wrapped post-incident). CARDS FREE — chunk4/leverexec take them at will; if I
+         resume backlog work I will re-claim here first. Unpushed: 41 commits since last push.
 ```
 
 ```

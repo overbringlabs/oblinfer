@@ -42,6 +42,13 @@ get here".
 
 ## Last completed
 
+- 2026-12-02: `inkling-native` **route C baseline VERIFIED at the bar** (agent qwen38-parity). First
+  inkling measurement on the symmetric pair, fresh tree (~/work/ob-ingine, isolated build dir).
+  Manifest profile (EP 64/64 + KV-head split + DSpark, 262k ctx): **311.5 tok/s user-visible decode
+  @250k** (bar 100-120, 2.6x), prefill 2566 tok/s, 7.08 tok/verify. EP64 WITHOUT kv_split OOMs at
+  262k — kv-split is a fit prerequisite, not a tunable. Legacy --remote-experts placement: 189.8
+  (-39%), asymmetric-era shape confirmed dead on equal cards. AGENTS.md "Implement EP then KV-head
+  split" retires: shipped shape already wins, profile validated with numbers.
 - 2026-12-02: `qwen35moe` **lever map executed** — panel (agent leverexec, 22d2a31) + isolation + ship (2d3dce3).
   Shipped: case-3 dispatch (verify step @258048 **-16.6%**, n=3 pricing honest), verify-pair grid on x
   (-1.5..-4.8% at depth, ids bitwise), test links + cost-loop truth. Killed by measurement: batch-at-1
