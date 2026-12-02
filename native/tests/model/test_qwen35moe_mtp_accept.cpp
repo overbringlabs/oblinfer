@@ -673,6 +673,38 @@ bool spec_depth_case(qwen::Decoder& decoder, qwen::MtpDrafter& drafter, const st
                 ingest_ms + first_step, gen / (ms / 1000.0), ms / gen);
   }
 
+  // ---- the batch path alone ----
+  // QWEN35MOE_SPEC_ORACLE=k: walk the plain decode's own tokens in blocks of k+1 rows — the layout a verify
+  // round leaves when every candidate is accepted — and compare what the batch path predicts with what the
+  // sequential path predicted. No drafter, no checkpoint, no replay, no recorded inputs: ids that differ here
+  // are the batch kernels' arithmetic, not the accept loop's bookkeeping.
+  if (const char* orc = std::getenv("QWEN35MOE_SPEC_ORACLE")) {
+    const int k = std::max(1, std::atoi(orc));
+    if (!decoder.restore_anchor_gdn(error)) return false;
+    std::vector<int> got{seed};
+    int at = -1;
+    for (int p = 1; p + k < gen && int(got.size()) < gen; p += k + 1) {
+      std::vector<int> ids(std::size_t(k) + 1, 0), nxt(std::size_t(k) + 1, -1);
+      for (int i = 0; i <= k; ++i) ids[std::size_t(i)] = plain[std::size_t(p + i - 1)];
+      if (!decoder.step_batch(ids.data(), k + 1, depth + p - 1, nxt.data(), error)) return false;
+      for (int i = 0; i <= k && p + i < gen; ++i) {
+        got.push_back(nxt[std::size_t(i)]);
+        if (at < 0 && nxt[std::size_t(i)] != plain[std::size_t(p + i)]) at = int(got.size()) - 1;
+      }
+    }
+    std::printf("  depth %-7d batch-path-only (k=%d, %d tokens): ", depth, k, int(got.size()));
+    if (at < 0) {
+      std::printf("ids equal to the plain decode\n");
+    } else {
+      std::printf("ids DIFFER from the plain decode, first at token %d (%d vs %d)\n", at, got[std::size_t(at)],
+                  plain[std::size_t(at)]);
+    }
+    std::fflush(stdout);
+    // The control stands in for the loop arms: the loop would walk the same positions through the batch path
+    // again, and this line is only worth reading on its own.
+    return at < 0;
+  }
+
   // ---- loop on ----
   if (!decoder.restore_anchor_gdn(error)) return false;
   std::vector<int> spec;

@@ -2587,6 +2587,21 @@ void Decoder::ensure_gdn_checkpoint() {
   gdn_ckpt_ready_ = true;
 }
 
+// Measurement knob (QWEN35MOE_TOPDUMP): print the two largest logits of a row. It tells an id flip that came
+// from a near-tie (a hair-wide gap: the two paths round differently) from one that came from the trunk actually
+// disagreeing (a wide gap: state or values differ). Off unless asked for, and it costs a full row readback.
+static void top2_dump(const char* path, int pos, int row, const float* logits, int index) {
+  if (!std::getenv("QWEN35MOE_TOPDUMP")) return;
+  int second = index == 0 ? 1 : 0;
+  for (int i = 0; i < VOCAB; ++i) {
+    if (i == index) continue;
+    if (logits[i] > logits[second]) second = i;
+  }
+  std::printf("[top2] %-10s pos=%-7d row=%d argmax=%d:%.9g second=%d:%.9g gap=%.4g\n", path, pos, row, index,
+              logits[index], second, logits[second], logits[index] - logits[second]);
+  std::fflush(stdout);
+}
+
 bool Decoder::checkpoint_gdn(std::string* error) {
   try {
     ensure_gdn_checkpoint();
@@ -5381,6 +5396,13 @@ bool Decoder::step_batch(const int* ids, int n, int pos, int* next_tokens, std::
       read_back(batch_logits_host_.data(), ba_.logits, std::size_t(n) * VOCAB * 4);
       read_back(batch_residual_host_.data(), ba_.x, std::size_t(n) * HIDDEN * 4);
     }
+    if (std::getenv("QWEN35MOE_TOPDUMP")) {
+      std::vector<float> rows(std::size_t(n) * VOCAB);
+      read_back(rows.data(), ba_.logits, rows.size() * 4);
+      for (int j = 0; j < n; ++j) {
+        top2_dump("verify", pos + j, j, rows.data() + std::size_t(j) * VOCAB, next_tokens[j]);
+      }
+    }
     return true;
   } catch (const std::exception& e) {
     if (error) *error = e.what();
@@ -5911,6 +5933,7 @@ bool Decoder::step(int token, int pos, int* next_token, std::string* error) {
     int index = 0;
     read_back(&index, argmax_dev_, 4);
     read_back(logits_host_.data(), logits_, std::size_t(VOCAB) * 4);
+    top2_dump("step", pos, 0, logits_host_.data(), index);
     if (std::getenv("QWEN35MOE_HASH")) {
       // Measurement knob: a per-step FNV-1a over the full logits, to localize where two identical
       // trunks first disagree at the head without shipping the 600 KB stream anywhere.

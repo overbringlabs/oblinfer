@@ -65,6 +65,21 @@ as future ids-file inputs.
 - NEW DEFECT A (deterministic): fixed-k arm `prose_weather` k=1 breaks ids vs plain decode at token 108
   (256 vs 256; loop 3229 vs plain 18632), re-run identical, adaptive arm of same prompt passes —
   spec-k=1 should be near-trivial; engine untouched, repro = spec_prose2_q256 sequence.
+  ROOT-CAUSED 2026-12-03 (agent qwen35moe-defectclose, lesson L-20261203-01): not the accept loop, not
+  k-specific. At HEAD (`git diff 124bd72..HEAD -- native/src/arch/qwen35moe` = empty) the loop arm breaks at
+  output token 32 = position 164 in EVERY arm — adaptive (152 rounds), fixed k=3 (120), rerun-rollback (20
+  rounds + 220 plain steps) — same index, same pair (loop 26957 / plain 11592), so it is position-determined,
+  not round-determined. The sweep never ran in these reproductions: it aborts behind the failing loop arm.
+  New harness control `QWEN35MOE_SPEC_ORACLE=k` (batch path alone — the plain tokens through `step_batch`
+  blocks, no drafter, no checkpoint, no replay, no recorded inputs) breaks at the same token 32 at k=1 and
+  k=3 → the verify path's arithmetic, not `spec_generate`. `QWEN35MOE_TOPDUMP=1` gives the mechanism: at
+  pos 164 the sequential top-2 gap is 1.4e-3 (8e-5 rel) while the verify row's logits sit 7e-3 (4e-4 rel)
+  off the sequential ones — a near-tie crossed by per-position batch-vs-step noise (residual row 0: 5e-6 rel;
+  recurrent-state outliers after one batch row: gdn 6e-5, conv 1.5e-4). `SKIP_MOE=1` or `SKIP_ATTN=1` makes
+  the batch-only arm id-equal for all 255 tokens, so the noise lives in the verify-width MoE and attention
+  kernels (`kernels/batch/batch_gdn.h:15-17` already says the recurrence agrees "to fp32 rounding, not
+  bitwise"). NOT FIXED: bitwise parity between the verify and sequential paths is a numerics-by-design change
+  with a verify-throughput cost — ruling needed (todo/20261202_lever-exec-open-defects.md item 1).
 - NEW DEFECT B (policy): `choose_drafts` collapses to plain on prose (0/3 accepted in warmup_rounds=2,
   alpha_hat has no prior) — over-drafts-or-never semantics starved; adaptive beat fixed nowhere on
   prose, matched/beat on code (273.6).

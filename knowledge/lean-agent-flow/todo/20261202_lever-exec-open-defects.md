@@ -19,6 +19,22 @@ Four named items from the lever-exec panel (`reviews/20261201_qwen35moe-lever-ex
    mislabeled the failure as older. mtp_accept ALL PASS after the fix; the k-sweep (#7) and step-5
    spec gates are unblocked. Lesson for controls: a pre-existing verdict must control every file the
    error label lives in, not just the session's latest diff.
+   DEFECT A (the k-sweep's NEW DEFECT A, reviews/20261201_qwen35moe-pp-tg-lever-map.md) ROOT-CAUSED
+   2026-12-03 (agent qwen35moe-defectclose, lesson L-20261203-01): it is the verify path's arithmetic, not the
+   accept loop's bookkeeping. Every loop arm (adaptive, fixed k=3, rerun-rollback) breaks at the same output
+   token 32 = position 164 on prose_weather, and so does the new batch-path-only control arm
+   (`QWEN35MOE_SPEC_ORACLE=k`, no drafter/checkpoint/replay/record) at k=1 and k=3. Cause: batch-vs-sequential
+   logit noise ~4e-4 relative at that row against a top-2 gap of 8e-5 — a near-tie flip, carried by the
+   verify-width MoE and attention kernels (with `SKIP_MOE` or `SKIP_ATTN` the control arm is id-equal for all
+   255 tokens). NOT FIXED: no numeric change was made, none is small. RULING NEEDED, two ways:
+   (a) restate the spec gate as tolerance-based (ids equal until the first near-tie; report the flip distance
+   per prompt) and keep verify fast; (b) a parity pass that makes the verify-width stages bitwise-equal to
+   the single-token ones, stage by stage from the biggest contributor, paid in verify throughput. The house
+   stance is that the verify path is not a second decode implementation (LESSONS_LEARNED, 2026-12-01, qwen38
+   row — its body file is missing), so (b) is what keeps spec-on byte-identical to spec-off. Recommendation:
+   (a) now plus spec left off by default — the same
+   k-sweep measured spec at 258k as net-NEGATIVE for prose (0.98x) and only 1.09-1.24x for code, so nothing
+   ships that parity is blocking; take (b) up only when a product surface wants spec on at product depth.
 2. **chunk_trunk layer-mode row-0 flake — CONFIRMED RACE at max context (2026-12-02, later same day)**:
    the "unreproduced" downgrade below was wrong at its depth sample. The panel's failure REPRODUCED at
    DEPTHS=258048 (ldec_layer_258048: `row 0 1.1e-01`, FAIL first-cache-block), while 3 further 258k
@@ -38,6 +54,11 @@ Four named items from the lever-exec panel (`reviews/20261201_qwen35moe-lever-ex
    the two observed fails were both first-block row 0, i.e. the chunk bridge's first crossing at
    layer 20 on a cold allocator; (3) `chunk x out`-adjacent copies gated on `dev1_ != dev0_` that
    allocate-or-skip depending on collapse state (the exact class the lesson names).
+   PARTIAL AUDIT (2026-12-02, parent): suspect (3)'s two `balanced`-path bridges (`decoder.cu:4671-4676`
+   and `:4770-4778`) are event-ordered correctly and do NOT run in layer mode — eliminated. Remaining
+   surface: the layer-mode chunk bridge itself, added in `git show 28ec6e5` (not yet read), plus the
+   first-block stage/scratch allocation timing at max ctx. k-sweep agent runs concurrently (result will
+   land in reviews via its report).
 3. **P5a alignment**: the CP ring plumbing is fine but `cp_async8` (`prefill_tile.cuh:207`) needs an
    8-byte global source and e4m3 dense tensor bases are 4-aligned (chain harness prints
    `ALIGN ... align=4`). Two cures, decision needed when someone takes the pp work: (a) align e4m3
