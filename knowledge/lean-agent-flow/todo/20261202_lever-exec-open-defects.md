@@ -28,6 +28,16 @@ Four named items from the lever-exec panel (`reviews/20261201_qwen35moe-lever-ex
    with HASH+LAYERDBG armed, self-stopping on FAIL (`/tmp/hunt_*.log` on supra); the captured stage
    trace localizes the block. Serve-config flip stays gated on this.
    (Prior downgrade note kept for history: 6x4096 + 4x131072 clean, PREFILL=batch caveat.)
+   Blind tally final: 2 fails / ~31 full-condition runs; armed (HASH+LAYERDBG) 0/8 — probe syncs close
+   the window, so next session should instrument WITHOUT adding stream-ordering syncs (device-sync the
+   driver's readback point only, or capture post-hoc via a ring buffer written but never awaited).
+   Audit entry points, in priority order: (1) the block-boundary role-collapse invariant of
+   L-20261201-03 — `dev1_/dev0_` alternately re-collapsed by `reseed_span0` vs `activate_layer`, with
+   `ensure_batch`'s and `prepare_batch_graph`'s pair checks evaluated at different moments than the
+   chunk path's; (2) the 258048-specific layout: capacity ladder bands/splits differ only at max ctx —
+   the two observed fails were both first-block row 0, i.e. the chunk bridge's first crossing at
+   layer 20 on a cold allocator; (3) `chunk x out`-adjacent copies gated on `dev1_ != dev0_` that
+   allocate-or-skip depending on collapse state (the exact class the lesson names).
 3. **P5a alignment**: the CP ring plumbing is fine but `cp_async8` (`prefill_tile.cuh:207`) needs an
    8-byte global source and e4m3 dense tensor bases are 4-aligned (chain harness prints
    `ALIGN ... align=4`). Two cures, decision needed when someone takes the pp work: (a) align e4m3
