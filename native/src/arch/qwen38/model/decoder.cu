@@ -1430,11 +1430,16 @@ bool Decoder::step_batch(const int* ids, int n, int pos, int* next, std::string*
 }
 
 bool Decoder::step(int token, int pos, int* next_token, std::string* error) {
-  // Item 5 slice 1 (reviews/20261201): QWEN38_DECODE_BATCH1=1 routes plain decode through the batch
-  // chain at n=1, so spec-vs-plain identity becomes structural along the scalar-vs-batch axis (the
-  // unify4 A-vs-B term, 2.3%/token tie rate). Eager only — step_batch refuses capture, and the raw
-  // batch path measured +30% over scalar (56.2 vs 43.0); the graphed step stays the default.
-  static const bool batch1 = std::getenv("QWEN38_DECODE_BATCH1") != nullptr;
+  // Item 5 slice 1 (reviews/20261201) -> DEFAULT ON 2026-12-02 (route A, D-20261201-02): plain decode
+  // runs the batch chain at n=1, making spec-vs-plain identity structural on the scalar-vs-batch
+  // axis (unify's A-vs-B term) and eager decode +30% (56.2 vs 43.0). Production gate: b1-margins,
+  // zero pins, ALL PASS identity -1, margins 0.037/0.055 vs the ~0.02 deep family delta.
+  // QWEN38_DECODE_BATCH1=0 opts back to the scalar chain (bisection instrument kept). Eager only —
+  // step_batch refuses capture; the graph path never sees this.
+  static const bool batch1 = [] {
+    const char* e = std::getenv("QWEN38_DECODE_BATCH1");
+    return !(e && e[0] == '0');
+  }();
   if (batch1 && !capturing_) return step_batch(&token, 1, pos, next_token, error);
   try {
     capture_ = LayerCapture{};

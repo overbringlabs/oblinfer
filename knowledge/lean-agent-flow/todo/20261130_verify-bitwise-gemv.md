@@ -133,6 +133,16 @@ need plain==verify same-chain bitwise INCLUDING the spec harness asymmetries —
 curiosity; no shipped config depends on it. Batch1 ship decision (slice 3) must run THIS audit on
 b1xmma before defaulting.
 
+## Route A gate cleared 2026-12-02: batch1 default-ready
+
+b1-margins (production defaults, zero pins beyond ids, QWEN38_DECODE_BATCH1=1, mid): ALL PASS
+identity -1; spec min margin 0.0369 / plain 0.0547 at L+35 (2-3x the ~0.02 deep family delta);
+eager greedy 47.82 tok/s (+18% vs scalar 40.96), spec 70.91 unchanged. Graph-vs-eager decided
+(eager wins, prior leg); the P1 mixed-family flag is drafter-stats bookkeeping only — verify stays
+exact. Fp4Mma probe rejected in between (f563970: no rate win, e2m1 act-quant collapses margins to
+0.0026) — act-quant is the poison, tile-rate is not. Batch1 flips to default on the decode path;
+battery + k-rows re-anchor after; then C (EP/KV-split per D-20261201-02).
+
 Probe-bug ledger for this leg (all mine, all caught by data): shapes-mixed unify depth runs (mma
 default poisoned the instrument), stale acts_ capture under b1, device-pointer host scan segfault,
 samepass boundary-checkpoint clobber (arm reordering fixed), and the pkill self-kill x2 — recorded
