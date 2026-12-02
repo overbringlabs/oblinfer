@@ -49,6 +49,26 @@ reviewer's arithmetic; file:lines are theirs, spot-verified where load-bearing.
 - The pp story: no single lever closes 0.75x. #3/#8/#9/#10 each address the same measured anatomy (dense-on-card-0 + attention at ~55% roofline + wire 21 ms); order them by the two cheap benches (#3's attribution run, #9's ep-vs-layer row) before writing kernels.
 - Cross-reviewer disagreements are named in-line (#4, #9) — each resolves with one existing-binary run; none blocks another.
 
+## Measured: the real-alpha k-sweep (agent, 2026-12-02, commit 124bd72)
+
+Harness truth found while running it: `SPEC_GEN` exists (gen is not hard-coded — ran 256), but there is
+NO ids-file input and `SPEC_PROMPT` ignores `SPEC_DEPTHS` — "real prompt at depth" is a harness FEATURE,
+not a knob. Anchor prompt dumps banked to `~/keep/qwen35moe-sweep/` (prose_city/weather/bread/explore)
+as future ids-file inputs.
+
+- E-saturation correction VINDICATED: at gen=256, E' tracks theory (k+1 at alpha=1, peaking 6.51/6.68
+  at k=6/7 @258k); the old 6.40 plateau was pure window artifact (plans:203-210 corrected).
+- Depth cost curves (cyclic prompt, alpha=1): verify slope +2.0 / +2.6 / +3.7 ms/row at 32k/131k/258k;
+  draft inflates 0.6 -> 1.5 ms/draft with depth. Recommended fixed k = **3 at every depth**; k>3 buys
+  only cost. Real-alpha short runs project spec at 258k as NET-NEGATIVE for prose (0.98x plain) and
+  ~1.09-1.24x for code — content decides whether spec helps at product depth.
+- NEW DEFECT A (deterministic): fixed-k arm `prose_weather` k=1 breaks ids vs plain decode at token 108
+  (256 vs 256; loop 3229 vs plain 18632), re-run identical, adaptive arm of same prompt passes —
+  spec-k=1 should be near-trivial; engine untouched, repro = spec_prose2_q256 sequence.
+- NEW DEFECT B (policy): `choose_drafts` collapses to plain on prose (0/3 accepted in warmup_rounds=2,
+  alpha_hat has no prior) — over-drafts-or-never semantics starved; adaptive beat fixed nowhere on
+  prose, matched/beat on code (273.6).
+
 ## Measured (2026-12-02, agent leverexec + parent) — verdicts against the claims
 
 | lever | claim | measured | disposition |
