@@ -310,7 +310,8 @@ int main(int argc, char** argv) {
         runs_text += buf;
       }
       const std::string spec_json =
-          spec ? "{\"rounds\": " + std::to_string(st.spec_rounds) + ", \"accepted\": " + std::to_string(st.spec_accepted) + "}"
+          spec ? "{\"rounds\": " + std::to_string(st.spec_rounds) + ", \"drafted\": " +
+                     std::to_string(st.spec_drafted) + ", \"accepted\": " + std::to_string(st.spec_accepted) + "}"
                : "{}";
       if (json.size() > 1) json += ", ";
       json += "\"" + name + "\": {\"decode_tok_s\": " + py_float(med) + ", \"runs\": [" + runs_json +

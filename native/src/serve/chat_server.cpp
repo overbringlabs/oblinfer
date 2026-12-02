@@ -109,7 +109,7 @@ Json timings(const Exchange& x) {
   const int prefilled = std::max(0, prompt - cached);
   const double prompt_s = st ? st->prefill_seconds : 0;
   const double decode_s = st ? st->decode_seconds : 0;
-  const int draft_n = st ? st->spec_accepted + st->spec_rounds : 0;
+  const int draft_n = st ? st->spec_drafted : 0;
   const int draft_ok = st ? st->spec_accepted : 0;
   Json t{{"prompt_n", prefilled},
          {"prompt_ms", prompt_s * 1e3},

@@ -97,6 +97,7 @@ struct GenerateStats {
   Reuse reuse = Reuse::None;
   double prefill_seconds = 0, decode_seconds = 0;
   int spec_rounds = 0, spec_accepted = 0;
+  int spec_drafted = 0;  // draft tokens proposed by the drafter, the honest acceptance denominator
   std::vector<SpecRoundRecord> spec_trace;  // forced replay only
   // Images: tokens of the prompt's images, how many images the vision tower encoded for this request (those
   // not inside the reused prefix) and its time (part of prefill_seconds).

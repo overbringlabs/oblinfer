@@ -129,6 +129,17 @@ void emit_stop_case() {
   CHECK(r.accepted == 1);
 }
 
+void json_line_case() {
+  Stub stub;
+  stub.samples = {8, 9, 10, 11};
+  const std::vector<int32_t> drafts = {8, 9, 10};
+  const DraftRound r = verify_draft_round(drafts, kBonus, kPos, 10, stub.step(), stub.is_stop(), stub.emit());
+  const std::string line = spec_round_json(drafts, kBonus, kPos, r);
+  CHECK(line ==
+        "{\"pos\":10,\"width\":3,\"bonus\":7,\"drafts\":[8,9,10],\"targets\":[8,9,10,11],\"accepted\":3,"
+        "\"rejected_at\":-1,\"stepped\":[10,11,12,13],\"next\":11}");
+}
+
 }  // namespace
 
 int main() {
@@ -138,6 +149,7 @@ int main() {
   stop_draft_case();
   room_limited_case();
   emit_stop_case();
+  json_line_case();
   std::printf("nemotron_h spec round: ok\n");
   return 0;
 }

@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <fstream>
 #include <memory>
 #include <mutex>
 #include <numeric>
@@ -166,6 +167,9 @@ class NemotronGenerator final : public Generator {
     std::lock_guard<std::mutex> lock(mutex_);
     Sampler sampler(sampling);
     GenerateStats stats;
+    std::ofstream trace_out;
+    if (const char* path = std::getenv("NEMOTRON_H_SPEC_TRACE"); path != nullptr && *path != '\0')
+      trace_out.open(path, std::ios::app);
     stats.prompt_tokens = static_cast<int>(ids.size());
     auto begin = Clock::now();
     if (ids.size() > 1)
@@ -222,6 +226,8 @@ class NemotronGenerator final : public Generator {
                 return !client_stop;
               });
           stats.spec_accepted += round.accepted;
+          stats.spec_drafted += width;
+          if (trace_out) trace_out << spec_round_json(drafts, next, pos, round) << std::endl;
           next = round.next;
           pos += static_cast<std::int64_t>(round.stepped.size());
           if (client_stop) break;
@@ -229,6 +235,7 @@ class NemotronGenerator final : public Generator {
           int32_t draft = 0;
           mtp_->draft(nullptr, aux.data(), token, pos, &draft, nullptr);
           ++stats.spec_rounds;
+          ++stats.spec_drafted;
           if (draft == next) {
             next = forced(sampling, produced, sampler.draw(logits));
             ++stats.spec_accepted;

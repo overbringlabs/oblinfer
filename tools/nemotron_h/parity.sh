@@ -68,6 +68,7 @@ LOG="$LOG_DIR/$LABEL.log"
 OUT="$REPORT_DIR/$LABEL.json"
 
 SERVER_PID=
+TRACE_ARGS=()
 cleanup() {
   if [[ -n $SERVER_PID ]] && kill -0 "$SERVER_PID" 2>/dev/null; then
     kill -TERM "$SERVER_PID" 2>/dev/null || true
@@ -139,8 +140,14 @@ else
     ARGS+=(--spec)
     export NEMOTRON_H_LOAD_DRAFTER=1
     export NEMOTRON_H_DFLASH_SNAPSHOT="$DFLASH_SNAPSHOT"
+    # One JSONL line per draft round, next to the report, so a zero-acceptance row can be diagnosed without
+    # another GPU run.
+    SPEC_TRACE=${SPEC_TRACE:-${OUT%.json}.spec-trace.jsonl}
+    rm -f "$SPEC_TRACE"
+    export NEMOTRON_H_SPEC_TRACE="$SPEC_TRACE"
+    TRACE_ARGS=(--spec-trace "$SPEC_TRACE")
   else
-    unset NEMOTRON_H_LOAD_DRAFTER NEMOTRON_H_DFLASH_SNAPSHOT
+    unset NEMOTRON_H_LOAD_DRAFTER NEMOTRON_H_DFLASH_SNAPSHOT NEMOTRON_H_SPEC_TRACE
   fi
   echo "parity.sh: $LABEL -> $INGINE_SERVE ${ARGS[*]}" | tee "$LOG"
   "$INGINE_SERVE" "${ARGS[@]}" >>"$LOG" 2>&1 &
@@ -166,6 +173,6 @@ fi
 TOKENIZER_ARG=()
 [[ $ENGINE == ingine ]] && TOKENIZER_ARG=(--tokenizer "$MODEL_DIR/tokenizer.json")
 "$PYTHON" "$HERE/measure.py" --engine "$ENGINE" --model "$MODEL" --context "$CONTEXT" --spec "$SPEC" \
-    --base-url "http://$HOST:$PORT" --out "$OUT" "${TOKENIZER_ARG[@]}"
+    --base-url "http://$HOST:$PORT" --out "$OUT" "${TOKENIZER_ARG[@]}" "${TRACE_ARGS[@]}"
 
 echo "parity.sh: wrote $OUT"

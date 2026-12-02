@@ -155,6 +155,38 @@ git add native/src/arch/nemotron_h/model/spec_round.h native/src/arch/nemotron_h
 git commit -m "nemotron_h: align DFlash anchor and verification positions"
 ```
 
+### Task 1b: Acceptance counters and one-run trace
+
+**Files:**
+- Modify: `native/include/ingine/generator.h`, `native/src/arch/nemotron_h/model/generator.cpp`
+- Modify: `native/src/serve/chat_server.cpp`, `native/apps/bench/main.cpp`
+- Modify: `tools/nemotron_h/measure.py`, `tools/nemotron_h/parity.sh`
+- Modify: `native/src/arch/nemotron_h/model/spec_round.h`, `native/tests/model/test_nemotron_h_spec_round.cpp`
+
+- [ ] **Step 1: Count drafted tokens**
+
+`GenerateStats::spec_drafted`, incremented by the draft width per DFlash round (one per MTP round).
+`chat_server.cpp` reports `draft_n = spec_drafted`; the old `accepted + rounds` denominator understated drafts by
+the block width, so every prior ingine acceptance ratio is inflated and must not be compared with new rows.
+
+- [ ] **Step 2: One JSONL line per round**
+
+`NEMOTRON_H_SPEC_TRACE=<path>` makes the generator append
+`{"pos","width","bonus","drafts","targets","accepted","rejected_at","stepped","next"}` per round, flushed. `DraftRound`
+carries the target samples in `samples`. `parity.sh` writes it next to the report
+(`<report>.spec-trace.jsonl`) and `measure.py` records `spec_trace: {path, rounds}`.
+
+- [ ] **Step 3: Mark prompt provenance**
+
+`measure.py` rows carry `prompt_source` (`token_ids` for llama, `chat_text` for ingine) and
+`prompt_comparable` (true only for token-id rows), so a mixed-engine comparison cannot silently pass.
+
+- [ ] **Step 4: Gates and commit**
+
+`cmake --build native/build-nh --target model_nemotron_h_spec_round nemotron_h_model ingine-serve`,
+`ctest -R '^model_nemotron_h_spec_round$'`, `bash -n tools/nemotron_h/parity.sh`,
+`python3 -m py_compile tools/nemotron_h/measure.py`, `git diff --check`. Commit.
+
 ### Task 2: One GPU acceptance row (blocked until operator greenlight)
 
 **Files:**
@@ -171,8 +203,8 @@ LOAD_TIMEOUT=900 LOG_DIR=/tmp/opencode/nh-spec/logs bash tools/nemotron_h/parity
 
 - [ ] **Step 3: Record the evidence**
 
-Print the JSON row. Record command, report path, `draft_n`, `draft_n_accepted`, `acceptance`, `decode_tok_s`, and
-peak VRAM in `PROGRESS.md`.
+Print the JSON row. Record command, report path, `draft_n`, `draft_n_accepted`, `acceptance`, `decode_tok_s`, peak
+VRAM, and the spec trace path in `PROGRESS.md`.
 
 - [ ] **Step 4: Decide the next step**
 

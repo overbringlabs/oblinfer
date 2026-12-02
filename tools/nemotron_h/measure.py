@@ -146,6 +146,7 @@ def main():
     ap.add_argument("--base-url", default="http://127.0.0.1:8936")
     ap.add_argument("--tokenizer", help="model tokenizer.json; required to size ingine chat prompts")
     ap.add_argument("--n-predict", type=int, default=32)
+    ap.add_argument("--spec-trace", help="JSONL trace written by the engine for this row")
     ap.add_argument("--timeout", type=float, default=7200.0)
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
@@ -180,6 +181,16 @@ def main():
     usage = response.get("usage") or {}
     prompt_n, predicted_n, prompt_ms, prefill, decode, draft_n, draft_ok = timing_values(timings, usage)
 
+    spec_trace = None
+    if args.spec_trace:
+        rounds = 0
+        try:
+            with open(args.spec_trace) as fh:
+                rounds = sum(1 for _ in fh)
+        except OSError:
+            pass
+        spec_trace = {"path": args.spec_trace, "rounds": rounds}
+
     row = {
         "engine": args.engine,
         "model": args.model,
@@ -194,6 +205,10 @@ def main():
         "predicted_tokens": predicted_n,
         "draft_n": draft_n,
         "draft_n_accepted": draft_ok,
+        # llama rows send raw token ids and can be replayed anywhere; ingine rows send rendered chat text.
+        "prompt_source": "token_ids" if args.engine == "llama" else "chat_text",
+        "prompt_comparable": args.engine == "llama",
+        "spec_trace": spec_trace,
         "elapsed_s": round(elapsed, 2),
         "base_url": args.base_url,
         "measured_at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),

@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <functional>
 #include <span>
+#include <string>
 #include <vector>
 
 namespace ingine::arch::nemotron_h {
@@ -16,6 +17,7 @@ namespace ingine::arch::nemotron_h {
 struct DraftRound {
   std::vector<int32_t> emitted;   // tokens delivered to the client, in order
   std::vector<int64_t> stepped;   // positions the trunk actually processed
+  std::vector<int32_t> samples;   // step results in order: sample i is compared to draft i
   int32_t next = 0;               // the token the caller emits on its next iteration
   int accepted = 0;               // drafts that matched the target, bonus excluded
   int rejected_at = -1;           // index of the first rejected draft, -1 when none
@@ -43,6 +45,7 @@ inline DraftRound verify_draft_round(std::span<const int32_t> drafts, int32_t bo
   }
   round.stepped.push_back(bonus_pos);
   int32_t want = step_and_sample(bonus, bonus_pos, static_cast<int>(round.emitted.size()));
+  round.samples.push_back(want);
   for (std::size_t i = 0; i < drafts.size(); ++i) {
     if (drafts[i] != want) {
       round.next = want;
@@ -58,9 +61,29 @@ inline DraftRound verify_draft_round(std::span<const int32_t> drafts, int32_t bo
     const int64_t at = bonus_pos + 1 + static_cast<int64_t>(i);
     round.stepped.push_back(at);
     want = step_and_sample(drafts[i], at, static_cast<int>(round.emitted.size()));
+    round.samples.push_back(want);
   }
   round.next = want;
   return round;
+}
+
+// One JSON line per round for `NEMOTRON_H_SPEC_TRACE`: the drafts, the target samples they were compared to, and
+// where the first mismatch happened. Numbers only, so no escaping is needed.
+inline std::string spec_round_json(std::span<const int32_t> drafts, int32_t bonus, int64_t bonus_pos,
+                                   const DraftRound& round) {
+  const auto list = [](const auto& values) {
+    std::string out = "[";
+    for (std::size_t i = 0; i < values.size(); ++i) {
+      if (i != 0) out += ',';
+      out += std::to_string(values[i]);
+    }
+    return out + "]";
+  };
+  return "{\"pos\":" + std::to_string(bonus_pos) + ",\"width\":" + std::to_string(drafts.size()) +
+         ",\"bonus\":" + std::to_string(bonus) + ",\"drafts\":" + list(drafts) + ",\"targets\":" +
+         list(round.samples) + ",\"accepted\":" + std::to_string(round.accepted) +
+         ",\"rejected_at\":" + std::to_string(round.rejected_at) + ",\"stepped\":" + list(round.stepped) +
+         ",\"next\":" + std::to_string(round.next) + "}";
 }
 
 }  // namespace ingine::arch::nemotron_h
