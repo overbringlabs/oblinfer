@@ -478,7 +478,8 @@ int main(int argc, char** argv) {
   }  // !timing_only
 
   // ---- 3. cost ----
-  unsetenv("QWEN35MOE_BATCH_AT_ONE");
+  // QWEN35MOE_BATCH_AT_ONE stays set: without it step_batch(1) falls back to the sequential path
+  // (decoder.cu:5341), so the n = 1 row priced the fallback against itself instead of the batch kernels.
   if (!skip_timing) {
     cudaEvent_t t0, t1;
     cudaEventCreate(&t0);

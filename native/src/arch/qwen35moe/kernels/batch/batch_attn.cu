@@ -319,11 +319,13 @@ __global__ __launch_bounds__(kDim) void batch_kv_store_kernel(const BatchAttnArg
 }
 
 // One block per (head, column) and one per pair of queries: the block's two streams verify two queries over the
-// same rows, and blockIdx.z picks the pair. Each stream walks its own share of the column, so the whole block
-// reads the column once per pair of queries.
+// same rows, and the pair rides the innermost x so pair-blocks of one head-column are co-scheduled (lever map
+// T1a: z-spread pairs re-streamed the column L2-cold). Each stream walks its own share of the column, so the
+// whole block reads the column once per pair of queries.
 template <KvType TK, KvType TV, int PAIR>
 __global__ __launch_bounds__(kDim, 2) void batch_verify_kernel(const BatchAttnArgs args) {
-  const int h_local = int(blockIdx.x) * PAIR;
+  const int npr = args.n > 1 ? (args.n + kStreams - 1) / kStreams : 1;  // mirrors the host grid's pair count
+  const int h_local = (int(blockIdx.x) / npr) * PAIR;
   const int h0 = args.head_begin + h_local;
   const int kh = h0 / kGroup - args.kv_head_base;  // slot of the head this block groups onto, inside this cache
   const int split = blockIdx.y;
@@ -347,7 +349,7 @@ __global__ __launch_bounds__(kDim, 2) void batch_verify_kernel(const BatchAttnAr
   // Two queries per block above n = 1, one query over two positions at n = 1 (the decode shape). `t` is the
   // query this stream verifies; an odd n pads the last pair with a stream that verifies nothing and writes the
   // empty state the combine skips.
-  const int pair = args.n > 1 ? int(blockIdx.z) * kStreams : 0;
+  const int pair = args.n > 1 ? int(blockIdx.x % npr) * kStreams : 0;
   const int t = args.n > 1 ? pair + sub : 0;
   const bool dead = t >= args.n;
 
@@ -705,7 +707,9 @@ cudaError_t split_and_store(const BatchAttnArgs& args, cudaStream_t stream) {
 
   const int pairing = head_pairing(args);
   const int pairs = args.n > 1 ? (args.n + kStreams - 1) / kStreams : 1;  // query pairs per verify step
-  const dim3 grid(args.head_count / pairing, args.splits, pairs);
+  // Pairs innermost on x (the kernel divides by the same count): co-residency, not L2 distance, decides
+  // whether a column is streamed once per pair or once per block group.
+  const dim3 grid((args.head_count / pairing) * pairs, args.splits, 1);
   const KvType tk = args.kv_type_k;
   const KvType tv = args.kv_type_v;
   if (tk == KvType::Bf16) {

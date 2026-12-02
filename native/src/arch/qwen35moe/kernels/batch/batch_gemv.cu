@@ -303,6 +303,7 @@ __global__ __launch_bounds__(kThreads) void argmax_rows_kernel(const float* x, i
     switch (n) {                                                                        \
       case 1: kernel<1, true><<<blocks, kThreads, 0, stream>>>(args); break;             \
       case 2: kernel<2, true><<<blocks, kThreads, 0, stream>>>(args); break;             \
+      case 3: kernel<3, true><<<blocks, kThreads, 0, stream>>>(args); break;             \
       case 4: kernel<4, true><<<blocks, kThreads, 0, stream>>>(args); break;             \
       case 5: kernel<5, true><<<blocks, kThreads, 0, stream>>>(args); break;             \
       case 6: kernel<6, true><<<blocks, kThreads, 0, stream>>>(args); break;             \
@@ -313,6 +314,7 @@ __global__ __launch_bounds__(kThreads) void argmax_rows_kernel(const float* x, i
     switch (n) {                                                                        \
       case 1: kernel<1, false><<<blocks, kThreads, 0, stream>>>(args); break;             \
       case 2: kernel<2, false><<<blocks, kThreads, 0, stream>>>(args); break;             \
+      case 3: kernel<3, false><<<blocks, kThreads, 0, stream>>>(args); break;             \
       case 4: kernel<4, false><<<blocks, kThreads, 0, stream>>>(args); break;             \
       case 5: kernel<5, false><<<blocks, kThreads, 0, stream>>>(args); break;             \
       case 6: kernel<6, false><<<blocks, kThreads, 0, stream>>>(args); break;             \

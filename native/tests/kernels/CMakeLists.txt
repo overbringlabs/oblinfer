@@ -92,7 +92,8 @@ if(TARGET qwen35moe_batch)
   # The same kernels on the real checkpoint, plus the unique-expert histogram of a real 4-token chain and the
   # rates the verify cost model uses. One model load carries all of it; skipped without QWEN35MOE_SNAPSHOT.
   ingine_add_test(NAME kernels_qwen35moe_batch_chain SOURCES test_qwen35moe_batch_chain.cpp
-                  LIBS qwen35moe_batch qwen35moe_moe qwen35moe_attn qwen35moe_uploader qwen35moe_placement
+                  LIBS qwen35moe_batch qwen35moe_moe qwen35moe_attn qwen35moe_uploader qwen35moe_capacity
+                       qwen35moe_placement
                        qwen35moe_names ingine_core ingine_kernels_quant ingine_kernels_gdn
                        ingine_kernels_dense_ops CUDA::cudart ORACLE MODEL TIMEOUT 3600)
 endif()
@@ -132,7 +133,7 @@ ingine_add_test(NAME bench_prefill_gemm SOURCES bench_prefill_gemm.cu
 if(TARGET qwen35moe_prefill)
   ingine_add_test(NAME kernels_qwen35moe_prefill_gemm SOURCES test_qwen35moe_prefill_gemm.cpp
                   LIBS qwen35moe_prefill qwen35moe_batch qwen35moe_moe qwen35moe_attn qwen35moe_uploader
-                       qwen35moe_placement qwen35moe_names ingine_core ingine_kernels_quant
+                       qwen35moe_capacity qwen35moe_placement qwen35moe_names ingine_core ingine_kernels_quant
                        ingine_kernels_gdn ingine_kernels_dense_ops CUDA::cudart ORACLE MODEL TIMEOUT 3600)
 endif()
 

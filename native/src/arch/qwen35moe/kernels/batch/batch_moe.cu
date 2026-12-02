@@ -419,6 +419,7 @@ cudaError_t batch_moe_apply(const BatchMoeArgs& args, cudaStream_t stream) {
   switch (args.n) {
     case 1: batch_gate_up_kernel<1><<<gate_up_blocks, kThreads, 0, stream>>>(args); break;
     case 2: batch_gate_up_kernel<2><<<gate_up_blocks, kThreads, 0, stream>>>(args); break;
+    case 3: batch_gate_up_kernel<3><<<gate_up_blocks, kThreads, 0, stream>>>(args); break;
     case 4: batch_gate_up_kernel<4><<<gate_up_blocks, kThreads, 0, stream>>>(args); break;
     case 5: batch_gate_up_kernel<5><<<gate_up_blocks, kThreads, 0, stream>>>(args); break;
     case 6: batch_gate_up_kernel<6><<<gate_up_blocks, kThreads, 0, stream>>>(args); break;
@@ -434,6 +435,7 @@ cudaError_t batch_moe_apply(const BatchMoeArgs& args, cudaStream_t stream) {
   switch (args.n) {
     case 1: batch_down_kernel<1><<<down_blocks, kThreads, 0, stream>>>(args); break;
     case 2: batch_down_kernel<2><<<down_blocks, kThreads, 0, stream>>>(args); break;
+    case 3: batch_down_kernel<3><<<down_blocks, kThreads, 0, stream>>>(args); break;
     case 4: batch_down_kernel<4><<<down_blocks, kThreads, 0, stream>>>(args); break;
     case 5: batch_down_kernel<5><<<down_blocks, kThreads, 0, stream>>>(args); break;
     case 6: batch_down_kernel<6><<<down_blocks, kThreads, 0, stream>>>(args); break;
