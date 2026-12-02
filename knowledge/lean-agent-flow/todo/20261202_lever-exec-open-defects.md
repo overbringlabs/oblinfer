@@ -19,14 +19,15 @@ Four named items from the lever-exec panel (`reviews/20261201_qwen35moe-lever-ex
    mislabeled the failure as older. mtp_accept ALL PASS after the fix; the k-sweep (#7) and step-5
    spec gates are unblocked. Lesson for controls: a pre-existing verdict must control every file the
    error label lives in, not just the session's latest diff.
-2. **chunk_trunk layer-mode row-0 flake — DOWNGRADED to unreproduced (2026-12-02)**: parent repro panel
-   ran 6x lossless layer bench at 4096 and 4x at 131072 — 10/10 clean, `row 0 0.0e+00`, rows bit-identical
-   across all runs (`/tmp/flake[1-6].log`, `/tmp/fl131_[1-4].log` on supra). Caveat keeping this open:
-   the repro used PREFILL=batch while the panel's flaking runs used PREFILL=both — the per-token arm at
-   131k (~15 min/run) was skipped for cost, so the flaking condition is not byte-for-byte covered.
-   If adoption of layer-serial prefill proceeds, run a soak with the panel's exact command (both arms)
-   before trusting it in serve; the panel observed ~1/3, ten misses put the odds of a same-condition
-   false-alarm reading high but not proven.
+2. **chunk_trunk layer-mode row-0 flake — CONFIRMED RACE at max context (2026-12-02, later same day)**:
+   the "unreproduced" downgrade below was wrong at its depth sample. The panel's failure REPRODUCED at
+   DEPTHS=258048 (ldec_layer_258048: `row 0 1.1e-01`, FAIL first-cache-block), while 3 further 258k
+   repeats + 6 @4096 + 4 @131072 came back clean — ~2 hits in 8 full-condition runs, i.e. intermittent,
+   depth-correlated (only at 258048 so far). Same family as L-20261201-02 (read-visibility, not
+   arithmetic — deterministic configs pass identically). Instrumented hunt queued: 8x 258k layer bench
+   with HASH+LAYERDBG armed, self-stopping on FAIL (`/tmp/hunt_*.log` on supra); the captured stage
+   trace localizes the block. Serve-config flip stays gated on this.
+   (Prior downgrade note kept for history: 6x4096 + 4x131072 clean, PREFILL=batch caveat.)
 3. **P5a alignment**: the CP ring plumbing is fine but `cp_async8` (`prefill_tile.cuh:207`) needs an
    8-byte global source and e4m3 dense tensor bases are 4-aligned (chain harness prints
    `ALIGN ... align=4`). Two cures, decision needed when someone takes the pp work: (a) align e4m3
