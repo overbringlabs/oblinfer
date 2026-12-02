@@ -29,6 +29,8 @@ get here".
 
 ## Last completed
 
+- 2026-12-02: `lfm3` **speed-lever review CLOSED** (agent lfm3-speed-levers). Spark-x4 aborted (23k ctx); extract on turbo Nemotron Lightning x4; grok-4.6 adversary on four levers. Pack leftover PDL/mega-step/q8-KV do **not** close Q8 tg 92→155 (4.40 ms is in-chain tax; q8-KV at depth 400 is 25 µs). Prefill is still `step()` × T. Collation `reviews/20261202_lfm3-llamacpp-levers.md`; measurements parked T-20261202-04. No engine code.
+
 - 2026-12-02: `lfm3` **pack slice CLOSED steps 0-9** (agent lfm3-eval, D-20261202-02; 8 commits
   4437fec..+pending). Plan `plans/20261202_lfm3-pack.md`. Built: core GGUF reader (both real files
   pinned, L-20261202-01), loader with plane-split + qkv/gateup group fusion (1.84 GB in 1.8 s),
