@@ -21,3 +21,14 @@ Rules for chained runs on supra:
 
 Cost: ~40 minutes of false "done" and one sanitizer leg re-queued. No correctness impact — the model
 battery itself (9 runs, all gates) completed cleanly under its own fresh markers.
+
+## Addendum 2026-12-02: a hung holder starves every queue on the lock
+
+A chained spec_depth run spin-hung (host 100%, no log progress) while holding `/tmp/supra-gpu.lock`
+from 04:31 to 18:14 — blocking a colleague's bench and two of my own chains for the whole afternoon.
+Marker hygiene was followed; the missing rule was time: **every chained GPU run must be wrapped in
+`timeout <upper-bound>`**, and a lock holder with no log mtime movement for > 2x the expected run
+length is a hung holder — sample it (`/proc/PID/syscall`), kill your own, free the queue, note it on
+the board. Suspect class for the hang itself: partial incremental rebuild after a header member add
+(ABI skew between test TU and cached library objects) — force `--clean-first` when a class layout
+changes.
