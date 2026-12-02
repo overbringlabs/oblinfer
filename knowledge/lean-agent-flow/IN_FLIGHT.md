@@ -22,10 +22,14 @@ landed:  M-batch + adversarial review closed (reviews/20261201_*, R-20261201-01)
 next:    B-STRIKE-1 CLOSED (b2ba346): Fp8Mma integrated + bitwise-verified + 2.40x bench ceiling,
          but zero-pin model run says pp FLAT (stages are overhead-bound at width 128, not gemm-
          bound) and tg -6.6% (E shift) -> opt-in QWEN38_CHUNK_MODE=FP8, default stays MmaF16.
-         NEXT STRIKE = WIRE ROUND-FUSION: 3 rounds/layer x 64 layers x 5.5us fixed = ~1.05ms/token
-         of handshake (bench_exchange v4 9.76us/round at 30KB; fusion design next), then gdn
-         recurrence. Inkling knob sweep (kv 4/8 vs 3/8 needs a 2-line bench flag widening)
-         between qwen38 runs.
+         WIRE STRIKE reframed by measurement: model rounds ~26us vs 9.76us lockstep bench => ~2/3
+         PEER-SKEW STALL (every round's result is consumed with zero slack — checked all 5 sites),
+         1/3 payload+protocol. Round-fusion/bf16 would trim only the third (~2-3% tg) — not the
+         strike. Building PUSH-ADD residuals: cards __stwt-add o_proj/gdn-out partials straight into
+         the peer's mapped x copy, fire-and-forget; the consuming phase's dependency hides the PCIe
+         latency. Same fp32 values, reordered adds => margin-gated, ids-exact per rule. If tg moves
+         >5%, extend to the third round; GDN plane re-layout (drop the qkvz round) queued behind.
+         Inkling knob sweep (kv 4/8 needs a 2-line bench flag widening) in gaps.
 aware:   INCIDENT resolved 18:1x: my h-k4mid run spin-hung 04:31->18:14 HOLDING /tmp/supra-gpu.lock —
          blocked leverexec's model_qwen35moe_bench (flock queue) and my own inkling baseline for the
          whole afternoon. Killed (mine), rerun queued with timeout 1200 + clean rebuild (suspect:
@@ -106,10 +110,11 @@ scope:   eval DONE (4437fec). OPERATOR GO 2026-12-02 (Isaak, ruling A + addendum
          anchor id at engine rank 1), nvfp4 report-only. Two convention fixes landed: q8_gemv ->
          llama q8_1 W8A8 numerics (quantize.cu/vecdotq.cuh) and rope_freqs = FACTOR tensor
          (divide; partial baked as 1e30 mask). Lesson L-20261202-02 banked. Fast suite 6/6 + tree
-         build clean. NOW: step 8 — device token/pos cells (kernels read them), graphable step via
-         core DecodeGraph, model_lfm3_bench (tg at depth 128/8k/31k, seeded-cache depth rows),
-         KV dtype call. Writing: src/arch/lfm3/** + tests/model/test_lfm3_bench.cpp.
-         GPU0 per-run holds. Plan: plans/20261202_lfm3-pack.md.
+         build clean. Step 8 in flight: graphable kernels DONE (device pos/token cells; raw capture
+         idiom like inkling, not core DecodeGraph; split-K flash-decode — 32k tg within 14 % of
+         depth-400); vectorized dp4a q8_gemv DONE (238-271 GB/s); loader group-fusion (qkv, gate|up)
+         built. RUNS PARALLEL per Isaak's ruling: bench GPU0 (= banked llama rows' card), ids GPU1.
+         Logs /tmp/bench-gpu0.log + /tmp/ids-gpu1.log. Plan: plans/20261202_lfm3-pack.md.
 aware:   leverexec released supra cards — this slice stays on turbo anyway (operator named it).
          turbo llama-swap outranks, never kill; bench runs held per-run on GPU0 (G0 desktop card), <=5 min each.
 ```
