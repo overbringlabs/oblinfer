@@ -228,7 +228,7 @@ int main(int argc, char** argv) {
         gtok = next;
         if (spec_bits && i + 1 < int(plainH.size())) {  // scalar-chain input state for slot i+1
           cudaDeviceSynchronize();
-          cudaMemcpy(plainH[size_t(i + 1)].data(), dec.residual(0), std::size_t(S::HIDDEN) * 4,
+          cudaMemcpy(plainH[size_t(i + 1)].data(), dec.step_residual(0), std::size_t(S::HIDDEN) * 4,
                      cudaMemcpyDeviceToHost);
         }
         if (margins_on && i + 1 < int(plainM.size())) {  // plain-chain margin at the same slot
@@ -407,7 +407,7 @@ int main(int argc, char** argv) {
         gtok = next;
         if (spec_bits && i + 1 < int(plainH.size())) {  // scalar-chain input state for slot i+1
           cudaDeviceSynchronize();
-          cudaMemcpy(plainH[size_t(i + 1)].data(), dec.residual(0), std::size_t(S::HIDDEN) * 4,
+          cudaMemcpy(plainH[size_t(i + 1)].data(), dec.step_residual(0), std::size_t(S::HIDDEN) * 4,
                      cudaMemcpyDeviceToHost);
         }
         if (margins_on && i + 1 < int(plainM.size())) {  // plain-chain margin at the same slot

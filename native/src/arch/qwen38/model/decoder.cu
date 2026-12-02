@@ -1440,7 +1440,11 @@ bool Decoder::step(int token, int pos, int* next_token, std::string* error) {
     const char* e = std::getenv("QWEN38_DECODE_BATCH1");
     return !(e && e[0] == '0');
   }();
-  if (batch1 && !capturing_) return step_batch(&token, 1, pos, next_token, error);
+  if (batch1 && !capturing_) {
+    plain_via_batch_ = true;
+    return step_batch(&token, 1, pos, next_token, error);
+  }
+  plain_via_batch_ = false;
   try {
     capture_ = LayerCapture{};
     capture_hit_ = false;

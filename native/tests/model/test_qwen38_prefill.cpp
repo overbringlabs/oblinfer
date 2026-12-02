@@ -164,13 +164,13 @@ int main(int argc, char** argv) {
         // The residual row h(kWarm-1) the probe's chain needs; the loop overwrites acts.x after this, so
         // take the copy now, per card.
         cudaSetDevice(0);
-        cudaMemcpy(stash[0], dec.residual(0), std::size_t(qwen::HIDDEN) * 4, cudaMemcpyDeviceToDevice);
+        cudaMemcpy(stash[0], dec.step_residual(0), std::size_t(qwen::HIDDEN) * 4, cudaMemcpyDeviceToDevice);
         cudaSetDevice(1);
-        cudaMemcpy(stash[1], dec.residual(1), std::size_t(qwen::HIDDEN) * 4, cudaMemcpyDeviceToDevice);
+        cudaMemcpy(stash[1], dec.step_residual(1), std::size_t(qwen::HIDDEN) * 4, cudaMemcpyDeviceToDevice);
         cudaSetDevice(0);
       }
       if (i + 1 < kWarm) {  // the warm chain for row i+1, fed by the residual the step just left
-        std::vector<const float*> h = {dec.residual(0), dec.residual(1)};
+        std::vector<const float*> h = {dec.step_residual(0), dec.step_residual(1)};
         int t = ids[size_t(i) + 1];
         if (!dr.draft_chain(&t, h.data(), 1, i + 1, &warmtmp, &error)) {
           std::printf("FAIL gen warm chain %d: %s\n", i, error.c_str());

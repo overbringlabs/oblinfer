@@ -125,7 +125,7 @@ int main(int argc, char** argv) {
       mnext.push_back(next);
       for (int d = 0; d < 2; ++d) {
         cudaSetDevice(d == 0 ? arena.spans[0].cuda_device : arena.spans[1].cuda_device);
-        cudaMemcpyAsync(stash[d] + std::size_t(srow(P0 + i)) * S::HIDDEN, dec.residual(d), std::size_t(S::HIDDEN) * 4,
+        cudaMemcpyAsync(stash[d] + std::size_t(srow(P0 + i)) * S::HIDDEN, dec.step_residual(d), std::size_t(S::HIDDEN) * 4,
                         cudaMemcpyDeviceToDevice, dec.graph_stream(d));
       }
       if (std::size_t(i) + 1 < prompt.size()) tok = prompt[std::size_t(i) + 1];

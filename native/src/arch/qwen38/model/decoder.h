@@ -88,6 +88,12 @@ class Decoder {
   // everything else here is the pack's own business) ----
   // The trunk residual row of span d after the last step (the MTP chain's h_0 input source).
   const float* residual(int d) const { return acts_[d].x; }
+  // The trunk residual row that step() ACTUALLY produced: batch_[d].x row 0 once the batch1 eager
+  // route (the default since 2026-12-02, decoder.cu step()) ran, acts_[d].x for the scalar path.
+  // Tests stashing the drafter hidden after plain steps must use this — residual() is stale under
+  // batch1 (P1 parity failed at idx1 on exactly that).
+  const float* step_residual(int d) const { return plain_via_batch_ ? batch_[d].x : acts_[d].x; }
+  bool plain_via_batch_ = false;  // set by step() at both returns
   int max_pos() const { return max_pos_; }
   int capture_pos() const { return kGraphCapturePos; }
   int graph_device(int d) const { return d == 0 ? dev0_ : dev1_; }
