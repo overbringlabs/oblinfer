@@ -281,13 +281,18 @@ bool Decoder::step_chunk(const int* ids, int n, int pos, int* next, std::string*
         const char* e = std::getenv("QWEN38_CHUNK_MODE");
         if (e && std::strcmp(e, "FFMA") == 0) return 0;
         if (e && std::strcmp(e, "FP4") == 0) return 2;
+        if (e && std::strcmp(e, "FP8") == 0) return 3;  // tested: pp-flat (stages are overhead-bound),
+        // tg -6.6% on the tie-choked ses window (E 2.36->2.20: e4m3-staged cache rows shift drafter
+        // accept), margins BETTER (0.64/0.91). Kept opt-in; default stays fp16 staging (2d3dce3 lineage).
         return 1;
       }();
       a.mode = !gemm_mode
                  ? kernels::PrefillGemm::Ffma
                  : (gemm_mode == 2 && a.type == kernels::PrefillWeight::Nvfp4)
                        ? kernels::PrefillGemm::Fp4Mma
-                       : kernels::PrefillGemm::MmaF16;
+                       : (gemm_mode == 3 && a.type == kernels::PrefillWeight::Fp8)
+                             ? kernels::PrefillGemm::Fp8Mma
+                             : kernels::PrefillGemm::MmaF16;
       chk(kernels::prefill_gemm(a, stream(d)), "chunk gemm");
     };
 

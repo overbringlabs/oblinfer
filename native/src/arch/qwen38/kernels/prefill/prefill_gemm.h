@@ -33,6 +33,12 @@
 //            run. The accumulator is fp32, but both operands are 4-bit; the test bounds it against the shipped
 //            fp32 GEMV from the measured error (see the header of the parity test). Requires NVFP4 weights and
 //            an sm_120a device; Fp4Mma with any other weight type is rejected.
+//   Fp8Mma — the native e4m3 tensor core, `mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32`: the FP8
+//            weight tile is staged as the checkpoint's raw bytes (no decode to fp16), activations stage to
+//            e4m3 (cvt.rn.satfinite, divided by `input_scale` like Fp4Mma), fp32 accumulators, per-tensor
+//            scale at the D-store. Fragment map BITWISE-verified by the bench selftest; the ceiling measured
+//            2.2-2.7x MmaF16 on the fp8 planes (2026-12-02). Requires Fp8 weights; act rounding is bounded
+//            by the margin audit before it ships.
 #pragma once
 
 #include <cstdint>
@@ -50,7 +56,7 @@ enum class PrefillWeight : int {
   Bf16 = 2,   // [rows, cols] unquantized
 };
 
-enum class PrefillGemm : int { Ffma = 0, MmaF16 = 1, Fp4Mma = 2 };
+enum class PrefillGemm : int { Ffma = 0, MmaF16 = 1, Fp4Mma = 2, Fp8Mma = 3 };
 
 struct PrefillGemmArgs {
   const void* w = nullptr;               // see PrefillWeight

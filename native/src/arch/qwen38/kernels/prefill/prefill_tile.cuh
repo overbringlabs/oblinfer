@@ -102,8 +102,13 @@ template <int MT, int RPW> struct GeomWide {
 // Bytes of the shared tile of one arithmetic form. FP4 keeps both operands in the checkpoint's packed form:
 // a weight row is KT/2 nibble bytes plus one ue4m3 byte per 16 columns, an activation row is the same, and each
 // row carries eight bytes of pad so the staging stores are 8-aligned and consecutive rows do not share banks.
-template <int WT, int MT, bool MMA, int KT = kKT, int NT = kNT, bool FP4 = false, int CP = 0>
+template <int WT, int MT, bool MMA, int KT = kKT, int NT = kNT, bool FP4 = false, int CP = 0, bool F8 = false>
 constexpr int smem_bytes() {
+  if constexpr (F8) {
+    // Raw e4m3 staging: one byte per weight column and one per activation column, 8-aligned rows.
+    constexpr int stages = CP > 0 ? CP : 1;
+    return stages * NT * (KT + 8) + MT * (KT + 8);
+  }
   if constexpr (FP4) {
     // The native FP4 path already stores the checkpoint's packed nibbles, so the ring stage is the weight tile
     // itself: CP stages of it, then the quantized activation tile.
@@ -509,6 +514,28 @@ __device__ __forceinline__ void mma_fp4(float* d, const std::uint32_t* a, const 
 #endif
 }
 
+// Fp8Mma helpers (2026-12-02): 16 activation columns to 8 e4m3 codes, and one m16n8k32 step. The fragment
+// map is the one bench_prefill_gemm's fp8_mma_selftest verified BITWISE (alphabet-exact values). PTX's
+// cvt.rn.satfinite.e4m3x2.f32 places its FIRST f32 operand in the HIGH byte, so each pair passes (odd, even).
+__device__ __forceinline__ void x16_e4m3(const float* src, float inv, std::uint32_t* dst4) {
+  std::uint16_t c[8];
+#pragma unroll
+  for (int q = 0; q < 8; ++q) {
+    const float lo = src ? src[2 * q] * inv : 0.0f;
+    const float hi = src ? src[2 * q + 1] * inv : 0.0f;
+    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(c[q]) : "f"(hi), "f"(lo));
+  }
+  // 16 columns -> 16 e4m3 bytes = 4 words, column order ascending.
+  for (int q = 0; q < 4; ++q) dst4[q] = std::uint32_t(c[2 * q]) | (std::uint32_t(c[2 * q + 1]) << 16);
+}
+
+__device__ __forceinline__ void mma_fp8(float* d, const std::uint32_t* a, const std::uint32_t* b) {
+  asm("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, "
+      "{%0, %1, %2, %3};"
+      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+}
+
 // ---- the block --------------------------------------------------------------------------------------------
 
 // One NT-row x MT-token block over `k` columns starting at the caller's column offset within a row of `k_total`
@@ -527,11 +554,12 @@ __device__ __forceinline__ void mma_fp4(float* d, const std::uint32_t* a, const 
 // `act_scale` is the checkpoint's per-tensor activation scale, applied by the quantizer and multiplied back
 // into the output, and is 1 for every other form.
 template <int WT, int MT, bool MMA, typename Rows, int KT = kKT, int ABL = 0, int PFD = 0, int NT = kNT,
-          bool WIDE = false, bool FP4 = false, int CP = 0>
+          bool WIDE = false, bool FP4 = false, int CP = 0, bool F8 = false>
 __device__ __forceinline__ void tile_gemm(char* smem, const std::uint8_t* w, const std::uint8_t* s, float scale,
                                           int n_rows, int k, int n0, const Rows& rows,
                                           const std::uint32_t* lut, float act_scale = 1.0f, int k_total = 0) {
   static_assert(!FP4 || (MMA && WT == kTypeNvfp4), "the fp4 form needs an mma block over NVFP4 weights");
+  static_assert(!F8 || (MMA && WT == kTypeFp8), "the fp8 form needs an mma block over e4m3 weights");
   constexpr int kPitchT = KT + 4;
   constexpr int kPitchHT = KT + 8;
   constexpr int kGroups = KT / 16;
@@ -792,6 +820,90 @@ __device__ __forceinline__ void tile_gemm(char* smem, const std::uint8_t* w, con
       const float wgt = rows.weight(token) * scale;
       const int nend = min(kRPL, nrows_tile - r0);
       for (int r = 0; r < nend; ++r) yo[n0 + r0 + r] = acc[r][j] * wgt;
+    }
+  } else if constexpr (F8) {
+    // Native e4m3 tensor cores (Fp8Mma, 2026-12-02): raw checkpoint bytes stage as the weight tile (1 B per
+    // column, no block scales — these planes carry one per-tensor scale), activations quantize to e4m3 in
+    // 16-column groups, and two m16n8k32 steps consume each staged k64 tile. Fragment map = the layout
+    // bench_prefill_gemm's fp8_mma_selftest proved BITWISE; out_scale folds the weight tensor scale with the
+    // activation quantization scale (mirror of the fp4 path). Synchronous staging only (CP = 0).
+    static_assert(WT == kTypeFp8, "the fp8 form is for e4m3 planes only");
+    static_assert(!WIDE, "the fp8 walk uses the row-depth warp mapping");
+    constexpr int kSlices = MT / 16;
+    constexpr int kRowSlices = kRowsPerWarp / 8;
+    static_assert(NT % (kThreads / 32) == 0 && MT % 16 == 0 && KT % 64 == 0, "fp8 fragment tiling");
+    constexpr int kXW = KT + 8;  // staged bytes per weight row (8-aligned)
+    constexpr int kXX = KT + 8;  // staged bytes per activation row
+    std::uint8_t* const wq8 = reinterpret_cast<std::uint8_t*>(smem);
+    std::uint8_t* const xq8 = wq8 + NT * kXW;
+    const std::uint8_t* const w8 = w + std::size_t(n0) * wrow_bytes;
+    const int g = lane >> 2, t = lane & 3;
+    const int row_base = warp * kRowsPerWarp;
+    const bool scale_ok = act_scale > 0.0f && act_scale < 1e30f;
+    const float inv_input = scale_ok ? 1.0f / act_scale : 1.0f;
+    const float out_scale = scale * (scale_ok ? act_scale : 1.0f);
+    float d[kRowSlices][kSlices][4];
+#pragma unroll
+    for (int rs = 0; rs < kRowSlices; ++rs)
+#pragma unroll
+      for (int sl = 0; sl < kSlices; ++sl)
+#pragma unroll
+        for (int q = 0; q < 4; ++q) d[rs][sl][q] = 0.0f;
+    for (int k0 = 0; k0 < k; k0 += KT) {
+      for (int i = int(threadIdx.x); i < NT * (KT / 8); i += kThreads) {
+        const int gr = i / (KT / 8), off = (i % (KT / 8)) * 8;
+        std::uint64_t v = 0;
+        if (gr < nrows_tile) v = *reinterpret_cast<const std::uint64_t*>(w8 + std::size_t(gr) * wrow_bytes + k0 + off);
+        *reinterpret_cast<std::uint64_t*>(&wq8[gr * kXW + off]) = v;
+      }
+      for (int task = int(threadIdx.x); task < MT * kGroups; task += kThreads) {
+        const int gr = task / kGroups, gc = (task % kGroups) * 16;
+        const float* src = rows.in(gr);
+        x16_e4m3(src ? src + k0 + gc : nullptr, inv_input,
+                 reinterpret_cast<std::uint32_t*>(&xq8[gr * kXX + gc]));
+      }
+      __syncthreads();
+#pragma unroll
+      for (int w0 = 0; w0 < KT; w0 += 32) {
+        std::uint32_t b[kRowSlices][2];
+#pragma unroll
+        for (int rs = 0; rs < kRowSlices; ++rs) {
+          const std::uint8_t* brow = wq8 + (row_base + rs * 8 + g) * kXW + w0 + 4 * t;
+          b[rs][0] = *reinterpret_cast<const std::uint32_t*>(brow);
+          b[rs][1] = *reinterpret_cast<const std::uint32_t*>(brow + 16);
+        }
+#pragma unroll
+        for (int sl = 0; sl < kSlices; ++sl) {
+          const std::uint8_t* lo = xq8 + (sl * 16 + g) * kXX + w0 + 4 * t;
+          const std::uint8_t* hi = lo + 8 * kXX;
+          const std::uint32_t a[4] = {*reinterpret_cast<const std::uint32_t*>(lo),
+                                      *reinterpret_cast<const std::uint32_t*>(hi),
+                                      *reinterpret_cast<const std::uint32_t*>(lo + 16),
+                                      *reinterpret_cast<const std::uint32_t*>(hi + 16)};
+#pragma unroll
+          for (int rs = 0; rs < kRowSlices; ++rs) mma_fp8(d[rs][sl], a, b[rs]);
+        }
+      }
+      __syncthreads();
+    }
+#pragma unroll
+    for (int rs = 0; rs < kRowSlices; ++rs) {
+      const int r_out = n0 + row_base + rs * 8 + 2 * t;
+#pragma unroll
+      for (int sl = 0; sl < kSlices; ++sl) {
+        const int token = sl * 16 + g;
+        if (float* const yo = token < MT ? rows.out(token) : nullptr) {
+          const float wgt = rows.weight(token) * out_scale;
+          if (r_out < n_rows) yo[r_out] = d[rs][sl][0] * wgt;
+          if (r_out + 1 < n_rows) yo[r_out + 1] = d[rs][sl][1] * wgt;
+        }
+        const int token_hi = sl * 16 + g + 8;
+        if (float* const yh = token_hi < MT ? rows.out(token_hi) : nullptr) {
+          const float wgt = rows.weight(token_hi) * out_scale;
+          if (r_out < n_rows) yh[r_out] = d[rs][sl][2] * wgt;
+          if (r_out + 1 < n_rows) yh[r_out + 1] = d[rs][sl][3] * wgt;
+        }
+      }
     }
   } else if constexpr (!FP4) {
     // mma.sync.m16n8k16: m is the token, n the output row. A warp keeps its kRowsPerWarp rows as 8-row C

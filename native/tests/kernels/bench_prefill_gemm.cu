@@ -386,6 +386,54 @@ __global__ void fp8_mma_selftest(const std::uint8_t* a8, const std::uint8_t* b8n
   out[(g + 8) * 8 + 2 * t + 1] = d3;
 }
 
+// Stage-through variant: floats in, quantized by the PRODUCTION x16_e4m3 word packing, then the same mma.
+// Reference = CPU fp32 over the DECODED bytes (exact), so a pack-order slip fails bitwise (the parity test
+// measured ~0.4 rel through the walk while this selftest passed — the quantizer was untested).
+__device__ __forceinline__ void x16_e4m3_walkpack(const float* src, std::uint32_t* dst4) {
+  std::uint16_t c[8];
+#pragma unroll
+  for (int q = 0; q < 8; ++q) {
+    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(c[q]) : "f"(src[2 * q + 1]), "f"(src[2 * q]));
+  }
+  for (int q = 0; q < 4; ++q) dst4[q] = std::uint32_t(c[2 * q]) | (std::uint32_t(c[2 * q + 1]) << 16);
+}
+
+__global__ void fp8_stage_selftest(const float* fa, const float* fbt, const float* ref, int* bad) {
+  __shared__ std::uint8_t a8[16 * 32];
+  __shared__ std::uint8_t b8[8 * 32];
+  // 16-column groups through the PRODUCTION pack order (2 groups per row of 32, 24 rows).
+  for (int task = int(threadIdx.x); task < 24 * 2; task += int(blockDim.x)) {
+    const int r = task >> 1, h = task & 1;
+    std::uint32_t w4[4];
+    if (r < 16) {
+      x16_e4m3_walkpack(fa + r * 32 + h * 16, w4);
+      memcpy(&a8[r * 32 + h * 16], w4, 16);
+    } else {
+      x16_e4m3_walkpack(fbt + (r - 16) * 32 + h * 16, w4);
+      memcpy(&b8[(r - 16) * 32 + h * 16], w4, 16);
+    }
+  }
+  __syncthreads();
+  if (threadIdx.x >= 32) return;
+  const int lane = threadIdx.x & 31;
+  const int g = lane >> 2, t = lane & 3;
+  const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&a8[g * 32 + 4 * t]);
+  const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&a8[(g + 8) * 32 + 4 * t]);
+  const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&a8[g * 32 + 16 + 4 * t]);
+  const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&a8[(g + 8) * 32 + 16 + 4 * t]);
+  const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&b8[g * 32 + 4 * t]);
+  const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&b8[g * 32 + 16 + 4 * t]);
+  float d0 = 0.f, d1 = 0.f, d2 = 0.f, d3 = 0.f;
+  asm("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, "
+      "{%0, %1, %2, %3};"
+      : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+  if (d0 != ref[g * 8 + 2 * t]) atomicAdd(bad, 1);
+  if (d1 != ref[g * 8 + 2 * t + 1]) atomicAdd(bad, 1);
+  if (d2 != ref[(g + 8) * 8 + 2 * t]) atomicAdd(bad, 1);
+  if (d3 != ref[(g + 8) * 8 + 2 * t + 1]) atomicAdd(bad, 1);
+}
+
 // ---- fragment-layout self-test for variant C ----------------------------------------------------------------
 //
 // A one-warp mma with A[m][k] = (k == m) and W[n][k] = 100n + k, so a correct C[m][n] must read 100n + m and
@@ -500,6 +548,27 @@ void mma_layout_probe() {
     for (std::size_t i = 0; i < ref.size(); ++i) exact += got[i] == ref[i];
     std::printf("  fp8 m16n8k32 fragment map: %d/128 BITWISE exact%s\n", exact,
                 exact == 128 ? "" : "  <-- layout WRONG, do not integrate Fp8Mma");
+    // Stage-through: same inputs via the PRODUCTION quantizer word packing.
+    float *dfa = nullptr, *dfb = nullptr, *dref = nullptr;
+    int* dbad = nullptr;
+    CHECK(cudaMalloc(&dfa, fa.size() * 4));
+    CHECK(cudaMalloc(&dfb, fbt.size() * 4));
+    CHECK(cudaMalloc(&dref, ref.size() * 4));
+    CHECK(cudaMalloc(&dbad, 4));
+    CHECK(cudaMemcpy(dfa, fa.data(), fa.size() * 4, cudaMemcpyHostToDevice));
+    CHECK(cudaMemcpy(dfb, fbt.data(), fbt.size() * 4, cudaMemcpyHostToDevice));
+    CHECK(cudaMemcpy(dref, ref.data(), ref.size() * 4, cudaMemcpyHostToDevice));
+    CHECK(cudaMemset(dbad, 0, 4));
+    fp8_stage_selftest<<<1, 64>>>(dfa, dfb, dref, dbad);
+    CHECK(cudaDeviceSynchronize());
+    int nbad = -1;
+    CHECK(cudaMemcpy(&nbad, dbad, 4, cudaMemcpyDeviceToHost));
+    std::printf("  fp8 stage-through (production pack): %d/128 mismatches%s\n", nbad,
+                nbad == 0 ? "" : "  <-- quantizer word order WRONG");
+    CHECK(cudaFree(dfa));
+    CHECK(cudaFree(dfb));
+    CHECK(cudaFree(dref));
+    CHECK(cudaFree(dbad));
     CHECK(cudaFree(da));
     CHECK(cudaFree(db));
     CHECK(cudaFree(dd));

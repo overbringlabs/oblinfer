@@ -123,6 +123,9 @@ void run_case(int rows, int cols, int m, q38::PrefillWeight wt, q38::PrefillGemm
   a.type = wt;
   a.mode = mode;
   a.input_scale = 0.002f;
+  if (mode == q38::PrefillGemm::Fp8Mma)
+    a.input_scale = 0.005f;  // e4m3 saturates at 448: x in [-2,2] needs |x|/scale <= ~400. The 0.4 rel
+                            // measured with 0.002 was satfinite CLAMPING in the test, not the kernel.
   const cudaError_t le = q38::prefill_gemm(a, nullptr);
   cudaDeviceSynchronize();
   const std::string tag = std::to_string(rows) + "x" + std::to_string(cols) + " m" + std::to_string(m) +
@@ -179,6 +182,10 @@ void run_case(int rows, int cols, int m, q38::PrefillWeight wt, q38::PrefillGemm
       const double rel = rel_out_scale(got, want);
       if (mode == q38::PrefillGemm::Fp4Mma) {
         expect(finite, "fp4 launch-finite " + tag + " rel=" + std::to_string(rel));
+      } else if (mode == q38::PrefillGemm::Fp8Mma) {
+        // e4m3 activation staging is the only loss (weights exact): bound generous for now, tightened
+        // by the measured value; the margin audit in the model run is the real gate.
+        expect(finite && rel <= 5e-2, "mma-fp8 <=5e-2 " + tag + " rel=" + std::to_string(rel));
       } else if (mode == q38::PrefillGemm::MmaF16) {
         expect(finite && rel <= 2e-3, "mma-f16 <=2e-3 " + tag + " rel=" + std::to_string(rel));
       } else {
@@ -206,8 +213,9 @@ int main() {
   } shapes[] = {{1024, 512, 64}, {5120, 5120, 8}, {5120, 5120, 64}, {10240, 5120, 128}, {512, 512, 512}};
   for (const auto& sh : shapes) {
     for (q38::PrefillWeight wt : {q38::PrefillWeight::Fp8, q38::PrefillWeight::Bf16, q38::PrefillWeight::Nvfp4}) {
-      for (q38::PrefillGemm mode : {q38::PrefillGemm::Ffma, q38::PrefillGemm::MmaF16}) {
+      for (q38::PrefillGemm mode : {q38::PrefillGemm::Ffma, q38::PrefillGemm::MmaF16, q38::PrefillGemm::Fp8Mma}) {
         if (wt == q38::PrefillWeight::Bf16 && mode == q38::PrefillGemm::MmaF16) continue;  // per sibling: bf16 mma untested here
+        if (mode == q38::PrefillGemm::Fp8Mma && wt != q38::PrefillWeight::Fp8) continue;   // e4m3 mma rejects other planes
         run_case(sh.rows, sh.cols, sh.m, wt, mode, 0xBADD5EEDull + ull(sh.rows) * 131 + ull(sh.m));
       }
     }
