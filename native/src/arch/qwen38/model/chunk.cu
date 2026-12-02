@@ -275,11 +275,19 @@ bool Decoder::step_chunk(const int* ids, int n, int pos, int* next, std::string*
       a.type = m.type;
       // P3c step 1 -> default flipped 2026-12-02 (route B, D-20261201-02): the fp16-staged mma.sync
       // tiles are the serving default (+32% pp @117k, gates green); QWEN38_CHUNK_MODE=FFMA opts out.
-      static const bool mma_mode = [] {
+      // =FP4 (route B probe) takes the native nvfp4 block-scaled tiles wherever the weight plane is
+      // packed fp4 — the fp8 stages must stay MmaF16 (Fp4Mma rejects other types by contract).
+      static const int gemm_mode = [] {
         const char* e = std::getenv("QWEN38_CHUNK_MODE");
-        return !(e && std::strcmp(e, "FFMA") == 0);
+        if (e && std::strcmp(e, "FFMA") == 0) return 0;
+        if (e && std::strcmp(e, "FP4") == 0) return 2;
+        return 1;
       }();
-      a.mode = mma_mode ? kernels::PrefillGemm::MmaF16 : kernels::PrefillGemm::Ffma;
+      a.mode = !gemm_mode
+                 ? kernels::PrefillGemm::Ffma
+                 : (gemm_mode == 2 && a.type == kernels::PrefillWeight::Nvfp4)
+                       ? kernels::PrefillGemm::Fp4Mma
+                       : kernels::PrefillGemm::MmaF16;
       chk(kernels::prefill_gemm(a, stream(d)), "chunk gemm");
     };
 
