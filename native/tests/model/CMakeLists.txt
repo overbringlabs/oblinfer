@@ -140,6 +140,12 @@ ingine_add_test(NAME model_lfm3_shortconv SOURCES test_lfm3_shortconv.cpp
   LIBS lfm3_shortconv lfm3_gemv lfm3_weights lfm3_names ingine_kernels_quant ingine_core CUDA::cudart
   GPU TIMEOUT 600)
 
+# Step-6 gate: norm_rope_store (tensor + runtime freqs paths) and attn_decode (n=1, 512, swa ring
+# wrap) vs fp64 oracles; real-weights 2-token attention chain on a full and a sliding layer.
+ingine_add_test(NAME model_lfm3_attn SOURCES test_lfm3_attn.cpp
+  LIBS lfm3_attn lfm3_gemv lfm3_weights lfm3_names ingine_kernels_quant ingine_core CUDA::cudart
+  GPU TIMEOUT 600)
+
 # The qwen38 placement planner: the tensor-parallel two-span arena from the derived (and, with a
 # names file argument, the real) inventory sizes. The spans' byte totals must be equal, the split
 # must cover every tensor, the 333-tensor vision tower is skipped, and the per-token reduction

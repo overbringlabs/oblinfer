@@ -5,10 +5,12 @@ attention, hidden 2048, head_dim 128, 16Q/4KV, SwiGLU FFN 7680, sandwich norms, 
 262144 ctx. Weights arrive as GGUF (Q8_0 and the mixed NVFP4 repack); no HF-safetensors path.
 
 Status (2026-12-02, plan `knowledge/lean-agent-flow/plans/20261202_lfm3-pack.md`):
-- DONE: constants + GGUF tensor-name grammar + whole-file inventory check (`model_lfm3_names`,
-  `model_lfm3_data_check`), core GGUF reader (`src/core/gguf.{h,cpp}`).
-- NOT YET: loader/placement + Q8_0/NVFP4 GEMVs (step 4), fused shortconv (5), attention kernels (6),
-  decoder step + llama.cpp greedy-ids gate (7), CUDA-graph decode + bench (8).
+- DONE: constants + GGUF tensor-name grammar + inventory check; core GGUF reader; plane-splitting
+  loader (Q8 file 1.8 s); `q8_gemv` + shared `nvfp4_gemv` on split planes; fused shortconv (7-tap,
+  shift-left state); attention `norm_rope_store` + `attn_decode` (warp-per-head, gated epilogue).
+  Gates: `model_lfm3_{names,data_check,gemv,shortconv,attn}` all PASS incl. real-file chains <=5e-7.
+- NOT YET: eager decoder assembly + llama.cpp greedy-ids gate (7), CUDA-graph decode + bench +
+  KV-dtype decision (8).
 
 Quant policy (D-20261202-02): Q8_0 is the serving default — the NVFP4 repack costs +4.6 % PPL at
 W4A16 vs Q8 (plan step-0 rows); the NVFP4 path stays compilable and runnable for experiments. The

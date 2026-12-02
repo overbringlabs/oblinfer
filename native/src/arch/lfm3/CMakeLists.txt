@@ -22,6 +22,13 @@ ingine_cuda_target(lfm3_gemv)
 target_include_directories(lfm3_gemv PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(lfm3_gemv PRIVATE lfm3_data CUDA::cudart)
 
+# Attention kernels: per-head q/k RMS + NeoX rope + KV cache store, and warp-per-head flash-decode
+# with the sigmoid head gate folded in. Semantics pinned from llama.cpp 51ab45e3c lfm3.cpp 2026-12-02.
+add_library(lfm3_attn OBJECT kernels/attn/attn.cu)
+ingine_cuda_target(lfm3_attn)
+target_include_directories(lfm3_attn PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(lfm3_attn PRIVATE lfm3_data CUDA::cudart)
+
 # Fused shortconv (b*x -> 7-tap depthwise causal conv with per-channel [6] state -> c gate), the
 # pack's one genuinely new op. Semantics copied from llama.cpp 51ab45e3c's lfm-base + CPU ssm_conv.
 add_library(lfm3_shortconv OBJECT kernels/shortconv.cu)
