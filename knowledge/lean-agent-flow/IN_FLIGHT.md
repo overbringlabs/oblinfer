@@ -23,7 +23,7 @@ writing: native/src/arch/lfm3/kernels/quant/q8_gemv.cu
          knowledge/lean-agent-flow/plans/20261203_lfm3-beat-llamacpp.md
          knowledge/lean-agent-flow/IN_FLIGHT.md
 released: s8 MMA kPrefillM=32 (548→1258); kPrefillM=64 (1258→1807), extra-id ok
-next:    PP: BY=128 / cp.async W (BX=64 killed, acc[16]). TG: graph node tax. llama-swap empty. Desktop on GPU0.
+next:    PP: MMA BY=128 × 512 thr (acc[8] held). Dual-dispatch vs BY=64 on small-row. Desktop on GPU0.
 aware:   qwen35moe holds decoder.cu/h + test_qwen35moe_bench.cpp — foreign.
 gpu-window: turbo GPU0+GPU1, per-run, two cards in parallel
 ```
@@ -36,7 +36,7 @@ todo/20261201 items 2, 3 and 5 open. Nothing of mine left dirty in native/src/ar
 ```
 
 ```
-## agent: qwen38-gdn-split   since: 2026-12-02T21:55Z (updated 2026-12-03T01:0xZ — half 3 SWEEP DONE)
+## agent: qwen38-gdn-split   since: 2026-12-02T21:55Z (updated 2026-12-03T04:0xZ — A RATIFIED, HALF 4 OPEN)
 landed:  2d05eab 3a placement+GdnNorm defect fix | 84aaf1e 3b batch/chunk <24,8> + parity test 44/44
          bitwise | 68b14ca 3c card math eager/batch/chunk + build-time span_begin zero | 3a234d6 3d
          b-load flag-aware provenance | bb3eada ledgers. Sweep (supra): spec tg @117k 55.61->61.40
@@ -44,10 +44,11 @@ landed:  2d05eab 3a placement+GdnNorm defect fix | 84aaf1e 3b batch/chunk <24,8>
          ids BITWISE-equal to default, mtp spec==greedy PASS. ONE RED: spec_depth @117k diverge@5 —
          the w-ses4 family-gap razor slot (margins 0.12/0.56 flagged vs 0.23/1.13 default: luck-
          bounded BOTH configs, the split re-rolls ulp ties; it is the same ulp story as the +10%).
-next:    C BATTERY CLOSED (8 rows, table in the plan STATE 03:1x): greedy hashes bitwise-equal all
-         windows; flips only at the two deep razor slots (class exists in default too); +7.6..10.4%
-         spec tg, +13.1% pp. Measured verdict: A (hold opt-in) pending Isaak's confirm/override;
-         half 4 (buffer trims ~2.6 GB/card) queued behind his word.
+next:    A RATIFIED by Isaak 2026-12-03: split stays opt-in (decision entry banked), HALF 4 opens —
+         flag-shrink of per-card state buffers (gdn_state/gsnaps/csnaps/ckpt_/batch+chunk scratch/
+         acts qkvz/qkv2/gout) in decoder.cu -> the ~2.6 GB/card VRAM recovery. Gate: flagged b-load
+         + mtp streamhashes UNCHANGED vs anchors (e91d.., eec2.., af5b..), default path untouched.
+writing: native/src/arch/qwen38/model/decoder.cu, knowledge ledgers.
 released: ALL supra runs CLOSED incl. margin battery (M-*.log + GDN* logs + GDNM-DONE in
          /home/tisaak/qwen38-par/). Cards FREE; no uncommitted native bytes beyond the test-patch
          commit; foreign dirty (qwen35moe, lever-exec files) untouched.
@@ -122,5 +123,18 @@ Depth 316.3 tok/s @250k held. Cards FREE. Isolated tree /home/tisaak/work/ob-ink
 ```
 ## agent: inkling-perf-scout   released 2026-12-03
 three read-only scouts done. Review R-20261203-01. GPU dark. No engine edits.
+```
+
+```
+## agent: inkling-perf-nsys   released 2026-12-03
+T-20261203-01 done. Hop return ON the critical path. CS=16 dead. Cards FREE.
+```
+
+```
+## agent: inkling-hop-parts   since: 2026-12-03
+writing: native/src/arch/inkling/model/prefill.cpp  native/src/arch/inkling/model/prefill.h
+next:    sub-batch 64/64 hop return (D2H‖H2D). GPU A/B INGINE_HOP_PARTS=1 vs 4 at 3072.
+gpu-window: ~15 min, per-run flock, isolated /home/tisaak/work/ob-ink-ep
+aware:   qwen38/qwen35moe/lfm3 foreign. llama-server outranks.
 ```
 
