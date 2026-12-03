@@ -82,6 +82,7 @@ Runtime::Runtime(const RuntimeOptions& options, Weights weights, Ablation ablati
 }
 
 void Runtime::open_second_device() {
+  if (options_.device >= 0) CUDA_CHECK(cudaSetDevice(options_.device));
   if (options_.second_gpu < 0) return;
   CUDA_CHECK(cudaGetDevice(&device_));
   if (options_.second_gpu == device_) {

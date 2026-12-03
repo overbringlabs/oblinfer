@@ -59,6 +59,17 @@ void moe_rows_merge(__nv_bfloat16* rows, const __nv_bfloat16* rows_hi, const int
 void moe_sum(const __nv_bfloat16* rows, int M, const float* wts, const float* conv_w, float* conv_state,
              float* out, float* conv_hist, cudaStream_t stream);
 
+// moe_down_partial: shard expert pass + weighted FP32 partial sum over slots in [ebase, ebase + ecount).
+// Writes out fp32 [M, H] (4x smaller wire than per-slot BF16 rows, full FP32 precision).
+void moe_down_partial(const __nv_bfloat16* act, int M, const int* idx, const float* wts, const void* w2,
+                      const void* w2_scale, const float* w2_factor, Format fmt, float* out, bool pdl,
+                      cudaStream_t stream, int ebase = 0, int ecount = kExperts);
+
+// moe_sum_add: finishes a split decode visit from two FP32 partial sums [M, H]: s = bf16(sum0 + sum1),
+// followed by the post-MLP static conv + state update (same conv math as moe_sum / moe_down).
+void moe_sum_add(const float* sum0, const float* sum1, int M, const float* conv_w, float* conv_state,
+                 float* out, float* conv_hist, cudaStream_t stream);
+
 // dequant_experts: decode experts[0..n) (int32 device) of one weight ([128, rows, cols] in checkpoint
 // encoding: NVFP4 codes u8 [128, rows, cols/2] + e4m3 scales [128, rows, cols/16] + factor fp32 [128];
 // MXFP8 codes e4m3 [128, rows, cols] + E8M0 scales [128, rows, cols/32]) into out bf16 [n, rows, cols],

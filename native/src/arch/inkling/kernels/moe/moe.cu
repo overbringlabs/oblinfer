@@ -357,9 +357,8 @@ moe_up_kernel(const __nv_bfloat16* __restrict__ x, const int* __restrict__ idx, 
 
 // ------------------------------------------------------------------------------------- moe_down
 
-// ROWS: the expert pass of an expert-parallel visit (EP): write one BF16 row per slot the shard owns and stop,
-// so the device that owns the output sums them with moe_sum_kernel below. The expert math is the same code.
-template <int FMT, bool ROWS>
+// MODE: 0 = full fused (+ conv), 1 = per-slot BF16 rows, 2 = shard FP32 partial sum [M, H] (4x less wire).
+template <int FMT, int MODE>
 __global__ void __launch_bounds__(DOWN_WARPS * 32)
 moe_down_kernel(const __nv_bfloat16* __restrict__ act, const int* __restrict__ idx, const float* __restrict__ wts,
                 const uint8_t* __restrict__ w, const uint8_t* __restrict__ ws, const float* __restrict__ wfactor,
@@ -452,7 +451,7 @@ moe_down_kernel(const __nv_bfloat16* __restrict__ act, const int* __restrict__ i
     }
     pdl_trigger();  // only the short epilogue remains; dependents still wait for our completion
 
-    if constexpr (ROWS) {
+    if constexpr (MODE == 1) {
         // One row per slot this shard owns, duplicates included: the BF16-rounded expert output ybuf holds,
         // which is what the fused epilogue's weighted sum reads. The other device's moe_sum reproduces it bit
         // for bit; slots of another shard are left as they are (moe_rows_merge keeps that device's rows).
@@ -461,6 +460,21 @@ moe_down_kernel(const __nv_bfloat16* __restrict__ act, const int* __restrict__ i
             if (!((on_mask >> sl) & 1ull)) continue;
             rows[static_cast<std::size_t>(sl) * H + tile * TILE + r] =
                 __float2bfloat16_rn(ybuf[slot_u[sl]][r][sl / TOPK]);
+        }
+        return;
+    }
+    if constexpr (MODE == 2) {
+        // Weighted FP32 partial sum of ONLY this shard's owned slots into out[M, H] (FP32).
+        if (threadIdx.x < TILE * M) {
+            const int r = threadIdx.x & (TILE - 1), n = threadIdx.x / TILE;
+            float s = 0.f;
+#pragma unroll
+            for (int k = 0; k < TOPK; ++k) {
+                const int sl = n * TOPK + k;
+                if ((on_mask >> sl) & 1ull)
+                    s = __fadd_rn(s, __fmul_rn(ld_dep(wts + sl), ybuf[slot_u[sl]][r][n]));
+            }
+            out[static_cast<std::size_t>(n) * H + tile * TILE + r] = s;
         }
         return;
     }
@@ -564,6 +578,49 @@ moe_sum_kernel(const __nv_bfloat16* __restrict__ rows, const float* __restrict__
     }
 }
 
+__global__ void __launch_bounds__(TILE * MAXM)
+moe_sum_add_kernel(const float* __restrict__ sum0, const float* __restrict__ sum1,
+                   const float* __restrict__ conv_w, float* __restrict__ conv_state, float* __restrict__ out,
+                   float* __restrict__ conv_hist, int M) {
+    __shared__ float sbuf[MAXM][TILE];
+    const int tile = blockIdx.x;
+
+    if (threadIdx.x < TILE * M) {
+        const int r = threadIdx.x & (TILE - 1), n = threadIdx.x / TILE;
+        const std::size_t idx = static_cast<std::size_t>(n) * H + tile * TILE + r;
+        sbuf[n][r] = bf16_round(__fadd_rn(sum0[idx], sum1[idx]));
+    }
+    __syncthreads();
+
+    if (threadIdx.x < TILE) {
+        const int ch = tile * TILE + threadIdx.x;
+        const float4 cw = *reinterpret_cast<const float4*>(conv_w + 4 * ch);
+        float ext[MAXM + 3];
+        ext[0] = ld_dep(conv_state + ch);
+        ext[1] = ld_dep(conv_state + H + ch);
+        ext[2] = ld_dep(conv_state + 2 * H + ch);
+#pragma unroll
+        for (int m = 0; m < MAXM; ++m) ext[m + 3] = m < M ? sbuf[m][threadIdx.x] : 0.f;
+        constexpr float inv_sqrt5 = 1.f / 2.2360679774997896f;
+#pragma unroll
+        for (int m = 0; m < MAXM; ++m) {
+            if (m < M) {
+                float acc = __fmul_rn(cw.x, ext[m]);
+                acc = __fadd_rn(acc, __fmul_rn(cw.y, ext[m + 1]));
+                acc = __fadd_rn(acc, __fmul_rn(cw.z, ext[m + 2]));
+                acc = __fadd_rn(acc, __fmul_rn(cw.w, ext[m + 3]));
+                out[static_cast<size_t>(m) * H + ch] = __fmul_rn(__fadd_rn(acc, ext[m + 3]), inv_sqrt5);
+                if (conv_hist) conv_hist[static_cast<size_t>(m) * H + ch] = ext[m + 3];
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < 3; ++j)
+#pragma unroll
+            for (int m = 1; m <= MAXM; ++m)
+                if (m == M) conv_state[j * H + ch] = ext[m + j];
+    }
+}
+
 // ------------------------------------------------------------------------------------ moe_rows_merge
 
 // 4 bf16 per thread: the rows of the slots the second device's shard owns come back over it.
@@ -621,7 +678,7 @@ void moe_down(const __nv_bfloat16* act, int M, const int* idx, const float* wts,
     require(fmt == Format::MXFP8 || w2_factor, "NVFP4 experts need a factor tensor");
     require(ebase >= 0 && ecount >= 1 && ebase + ecount <= kExperts, "moe_down: expert shard out of range");
     const bool nv = fmt == Format::NVFP4;
-    launch(nv ? moe_down_kernel<0, false> : moe_down_kernel<1, false>, dim3(H / TILE), DOWN_WARPS * 32, pdl, stream,
+    launch(nv ? moe_down_kernel<0, 0> : moe_down_kernel<1, 0>, dim3(H / TILE), DOWN_WARPS * 32, pdl, stream,
            act, idx, wts, static_cast<const uint8_t*>(w2), static_cast<const uint8_t*>(w2_scale),
            nv ? w2_factor : nullptr, M, static_cast<__nv_bfloat16*>(nullptr), conv_w, conv_state, out, conv_hist,
            ebase, ecount);
@@ -635,11 +692,25 @@ void moe_down_rows(const __nv_bfloat16* act, int M, const int* idx, const void* 
     require(fmt == Format::MXFP8 || w2_factor, "NVFP4 experts need a factor tensor");
     require(ebase >= 0 && ecount >= 1 && ebase + ecount <= kExperts, "moe_down_rows: expert shard out of range");
     const bool nv = fmt == Format::NVFP4;
-    launch(nv ? moe_down_kernel<0, true> : moe_down_kernel<1, true>, dim3(H / TILE), DOWN_WARPS * 32, pdl, stream,
+    launch(nv ? moe_down_kernel<0, 1> : moe_down_kernel<1, 1>, dim3(H / TILE), DOWN_WARPS * 32, pdl, stream,
            act, idx, static_cast<const float*>(nullptr), static_cast<const uint8_t*>(w2),
            static_cast<const uint8_t*>(w2_scale), nv ? w2_factor : nullptr, M, rows,
            static_cast<const float*>(nullptr), static_cast<float*>(nullptr), static_cast<float*>(nullptr),
            static_cast<float*>(nullptr), ebase, ecount);
+}
+
+void moe_down_partial(const __nv_bfloat16* act, int M, const int* idx, const float* wts, const void* w2,
+                      const void* w2_scale, const float* w2_factor, Format fmt, float* out, bool pdl,
+                      cudaStream_t stream, int ebase, int ecount) {
+    require(M >= 1 && M <= MAXM, "M must be in 1..8");
+    require(act && idx && wts && w2 && w2_scale && out, "moe_down_partial: null argument");
+    require(fmt == Format::MXFP8 || w2_factor, "NVFP4 experts need a factor tensor");
+    require(ebase >= 0 && ecount >= 1 && ebase + ecount <= kExperts, "moe_down_partial: expert shard out of range");
+    const bool nv = fmt == Format::NVFP4;
+    launch(nv ? moe_down_kernel<0, 2> : moe_down_kernel<1, 2>, dim3(H / TILE), DOWN_WARPS * 32, pdl, stream,
+           act, idx, wts, static_cast<const uint8_t*>(w2), static_cast<const uint8_t*>(w2_scale),
+           nv ? w2_factor : nullptr, M, static_cast<__nv_bfloat16*>(nullptr), static_cast<const float*>(nullptr),
+           static_cast<float*>(nullptr), out, static_cast<float*>(nullptr), ebase, ecount);
 }
 
 void moe_rows_merge(__nv_bfloat16* rows, const __nv_bfloat16* rows_hi, const int* idx, int M, int ebase,
@@ -656,6 +727,14 @@ void moe_sum(const __nv_bfloat16* rows, int M, const float* wts, const float* co
     require(rows && wts && conv_w && conv_state && out, "moe_sum: null argument");
     launch(moe_sum_kernel, dim3(H / TILE), TILE * MAXM, false, stream, rows, wts, conv_w, conv_state, out, conv_hist,
            M);
+}
+
+void moe_sum_add(const float* sum0, const float* sum1, int M, const float* conv_w, float* conv_state,
+                 float* out, float* conv_hist, cudaStream_t stream) {
+    require(M >= 1 && M <= MAXM, "M must be in 1..8");
+    require(sum0 && sum1 && conv_w && conv_state && out, "moe_sum_add: null argument");
+    launch(moe_sum_add_kernel, dim3(H / TILE), TILE * MAXM, false, stream, sum0, sum1, conv_w, conv_state, out,
+           conv_hist, M);
 }
 
 }  // namespace ingine::kernels::moe

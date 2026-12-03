@@ -130,8 +130,8 @@ class Decoder {
   cudaStream_t hop_stream_ = nullptr;      // the second device's compute stream
   cudaEvent_t hop_ready_ = nullptr;        // recorded on `stream` (device 0), waited on hop_stream_
   cudaEvent_t hop_back_ = nullptr;         // recorded on hop_stream_ (device 1), waited on `stream`
-  MappedHostBuffer hop_x_, hop_idx_, hop_rows_;  // pinned staging: xm, idx out; per-slot rows back
-  SecondStorage hop_hi_;                   // xm, idx, act, rows on the second device
+  MappedHostBuffer hop_x_, hop_idx_, hop_wts_, hop_rows_;  // pinned staging: xm, idx, wts out; partial/rows back
+  SecondStorage hop_hi_;                   // xm, idx, act, rows/sum, wts on the second device
   DeviceBuffer hop_rows0_;                 // the rows as they land on this device
   DeviceBuffer hop_rows1_;                 // the shard rows, merged in on this device (an interior split only)
   // The second device's captured halves, by call width and visit (Capture above). A full visit can have both

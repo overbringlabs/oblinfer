@@ -119,11 +119,12 @@ struct RuntimeOptions {
   int park_mb = -1;
   // Image input: load the vision tower (636 MB of the checkpoint, resident) and accept prompts with images.
   bool vision = false;
+  // Primary CUDA device (default 0; e.g. 1 on turbo where GPU1 has the clean PCIe x8 slot).
+  int device = 0;
   // Expert parallelism: the CUDA device opened as the second device; expert weights can be loaded onto it
-  // (expert_residency) and their visits run there. Decode's other kernels stay on the first device. Negative:
+  // (expert_residency) and their visits run there. Decode's other kernels stay on the primary device. Negative:
   // one device.
   int second_gpu = -1;
-  // Where each layer's experts live (default: all on this device). 0 (the whole layer's experts there),
   // LAYER_EXPERTS and LAYER_EXPERTS / 2 (64/64 contiguous halves, --expert-split 64) load. With any layer
   // moved, a decode step spans two devices: it runs eagerly (no CUDA graph) and DSpark verifies eagerly at one
   // extra host synchronisation per round. A prompt is prefilled in chunks, hopping each remote layer's grouped

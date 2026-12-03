@@ -228,16 +228,14 @@ std::array<ExpertFormat, LAYERS> expert_formats(const fs::path& model_dir) {
   return fmt;
 }
 
-// Loadable residencies: every expert here (EXPERTS, today's one-device load), every expert there (0), or the
-// two contiguous halves (EXPERTS / 2, the 64/64 split). Anything else has no base pointer scheme.
+// Loadable residencies: any contiguous split [0, split) on primary and [split, 128) on second device.
 void validate_residency(const ExpertResidency& residency, bool second_open) {
   for (int l = 0; l < LAYERS; ++l) {
     const int split = int(residency.split[l]);
     if (split == EXPERTS) continue;
-    if (split != 0 && split != LAYER_EXPERTS / 2)
+    if (split < 0 || split > EXPERTS)
       throw std::invalid_argument("expert residency: split " + std::to_string(split) + " in layer " +
-                                  std::to_string(l) + " is not 0, " + std::to_string(LAYER_EXPERTS / 2) + " or " +
-                                  std::to_string(LAYER_EXPERTS));
+                                  std::to_string(l) + " must be in 0.." + std::to_string(LAYER_EXPERTS));
     if (!second_open)
       throw std::invalid_argument("expert residency: layer " + std::to_string(l) +
                                   " has experts on the second device, which is not open");
@@ -393,7 +391,7 @@ Layer load_layer_into(Loader& ld, int l, ExpertFormat fmt, bool dense_fp8, int s
   Experts& ex = layer.experts;
   ex.fmt = fmt;
   ex.split = static_cast<std::int16_t>(split);
-  if (split == EXPERTS || split == LAYER_EXPERTS / 2) {
+  if (split > 0) {
     ex.w13 = split == EXPERTS ? ld.raw(e + "w13_weight") : ld.raw_rows(e + "w13_weight", 0, split, 0);
     ex.w13_scale =
         split == EXPERTS ? ld.raw(e + "w13_weight_scale") : ld.raw_rows(e + "w13_weight_scale", 0, split, 0);

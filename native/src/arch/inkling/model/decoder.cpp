@@ -8,6 +8,7 @@
 #include "kernels/dense/dense.h"
 #include "kernels/moe/moe.h"
 
+#include <cstdlib>
 #include <algorithm>
 #include <stdexcept>
 
@@ -147,19 +148,20 @@ Decoder::Decoder(const Weights& w, const Ablation& abl, State& st, bool pdl, con
   hop_stream_ = second_->stream;
   hop_x_ = MappedHostBuffer(std::size_t(kHopMaxM) * HIDDEN * 2);            // bf16 [m, H]
   hop_idx_ = MappedHostBuffer(std::size_t(kHopMaxM) * TOP_K * 4);           // int32 [m, 8]
-  hop_rows_ = MappedHostBuffer(std::size_t(kHopMaxM) * TOP_K * HIDDEN * 2);  // bf16 [m, 8, H]
+  hop_wts_ = MappedHostBuffer(std::size_t(kHopMaxM) * TOP_K * 4);           // fp32 [m, 8]
+  hop_rows_ = MappedHostBuffer(std::size_t(kHopMaxM) * TOP_K * HIDDEN * 2);  // bf16 [m, 8, H] or fp32 [m, H]
   hop_rows0_ = DeviceBuffer(std::size_t(kHopMaxM) * TOP_K * HIDDEN * 2);
-  // The split's rows are merged here, so this one is a primary allocation: made before the bind below, which
-  // makes the second device current for the hop's own staging.
+  // The split's rows or partial sums are merged here, so this one is a primary allocation.
   if (shard) hop_rows1_ = DeviceBuffer(std::size_t(kHopMaxM) * TOP_K * HIDDEN * 2);
   CUDA_CHECK(cudaEventCreateWithFlags(&hop_ready_, cudaEventDisableTiming));
   const BindDevice bind(second_->device);
   CUDA_CHECK(cudaEventCreateWithFlags(&hop_back_, cudaEventDisableTiming));
   hop_hi_.device = second_->device;
-  hop_hi_.buffers.emplace_back(std::size_t(kHopMaxM) * HIDDEN * 2);          // xm
-  hop_hi_.buffers.emplace_back(std::size_t(kHopMaxM) * TOP_K * 4);           // idx
-  hop_hi_.buffers.emplace_back(std::size_t(kHopMaxM) * TOP_K * INTER * 2);   // act
-  hop_hi_.buffers.emplace_back(std::size_t(kHopMaxM) * TOP_K * HIDDEN * 2);  // per-slot rows
+  hop_hi_.buffers.emplace_back(std::size_t(kHopMaxM) * HIDDEN * 2);          // 0: xm
+  hop_hi_.buffers.emplace_back(std::size_t(kHopMaxM) * TOP_K * 4);           // 1: idx
+  hop_hi_.buffers.emplace_back(std::size_t(kHopMaxM) * TOP_K * INTER * 2);   // 2: act
+  hop_hi_.buffers.emplace_back(std::size_t(kHopMaxM) * TOP_K * HIDDEN * 2);  // 3: per-slot rows or fp32 partial sum
+  hop_hi_.buffers.emplace_back(std::size_t(kHopMaxM) * TOP_K * 4);           // 4: wts
 }
 
 Decoder::~Decoder() {
@@ -495,39 +497,45 @@ void Decoder::expert_hop(const Experts& ex, Buffers& b, int m, int v, const floa
 
 void Decoder::expert_split_hop(const Experts& ex, Buffers& b, int m, int v, const float* conv_w, float* conv_state,
                                float* conv_hist, cudaStream_t stream) {
-  // 64/64 (ExpertResidency split 64): experts [0, split) stream here and [split, 128) on the second device, so
-  // both GDDR buses read the routed 8 per token. Each device runs moe_up and moe_down's expert pass for the
-  // slots that chose its experts (the kernels skip the other shard, and address their rows by the local id);
-  // the second device's per-slot rows come back, moe_rows_merge writes them into this device's row buffer and
-  // moe_sum sums all 8 slots in k order with the post-MLP conv. The rows are the same values the fused epilogue
-  // would read, so the result is bit-identical to the one-device path.
+  // Interior expert split ([0, split) here, [split, 128) on the second device): both GDDR buses stream the
+  // routed experts concurrently. Default returns FP32 partial sum [m, H] (4x smaller PCIe wire than per-slot
+  // rows: 73.7 KB vs 295 KB at m=8, 9.2 KB vs 36.9 KB at m=1), eliminates moe_rows_merge (48 fewer launches/step),
+  // and enables PDL for moe_down_partial on both devices. INGINE_DEC_HOP_EXACT=1 keeps the legacy per-slot merge.
   if (second_ == nullptr) throw std::logic_error("expert_split_hop: this decoder has no second device");
+  static const bool exact_rows = [] {
+    const char* e = std::getenv("INGINE_DEC_HOP_EXACT");
+    return e && e[0] == '1';
+  }();
   const int split = ex.split, there = EXPERTS - split;
   const moe::Format fmt = ex.fmt == ExpertFormat::NVFP4 ? moe::Format::NVFP4 : moe::Format::MXFP8;
   const std::size_t xb = std::size_t(m) * HIDDEN * 2;
   const std::size_t ib = std::size_t(m) * TOP_K * 4;
-  const std::size_t rb = std::size_t(m) * TOP_K * HIDDEN * 2;
+  const std::size_t rb = exact_rows ? std::size_t(m) * TOP_K * HIDDEN * 2 : std::size_t(m) * HIDDEN * 4;
   const int* idx = static_cast<const int*>(b.idx.data);
   __nv_bfloat16* xm1 = static_cast<__nv_bfloat16*>(hop_hi_.buffers[0].p);
   int* idx1 = static_cast<int*>(hop_hi_.buffers[1].p);
   __nv_bfloat16* act1 = static_cast<__nv_bfloat16*>(hop_hi_.buffers[2].p);
-  __nv_bfloat16* rows1 = static_cast<__nv_bfloat16*>(hop_hi_.buffers[3].p);
-  __nv_bfloat16* rows0 = static_cast<__nv_bfloat16*>(hop_rows0_.p);
-  __nv_bfloat16* rows_hi = static_cast<__nv_bfloat16*>(hop_rows1_.p);
+  void* out1 = hop_hi_.buffers[3].p;
+  float* wts1 = static_cast<float*>(hop_hi_.buffers[4].p);
 
   CUDA_CHECK(cudaMemcpyAsync(hop_x_.data(), bf16m(b.xm), xb, cudaMemcpyDeviceToHost, stream));
   CUDA_CHECK(cudaMemcpyAsync(hop_idx_.data(), b.idx.data, ib, cudaMemcpyDeviceToHost, stream));
+  if (!exact_rows) CUDA_CHECK(cudaMemcpyAsync(hop_wts_.data(), b.wts.data, ib, cudaMemcpyDeviceToHost, stream));
   auto second_half = [&] {
     CUDA_CHECK(cudaMemcpyAsync(xm1, hop_x_.data(), xb, cudaMemcpyHostToDevice, hop_stream_));
     CUDA_CHECK(cudaMemcpyAsync(idx1, hop_idx_.data(), ib, cudaMemcpyHostToDevice, hop_stream_));
+    if (!exact_rows) CUDA_CHECK(cudaMemcpyAsync(wts1, hop_wts_.data(), ib, cudaMemcpyHostToDevice, hop_stream_));
     moe::moe_up(xm1, m, idx1, ex.w13_hi.data, ex.w13_scale_hi.data, f32p(ex.w13_factor_hi), fmt, act1, false,
                 hop_stream_, split, there);
-    moe::moe_down_rows(act1, m, idx1, ex.w2_hi.data, ex.w2_scale_hi.data, f32p(ex.w2_factor_hi), fmt, rows1, false,
-                       hop_stream_, split, there);
-    CUDA_CHECK(cudaMemcpyAsync(hop_rows_.data(), rows1, rb, cudaMemcpyDeviceToHost, hop_stream_));
+    if (exact_rows) {
+      moe::moe_down_rows(act1, m, idx1, ex.w2_hi.data, ex.w2_scale_hi.data, f32p(ex.w2_factor_hi), fmt,
+                         static_cast<__nv_bfloat16*>(out1), pdl_, hop_stream_, split, there);
+    } else {
+      moe::moe_down_partial(act1, m, idx1, wts1, ex.w2_hi.data, ex.w2_scale_hi.data, f32p(ex.w2_factor_hi), fmt,
+                            static_cast<float*>(out1), pdl_, hop_stream_, split, there);
+    }
+    CUDA_CHECK(cudaMemcpyAsync(hop_rows_.data(), out1, rb, cudaMemcpyDeviceToHost, hop_stream_));
   };
-  // The hop forks after this device's input copies and joins after its own half, so the two devices' expert
-  // passes overlap as they do eagerly.
   cudaGraphNode_t hop_node = nullptr;
   if (capture_ == Capture::kStep) {
     hop_node = fork_child(stream, child_at(hop_child_, m, v));
@@ -546,16 +554,28 @@ void Decoder::expert_split_hop(const Experts& ex, Buffers& b, int m, int v, cons
   // this device's half runs while the second device's does
   moe::moe_up(bf16m(b.xm), m, idx, ex.w13.data, ex.w13_scale.data, f32p(ex.w13_factor), fmt, bf16m(b.act), false,
               stream, 0, split);
-  moe::moe_down_rows(bf16m(b.act), m, idx, ex.w2.data, ex.w2_scale.data, f32p(ex.w2_factor), fmt, rows0, false,
-                     stream, 0, split);
+  if (exact_rows) {
+    moe::moe_down_rows(bf16m(b.act), m, idx, ex.w2.data, ex.w2_scale.data, f32p(ex.w2_factor), fmt,
+                       static_cast<__nv_bfloat16*>(hop_rows0_.p), pdl_, stream, 0, split);
+  } else {
+    moe::moe_down_partial(bf16m(b.act), m, idx, f32p(b.wts), ex.w2.data, ex.w2_scale.data, f32p(ex.w2_factor), fmt,
+                          static_cast<float*>(hop_rows0_.p), pdl_, stream, 0, split);
+  }
   if (capture_ == Capture::kStep) {
     join_child(stream, hop_node);
   } else if (capture_ != Capture::kHopChildren) {
     CUDA_CHECK(cudaStreamWaitEvent(stream, hop_back_, 0));
   }
-  CUDA_CHECK(cudaMemcpyAsync(rows_hi, hop_rows_.data(), rb, cudaMemcpyHostToDevice, stream));
-  moe::moe_rows_merge(rows0, rows_hi, idx, m, split, stream);
-  moe::moe_sum(rows0, m, f32p(b.wts), conv_w, conv_state, f32m(b.y2), conv_hist, stream);
+  CUDA_CHECK(cudaMemcpyAsync(hop_rows1_.p, hop_rows_.data(), rb, cudaMemcpyHostToDevice, stream));
+  if (exact_rows) {
+    auto* rows0 = static_cast<__nv_bfloat16*>(hop_rows0_.p);
+    auto* rows_hi = static_cast<__nv_bfloat16*>(hop_rows1_.p);
+    moe::moe_rows_merge(rows0, rows_hi, idx, m, split, stream);
+    moe::moe_sum(rows0, m, f32p(b.wts), conv_w, conv_state, f32m(b.y2), conv_hist, stream);
+  } else {
+    moe::moe_sum_add(static_cast<const float*>(hop_rows0_.p), static_cast<const float*>(hop_rows1_.p), m, conv_w,
+                     conv_state, f32m(b.y2), conv_hist, stream);
+  }
 }
 
 void Decoder::full_attn_split(const Layer& layer, Buffers& b, int m, int v, attn::DecodeArgs a0,

@@ -138,7 +138,7 @@ std::string default_model_dir() {
 int main(int argc, char** argv) {
   std::string model_dir = default_model_dir(), backend = "fast", ablation, effort = "low", forced, forced_trace, long_file;
   int max_ctx = 32768, tokens = 512, runs = 3, long_prompt = 0, forced_items = 0, forced_skip = 0, forced_free = -1;
-  int second_gpu = -1;
+  int device = 0, second_gpu = -1;
   int expert_split = 0;
   bool remote_experts = false, kv_split = false;
   std::string remote_layers;
@@ -151,6 +151,7 @@ int main(int argc, char** argv) {
   ap.option("--backend", "{fast}", "", &backend, {"fast"});
   ap.option("--ablation", "", "", &ablation);
   ap.option("--max-ctx", "", "", &max_ctx);
+  ap.option("--device", "", "primary CUDA device id (default 0; e.g. 1 on turbo where GPU1 has the clean x8 slot)", &device);
   ap.option("--second-gpu", "",
             "second CUDA device the runtime opens for expert weights; decode stays on the first one; "
             "default: one device", &second_gpu);
@@ -160,8 +161,7 @@ int main(int argc, char** argv) {
   ap.option("--remote-layers", "LO-HI",
             "layers LO..HI (inclusive) keep their experts on --second-gpu, e.g. 0-19", &remote_layers);
   ap.option("--expert-split", "",
-            "split every layer's experts 64/64: [0, 64) on the first device and [64, 128) on --second-gpu, so "
-            "both stream after every rout (64; needs --second-gpu, not with --remote-experts/--remote-layers)",
+            "split every layer's experts: [0, N) on primary and [N, 128) on --second-gpu (1..127, e.g. 64 on equal cards, 72-80 on asymmetric PCIe/VRAM)",
             &expert_split);
   ap.flag("--kv-split",
           "4 of the 8 full-attention KV heads live on --second-gpu (needs --second-gpu and --remote-layers or "
@@ -215,8 +215,9 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "ingine-bench: error: --kv-split needs --second-gpu (the device the 3 heads run on)\n");
     return 2;
   }
-  if (expert_split != 0 && expert_split != 64) {
-    std::fprintf(stderr, "ingine-bench: error: --expert-split takes 64 (contiguous 64-expert halves), or omit it\n");
+  if (expert_split < 0 || expert_split >= ingine::model::LAYER_EXPERTS) {
+    std::fprintf(stderr, "ingine-bench: error: --expert-split must be in 1..%d (or 0/omitted)\n",
+                 ingine::model::LAYER_EXPERTS - 1);
     return 2;
   }
   if (expert_split && second_gpu < 0) {
@@ -242,6 +243,7 @@ int main(int argc, char** argv) {
 
   try {
     using Clock = std::chrono::steady_clock;
+    if (cudaSetDevice(device) != cudaSuccess) throw std::runtime_error("failed to select --device " + std::to_string(device));
     cudaFree(nullptr);  // create the context before measuring the model's memory
     size_t free0 = 0, total = 0;
     cudaMemGetInfo(&free0, &total);
@@ -254,6 +256,7 @@ int main(int argc, char** argv) {
     options.kv_fp8 = kv_fp8;
     options.spec = spec;
     options.spec_threshold = float(spec_threshold);
+    options.device = device;
     options.second_gpu = second_gpu;
     if (remote_experts) options.expert_residency.split.fill(0);
     for (int l = remote_lo; l >= 0 && l <= remote_hi; ++l) options.expert_residency.split[l] = 0;

@@ -67,7 +67,7 @@ ingine::model::Sampling generation_defaults(const std::filesystem::path& model_d
 int main(int argc, char** argv) {
   std::string model_dir, host = "127.0.0.1", ablation, backend = "fast", model_id, log_level = "INFO";
   int port = 8003, max_ctx = 65536, max_queue = 4, max_model_len = 0, park_mb = -1, prefill_chunk = 3072;
-  int second_gpu = -1;
+  int device = 0, second_gpu = -1;
   int expert_split = 0;
   bool remote_experts = false, kv_split = false;
   std::string remote_layers;
@@ -88,6 +88,7 @@ int main(int argc, char** argv) {
   ap.option("--ablation", "", "ablation file (safetensors) applied at every visit", &ablation);
   ap.option("--max-ctx", "", "positions held by the full-attention caches", &max_ctx);
   ap.option("--prefill-chunk", "", "tokens per prefill chunk", &prefill_chunk);
+  ap.option("--device", "", "primary CUDA device id (default 0; e.g. 1 on turbo where GPU1 has the clean x8 slot)", &device);
   ap.option("--second-gpu", "",
             "second CUDA device the runtime opens for expert weights; decode stays on the first one; "
             "default: one device", &second_gpu);
@@ -97,8 +98,7 @@ int main(int argc, char** argv) {
   ap.option("--remote-layers", "LO-HI",
             "layers LO..HI (inclusive) keep their experts on --second-gpu, e.g. 0-19", &remote_layers);
   ap.option("--expert-split", "",
-            "split every layer's experts 64/64: [0, 64) on the first device and [64, 128) on --second-gpu, so "
-            "both stream after every rout (64; needs --second-gpu, not with --remote-experts/--remote-layers)",
+            "split every layer's experts: [0, N) on primary and [N, 128) on --second-gpu (1..127, e.g. 64 on equal cards, 72-80 on asymmetric PCIe/VRAM)",
             &expert_split);
   ap.flag("--kv-split",
           "4 of the 8 full-attention KV heads live on --second-gpu (needs --second-gpu and --remote-layers or "
@@ -173,8 +173,9 @@ int main(int argc, char** argv) {
     std::cerr << "ingine-serve: error: --kv-split needs --second-gpu (the device the 3 heads run on)\n";
     return 2;
   }
-  if (expert_split != 0 && expert_split != 64) {
-    std::cerr << "ingine-serve: error: --expert-split takes 64 (contiguous 64-expert halves), or omit it\n";
+  if (expert_split < 0 || expert_split >= ingine::model::LAYER_EXPERTS) {
+    std::cerr << "ingine-serve: error: --expert-split must be in 1.." << (ingine::model::LAYER_EXPERTS - 1)
+              << " (or 0/omitted)\n";
     return 2;
   }
   if (expert_split && (second_gpu < 0 || !engine)) {
@@ -229,6 +230,7 @@ int main(int argc, char** argv) {
       options.spec_threshold = float(spec_threshold);
       options.park_mb = park_mb;
       options.vision = !no_vision;
+      options.device = device;
       options.second_gpu = second_gpu;
       if (remote_experts) options.expert_residency.split.fill(0);
       for (int l = remote_lo; l >= 0 && l <= remote_hi; ++l) options.expert_residency.split[l] = 0;
