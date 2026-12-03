@@ -65,8 +65,18 @@ nsys, not as 4.4 ms closers on paper.
 
 | test | llama | engine | gap |
 |---|---:|---:|---:|
-| pp512 | **15124 ± 2196** | 3363 | 4.5× |
+| pp512 | **15124 ± 2196** | 3778 (best 4068) | 4.0× |
 | pp2048 | **17020 ± 997** | (not yet run) | — |
+
+Traffic identity found 2026-12-03: total pp weight traffic = (tokens / BX) × model_bytes,
+independent of chunk size. At BX=32 and 512 tokens that is 26 GB vs the model's 1.65 GB —
+the pp wall is W amplification, not MMA issue rate. BX is therefore the knob, and it trades
+against occupancy: 32→3534, 64→4068, 128→3080 tok/s (acc[8] / acc[16] / acc[32]).
+Also landed: `ldmatrix.x4/.x2` fragments (neutral), M-tile-major grid for L2 reuse (+5%),
+non-volatile MMA asm (neutral).
+
+| 21 | MMA BX 32→64→128 | q8_gemv.cu | 20 | BX=64 WON (pp512 3534→4068, gated 3778). BX=128 KILL (3080, acc[32]). |
+| 22 | ldmatrix A/B, grid M-tile-major, non-volatile MMA | q8_gemv.cu | 20 | DONE. ldmatrix neutral, grid +5%, asm volatile neutral. |
 
 Engine pp is ~11.6 TOPS effective; llama's 15.1k tok/s implies ≥52 TOPS on the same card,
 so the remaining pp gap is MMA inner-loop efficiency, not DRAM.
