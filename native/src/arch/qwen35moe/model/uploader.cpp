@@ -143,9 +143,9 @@ static bool upload_tensor_parallel(const SafetensorsModel& model, const Placemen
       }
       // Under the layer split each span holds half the trunk's layers, so it holds half the cache: a full range
       // for its five full-attention layers, not a band of every layer's range.
-      const std::uint64_t kv_here = plan.mode == PlacementMode::LayerParallel
-                                        ? kv_total / 2
-                                        : (d == 0 ? kv_first : kv_total - kv_first);
+      const bool even_kv =
+          plan.mode == PlacementMode::LayerParallel || plan.mode == PlacementMode::TensorParallelMegatron;
+      const std::uint64_t kv_here = even_kv ? kv_total / 2 : (d == 0 ? kv_first : kv_total - kv_first);
       const std::uint64_t need = std::max<std::uint64_t>(plan.total_bytes_span[std::size_t(d)], 1) +
                                  kWorkspaceBytes + kv_here + capacity_reserve(d);
       if (need > std::uint64_t(free_b)) {
@@ -197,6 +197,30 @@ static bool upload_tensor_parallel(const SafetensorsModel& model, const Placemen
       placed_bytes += split.bytes[std::size_t(d)];
     }
     ++tensors;
+    if (split.axis == SplitAxis::OutputHead) {
+      // GDN head split (qwen35moe 16 K-heads, 32 V-heads -> Q:K:V = 1:1:2 of front dim):
+      // card d gets [Q d*qk_half | K d*qk_half | V d*v_half] concatenated contiguously.
+      const std::uint64_t rows = ref->shape.empty() ? 0 : std::uint64_t(ref->shape[0]);
+      if (rows == 0 || rows % 8 != 0 || ref->bytes % rows != 0) {
+        return fail("cannot head-split " + source + ": bad front extent");
+      }
+      const std::uint64_t row_bytes = ref->bytes / rows;
+      const std::uint64_t qk_tot = rows / 4;
+      const std::uint64_t qk_half = rows / 8;
+      const std::uint64_t v_half = rows / 4;
+      for (int d = 0; d < 2; ++d) {
+        const std::uint64_t run_beg[3] = {std::uint64_t(d) * qk_half, qk_tot + std::uint64_t(d) * qk_half,
+                                          2 * qk_tot + std::uint64_t(d) * v_half};
+        const std::uint64_t run_cnt[3] = {qk_half, qk_half, v_half};
+        std::uint64_t dst_off = 0;
+        for (int r = 0; r < 3; ++r) {
+          requests[d].push_back({ref.file, ref->offset + run_beg[r] * row_bytes, run_cnt[r] * row_bytes,
+                                 base(d) + dst[d] + dst_off});
+          dst_off += run_cnt[r] * row_bytes;
+        }
+      }
+      return true;
+    }
     if (split.axis != SplitAxis::Input) {
       for (int d = 0; d < 2; ++d) {
         const std::uint64_t offset =
@@ -301,11 +325,13 @@ static bool upload_tensor_parallel(const SafetensorsModel& model, const Placemen
   std::fprintf(stderr,
                "[qwen35moe] tensor-parallel placement (%s): %llu + %llu MiB of weights on the two cards, %d "
                "planes (%.2f GB), %.2f GB read, %.1f s\n",
-               plan.mode == PlacementMode::TensorParallelOutput  ? "output axis"
-               : plan.mode == PlacementMode::TensorParallelMixed ? "input axis, experts output axis"
+              plan.mode == PlacementMode::TensorParallelMegatron ? "megatron (column+row, 80 rounds)"
+              : plan.mode == PlacementMode::TensorParallelOutput ? "output axis"
+              : plan.mode == PlacementMode::TensorParallelMixed  ? "input axis, experts output axis"
+              : plan.mode == PlacementMode::LayerParallel        ? "layer split"
                                                                  : "input axis",
-               static_cast<unsigned long long>(arena.spans[0].bytes >> 20),
-               static_cast<unsigned long long>(arena.spans[1].bytes >> 20), tensors,
+              static_cast<unsigned long long>(arena.spans[0].bytes >> 20),
+              static_cast<unsigned long long>(arena.spans[1].bytes >> 20), tensors,
                double(placed_bytes) / 1e9, double(read_bytes) / 1e9, arena.seconds);
   // TODO(tp, plan step 3): the decoder must learn this layout before `tp` can serve. decoder.cu resolves a name
   // to one span and reads every matmul whole, so it needs (a) span_layout() per (name, span) from the arena's

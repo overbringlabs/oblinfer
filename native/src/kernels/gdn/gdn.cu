@@ -88,9 +88,9 @@ cudaError_t gdn_recurrent_step(const GdnStepArgs& args, cudaStream_t stream) {
   switch (args.v_heads) {
     case 48: gdn_step_kernel<48><<<48, kBlock, 0, stream>>>(args); break;
     case 32: gdn_step_kernel<32><<<32, kBlock, 0, stream>>>(args); break;
-    // GDN head split (plans/20261202_gdn-head-split.md): a card owns 24 v-heads + their 8 k-heads,
-    // same 3:1 group ratio; the kernel is instantiated explicitly so the static_assert can check it.
+    // GDN head split: a card owns 24 v-heads + 8 k-heads (qwen38, 3:1) or 16 v-heads + 8 k-heads (qwen35moe, 2:1).
     case 24: gdn_step_kernel<24, 8><<<24, kBlock, 0, stream>>>(args); break;
+    case 16: gdn_step_kernel<16, 8><<<16, kBlock, 0, stream>>>(args); break;
     default: return cudaErrorInvalidValue;
   }
   return cudaGetLastError();
@@ -100,7 +100,7 @@ void gdn_recurrent_step_cpu(const GdnStepArgs& args, double* state, double* out)
   // 24 heads only arise from the per-card split, where key heads are 8 (group 3); GDN_K_HEADS (16)
   // would truncate to group 1 and give the CPU oracle a WRONG mapping — this line is the oracle's
   // only guard, keep it in sync with gdn_step_kernel<24, 8>.
-  const int group = args.v_heads == 24 ? 3 : args.v_heads / GDN_K_HEADS;
+  const int group = args.v_heads == 24 ? 3 : (args.v_heads == 16 ? 2 : args.v_heads / GDN_K_HEADS);
   for (int h = 0; h < args.v_heads; ++h) {
     const int kh = h / group;
     double q_hat[GDN_K_DIM], k_hat[GDN_K_DIM];

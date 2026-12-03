@@ -26,6 +26,8 @@ struct NormRopeArgs {
   const float* k_weight = nullptr;    // [NORM_HEAD_DIM]
   int pos = 0;
   float eps = 1e-6f;
+  int q_heads = NORM_HEADS;
+  int kv_heads = NORM_KV_HEADS;
 };
 
 cudaError_t qk_norm_rope(NormRopeArgs args, cudaStream_t stream);

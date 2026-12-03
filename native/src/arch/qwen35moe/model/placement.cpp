@@ -98,6 +98,54 @@ TensorSplit plan_tensor_split(const TensorSize& tensor, const TensorName& parsed
     split.bytes[std::size_t(1 - owner)] = 0;
     return split;
   }
+  if (mode == PlacementMode::TensorParallelMegatron) {
+    // MTP block and model-level embeddings/norms stay replicated; trunk layers + lm_head use Megatron column+row TP.
+    if (parsed.mtp || parsed.layer == LAYERS) return split;
+    if (parsed.role == Role::Norm || parsed.role == Role::Router || parsed.role == Role::Embedding) return split;
+    if (parsed.projection == Projection::SharedGate) return split;
+    SplitAxis axis = SplitAxis::Replicated;
+    if (parsed.role == Role::Head) {
+      axis = SplitAxis::Output;
+    } else if (parsed.role == Role::GdnParam) {
+      axis = SplitAxis::Output;  // A_log / dt_bias [32] -> 16 per card
+    } else if (parsed.role == Role::Dense) {
+      switch (parsed.projection) {
+        case Projection::InQkv:
+        case Projection::Conv1d: axis = SplitAxis::OutputHead; break;
+        case Projection::InZ:
+        case Projection::InA:
+        case Projection::InB:
+        case Projection::QProj:
+        case Projection::KProj:
+        case Projection::VProj: axis = SplitAxis::Output; break;
+        case Projection::OProj:
+        case Projection::OutProj: axis = SplitAxis::Input; break;
+        default: break;
+      }
+    } else if (parsed.role == Role::SharedExpert || parsed.role == Role::Expert) {
+      switch (parsed.projection) {
+        case Projection::GateProj:
+        case Projection::UpProj: axis = SplitAxis::Output; break;
+        case Projection::DownProj: axis = SplitAxis::Input; break;
+        default: break;
+      }
+    }
+    if (axis == SplitAxis::Replicated || tensor.shape.empty()) return split;
+    const std::size_t axis_dim = axis == SplitAxis::Input ? tensor.shape.size() - 1 : 0;
+    const std::uint64_t extent = tensor.shape[axis_dim];
+    if (extent < 2 || extent % 2 != 0 || tensor.bytes % 2 != 0) return split;
+    if (axis == SplitAxis::OutputHead && extent % 8 != 0) return split;
+    split.axis = axis;
+    split.extent = extent;
+    split.begin[0] = 0;
+    split.count[0] = extent / 2;
+    split.begin[1] = split.count[0];
+    split.count[1] = extent - split.count[0];
+    split.bytes[0] = tensor.bytes / 2;
+    split.bytes[1] = tensor.bytes - split.bytes[0];
+    split.partial = (axis == SplitAxis::Input);
+    return split;
+  }
   if (tensor.shape.size() < 2 || tensor.shape.size() > 3) return split;
   if (parsed.role == Role::Norm || parsed.role == Role::GdnParam || parsed.role == Role::Router ||
       parsed.role == Role::Embedding || parsed.role == Role::Head) {
@@ -166,7 +214,7 @@ SpanLayout span_layout(const TensorSplit& split, int span) {
   if (split.axis == SplitAxis::Input) {
     out.rows = split.dims[0];
     out.cols = split.count[s];
-  } else if (split.axis == SplitAxis::Output) {
+  } else if (split.axis == SplitAxis::Output || split.axis == SplitAxis::OutputHead) {
     out.rows = split.count[s];
     out.cols = split.dims[1];
   } else {
@@ -186,6 +234,7 @@ std::optional<PlacementMode> parse_placement_mode(std::string_view text) {
   // measurement; ep's hop is the one cost that a slower slot inflates.
   if (text.empty() || text == "ep" || text == "expert") return PlacementMode::ExpertParallel;
   if (text == "layer" || text == "pipeline" || text == "pp") return PlacementMode::LayerParallel;
+  if (text == "megatron" || text == "tp-megatron") return PlacementMode::TensorParallelMegatron;
   if (text == "tp" || text == "tp-mixed" || text == "mixed") return PlacementMode::TensorParallelMixed;
   if (text == "tp-in" || text == "tp-input" || text == "input") return PlacementMode::TensorParallelInput;
   if (text == "tp-output" || text == "output") return PlacementMode::TensorParallelOutput;

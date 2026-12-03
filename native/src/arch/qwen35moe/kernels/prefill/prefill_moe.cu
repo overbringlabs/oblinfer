@@ -55,7 +55,7 @@ __global__ __launch_bounds__(pf::kThreads) void plan_kernel(const int* __restric
 // the pair's own scratch row and folds the router weight into the store.
 enum Proj { kGate = 0, kUp = 1, kDown = 2 };
 
-template <int MT, int PROJ, bool MMA, bool FP4 = false>
+template <int MT, int PROJ, bool MMA, bool FP4 = false, int INTER = MOE_INTER>
 __global__ __launch_bounds__(pf::kThreads) void expert_kernel(const BatchExpertBlock* __restrict__ layers,
                                                              const int4* __restrict__ tiles,
                                                              const int* __restrict__ tile_count,
@@ -69,10 +69,9 @@ __global__ __launch_bounds__(pf::kThreads) void expert_kernel(const BatchExpertB
   const int4 td = tiles[blockIdx.x];
   const int n0 = blockIdx.y * pf::kNT;
   constexpr bool kIsDown = PROJ == kDown;
-  constexpr int kRows = kIsDown ? MOE_HIDDEN : MOE_INTER;
-  constexpr int kCols = kIsDown ? MOE_INTER : MOE_HIDDEN;
-  constexpr int kXStride = kIsDown ? MOE_INTER : MOE_HIDDEN;
-  // K pass per form: the native FP4 path has no expansion pass, so it runs 256 columns (128-byte weight rows)
+  constexpr int kRows = kIsDown ? MOE_HIDDEN : INTER;
+  constexpr int kCols = kIsDown ? INTER : MOE_HIDDEN;
+  constexpr int kXStride = kIsDown ? INTER : MOE_HIDDEN;
   // from its ring, which at 128 output rows is 44 KB of shared memory; the fp16 mma and the two-byte
   // fp32-accumulate tiles both stage 64 columns, because at 128 rows a 128-column fp16 tile plus its two
   // compressed stages would pass the static budget.
@@ -121,7 +120,7 @@ __global__ __launch_bounds__(256) void reduce_kernel(const float* __restrict__ d
 
 // One launch of a projection: grid.x is the worst-case tile count (blocks past `tile_count` return), grid.y
 // the row tiles of the projection.
-template <int MT, bool MMA, bool FP4 = false>
+template <int MT, bool MMA, bool FP4 = false, int INTER = MOE_INTER>
 cudaError_t launch_proj(const PrefillMoeArgs& args, int max_tiles, int proj, cudaStream_t stream) {
   const BatchExpertBlock* layers = args.layers;
   const int4* tiles = args.plan.tiles;
@@ -130,17 +129,17 @@ cudaError_t launch_proj(const PrefillMoeArgs& args, int max_tiles, int proj, cud
   if (proj == kDown) {
     const dim3 grid(max_tiles, MOE_HIDDEN / pf::kNT);
     // The down projection reads the post-silu activation of the pair's own scratch row, not the token row.
-    expert_kernel<MT, kDown, MMA, FP4><<<grid, pf::kThreads, 0, stream>>>(
+    expert_kernel<MT, kDown, MMA, FP4, INTER><<<grid, pf::kThreads, 0, stream>>>(
         layers, tiles, tile_count, slot_pair, args.scratch_gate, args.weights, args.scratch_down,
         args.input_scale);
   } else {
-    const dim3 grid(max_tiles, MOE_INTER / pf::kNT);
+    const dim3 grid(max_tiles, INTER / pf::kNT);
     float* dst = proj == kGate ? args.scratch_gate : args.scratch_up;
     if (proj == kGate) {
-      expert_kernel<MT, kGate, MMA, FP4><<<grid, pf::kThreads, 0, stream>>>(
+      expert_kernel<MT, kGate, MMA, FP4, INTER><<<grid, pf::kThreads, 0, stream>>>(
           layers, tiles, tile_count, slot_pair, args.x, nullptr, dst, args.input_scale);
     } else {
-      expert_kernel<MT, kUp, MMA, FP4><<<grid, pf::kThreads, 0, stream>>>(
+      expert_kernel<MT, kUp, MMA, FP4, INTER><<<grid, pf::kThreads, 0, stream>>>(
           layers, tiles, tile_count, slot_pair, args.x, nullptr, dst, args.input_scale);
     }
   }
@@ -148,16 +147,30 @@ cudaError_t launch_proj(const PrefillMoeArgs& args, int max_tiles, int proj, cud
 }
 
 // gate, up, silu and down of one chunk: the six-launch sequence's four expert launches.
-template <int MT, bool MMA, bool FP4 = false>
+template <int MT, bool MMA, bool FP4 = false, int INTER = MOE_INTER>
 cudaError_t apply_stages(const PrefillMoeArgs& args, int max_tiles, int pairs, cudaStream_t stream) {
-  cudaError_t err = launch_proj<MT, MMA, FP4>(args, max_tiles, kGate, stream);
-  if (err == cudaSuccess) err = launch_proj<MT, MMA, FP4>(args, max_tiles, kUp, stream);
+  cudaError_t err = launch_proj<MT, MMA, FP4, INTER>(args, max_tiles, kGate, stream);
+  if (err == cudaSuccess) err = launch_proj<MT, MMA, FP4, INTER>(args, max_tiles, kUp, stream);
   if (err == cudaSuccess)
-    err = silu_mul_batch(args.scratch_gate, args.scratch_up, pairs * MOE_INTER, stream);
-  if (err == cudaSuccess) err = launch_proj<MT, MMA, FP4>(args, max_tiles, kDown, stream);
+    err = silu_mul_batch(args.scratch_gate, args.scratch_up, pairs * INTER, stream);
+  if (err == cudaSuccess) err = launch_proj<MT, MMA, FP4, INTER>(args, max_tiles, kDown, stream);
   return err;
 }
-
+template <int INTER>
+cudaError_t dispatch_inter(const PrefillMoeArgs& args, int max_tiles, int pairs, bool mma, bool fp4, int mt,
+                           cudaStream_t stream) {
+  if (mma) {
+    if (mt == 16) {
+      return fp4 ? apply_stages<16, true, true, INTER>(args, max_tiles, pairs, stream)
+                 : apply_stages<16, true, false, INTER>(args, max_tiles, pairs, stream);
+    }
+    return fp4 ? apply_stages<32, true, true, INTER>(args, max_tiles, pairs, stream)
+               : apply_stages<32, true, false, INTER>(args, max_tiles, pairs, stream);
+  }
+  if (mt == 8) return apply_stages<8, false, false, INTER>(args, max_tiles, pairs, stream);
+  if (mt == 16) return apply_stages<16, false, false, INTER>(args, max_tiles, pairs, stream);
+  return apply_stages<32, false, false, INTER>(args, max_tiles, pairs, stream);
+}
 }  // namespace
 
 std::size_t prefill_moe_plan_bytes() {
@@ -218,24 +231,11 @@ cudaError_t prefill_moe_apply(const PrefillMoeArgs& args, cudaStream_t stream) {
   plan_kernel<<<1, pf::kThreads, 0, stream>>>(args.ids, pairs, mt, args.plan);
   cudaError_t err = cudaGetLastError();
   if (err != cudaSuccess) return err;
-
-  if (mma) {
-    if (mt == 16) {
-      err = fp4 ? apply_stages<16, true, true>(args, max_tiles, pairs, stream)
-                : apply_stages<16, true>(args, max_tiles, pairs, stream);
-    } else {
-      err = fp4 ? apply_stages<32, true, true>(args, max_tiles, pairs, stream)
-                : apply_stages<32, true>(args, max_tiles, pairs, stream);
-    }
-  } else if (mt == 8) {
-    err = apply_stages<8, false>(args, max_tiles, pairs, stream);
-  } else if (mt == 16) {
-    err = apply_stages<16, false>(args, max_tiles, pairs, stream);
-  } else {
-    err = apply_stages<32, false>(args, max_tiles, pairs, stream);
-  }
+  const int inter = args.inter_dim > 0 ? args.inter_dim : MOE_INTER;
+  if (inter != MOE_INTER && inter != MOE_INTER / 2) return cudaErrorInvalidValue;
+  err = (inter == MOE_INTER) ? dispatch_inter<MOE_INTER>(args, max_tiles, pairs, mma, fp4, mt, stream)
+                             : dispatch_inter<MOE_INTER / 2>(args, max_tiles, pairs, mma, fp4, mt, stream);
   if (err != cudaSuccess) return err;
-
   reduce_kernel<<<(args.m * MOE_HIDDEN + 255) / 256, 256, 0, stream>>>(args.scratch_down, args.y, args.m);
   return cudaGetLastError();
 }

@@ -18,8 +18,8 @@ __device__ __forceinline__ float warp_sum(float v) {
 // One block per head; blocks 0..NORM_HEADS-1 are q, the rest are k.
 __global__ __launch_bounds__(kThreads) void norm_rope_kernel(NormRopeArgs args) {
   const int h = blockIdx.x;
-  const bool is_q = h < NORM_HEADS;
-  float* x = is_q ? args.q + std::size_t(h) * NORM_HEAD_DIM : args.k + std::size_t(h - NORM_HEADS) * NORM_HEAD_DIM;
+  const bool is_q = h < args.q_heads;
+  float* x = is_q ? args.q + std::size_t(h) * NORM_HEAD_DIM : args.k + std::size_t(h - args.q_heads) * NORM_HEAD_DIM;
   const float* weight = is_q ? args.q_weight : args.k_weight;
   const int d = threadIdx.x;
 
@@ -73,7 +73,8 @@ __global__ void output_gate_kernel(OutputGateArgs args) {
 
 cudaError_t qk_norm_rope(NormRopeArgs args, cudaStream_t stream) {
   if (!args.q || !args.k || !args.q_weight || !args.k_weight) return cudaErrorInvalidValue;
-  norm_rope_kernel<<<NORM_HEADS + NORM_KV_HEADS, kThreads, 0, stream>>>(args);
+  if (args.q_heads <= 0 || args.kv_heads <= 0) return cudaErrorInvalidValue;
+  norm_rope_kernel<<<args.q_heads + args.kv_heads, kThreads, 0, stream>>>(args);
   return cudaGetLastError();
 }
 

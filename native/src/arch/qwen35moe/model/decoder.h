@@ -323,6 +323,7 @@ class Decoder {
     float* router_logits = nullptr;
     float* logits = nullptr;    // head output: the last layer's card runs the head, so this is per-span too
     int* argmax = nullptr;
+    float* argmax_val = nullptr;
     float* scale2 = nullptr;  // [LAYERS, EXPERTS, 3] per-expert weight_scale_2
   };
 
@@ -347,6 +348,7 @@ class Decoder {
   void tp_exchange_free();
   // This span's plane of one matmul into `y`, on `st`: `rows` wide, reading `x` from the span's first column.
   void tp_gemv(int card, const TpMatmul& m, const float* x, float* y, int rows, cudaStream_t st);
+  void tp_gemv_local(int card, const TpMatmul& m, const float* x, float* y, cudaStream_t st);
   // One matmul of the step: this span's plane, then the round that leaves the whole output at `block + offset`
   // on both cards.
   void tp_mm(int card, const TpMatmul& m, const float* x, float* block, int offset);
@@ -793,7 +795,16 @@ class Decoder {
   int phys_[2] = {0, 0};                 // the physical device behind each logical role
   cudaStream_t streams_[2] = {nullptr, nullptr};
   cudaStream_t layer_streams_[2] = {nullptr, nullptr};  // private per-card streams, layer mode only
-  void* layer_stage_ = nullptr;          // pinned bridge for the one residual handoff
+  void* layer_stage_[2] = {nullptr, nullptr};              // 2-slot pinned bridge for pipelined residual handoff
+  int* layer_ids_[2] = {nullptr, nullptr};                 // 2-slot pinned host ids for async chunk H2D
+  cudaEvent_t layer_d2h_done_[2] = {nullptr, nullptr};     // phys_[0]: D2H into layer_stage_[slot] complete
+  cudaEvent_t layer_h2d_done_[2] = {nullptr, nullptr};     // phys_[1]: H2D out of layer_stage_[slot] complete
+  cudaEvent_t layer_ids_done_[2] = {nullptr, nullptr};     // phys_[0]: H2D out of layer_ids_[slot] complete
+  bool layer_h2d_pending_[2] = {false, false};
+  bool layer_ids_pending_[2] = {false, false};
+  int layer_stage_slot_ = 0;
+  int layer_ids_slot_ = 0;
+  bool layer_pipe_ = true;  // QWEN35MOE_LAYER_PIPE=0 forces synchronous serial handoff for A/B
   bool layer_roles_ready_ = false;
   // Which residual stream crosses `layer_stage_` when a layer's owner changes: the single-token members, the
   // verify block's pair, or the prefill chunk's per-card sets. All three are `rows` x HIDDEN floats.
@@ -935,6 +946,9 @@ class Decoder {
   float* chunk_stage_[2] = {nullptr, nullptr};  // tp: [span] grouped-MoE stage, kPrefillRows * kChunkMoeWidth
   float* chunk_mid_[2] = {nullptr, nullptr};    // tp: [span] down block, kPrefillRows * 2 * HIDDEN
   float* chunk_own_[2] = {nullptr, nullptr};    // tp: [span] the output-axis experts' payload at chunk width
+  kernels::BatchExpertBlock* meg_experts_[2] = {nullptr, nullptr};
+  float* chunk_head_1_ = nullptr;
+  int chunk_head_1_rows_ = 0;
   cudaEvent_t cev_x_[2] = {};
   cudaEvent_t cev_x_free_[2] = {};
   cudaEvent_t cev_y_[2] = {};
@@ -999,6 +1013,9 @@ class Decoder {
   // The routed experts' planes hold whole output rows (placement.h, experts_on_output_axis): the mixed layout,
   // where every dense plane still sums. The expert passes and their round branch on this, not on `tp_output_`.
   bool tp_experts_output_ = false;
+  bool tp_megatron_ = false;
+  float* argmax_val_dev_ = nullptr;
+  void megatron_ensure_experts();
   TpLayer tp_layers_[LAYERS];
   Acts acts_[2];                       // [0] aliases the members below, [1] exists only under tp
   float* tp_stage_[2][4] = {};         // [span][width bucket]: the block a round moves, summed or gathered in it

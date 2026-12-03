@@ -10,14 +10,12 @@ This file is a whiteboard, not a ledger.
 writing: native/src/arch/qwen35moe/kernels/attn/{prefill_flash.h,prefill_flash.cu,attn_mma.cuh}
          native/tests/kernels/test_qwen35moe_prefill_attn.cpp
          knowledge/lean-agent-flow/{IN_FLIGHT.md,PROGRESS.md}
-next:    Step 1: fast prefill flash-attention (f16 pre-dequant scratch + 4-warp occ-2 + Q-in-reg +
-         cp.async nstages=2 + swizzled ldmatrix/trans + HMMA.F16 vs F32), FP64 oracle gate + supra bench.
-         Step 2: True Megatron TP (80x 2048 ring, GDN OutputHead, full-attn head split, MoE col+row split
-         fused with shared, vocab-split lm_head, chunk-512, bf16 prefill wire, dual-card CUDA graphs).
+released: Step 1 prefill_flash_v2 committed (bbd9ca0): 4,921 FP4=0 / 5,440 FP4=1 pp @258k (+50.6%), 11,676 @32k.
+next:    Step 2: True Megatron TP (80x 2048 ring, GDN OutputHead, full-attn head split, MoE col+row split
+         fused with shared, vocab-split lm_head, native prefill_moe inter=256, dual-card CUDA graphs).
          Step 3: MTP spec on Megatron TP + MMA verify attn + adaptive-starvation fix.
-         Step 4: 2-GPU pipelined layer-split prefill.
-aware:   lfm3/qwen38/inkling/nemotron foreign; GPU per-run only via /tmp/gpu-run.sh; llama-swap outranks.
-gpu-window: short per-run kernel gates & benches (~10-60s each), FIFO.
+aware:   inkling-ludicrous/lfm3/qwen38/nemotron foreign; GPU per-run only via /tmp/gpu-run.sh; llama-swap outranks.
+gpu-window: short per-run gates & benches (~15-60s each), FIFO.
 ```
 
 ```

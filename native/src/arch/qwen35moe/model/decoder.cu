@@ -98,6 +98,7 @@ struct SplitExpertArgs {
   int row_count = MOE_INTER;
   int down_begin = 0;
   int down_count = HIDDEN;
+  int h_stride = MOE_INTER;
 };
 
 constexpr int kExpertThreads = 128;
@@ -188,7 +189,7 @@ __global__ __launch_bounds__(kExpertThreads) void split_down_kernel(SplitExpertA
     const int eid = a.ids[k];
     const std::uint8_t* w = a.w_base + std::int64_t(eid) * a.stride + a.down_w;
     const std::uint8_t* s = a.w_base + std::int64_t(eid) * a.stride + a.down_s;
-    const float* h = a.h + std::size_t(k) * MOE_INTER + a.h_begin;
+    const float* h = a.h + std::size_t(k) * a.h_stride + a.h_begin;
     const float scale = a.scale2[eid * 3 + 2] * a.weights[k];
     for (int base = 0; base < a.cols; base += kExpertWarpCols) {
       const int c = base + lane * kExpertColChunk;
@@ -861,6 +862,61 @@ __global__ __launch_bounds__(kernels::ATTN_HEAD_DIM) void chunk_rope_kernel(floa
   }
 }
 
+// Megatron TP chunk helper: splits card d's local [q | gate] slice (q_heads heads) into a.q and a.gate at
+// head_begin = d * q_heads inside [n, HEADS, HEAD_DIM] buffers.
+__global__ void megatron_split_q_gate_rows_kernel(const float* __restrict__ qgate, float* __restrict__ q,
+                                                  float* __restrict__ gate, int n, int q_heads, int head_begin) {
+  const int per_row = q_heads * HEAD_DIM;
+  const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx >= n * per_row) return;
+  const int t = idx / per_row;
+  const int rem = idx - t * per_row;
+  const int h_local = rem / HEAD_DIM;
+  const int d = rem - h_local * HEAD_DIM;
+  const std::size_t src = std::size_t(t) * Q_PROJ_ROWS + std::size_t(head_begin + h_local) * 2 * HEAD_DIM + d;
+  const std::size_t dst = (std::size_t(t) * HEADS + head_begin + h_local) * HEAD_DIM + d;
+  q[dst] = qgate[src];
+  gate[dst] = qgate[src + HEAD_DIM];
+}
+
+// Megatron TP chunk helper: RMSNorm + RoPE over card d's local `q_heads` Q heads (at head_begin) and
+// `kv_heads` K heads (at kv_begin) inside [n, HEADS/KV_HEADS, HEAD_DIM] buffers.
+__global__ __launch_bounds__(kernels::ATTN_HEAD_DIM) void megatron_rope_chunk_kernel(
+    float* q, float* k, const float* q_weight, const float* k_weight, int pos0, float eps, int head_begin,
+    int q_heads, int kv_begin, int kv_heads) {
+  const int t = blockIdx.y;
+  const int h = blockIdx.x;
+  const bool is_q = h < q_heads;
+  float* x = is_q ? q + (std::size_t(t) * HEADS + head_begin + h) * HEAD_DIM
+                  : k + (std::size_t(t) * KV_HEADS + kv_begin + (h - q_heads)) * HEAD_DIM;
+  const float* weight = is_q ? q_weight : k_weight;
+  const int d = threadIdx.x;
+  __shared__ float warp_sums[HEAD_DIM / 32];
+  __shared__ float inv;
+  const float v = x[d];
+  float sum = v * v;
+  for (int off = 16; off > 0; off >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, off);
+  if ((threadIdx.x & 31) == 0) warp_sums[threadIdx.x >> 5] = sum;
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    float total = 0.0f;
+    for (int w = 0; w < HEAD_DIM / 32; ++w) total += warp_sums[w];
+    inv = rsqrtf(total / float(HEAD_DIM) + eps);
+  }
+  __syncthreads();
+  x[d] = v * inv * weight[d];
+  __syncthreads();
+  constexpr int kPairs = ROTARY_DIM / 2;
+  if (d < kPairs) {
+    const float angle = float(pos0 + t) * powf(ROPE_THETA, -2.0f * float(d) / float(ROTARY_DIM));
+    const float c = cosf(angle), s = sinf(angle);
+    const float x0 = x[d];
+    const float x1 = x[d + kPairs];
+    x[d] = x0 * c - x1 * s;
+    x[d + kPairs] = x0 * s + x1 * c;
+  }
+}
+
 // The router over a chunk. The first version gave one warp one expert and one block eight experts over an
 // eight-row tile; every warp in the block re-read the same eight activation rows, and every expert-group block
 // re-read them again, so a layer moved ~512 MB of activation traffic (L2 bound at ~2.6 TB/s) for a 1 MB matrix:
@@ -1012,12 +1068,13 @@ Decoder::Decoder() = default;
 Decoder::~Decoder() {
   // The step graphs before anything they reference: their child nodes clone the per-layer hop graphs, which go
   // with the rest of device 1 further down.
-  cudaSetDevice(dev0_);
   if (layer_split_) {
-    // The roles may sit on card 1 (the last layer's owner); every member below aliases span 0's originals,
-    // which the d-loop does not free. Rebind first, or a member freed here double-frees an acts_[1] buffer
-    // and leaves a sticky cudaErrorInvalidValue for the next Decoder in the process.
+    dev0_ = phys_[0];
+    dev1_ = phys_[1];
+    cudaSetDevice(dev0_);
     rebind_acts(0);
+  } else {
+    cudaSetDevice(dev0_);
   }
   // The tensor-parallel buffers: span 1's activations, both spans' staging blocks and per-expert scales.
   for (int d = 0; d < 2; ++d) {
@@ -1040,6 +1097,7 @@ Decoder::~Decoder() {
         if (a.router_logits) cudaFree(a.router_logits);
         if (a.logits) cudaFree(a.logits);
         if (a.argmax) cudaFree(a.argmax);
+        if (a.argmax_val) cudaFree(a.argmax_val);
       }
       if (a.scale2) cudaFree(a.scale2);
     }
@@ -1086,6 +1144,36 @@ Decoder::~Decoder() {
       if (p) cudaFree(p);
     }
     if (fused_[d].device) cudaFree(fused_[d].device);
+  }
+  for (int d = 0; d < 2; ++d) {
+    if (!layer_streams_[d]) continue;
+    cudaSetDevice(phys_[d]);
+    cudaStreamSynchronize(layer_streams_[d]);
+  }
+  for (int i = 0; i < 2; ++i) {
+    if (layer_d2h_done_[i]) {
+      cudaSetDevice(phys_[0]);
+      cudaEventDestroy(layer_d2h_done_[i]);
+      layer_d2h_done_[i] = nullptr;
+    }
+    if (layer_ids_done_[i]) {
+      cudaSetDevice(phys_[0]);
+      cudaEventDestroy(layer_ids_done_[i]);
+      layer_ids_done_[i] = nullptr;
+    }
+    if (layer_h2d_done_[i]) {
+      cudaSetDevice(phys_[1]);
+      cudaEventDestroy(layer_h2d_done_[i]);
+      layer_h2d_done_[i] = nullptr;
+    }
+    if (layer_stage_[i]) {
+      cudaFreeHost(layer_stage_[i]);
+      layer_stage_[i] = nullptr;
+    }
+    if (layer_ids_[i]) {
+      cudaFreeHost(layer_ids_[i]);
+      layer_ids_[i] = nullptr;
+    }
   }
   for (int d = 0; d < 2; ++d) {
     if (!layer_streams_[d]) continue;
@@ -1208,6 +1296,20 @@ Decoder::~Decoder() {
   if (kv_partial_) cudaFree(kv_partial_);
   if (kv_partial_home_ && kv_partial_home_ != kv_partial_) cudaFree(kv_partial_home_);
   if (argmax_dev_) cudaFree(argmax_dev_);
+  if (argmax_val_dev_) cudaFree(argmax_val_dev_);
+  if (chunk_head_1_) {
+    cudaSetDevice(dev1_);
+    cudaFree(chunk_head_1_);
+    chunk_head_1_ = nullptr;
+    cudaSetDevice(dev0_);
+  }
+  for (int d = 0; d < 2; ++d) {
+    if (!meg_experts_[d]) continue;
+    cudaSetDevice(d == 0 ? dev0_ : dev1_);
+    cudaFree(meg_experts_[d]);
+    meg_experts_[d] = nullptr;
+  }
+  cudaSetDevice(dev0_);
   if (dev1_ != dev0_) {
     cudaSetDevice(dev1_);
     // The hop graphs were captured with device 1 current.
@@ -1396,6 +1498,7 @@ bool Decoder::init(const TextArena& arena, int max_pos, std::string* error) {
     // The layer split is its own executor: each layer runs whole on one card, so the tensor-parallel step (every
     // stage on both cards) and its tables are not what it uses.
     tp_ = arena.mode != PlacementMode::ExpertParallel && arena.mode != PlacementMode::LayerParallel;
+    tp_megatron_ = arena.mode == PlacementMode::TensorParallelMegatron;
     route_log_on_ = std::getenv("QWEN35MOE_ROUTE_LOG") != nullptr;
     // The balanced chunk needs a copy of every layer's dense slots on span 1; the uploader places them under
     // ep unless QWEN35MOE_DENSE_MIRROR=0, which is the A/B against the one-card chunk. The row split is an ep
@@ -1512,6 +1615,7 @@ bool Decoder::init(const TextArena& arena, int max_pos, std::string* error) {
     // columns of one KV head's heads — the half that card also computes. Attention then runs on both cards,
     // unbanded over its own cache, and no gather is needed anywhere: the mixer's 4096-float broadcast goes away
     // rather than moving.
+    if (tp_megatron_ && dev1_ != dev0_) kv_bands_on_ = true;
     if (tp_ && kv_bands_on_) {
       const std::string o_proj = layer_name(FULL_ATTENTION_INTERVAL - 1, "self_attn.o_proj.weight");
       const int per_card = HEADS / 2;  // 8 of 16 query heads, the group one KV head serves
@@ -1595,6 +1699,7 @@ bool Decoder::init(const TextArena& arena, int max_pos, std::string* error) {
       tp_head_split_ = false;
     }
     // Flash-decoding scratch: one SplitState per (query head, position split).
+    argmax_val_dev_ = static_cast<float*>(alloc(4));
     kv_partial_ = static_cast<kernels::SplitState*>(
         alloc(std::size_t(HEADS) * kernels::kMaxSplits * sizeof(kernels::SplitState)));
     kv_partial_home_ = kv_partial_;
@@ -1758,10 +1863,11 @@ bool Decoder::init(const TextArena& arena, int max_pos, std::string* error) {
       tp_output_ = arena.mode == PlacementMode::TensorParallelOutput;
       tp_experts_output_ = experts_on_output_axis(arena.mode);
       tp_nocoll_ = std::getenv("QWEN35MOE_TP_NOCOLL") != nullptr;
-      std::fprintf(stderr, "[qwen35moe] tp: %s layout, ring %d floats a round, one stream per card\n",
-                   tp_output_ ? "output-axis" : "input-axis", tp_ring_.cols());
-      std::fflush(stderr);
       build_tp_tables();
+      std::fprintf(stderr, "[qwen35moe] tp: %s layout, ring %d floats a round, one stream per card\n",
+                   tp_megatron_ ? "megatron (80 rounds)" : (tp_output_ ? "output-axis" : "input-axis"),
+                   tp_ring_.cols());
+      std::fflush(stderr);
       if (const char* probe = std::getenv("QWEN35MOE_TP_COLLTEST")) {
         tp_collective_probe(std::max(1, std::atoi(probe)));
       }
@@ -2375,11 +2481,30 @@ void Decoder::ensure_layer_roles() {
   }
   check(cudaSetDevice(dev0_), "layer streams sync restore");
   if (active_span_ == 0 && s_ == nullptr) s_ = streams_[0];
-  check(cudaSetDevice(phys_[0]), "layer stream restore");
-  if (layer_stage_ == nullptr) {
-    check(cudaHostAlloc(&layer_stage_, std::size_t(kPrefillRows) * HIDDEN * 4, cudaHostAllocDefault),
-          "layer stage");
+  const char* pipe_env = std::getenv("QWEN35MOE_LAYER_PIPE");
+  layer_pipe_ = !(pipe_env && std::string(pipe_env) == "0");
+  for (int i = 0; i < 2; ++i) {
+    if (layer_stage_[i] == nullptr) {
+      check(cudaHostAlloc(&layer_stage_[i], std::size_t(kPrefillRows) * HIDDEN * 4, cudaHostAllocDefault),
+            "layer stage");
+    }
+    if (layer_ids_[i] == nullptr) {
+      check(cudaHostAlloc(&layer_ids_[i], std::size_t(kPrefillRows) * sizeof(int), cudaHostAllocDefault),
+            "layer ids");
+    }
+    check(cudaSetDevice(phys_[0]), "layer event dev0");
+    if (!layer_d2h_done_[i]) {
+      check(cudaEventCreateWithFlags(&layer_d2h_done_[i], cudaEventDisableTiming), "layer d2h event");
+    }
+    if (!layer_ids_done_[i]) {
+      check(cudaEventCreateWithFlags(&layer_ids_done_[i], cudaEventDisableTiming), "layer ids event");
+    }
+    check(cudaSetDevice(phys_[1]), "layer event dev1");
+    if (!layer_h2d_done_[i]) {
+      check(cudaEventCreateWithFlags(&layer_h2d_done_[i], cudaEventDisableTiming), "layer h2d event");
+    }
   }
+  check(cudaSetDevice(phys_[0]), "layer stream restore");
   // The hop stays off for every layer of this run: one card owns a layer outright.
   dev1_ = dev0_;
 }
@@ -2439,9 +2564,18 @@ void Decoder::activate_layer(int l, int rows, int residual) {
   float* const dst = residual == kBatchResidual   ? ba_alt_.x
                     : residual == kChunkResidual ? ca_[owner].x
                                                  : acts_[owner].x;
+  const bool async_pipe = layer_pipe_ && prev == 0 && owner == 1;
+  const int slot = async_pipe ? (layer_stage_slot_++ & 1) : 0;
   check(cudaSetDevice(phys_[prev]), "handoff out");
-  check(cudaMemcpyAsync(layer_stage_, src, bytes, cudaMemcpyDeviceToHost, streams_[prev]), "handoff out");
-  check(cudaStreamSynchronize(streams_[prev]), "handoff out sync");
+  if (async_pipe && layer_h2d_pending_[slot]) {
+    check(cudaStreamWaitEvent(streams_[prev], layer_h2d_done_[slot], 0), "handoff wait slot free");
+  }
+  check(cudaMemcpyAsync(layer_stage_[slot], src, bytes, cudaMemcpyDeviceToHost, streams_[prev]), "handoff out");
+  if (async_pipe) {
+    check(cudaEventRecord(layer_d2h_done_[slot], streams_[prev]), "handoff d2h event");
+  } else {
+    check(cudaStreamSynchronize(streams_[prev]), "handoff out sync");
+  }
 
   dev0_ = phys_[owner];
   dev1_ = phys_[owner];
@@ -2452,8 +2586,16 @@ void Decoder::activate_layer(int l, int rows, int residual) {
   active_span_ = owner;
 
   check(cudaSetDevice(dev0_), "handoff in");
-  check(cudaMemcpyAsync(dst, layer_stage_, bytes, cudaMemcpyHostToDevice, s_), "handoff in");
-  check(cudaStreamSynchronize(s_), "handoff in sync");
+  if (async_pipe) {
+    check(cudaStreamWaitEvent(s_, layer_d2h_done_[slot], 0), "handoff wait d2h");
+  }
+  check(cudaMemcpyAsync(dst, layer_stage_[slot], bytes, cudaMemcpyHostToDevice, s_), "handoff in");
+  if (async_pipe) {
+    check(cudaEventRecord(layer_h2d_done_[slot], s_), "handoff h2d event");
+    layer_h2d_pending_[slot] = true;
+  } else {
+    check(cudaStreamSynchronize(s_), "handoff in sync");
+  }
   rebind_acts(owner);  // both paths: the batch MoE and GDN read the per-card state buffers
 }
 
@@ -3022,6 +3164,7 @@ bool Decoder::read_linear_state(int span, std::vector<float>* out, std::string* 
     const std::size_t conv = std::size_t(NUM_LINEAR_LAYERS) * (CONV_K - 1) * LIN_CONV_DIM;
     out->assign(state + conv, 0.0f);
     check(cudaSetDevice(layer_split_ ? phys_[span] : (span == 0 ? dev0_ : dev1_)), "read state device");
+    if (layer_split_ && layer_roles_ready_) check(cudaStreamSynchronize(streams_[span]), "read state sync");
     const float* from_state = two_spans ? acts_[span].gdn_state : gdn_state_;
     const float* from_conv = two_spans ? acts_[span].conv_state : conv_state_;
     check(cudaMemcpy(out->data(), from_state, state * 4, cudaMemcpyDeviceToHost), "read gdn state");
@@ -3045,6 +3188,7 @@ bool Decoder::read_batch_residual(int row, std::vector<float>* out, std::string*
     if (!x) throw std::runtime_error("read_batch_residual: no block has run");
     out->assign(HIDDEN, 0.0f);
     check(cudaSetDevice(dev0_), "read residual device");
+    if (layer_split_ && layer_roles_ready_) check(cudaStreamSynchronize(streams_[active_span_]), "read residual sync");
     check(cudaMemcpy(out->data(), x + std::size_t(row) * HIDDEN, std::size_t(HIDDEN) * 4, cudaMemcpyDeviceToHost),
           "read batch residual");
     return true;
@@ -3086,6 +3230,10 @@ bool Decoder::read_kv_rows(int slot, int band, int rows, std::vector<std::uint8_
       }
     };
     check(cudaSetDevice(b.device), "read kv device");
+    if (layer_split_ && layer_roles_ready_) {
+      const int owner = (b.device == phys_[1]) ? 1 : 0;
+      check(cudaStreamSynchronize(streams_[owner]), "read kv sync");
+    }
     const auto dump = [&](void* base, kernels::KvType type, std::vector<std::uint8_t>* out,
                           std::size_t* row_bytes) {
       std::size_t v = 0, s = 0;
@@ -3929,9 +4077,21 @@ void Decoder::ensure_chunk() {
       }
     }
     if (tp_) {
-      chunk_stage_[d] = allocate(kChunkMoeWidth);
-      chunk_mid_[d] = allocate(2 * HIDDEN);
-      if (tp_experts_output_) chunk_own_[d] = allocate(kChunkMoeWidth);
+      if (tp_megatron_) {
+        ChunkMoeCard& cm = cm_[d];
+        const int pairs = rows * TOP_K;
+        cm.gate = static_cast<float*>(alloc(std::size_t(pairs) * (MOE_INTER / 2) * 4));
+        cm.up = static_cast<float*>(alloc(std::size_t(pairs) * (MOE_INTER / 2) * 4));
+        cm.down = static_cast<float*>(alloc(std::size_t(pairs) * HIDDEN * 4));
+        cm.plan_mem = alloc(kernels::prefill_moe_plan_bytes());
+        if (!kernels::prefill_moe_plan_attach(cm.plan_mem, &cm.plan)) {
+          throw std::runtime_error("megatron chunk moe: plan attach");
+        }
+      } else {
+        chunk_stage_[d] = allocate(kChunkMoeWidth);
+        chunk_mid_[d] = allocate(2 * HIDDEN);
+        if (tp_experts_output_) chunk_own_[d] = allocate(kChunkMoeWidth);
+      }
     }
   }
 
@@ -4064,6 +4224,7 @@ void Decoder::ensure_chunk() {
       std::fflush(stderr);
     }
   }
+  if (tp_megatron_) megatron_ensure_experts();
   chunk_ready_ = true;
 }
 
@@ -4833,7 +4994,20 @@ void Decoder::chunk_trunk(const int* ids, int n, int pos) {
   const __nv_bfloat16* embed =
       static_cast<const __nv_bfloat16*>(ptr("model.language_model.embed_tokens.weight"));
   prof_mark(0);
-  check(cudaMemcpyAsync(a.dev_ids, ids, std::size_t(n) * 4, cudaMemcpyHostToDevice, s_), "chunk ids in");
+  if (layer_split_ && layer_pipe_) {
+    const int islot = layer_ids_slot_++ & 1;
+    if (layer_ids_pending_[islot]) {
+      check(cudaEventSynchronize(layer_ids_done_[islot]), "chunk ids slot sync");
+      layer_ids_pending_[islot] = false;
+    }
+    std::memcpy(layer_ids_[islot], ids, std::size_t(n) * 4);
+    check(cudaMemcpyAsync(a.dev_ids, layer_ids_[islot], std::size_t(n) * 4, cudaMemcpyHostToDevice, s_),
+          "chunk ids in");
+    check(cudaEventRecord(layer_ids_done_[islot], s_), "chunk ids done");
+    layer_ids_pending_[islot] = true;
+  } else {
+    check(cudaMemcpyAsync(a.dev_ids, ids, std::size_t(n) * 4, cudaMemcpyHostToDevice, s_), "chunk ids in");
+  }
   chunk_embedding_kernel<<<dim3((HIDDEN + kChunkThreads - 1) / kChunkThreads, n), kChunkThreads, 0, s_>>>(
       embed, a.dev_ids, a.x, HIDDEN);
   check(cudaGetLastError(), "chunk embedding");
@@ -4967,19 +5141,118 @@ void Decoder::chunk_trunk(const int* ids, int n, int pos) {
 // rows per group. The two serial stages keep their sub-blocks on both cards: the recurrence advances one
 // sub-block at a time on each span's own state, and the mixer runs per sub-block so that a chunk's attention is
 // causal within itself.
+void Decoder::megatron_ensure_experts() {
+  if (meg_experts_[0] != nullptr) return;
+  int current = dev0_;
+  check(cudaGetDevice(&current), "meg experts device");
+  std::vector<kernels::BatchExpertBlock> table(std::size_t(LAYERS) * EXPERTS);
+  for (int d = 0; d < 2; ++d) {
+    for (int l = 0; l < LAYERS; ++l) {
+      const TpExpertBlock& b = tp_layers_[l].experts[d];
+      for (int e = 0; e < EXPERTS; ++e) {
+        const std::string ebase = layer_name(l, "mlp.experts.") + std::to_string(e) + ".";
+        kernels::BatchExpertBlock& blk = table[std::size_t(l) * EXPERTS + std::size_t(e)];
+        blk.w_base = b.base;
+        blk.s_base = b.base;
+        blk.stride_bytes = b.stride;
+        blk.scale_stride_bytes = b.stride;
+        blk.gate_w = b.gate_w;
+        blk.up_w = b.up_w;
+        blk.down_w = b.down_w;
+        blk.gate_s = b.gate_s;
+        blk.up_s = b.up_s;
+        blk.down_s = b.down_s;
+        blk.gate_scale2 = scalar(ebase + "gate_proj.weight_scale_2", 1.0f);
+        blk.up_scale2 = scalar(ebase + "up_proj.weight_scale_2", 1.0f);
+        blk.down_scale2 = scalar(ebase + "down_proj.weight_scale_2", 1.0f);
+      }
+    }
+    check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "meg experts alloc");
+    const std::size_t bytes = table.size() * sizeof(kernels::BatchExpertBlock);
+    meg_experts_[d] = static_cast<kernels::BatchExpertBlock*>(alloc(bytes));
+    check(cudaMemcpy(meg_experts_[d], table.data(), bytes, cudaMemcpyHostToDevice), "meg experts copy");
+  }
+  check(cudaSetDevice(current), "meg experts restore");
+}
+
 void Decoder::tp_chunk_linear_layer(int l, int n) {
   const TpLayer& t = tp_layers_[l];
-  const auto view = [](const TpMatmul& m, int d) {
+  const auto view = [](const TpMatmul& m, int d, bool local_x = false) {
     ChunkDense c;
     c.w = m.w[d];
     c.s = m.s[d];
     c.scale = m.scale;
-    c.rows = m.rows;
+    c.rows = m.output ? m.out_rows[d] : m.rows;
     c.cols = m.span_cols[d];
-    c.begin = m.span_begin[d];
+    c.begin = local_x ? 0 : m.span_begin[d];
     c.type = m.nvfp4() ? kernels::PrefillWeight::Nvfp4 : kernels::PrefillWeight::Fp8;
     return c;
   };
+  int slot = 0;
+  for (int i = 0; i < l; ++i) slot += is_full_layer(i) ? 0 : 1;
+
+  if (tp_megatron_) {
+    constexpr int kHalfConv = LIN_CONV_DIM / 2;
+    constexpr int kHalfV = LIN_VALUE_DIM_TOT / 2;
+    constexpr int kHalfKH = LIN_KEY_HEADS / 2;
+    constexpr int kHalfVH = LIN_VALUE_HEADS / 2;
+    for (int d = 0; d < 2; ++d) {
+      check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "meg chunk linear");
+      const cudaStream_t st = d == 0 ? s_ : s1_;
+      ChunkActs& a = ca_[d];
+      chunk_gemm(d, view(t.in_qkv, d, true), a.h, HIDDEN, a.qkv, kHalfConv, 0, n);
+      chunk_gemm(d, view(t.in_z, d, true), a.h, HIDDEN, a.z, kHalfV, 0, n);
+      ChunkDense small;
+      small.w = t.in_a[d];
+      small.rows = kHalfVH;
+      small.cols = HIDDEN;
+      small.type = kernels::PrefillWeight::Bf16;
+      chunk_gemm(d, small, a.h, HIDDEN, a.a, kHalfVH, 0, n);
+      small.w = t.in_b[d];
+      chunk_gemm(d, small, a.h, HIDDEN, a.b, kHalfVH, 0, n);
+
+      float* conv_hist = acts_[d].conv_state + std::size_t(slot) * (CONV_K - 1) * LIN_CONV_DIM;
+      chunk_conv_kernel<<<(kHalfConv + kChunkThreads - 1) / kChunkThreads, kChunkThreads, 0, st>>>(
+          a.qkv, t.conv_w[d], conv_hist, a.qkv2, kHalfConv, n);
+      const int gate_count = n * kHalfVH;
+      chunk_gates_kernel<<<(gate_count + 127) / 128, 128, 0, st>>>(a.a, a.b, t.dt_bias[d], t.a_log[d], a.beta, a.g,
+                                                                   kHalfVH, gate_count);
+      chunk_gather_kernel<<<(n * kHalfConv + 255) / 256, 256, 0, st>>>(
+          a.qkv2, a.q_lin, a.k_lin, a.v_lin, kHalfKH, LIN_KEY_DIM, kHalfVH, LIN_VALUE_DIM, n, grouped_qkv_);
+      check(cudaGetLastError(), "meg chunk gdn rows");
+      kernels::GdnStepsArgs step;
+      step.q = a.q_lin;
+      step.k = a.k_lin;
+      step.v = a.v_lin;
+      step.beta = a.beta;
+      step.g = a.g;
+      step.state = acts_[d].gdn_state + std::size_t(slot) * LIN_VALUE_HEADS * LIN_KEY_DIM * LIN_VALUE_DIM;
+      step.out = a.gout;
+      step.v_heads = kHalfVH;
+      step.n = n;
+      if (chunk_gdn_scan_ && n <= kernels::GDN_CHUNK_MAX) {
+        check(kernels::gdn_recurrent_chunk(step, st), "meg chunk gdn");
+      } else {
+        for (int t0 = 0; t0 < n; t0 += kernels::BATCH_MAX) {
+          kernels::GdnStepsArgs sub = step;
+          sub.q = a.q_lin + std::size_t(t0) * (LIN_KEY_DIM_TOT / 2);
+          sub.k = a.k_lin + std::size_t(t0) * (LIN_KEY_DIM_TOT / 2);
+          sub.v = a.v_lin + std::size_t(t0) * kHalfV;
+          sub.beta = a.beta + std::size_t(t0) * kHalfVH;
+          sub.g = a.g + std::size_t(t0) * kHalfVH;
+          sub.out = a.gout + std::size_t(t0) * kHalfV;
+          sub.n = std::min<int>(kernels::BATCH_MAX, n - t0);
+          check(kernels::gdn_recurrent_steps(sub, st), "meg chunk gdn steps");
+        }
+      }
+      chunk_gated_norm_kernel<<<n * kHalfVH, 128, 0, st>>>(a.gout, a.z, t.gdn_norm[d], LIN_VALUE_DIM, EPS);
+      check(cudaGetLastError(), "meg chunk gdn norm");
+      chunk_gemm(d, view(t.out_proj, d, true), a.gout, kHalfV, a.y, HIDDEN, 0, n);
+    }
+    float* y[2] = {ca_[0].y, ca_[1].y};
+    tp_batch_round(y, n * HIDDEN);
+    return;
+  }
 
   for (int d = 0; d < 2; ++d) {
     chunk_gemm(d, view(t.in_qkv, d), ca_[d].h, HIDDEN, ca_[d].qkv, LIN_CONV_DIM, 0, n);
@@ -4992,13 +5265,10 @@ void Decoder::tp_chunk_linear_layer(int l, int n) {
   float* z[2] = {ca_[0].z, ca_[1].z};
   tp_batch_round(z, n * LIN_VALUE_DIM_TOT);
 
-  int slot = 0;
-  for (int i = 0; i < l; ++i) slot += is_full_layer(i) ? 0 : 1;
   for (int d = 0; d < 2; ++d) {
     check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "tp chunk device");
     const cudaStream_t st = d == 0 ? s_ : s1_;
     ChunkActs& a = ca_[d];
-    // in_proj_a/b are replicated, so each card reads its own whole copy and no round follows.
     ChunkDense small;
     small.w = t.in_a[d];
     small.rows = LIN_VALUE_HEADS;
@@ -5034,6 +5304,73 @@ void Decoder::tp_chunk_linear_layer(int l, int n) {
 void Decoder::tp_chunk_full_layer(int l, int pos, int n) {
   const TpLayer& t = tp_layers_[l];
   const KvBands& bands = kv_bands_[l / FULL_ATTENTION_INTERVAL];
+  if (tp_megatron_) {
+    const auto mview = [&](const TpMatmul& m, int d, bool local_x = false) {
+      ChunkDense c;
+      c.w = m.w[d];
+      c.s = m.s[d];
+      c.scale = m.scale;
+      c.rows = m.output ? m.out_rows[d] : m.rows;
+      c.cols = m.span_cols[d];
+      c.begin = local_x ? 0 : m.span_begin[d];
+      c.type = m.nvfp4() ? kernels::PrefillWeight::Nvfp4 : kernels::PrefillWeight::Fp8;
+      return c;
+    };
+    constexpr int per_card = HEADS / 2;
+    for (int d = 0; d < 2; ++d) {
+      check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "meg chunk full");
+      const cudaStream_t st = d == 0 ? s_ : s1_;
+      ChunkActs& a = ca_[d];
+      const KvBand& band = bands.bands[d];
+      chunk_gemm(d, mview(t.q_proj, d, true), a.h, HIDDEN, a.qgate + std::size_t(d) * (Q_PROJ_ROWS / 2), Q_PROJ_ROWS,
+                 0, n);
+      chunk_gemm(d, mview(t.k_proj, d, true), a.h, HIDDEN, a.k + std::size_t(d) * (KV_DIM / 2), KV_DIM, 0, n);
+      chunk_gemm(d, mview(t.v_proj, d, true), a.h, HIDDEN, a.v + std::size_t(d) * (KV_DIM / 2), KV_DIM, 0, n);
+      const int split_total = n * per_card * HEAD_DIM;
+      megatron_split_q_gate_rows_kernel<<<(split_total + 255) / 256, 256, 0, st>>>(a.qgate, a.q, a.gate, n, per_card,
+                                                                                   d * per_card);
+      megatron_rope_chunk_kernel<<<dim3(per_card + 1, n), HEAD_DIM, 0, st>>>(
+          a.q, a.k, t.q_norm[d], t.k_norm[d], pos, EPS, d * per_card, per_card, d, 1);
+      check(cudaGetLastError(), "meg chunk qk norm rope");
+      if (chunk_attn_flash_ && n >= kernels::PREFILL_TILE_Q) {
+        const Mixer m{a.q, a.k, a.v, a.attn, nullptr};
+        chunk_attention_flash(m, pos, n, band, 1, d, d * per_card, per_card, chunk_partial_[d], st);
+      } else {
+        for (int r = 0; r < n; r += kernels::BATCH_MAX) {
+          const int rows = std::min<int>(kernels::BATCH_MAX, n - r);
+          kernels::BatchAttnArgs dec;
+          dec.q = a.q + std::size_t(r) * Q_DIM;
+          dec.k_new = a.k + std::size_t(r) * KV_DIM;
+          dec.v_new = a.v + std::size_t(r) * KV_DIM;
+          dec.k_cache = band.k;
+          dec.v_cache = band.v;
+          dec.kv_type_k = kv_type_k_;
+          dec.kv_type_v = kv_type_v_;
+          dec.out = a.attn + std::size_t(r) * Q_DIM;
+          dec.pos0 = pos + r;
+          dec.max_pos = bands.max_pos;
+          dec.pos_begin = band.pos_begin;
+          dec.cache_rows = band.pos_end - band.pos_begin;
+          dec.kv_heads = 1;
+          dec.kv_head_base = d;
+          dec.head_begin = d * per_card;
+          dec.head_count = per_card;
+          dec.partial = tb_[d].partial;
+          dec.splits = splits_at(pos + n - 1);
+          dec.n = rows;
+          check(kernels::batch_attention_split(dec, st), "meg chunk head split");
+          check(kernels::batch_attention_combine(dec, st), "meg chunk head combine");
+        }
+      }
+      tp_output_gate_rows_kernel<<<dim3((per_card * HEAD_DIM + 255) / 256, n), 256, 0, st>>>(
+          a.attn, a.gate, per_card * HEAD_DIM, Q_DIM, d * per_card * HEAD_DIM);
+      check(cudaGetLastError(), "meg chunk output gate");
+      chunk_gemm(d, mview(t.o_proj, d), a.attn, Q_DIM, a.y, HIDDEN, 0, n);
+    }
+    float* y[2] = {ca_[0].y, ca_[1].y};
+    tp_batch_round(y, n * HIDDEN);
+    return;
+  }
   const auto view = [&](const TpMatmul& m, int d) {
     ChunkDense c;
     c.w = m.w[d];
@@ -5175,6 +5512,61 @@ void Decoder::tp_chunk_full_layer(int l, int pos, int n) {
 }
 
 void Decoder::tp_chunk_moe(int l, int n) {
+  if (tp_megatron_) {
+    const TpLayer& t = tp_layers_[l];
+    const auto view = [](const TpMatmul& m, int d, bool local_x = false) {
+      ChunkDense c;
+      c.w = m.w[d];
+      c.s = m.s[d];
+      c.scale = m.scale;
+      c.rows = m.output ? m.out_rows[d] : m.rows;
+      c.cols = m.span_cols[d];
+      c.begin = local_x ? 0 : m.span_begin[d];
+      c.type = m.nvfp4() ? kernels::PrefillWeight::Nvfp4 : kernels::PrefillWeight::Fp8;
+      return c;
+    };
+    constexpr int kHalfInter = MOE_INTER / 2;
+    constexpr int kHalfShared = SHARED_INTER / 2;
+    for (int d = 0; d < 2; ++d) {
+      check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "meg chunk moe");
+      const cudaStream_t st = d == 0 ? s_ : s1_;
+      ChunkActs& a = ca_[d];
+      ChunkMoeCard& cm = cm_[d];
+      const __nv_bfloat16* router = reinterpret_cast<const __nv_bfloat16*>(t.router[d]);
+      chunk_router_logits_launch(router, a.h2, a.router_logits, n, st);
+      chunk_router_select_kernel<<<n, attn::ROUTER_EXPERTS, 0, st>>>(a.router_logits, a.ids, a.weights);
+      check(cudaGetLastError(), "meg chunk router");
+      if (d == 0) log_route(l, last_pos_ - n + 1, n, a.ids, a.router_logits);
+
+      kernels::PrefillMoeArgs ma;
+      ma.layers = meg_experts_[d] + std::size_t(l) * EXPERTS;
+      ma.x = a.h2;
+      ma.ids = a.ids;
+      ma.weights = a.weights;
+      ma.y = a.moe;
+      ma.scratch_gate = cm.gate;
+      ma.scratch_up = cm.up;
+      ma.scratch_down = cm.down;
+      ma.plan = cm.plan;
+      ma.m = n;
+      ma.gemm = !chunk_mma_ ? kernels::PrefillGemm::Ffma
+              : chunk_fp4_  ? kernels::PrefillGemm::Fp4Mma
+                            : kernels::PrefillGemm::MmaF16;
+      ma.inter_dim = kHalfInter;
+      check(kernels::prefill_moe_apply(ma, st), "meg chunk prefill moe");
+
+      chunk_gemm(d, view(t.shared_gate, d, true), a.h2, HIDDEN, a.sh, kHalfShared, 0, n);
+      chunk_gemm(d, view(t.shared_up, d, true), a.h2, HIDDEN, a.su, kHalfShared, 0, n);
+      check(kernels::silu_mul_batch(a.sh, a.su, n * kHalfShared, st), "meg chunk shared silu");
+      chunk_gemm(d, view(t.shared_down, d, true), a.sh, kHalfShared, a.shared, HIDDEN, 0, n);
+      chunk_scale_sigmoid_kernel<<<n, 256, 0, st>>>(a.shared, t.shared_gate_w[d], a.h2, HIDDEN);
+      check(cudaGetLastError(), "meg chunk shared gate");
+      check(attn::axpy(a.moe, a.shared, 1.0f, n * HIDDEN, st), "meg chunk moe+shared fuse");
+    }
+    float* moe[2] = {ca_[0].moe, ca_[1].moe};
+    tp_batch_round(moe, n * HIDDEN);
+    return;
+  }
   const TpLayer& t = tp_layers_[l];
   const auto view = [&](const TpMatmul& m, int d) {
     ChunkDense c;
@@ -5351,16 +5743,81 @@ void Decoder::tp_chunk_trunk(const int* ids, int n, int pos) {
       check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "tp chunk device");
       const cudaStream_t st = d == 0 ? s_ : s1_;
       check(attn::axpy(ca_[d].x, ca_[d].moe, 1.0f, n * HIDDEN, st), "tp chunk moe residual");
-      check(attn::axpy(ca_[d].x, ca_[d].shared, 1.0f, n * HIDDEN, st), "tp chunk shared residual");
+      if (!tp_megatron_) {
+        check(attn::axpy(ca_[d].x, ca_[d].shared, 1.0f, n * HIDDEN, st), "tp chunk shared residual");
+      }
     }
   }
 
-  check(cudaSetDevice(dev0_), "tp chunk device");
-  chunk_rms_norm_kernel<<<n, kChunkThreads, 0, s_>>>(ca_[0].x, tp_final_norm_[0], ca_[0].h, HIDDEN, EPS);
-  check(cudaGetLastError(), "tp chunk final norm");
+  if (tp_megatron_) {
+    for (int d = 0; d < 2; ++d) {
+      check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "meg chunk final norm");
+      chunk_rms_norm_kernel<<<n, kChunkThreads, 0, d == 0 ? s_ : s1_>>>(ca_[d].x, tp_final_norm_[d], ca_[d].h, HIDDEN,
+                                                                       EPS);
+      check(cudaGetLastError(), "meg chunk final norm");
+    }
+    check(cudaSetDevice(dev0_), "meg chunk final norm restore");
+  } else {
+    check(cudaSetDevice(dev0_), "tp chunk device");
+    chunk_rms_norm_kernel<<<n, kChunkThreads, 0, s_>>>(ca_[0].x, tp_final_norm_[0], ca_[0].h, HIDDEN, EPS);
+    check(cudaGetLastError(), "tp chunk final norm");
+  }
 }
 
 void Decoder::chunk_head_rows(const float* x, const int* rows, int count, float* logits) {
+  if (tp_megatron_) {
+    const int r0 = tp_lm_head_.out_rows[0];
+    const int r1 = tp_lm_head_.out_rows[1];
+    if (chunk_head_rows_ < count) {
+      check(cudaSetDevice(dev0_), "meg chunk head dev0");
+      if (chunk_head_) cudaFree(chunk_head_);
+      chunk_head_ = static_cast<float*>(alloc(std::size_t(count) * r0 * 4));
+      chunk_head_rows_ = count;
+    }
+    if (chunk_head_1_rows_ < count) {
+      check(cudaSetDevice(dev1_), "meg chunk head dev1");
+      if (chunk_head_1_) cudaFree(chunk_head_1_);
+      chunk_head_1_ = static_cast<float*>(alloc(std::size_t(count) * r1 * 4));
+      chunk_head_1_rows_ = count;
+    }
+    for (int d = 0; d < 2; ++d) {
+      check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "meg chunk head");
+      const cudaStream_t st = d == 0 ? s_ : s1_;
+      const int nr = d == 0 ? r0 : r1;
+      float* dst = d == 0 ? chunk_head_ : chunk_head_1_;
+      const float* hx = d == 0 ? x : ca_[1].h;
+      for (int j = 0; j < count; ++j) {
+        kernels::Nvfp4GemvBatchArgs a;
+        a.w = tp_lm_head_.w[d];
+        a.scales = tp_lm_head_.s[d];
+        a.scale = tp_lm_head_.scale;
+        a.x = hx + std::size_t(rows[j]) * HIDDEN;
+        a.y = dst + std::size_t(j) * nr;
+        a.rows = nr;
+        a.cols = HIDDEN;
+        a.n = 1;
+        a.x_stride = HIDDEN;
+        a.y_stride = nr;
+        check(kernels::nvfp4_gemv_batch(a, st), "meg chunk head row");
+      }
+    }
+    for (int j = 0; j < count; ++j) {
+      check(cudaSetDevice(dev0_), "meg chunk head read0");
+      check(cudaMemcpyAsync(logits + std::size_t(j) * VOCAB, chunk_head_ + std::size_t(j) * r0,
+                            std::size_t(r0) * 4, cudaMemcpyDeviceToHost, s_),
+            "meg chunk head d2h 0");
+      check(cudaSetDevice(dev1_), "meg chunk head read1");
+      check(cudaMemcpyAsync(logits + std::size_t(j) * VOCAB + r0, chunk_head_1_ + std::size_t(j) * r1,
+                            std::size_t(r1) * 4, cudaMemcpyDeviceToHost, s1_),
+            "meg chunk head d2h 1");
+    }
+    check(cudaSetDevice(dev0_), "meg chunk head sync0");
+    check(cudaStreamSynchronize(s_), "meg chunk head sync0");
+    check(cudaSetDevice(dev1_), "meg chunk head sync1");
+    check(cudaStreamSynchronize(s1_), "meg chunk head sync1");
+    check(cudaSetDevice(dev0_), "meg chunk head restore");
+    return;
+  }
   if (chunk_head_rows_ < count) {
     check(cudaSetDevice(dev0_), "chunk head device");
     if (chunk_head_) cudaFree(chunk_head_);
@@ -6090,10 +6547,45 @@ bool Decoder::step(int token, int pos, int* next_token, std::string* error) {
       }
     }
     // Outside the graph: the argmax reads the logits and the host reads both back.
-    check(dense::argmax(logits_, VOCAB, argmax_dev_, nullptr, s_), "argmax");
     int index = 0;
-    read_back(&index, argmax_dev_, 4);
-    read_back(logits_host_.data(), logits_, std::size_t(VOCAB) * 4);
+    if (tp_megatron_) {
+      const int r0 = tp_lm_head_.out_rows[0];
+      const int r1 = tp_lm_head_.out_rows[1];
+      for (int d = 0; d < 2; ++d) {
+        check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "meg argmax dev");
+        check(dense::argmax(acts_[d].logits, d == 0 ? r0 : r1, acts_[d].argmax, acts_[d].argmax_val,
+                            d == 0 ? s_ : s1_),
+              "meg argmax");
+      }
+      int idx[2] = {0, 0};
+      float val[2] = {-INFINITY, -INFINITY};
+      const bool skip_logits = std::getenv("QWEN35MOE_NO_LOGITS_COPY") != nullptr;
+      check(cudaSetDevice(dev0_), "meg read0");
+      check(cudaMemcpyAsync(&idx[0], acts_[0].argmax, 4, cudaMemcpyDeviceToHost, s_), "meg idx0");
+      check(cudaMemcpyAsync(&val[0], acts_[0].argmax_val, 4, cudaMemcpyDeviceToHost, s_), "meg val0");
+      if (!skip_logits) {
+        check(cudaMemcpyAsync(logits_host_.data(), acts_[0].logits, std::size_t(r0) * 4, cudaMemcpyDeviceToHost, s_),
+              "meg logits0");
+      }
+      check(cudaSetDevice(dev1_), "meg read1");
+      check(cudaMemcpyAsync(&idx[1], acts_[1].argmax, 4, cudaMemcpyDeviceToHost, s1_), "meg idx1");
+      check(cudaMemcpyAsync(&val[1], acts_[1].argmax_val, 4, cudaMemcpyDeviceToHost, s1_), "meg val1");
+      if (!skip_logits) {
+        check(cudaMemcpyAsync(logits_host_.data() + r0, acts_[1].logits, std::size_t(r1) * 4, cudaMemcpyDeviceToHost,
+                              s1_),
+              "meg logits1");
+      }
+      check(cudaSetDevice(dev0_), "meg sync0");
+      check(cudaStreamSynchronize(s_), "meg sync0");
+      check(cudaSetDevice(dev1_), "meg sync1");
+      check(cudaStreamSynchronize(s1_), "meg sync1");
+      check(cudaSetDevice(dev0_), "meg restore");
+      index = (val[1] > val[0]) ? (r0 + idx[1]) : idx[0];
+    } else {
+      check(dense::argmax(logits_, VOCAB, argmax_dev_, nullptr, s_), "argmax");
+      read_back(&index, argmax_dev_, 4);
+      read_back(logits_host_.data(), logits_, std::size_t(VOCAB) * 4);
+    }
     top2_dump("step", pos, 0, logits_host_.data(), index);
     if (std::getenv("QWEN35MOE_HASH")) {
       // Measurement knob: a per-step FNV-1a over the full logits, to localize where two identical
@@ -6216,6 +6708,7 @@ void Decoder::alloc_span_acts(int d) {
     a.router_logits = router_logits_;
     a.logits = logits_;
     a.argmax = argmax_dev_;
+    a.argmax_val = argmax_val_dev_;
   } else {
     const std::size_t h4 = HIDDEN * 4;
     a.x = static_cast<float*>(alloc(h4));
@@ -6254,6 +6747,7 @@ void Decoder::alloc_span_acts(int d) {
     a.router_logits = static_cast<float*>(alloc(std::size_t(attn::ROUTER_EXPERTS) * 4));
     a.logits = static_cast<float*>(alloc(std::size_t(VOCAB) * 4));
     a.argmax = static_cast<int*>(alloc(4));
+    a.argmax_val = static_cast<float*>(alloc(4));
   }
   if (tp_) a.scale2 = static_cast<float*>(alloc(std::size_t(LAYERS) * EXPERTS * 3 * 4));
   check(cudaSetDevice(current), "acts restore device");
@@ -6264,7 +6758,7 @@ Decoder::TpMatmul Decoder::tp_matmul(const std::string& base, int rows, int cols
   m.rows = rows;
   m.cols = cols;
   const PlacedTensor* whole = plane(base + ".weight", 0);
-  m.output = whole->split.axis == SplitAxis::Output;
+  m.output = whole->split.axis == SplitAxis::Output || whole->split.axis == SplitAxis::OutputHead;
   m.split = whole->split.axis != SplitAxis::Replicated;
   m.scale = nvfp4 ? scalar(base + ".weight_scale_2", 1.0f) : scalar(base + ".weight_scale", 1.0f);
   for (int d = 0; d < 2; ++d) {
@@ -6471,8 +6965,9 @@ void Decoder::tp_exchange_init() {
   // The ring holds one round's widest payload. A token's widest group is 12288 floats (in_proj_qkv + in_proj_z),
   // the verify block's is that group over BATCH_MAX rows, and a prefill chunk's is the grouped MoE stage over
   // kPrefillRows rows (9216 a row), so the ring is sized for the widest of the three.
-  const int chunk_payload = kChunkMoeWidth * kPrefillRows;
-  const int cols = std::max(kTpRingCols * kernels::BATCH_MAX, chunk_payload);
+  const int chunk_payload = (tp_megatron_ ? HIDDEN : kChunkMoeWidth) * kPrefillRows;
+  const int cols = tp_megatron_ ? std::max(HIDDEN * kernels::BATCH_MAX, chunk_payload)
+                                : std::max(kTpRingCols * kernels::BATCH_MAX, chunk_payload);
   if (!tp_ring_.init(dev0_, dev1_, cols, 1, &why)) {
     throw std::runtime_error("tp exchange ring (" + std::to_string(cols) + " floats): " + why);
   }
@@ -6518,6 +7013,30 @@ void Decoder::tp_gemv(int card, const TpMatmul& m, const float* x, float* y, int
   g.rows = rows;
   g.cols = m.span_cols[card];
   check(quant::fp8_gemv(g, st), "tp matmul");
+}
+
+void Decoder::tp_gemv_local(int card, const TpMatmul& m, const float* x, float* y, cudaStream_t st) {
+  const int rows = m.output ? m.out_rows[card] : m.rows;
+  if (m.nvfp4()) {
+    quant::Nvfp4GemvArgs g;
+    g.w = m.w[card];
+    g.scales = m.s[card];
+    g.scale = m.scale;
+    g.x = x;
+    g.y = y;
+    g.rows = rows;
+    g.cols = m.span_cols[card];
+    check(quant::nvfp4_gemv(g, st), "meg matmul");
+    return;
+  }
+  quant::Fp8GemvArgs g;
+  g.w = m.w[card];
+  g.scale = m.scale;
+  g.x = x;
+  g.y = y;
+  g.rows = rows;
+  g.cols = m.span_cols[card];
+  check(quant::fp8_gemv(g, st), "meg matmul");
 }
 
 void Decoder::tp_mm(int card, const TpMatmul& m, const float* x, float* block, int offset) {
@@ -6569,6 +7088,82 @@ void Decoder::tp_broadcast(int bucket) {
 
 void Decoder::tp_linear_layer(int l, int pos) {
   (void)pos;
+  if (tp_megatron_) {
+    const TpLayer& t = tp_layers_[l];
+    int slot = 0;
+    for (int i = 0; i < l; ++i) slot += is_full_layer(i) ? 0 : 1;
+    constexpr int kHalfConv = LIN_CONV_DIM / 2;
+    constexpr int kHalfVH = LIN_VALUE_HEADS / 2;
+    constexpr int kHalfKH = LIN_KEY_HEADS / 2;
+    constexpr int kHalfK = LIN_KEY_DIM_TOT / 2;
+    for (int d = 0; d < 2; ++d) {
+      const Acts& a = acts_[d];
+      check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "meg linear");
+      const cudaStream_t st = d == 0 ? s_ : s1_;
+      tp_gemv_local(d, t.in_qkv, a.h, a.qkv, st);
+      tp_gemv_local(d, t.in_z, a.h, a.z, st);
+      check(dense::gemv_bf16(reinterpret_cast<const __nv_bfloat16*>(t.in_a[d]), a.h, a.a, kHalfVH, HIDDEN, st),
+            "meg in_proj_a");
+      check(dense::gemv_bf16(reinterpret_cast<const __nv_bfloat16*>(t.in_b[d]), a.h, a.b, kHalfVH, HIDDEN, st),
+            "meg in_proj_b");
+      float* conv_hist = a.conv_state + std::size_t(slot) * (CONV_K - 1) * LIN_CONV_DIM;
+      gdn::ConvStepArgs conv;
+      conv.x = a.qkv;
+      conv.weight = t.conv_w[d];
+      conv.history = conv_hist;
+      conv.y = a.qkv2;
+      conv.conv_dim = kHalfConv;
+      check(gdn::conv_silu_step(conv, st), "meg conv");
+      gdn::GdnGateArgs gates;
+      gates.a = a.a;
+      gates.b = a.b;
+      gates.dt_bias = t.dt_bias[d];
+      gates.a_log = t.a_log[d];
+      gates.beta = a.beta;
+      gates.g = a.g;
+      gates.heads = kHalfVH;
+      check(gdn::gdn_gates(gates, st), "meg gdn gates");
+      const float* q_ptr = a.qkv2;
+      const float* k_ptr = a.qkv2 + kHalfK;
+      const float* v_ptr = a.qkv2 + 2 * kHalfK;
+      if (grouped_qkv_) {
+        gdn::GatherQkvArgs g;
+        g.qkv = a.qkv2;
+        g.q = a.q_lin;
+        g.k = a.k_lin;
+        g.v = a.v_lin;
+        g.key_heads = kHalfKH;
+        g.key_dim = LIN_KEY_DIM;
+        g.value_heads = kHalfVH;
+        g.value_dim = LIN_VALUE_DIM;
+        check(gdn::gather_qkv_grouped(g, st), "meg gather qkv");
+        q_ptr = a.q_lin;
+        k_ptr = a.k_lin;
+        v_ptr = a.v_lin;
+      }
+      gdn::GdnStepArgs step;
+      step.q = q_ptr;
+      step.k = k_ptr;
+      step.v = v_ptr;
+      step.beta = a.beta;
+      step.g = a.g;
+      step.state = a.gdn_state + std::size_t(slot) * LIN_VALUE_HEADS * LIN_KEY_DIM * LIN_VALUE_DIM;
+      step.out = a.gout;
+      step.v_heads = kHalfVH;
+      check(gdn::gdn_recurrent_step(step, st), "meg gdn step");
+      gdn::GatedNormArgs norm;
+      norm.x = a.gout;
+      norm.z = a.z;
+      norm.weight = t.gdn_norm[d];
+      norm.v_heads = kHalfVH;
+      norm.v_dim = LIN_VALUE_DIM;
+      norm.eps = EPS;
+      check(gdn::gated_norm(norm, st), "meg gdn norm");
+      tp_gemv_local(d, t.out_proj, a.gout, tp_stage_[d][kTpSmall], st);
+      tp_sum_round(d, tp_stage_[d][kTpSmall], HIDDEN);
+    }
+    return;
+  }
   const TpLayer& t = tp_layers_[l];
   // Group A: in_proj_qkv and in_proj_z read the same normed row. Their partials are contiguous in the linear
   // block, so the input-axis layout sums both with one round: a round costs a flag round trip plus its bytes, and
@@ -6669,6 +7264,74 @@ void Decoder::tp_linear_layer(int l, int pos) {
 
 void Decoder::tp_full_layer(int l, int pos) {
   const TpLayer& t = tp_layers_[l];
+  if (tp_megatron_) {
+    constexpr int per_card = HEADS / 2;
+    const int splits = splits_at(pos);
+    const KvBands& bands = kv_bands_[l / FULL_ATTENTION_INTERVAL];
+    for (int d = 0; d < 2; ++d) {
+      Acts& a = acts_[d];
+      const KvBand& band = bands.bands[d];
+      check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "meg full");
+      const cudaStream_t st = d == 0 ? s_ : s1_;
+      tp_gemv_local(d, t.q_proj, a.h, a.qgate, st);
+      tp_gemv_local(d, t.k_proj, a.h, a.k + std::size_t(d) * HEAD_DIM, st);
+      tp_gemv_local(d, t.v_proj, a.h, a.v + std::size_t(d) * HEAD_DIM, st);
+
+      attn::SplitQGateArgs split;
+      split.qgate = a.qgate;
+      split.q = a.q_attn + std::size_t(d) * per_card * HEAD_DIM;
+      split.gate = a.gate_attn + std::size_t(d) * per_card * HEAD_DIM;
+      split.heads = per_card;
+      split.head_dim = HEAD_DIM;
+      check(attn::split_q_gate(split, st), "meg split q gate");
+
+      attn::NormRopeArgs rope;
+      rope.q = a.q_attn + std::size_t(d) * per_card * HEAD_DIM;
+      rope.k = a.k + std::size_t(d) * HEAD_DIM;
+      rope.q_weight = t.q_norm[d];
+      rope.k_weight = t.k_norm[d];
+      rope.pos = pos;
+      rope.eps = EPS;
+      rope.q_heads = per_card;
+      rope.kv_heads = 1;
+      check(attn::qk_norm_rope(rope, st), "meg qk norm rope");
+
+      attn::DecodeAttnArgs dec;
+      dec.q = a.q_attn;
+      dec.k_new = a.k;
+      dec.v_new = a.v;
+      dec.k_cache = band.k;
+      dec.v_cache = band.v;
+      dec.kv_type_k = kv_type_k_;
+      dec.kv_type_v = kv_type_v_;
+      dec.impl = attn_step_mma_ ? attn::kAttnMma : attn::kAttnFfma;
+      dec.out = a.attn;
+      dec.pos = pos;
+      dec.max_pos = bands.max_pos;
+      dec.pos_begin = band.pos_begin;
+      dec.pos_end = band.pos_end;
+      dec.kv_heads = 1;
+      dec.kv_head_base = d;
+      dec.head_begin = d * per_card;
+      dec.head_count = per_card;
+      dec.partial = tp_kv_partial_[d];
+      dec.splits = splits;
+      dec.col_begin = 0;
+      check(attn::decode_kv_store(dec, st), "meg kv store");
+      check(attn::decode_split(dec, splits, st), "meg attn split");
+      check(attn::decode_combine(dec, st), "meg attn combine");
+
+      attn::OutputGateArgs gate;
+      gate.x = a.attn + std::size_t(d) * per_card * HEAD_DIM;
+      gate.gate = a.gate_attn + std::size_t(d) * per_card * HEAD_DIM;
+      gate.count = per_card * HEAD_DIM;
+      check(attn::output_gate(gate, st), "meg output gate");
+
+      tp_gemv_local(d, t.o_proj, a.attn + std::size_t(d) * per_card * HEAD_DIM, tp_stage_[d][kTpSmall], st);
+      tp_sum_round(d, tp_stage_[d][kTpSmall], HIDDEN);
+    }
+    return;
+  }
   // Group A: q, k and v read the same normed row. The input-axis layout sums all three with one 9216-float round
   // (10.64 us against 10.03 + 2 x 8.26 for one per plane); the output-axis layout gathers each plane.
   for (int d = 0; d < 2; ++d) {
@@ -6849,6 +7512,68 @@ void Decoder::tp_expert_gather(int rows, int groups, int stride, int group, cons
 
 void Decoder::tp_moe(int l) {
   const TpLayer& t = tp_layers_[l];
+  if (tp_megatron_) {
+    constexpr int kHalfInter = MOE_INTER / 2;
+    constexpr int kHalfShared = SHARED_INTER / 2;
+    for (int d = 0; d < 2; ++d) {
+      const Acts& a = acts_[d];
+      check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "meg moe");
+      const cudaStream_t st = d == 0 ? s_ : s1_;
+      attn::RouterArgs router;
+      router.weight = reinterpret_cast<const __nv_bfloat16*>(t.router[d]);
+      router.x = a.h2;
+      router.ids = a.ids;
+      router.weights = a.weights;
+      router.logits = a.router_logits;
+      check(attn::route(router, st), "meg router");
+      if (d == 0) log_route(l, last_pos_, 1, a.ids, a.router_logits);
+
+      float* stage = tp_stage_[d][kTpAttention];
+      const TpExpertBlock& b = t.experts[d];
+      SplitExpertArgs ea;
+      ea.w_base = b.base;
+      ea.stride = b.stride;
+      ea.gate_w = b.gate_w;
+      ea.up_w = b.up_w;
+      ea.down_w = b.down_w;
+      ea.gate_s = b.gate_s;
+      ea.up_s = b.up_s;
+      ea.down_s = b.down_s;
+      ea.scale2 = a.scale2 + std::size_t(l) * EXPERTS * 3;
+      ea.x = a.h2;
+      ea.ids = a.ids;
+      ea.weights = a.weights;
+      ea.gate = stage;
+      ea.up = stage + TOP_K * kHalfInter;
+      ea.cols = HIDDEN;
+      ea.row_begin = b.row_begin;
+      ea.row_count = kHalfInter;
+      const int groups = (kHalfInter + kGateUpRowsPerBlock - 1) / kGateUpRowsPerBlock;
+      split_gate_up_kernel<<<TOP_K * groups, kExpertThreads, 0, st>>>(ea);
+      check(cudaGetLastError(), "meg expert gate/up");
+      check(kernels::silu_mul_batch(stage, stage + TOP_K * kHalfInter, TOP_K * kHalfInter, st), "meg expert silu");
+
+      ea.h = stage;
+      ea.h_stride = kHalfInter;
+      ea.h_begin = 0;
+      ea.down = a.moe;
+      ea.cols = kHalfInter;
+      ea.down_begin = 0;
+      ea.down_count = HIDDEN;
+      split_down_kernel<<<HIDDEN / kDownRowsPerBlock, kExpertThreads, 0, st>>>(ea);
+      check(cudaGetLastError(), "meg expert down");
+
+      tp_gemv_local(d, t.shared_gate, a.h2, a.sh, st);
+      tp_gemv_local(d, t.shared_up, a.h2, a.su, st);
+      check(kernels::silu_mul_batch(a.sh, a.su, kHalfShared, st), "meg shared silu");
+      tp_gemv_local(d, t.shared_down, a.sh, a.shared, st);
+      check(attn::scale_sigmoid_dot(a.shared, t.shared_gate_w[d], a.h2, HIDDEN, st), "meg shared gate");
+      // Fuse routed + gated shared partials before the single 2048-float allreduce.
+      check(attn::axpy(a.moe, a.shared, 1.0f, HIDDEN, st), "meg moe+shared fuse");
+      tp_sum_round(d, a.moe, HIDDEN);
+    }
+    return;
+  }
   constexpr int kRouted = 2 * TOP_K * MOE_INTER;  // the routed gate/up block, before the shared expert's
   const int rows_begin[2] = {t.experts[0].row_begin, t.experts[1].row_begin};
   const int rows_count[2] = {t.experts[0].row_count, t.experts[1].row_count};
@@ -7040,7 +7765,9 @@ void Decoder::tp_body(int token, int pos) {
       check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "span device");
       const cudaStream_t st = d == 0 ? s_ : s1_;
       check(attn::axpy(a.x, a.moe, 1.0f, HIDDEN, st), "tp moe residual");
-      check(attn::axpy(a.x, a.shared, 1.0f, HIDDEN, st), "tp shared residual");
+      if (!tp_megatron_) {
+        check(attn::axpy(a.x, a.shared, 1.0f, HIDDEN, st), "tp shared residual");
+      }
     }
     if (dump) {
       char path[64];
@@ -7048,14 +7775,26 @@ void Decoder::tp_body(int token, int pos) {
       save(path, x_, HIDDEN);
     }
   }
-  check(cudaSetDevice(dev0_), "set device 0");
-  check(dense::rms_norm(x_, tp_final_norm_[0], h_, HIDDEN, EPS, s_), "tp final norm");
-  // The head is replicated and 286 MB per token, so one card runs it and the other stays out of its bandwidth.
-  check(kernels::nvfp4_gemv_batch({tp_lm_head_.w[0], tp_lm_head_.s[0], tp_lm_head_.scale, h_, logits_, VOCAB,
-                                   HIDDEN, 1},
-                                  s_),
-        "tp lm_head");
-  // What a token costs in rounds is a property of the call sites, not of the machine, so it is worth one line
+  if (tp_megatron_) {
+    for (int d = 0; d < 2; ++d) {
+      check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "meg head");
+      const cudaStream_t st = d == 0 ? s_ : s1_;
+      check(dense::rms_norm(acts_[d].x, tp_final_norm_[d], acts_[d].h, HIDDEN, EPS, st), "meg final norm");
+      check(kernels::nvfp4_gemv_batch({tp_lm_head_.w[d], tp_lm_head_.s[d], tp_lm_head_.scale, acts_[d].h,
+                                       acts_[d].logits, tp_lm_head_.out_rows[d], HIDDEN, 1},
+                                      st),
+            "meg lm_head");
+    }
+    check(cudaSetDevice(dev0_), "meg head restore");
+  } else {
+    check(cudaSetDevice(dev0_), "set device 0");
+    check(dense::rms_norm(x_, tp_final_norm_[0], h_, HIDDEN, EPS, s_), "tp final norm");
+    // The head is replicated and 286 MB per token, so one card runs it and the other stays out of its bandwidth.
+    check(kernels::nvfp4_gemv_batch({tp_lm_head_.w[0], tp_lm_head_.s[0], tp_lm_head_.scale, h_, logits_, VOCAB,
+                                     HIDDEN, 1},
+                                    s_),
+          "tp lm_head");
+  }
   // before the timings that follow.
   if (pos == 0 && std::getenv("QWEN35MOE_TP_REPORT")) {
     std::fprintf(stderr, "[qwen35moe] tp: %d rounds in the first token\n", tp_collectives_);

@@ -83,6 +83,9 @@ struct PrefillMoeArgs {
   // of BatchExpertBlock's gate_scale2/up_scale2/down_scale2). Read by Fp4Mma only; null means 1 for every
   // projection. The activation quantizer divides by it and the store multiplies it back with the weight scale.
   const float* input_scale = nullptr;
+  // Intermediate width of each expert plane on this card (MOE_INTER = 512 whole, or MOE_INTER / 2 = 256 under
+  // Megatron column+row TP). 0 defaults to MOE_INTER.
+  int inter_dim = MOE_INTER;
 };
 
 // Six launches: plan, gate, up, silu, down, reduce. Gate and up are separate launches because each writes its

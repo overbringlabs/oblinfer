@@ -43,7 +43,7 @@ struct TensorSize {
 // reduces, so the collective costs one partial per matmul. `Output` is the outermost stored dimension (ne[1],
 // the rows; for a stacked expert tensor, the expert axis): each span holds whole rows, so the outputs are
 // disjoint and the consumer gathers them instead of summing.
-enum class SplitAxis : std::uint8_t { Replicated, Input, Output };
+enum class SplitAxis : std::uint8_t { Replicated, Input, Output, OutputHead };
 
 struct TensorSplit {
   SplitAxis axis = SplitAxis::Replicated;
@@ -95,6 +95,10 @@ enum class PlacementMode : std::uint8_t {
   // the interconnect out of the step; the price is that the two halves run in sequence per token, so a prefill
   // has to pipeline chunks across them to use both cards at once.
   LayerParallel,
+  // True Megatron column+row tensor parallel: 2 allreduces of HIDDEN (2048) per layer = 80 rounds total.
+  // Q/K/V, InQkv/Conv1d (OutputHead), InZ/InA/InB/ALog/DtBias, routed+shared Gate/Up, and LmHead are Output-split;
+  // OProj, OutProj, and routed+shared DownProj are Input-split. Zero allreduce on Q/K/V, GDN inputs, or MoE gate/up.
+  TensorParallelMegatron,
 };
 
 // Which span owns the layer a tensor belongs to under the layer split. Model-level tensors have fixed homes: the

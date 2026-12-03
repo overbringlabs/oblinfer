@@ -35,11 +35,10 @@ __device__ __forceinline__ float warp_sum(float v) {
   return v;
 }
 
-template <int V_HEADS>
+template <int V_HEADS, int K_HEADS = kKHeadDim>
 __global__ __launch_bounds__(kThreads) void gdn_steps_kernel(const GdnStepsArgs args) {
-  static_assert(V_HEADS % kKHeadDim == 0, "key heads must divide value heads");
-  constexpr int GROUP = V_HEADS / kKHeadDim;
-
+  static_assert(V_HEADS % K_HEADS == 0, "key heads must divide value heads");
+  constexpr int GROUP = V_HEADS / K_HEADS;
   const int h = blockIdx.x;
   const int kh = h / GROUP;
   const int lane = threadIdx.x & 31;
@@ -61,8 +60,8 @@ __global__ __launch_bounds__(kThreads) void gdn_steps_kernel(const GdnStepsArgs 
   // Normalise q and k for every position first: the four warps each cover 32 key dims, so the l2 norm is a
   // warp reduction plus a four-way merge, and the results stay in shared memory for the recurrence.
   for (int p = 0; p < args.n; ++p) {
-    const float* qp = args.q + std::size_t(p) * kKHeadDim * kK + kh * kK;
-    const float* kp = args.k + std::size_t(p) * kKHeadDim * kK + kh * kK;
+    const float* qp = args.q + std::size_t(p) * K_HEADS * kK + kh * kK;
+    const float* kp = args.k + std::size_t(p) * K_HEADS * kK + kh * kK;
     float sq = 0.0f, sk = 0.0f;
 #pragma unroll
     for (int j = 0; j < kRowsPerThread; ++j) {
@@ -186,11 +185,11 @@ __device__ __forceinline__ void store_dv(float* p, const float (&src)[DV]) {
 // what a serial position costs — DV independent chains are what lets the FMA pipe fill. Because the block's
 // segments are now DV value dims each, a block of `CG` columns costs CG/DV segments, and the q/k normalisation
 // (the only part of the position that is shared between value dims) is amortised over DV dims instead of one.
-template <int V_HEADS, int CG, int DV>
+template <int V_HEADS, int CG, int DV, int K_HEADS = kKHeadDim>
 __global__ __launch_bounds__(4 * (CG / DV)) void gdn_chunk_vec_kernel(const GdnStepsArgs args) {
-  static_assert(V_HEADS % kKHeadDim == 0, "key heads must divide value heads");
+  static_assert(V_HEADS % K_HEADS == 0, "key heads must divide value heads");
   static_assert(CG % DV == 0 && DV <= 4, "the column group must split into whole segments");
-  constexpr int GROUP = V_HEADS / kKHeadDim;
+  constexpr int GROUP = V_HEADS / K_HEADS;
   constexpr int kThreadsUsed = 4 * (CG / DV);
   constexpr unsigned kMask = kThreadsUsed >= 32 ? 0xffffffffu : ((1u << kThreadsUsed) - 1u);
   const int h = blockIdx.x;
@@ -211,8 +210,8 @@ __global__ __launch_bounds__(4 * (CG / DV)) void gdn_chunk_vec_kernel(const GdnS
   }
 
   for (int p = 0; p < args.n; ++p) {
-    const float* qp = args.q + std::size_t(p) * kKHeadDim * kK + kh * kK + i0;
-    const float* kp = args.k + std::size_t(p) * kKHeadDim * kK + kh * kK + i0;
+    const float* qp = args.q + std::size_t(p) * K_HEADS * kK + kh * kK + i0;
+    const float* kp = args.k + std::size_t(p) * K_HEADS * kK + kh * kK + i0;
     // The norm pass walks the 32 dims in increasing order, four per vector load, so sq and sk accumulate in the
     // same sequence the BATCH_MAX kernel's `for j` loop did. k is kept in registers for the update pass.
     float sq = 0.0f, sk = 0.0f;
@@ -482,7 +481,8 @@ __global__ __launch_bounds__(kWyThreads, 2) void gdn_wy_kernel(const GdnStepsArg
   const int h = blockIdx.x / SLICES;
   const int slice = blockIdx.x % SLICES;
   const int v0 = slice * V;
-  const int kh = h / (args.v_heads / kKHeadDim);
+  const int k_heads = args.v_heads == 16 ? 8 : kKHeadDim;
+  const int kh = h / (args.v_heads / k_heads);
   const int g = lane >> 2, t = lane & 3;
 
   float* s_head = args.state + std::size_t(h) * kK * kV;
@@ -507,8 +507,8 @@ __global__ __launch_bounds__(kWyThreads, 2) void gdn_wy_kernel(const GdnStepsArg
     for (int j = 0; j < C / kWyWarps; ++j) {
       const int tt = warp + kWyWarps * j;
       const bool ok = tt < valid;
-      const float* qrow = args.q + (std::size_t(t0 + tt) * kKHeadDim + kh) * kK;
-      const float* krow = args.k + (std::size_t(t0 + tt) * kKHeadDim + kh) * kK;
+      const float* qrow = args.q + (std::size_t(t0 + tt) * k_heads + kh) * kK;
+      const float* krow = args.k + (std::size_t(t0 + tt) * k_heads + kh) * kK;
       const int d0 = lane * 4;
       float4 q4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f), k4 = q4;
       if (ok) {
@@ -859,9 +859,13 @@ cudaError_t gdn_recurrent_steps(const GdnStepsArgs& args, cudaStream_t stream) {
     return cudaErrorInvalidValue;
   }
   if (args.n < 1 || args.n > BATCH_MAX) return cudaErrorInvalidValue;
-  if (args.v_heads != 32) return cudaErrorInvalidValue;  // this pack's linear_value_num_heads
+  if (args.v_heads != 32 && args.v_heads != 16) return cudaErrorInvalidValue;
   const dim3 grid(args.v_heads, kColGroups);
-  gdn_steps_kernel<32><<<grid, kThreads, 0, stream>>>(args);
+  if (args.v_heads == 16) {
+    gdn_steps_kernel<16, 8><<<grid, kThreads, 0, stream>>>(args);
+  } else {
+    gdn_steps_kernel<32, 16><<<grid, kThreads, 0, stream>>>(args);
+  }
   return cudaGetLastError();
 }
 
@@ -870,13 +874,18 @@ cudaError_t gdn_recurrent_chunk(const GdnStepsArgs& args, cudaStream_t stream) {
     return cudaErrorInvalidValue;
   }
   if (args.n < 1 || args.n > GDN_CHUNK_MAX) return cudaErrorInvalidValue;
-  if (args.v_heads != 32) return cudaErrorInvalidValue;  // this pack's linear_value_num_heads
+  if (args.v_heads != 32 && args.v_heads != 16) return cudaErrorInvalidValue;
   // At the default width the chunk pays for a tensor-core triangular solve; below it the scan is cheaper, and it
   // is the form the bitwise gate pins.
   const GdnWyMode wy = gdn_wy_mode();
   if (wy == kWyForce || (wy == kWyDefault && args.n >= kGdnWyMinRows)) {
     const dim3 grid(args.v_heads * (kV / kWyV));
     gdn_wy_kernel<<<grid, dim3(32, kWyWarps), 0, stream>>>(args);
+    return cudaGetLastError();
+  }
+  if (args.v_heads == 16) {
+    const dim3 grid(args.v_heads, kV / 16);
+    gdn_chunk_vec_kernel<16, 16, 4, 8><<<grid, 4 * (16 / 4), 0, stream>>>(args);
     return cudaGetLastError();
   }
   switch (gdn_tile_choice()) {
