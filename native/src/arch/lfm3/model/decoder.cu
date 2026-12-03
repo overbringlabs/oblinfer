@@ -425,8 +425,15 @@ void Lfm3Decoder::prefill_chunk(const std::int32_t* toks, int M) {
   constexpr int QKV_ROWS = HEADS * HEAD_DIM + 2 * KV_HEADS * HEAD_DIM + HEADS;
   const Entry& emb = w_.at(Role::TokEmb);
   int ht[kPrefillM];
-  for (int m = 0; m < M; ++m) ht[m] = toks[m];
+  int hp[kPrefillM];
+  for (int m = 0; m < M; ++m) {
+    ht[m] = toks[m];
+    hp[m] = pos_ + m;
+  }
   cudaMemcpyAsync(d_toks_, ht, M * sizeof(int), cudaMemcpyHostToDevice, s_);
+  // Positions are identical for every attention layer in this chunk: one pageable H2D here
+  // instead of one per layer (the async copy from pageable memory stalls the stream).
+  cudaMemcpyAsync(d_pos_, hp, M * sizeof(int), cudaMemcpyHostToDevice, s_);
   emb_gather_m_kernel<<<dim3(HIDDEN / 256, M), 256, 0, s_>>>(static_cast<const std::int8_t*>(emb.data),
                                                             static_cast<const std::uint16_t*>(emb.scales), d_toks_,
                                                             px_);
@@ -459,9 +466,6 @@ void Lfm3Decoder::prefill_chunk(const std::int32_t* toks, int M) {
         }
       }
       const float* fr = swa ? nullptr : static_cast<const float*>(w_.at(Role::RopeFreqs).data);
-      int hp[kPrefillM];
-      for (int m = 0; m < M; ++m) hp[m] = pos_ + m;
-      cudaMemcpyAsync(d_pos_, hp, M * sizeof(int), cudaMemcpyHostToDevice, s_);
       if (norm_rope_store_m(pq_, QKV_ROWS, static_cast<const float*>(w_.at(Role::QNorm, l).data),
                             static_cast<const float*>(w_.at(Role::KNorm, l).data), fr,
                             swa ? theta_scale_swa() : theta_scale_full(), EPS, d_pos_, M, swa ? SWA_WINDOW : 0,

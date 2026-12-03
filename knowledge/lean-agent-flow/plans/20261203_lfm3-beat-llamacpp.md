@@ -80,6 +80,21 @@ non-volatile MMA asm (neutral).
 | 23 | Pre-quantize activations once per GEMM (llama `quantize_q8_1`) | q8_gemv.cu + decoder | 21 | DONE. Every row tile was re-quantizing the same x (32 divides/thread/stage). A/B: M=64 216k→405k tok-equiv. extra-id ok, ids 64/64. pp512 **6995 tok/s** (was 3778). |
 | 24 | MMA BX=128 with pre-quantized x | q8_gemv.cu | 23 | DONE (it lost at step 21 under in-kernel quantization). tiles_m=1 at kPrefillM=128. extra-id ok, ids 64/64. pp512 **8258 tok/s**. |
 | 25 | kPrefillM=512 (whole prompt, one chunk) | decoder.h | 24 | DONE. tiles_m=4 launch adjacent, so the 4 M-tiles share W through L2 — the only way to beat the tokens/BX traffic identity without acc[64]. extra-id ok, ids 64/64. pp512 **9226–9538 tok/s**. |
+| 26 | One position H2D per chunk (was one per attn layer) | decoder.cu | 25 | +0 (9216 vs 9226, noise). Kept: strictly fewer pageable copies. The ~8 ms gap is not this. |
+
+## Where pp stands (2026-12-03, kPrefillM=512, BX=128, preq)
+
+nsys of the 512-token prefill (54 ms wall):
+
+| part | time | notes |
+|---|---:|---|
+| `q8_gemm_mma` (96 calls) | 35.6 ms | **50 TFLOP/s effective**; llama's own pp implies ~52 |
+| prefill attn (11 calls) | 7.8 ms | scalar fp32 softmax, no tensor cores |
+| rms/add/swiglu/quant/rope | ~3 ms | |
+| unattributed gaps | ~8 ms | ~300 launches/chunk |
+
+GEMM is at llama's per-token compute rate. The 1.6x is now overhead llama does not pay:
+flash-attention on tensor cores, and launch gaps.
 
 Engine pp is ~11.6 TOPS effective; llama's 15.1k tok/s implies ≥52 TOPS on the same card,
 so the remaining pp gap is MMA inner-loop efficiency, not DRAM.
