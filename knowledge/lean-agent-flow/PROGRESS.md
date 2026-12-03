@@ -29,6 +29,9 @@ get here".
 
 ## Last completed
 
+- 2026-12-03: `inkling` **handoff written** — `plans/20261203_inkling-2-mini-handoff.md`: architecture
+  constants, file map, shipped numbers, the eight paid-for laws (spec not bitwise, EP switch SIGSEGV,
+  64-or-omit, KV fit, hop bytes, CS=16, bitlock red), knobs, reproduce commands, ranked next levers.
 - 2026-12-03: `inkling` **decode verdict** (R-20261203-03, agent inkling-decode-accept). Acceptance is
   text, not depth (1.45–3.0 same-suffix). DSpark **+77% @8k, 0% @250k**; spec greedy ids are **not
   bitwise** with plain (250k token 17, 8k token 47; L-20261203-04). Decode at the memory wall:
