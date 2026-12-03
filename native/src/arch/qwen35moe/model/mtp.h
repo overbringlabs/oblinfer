@@ -291,6 +291,7 @@ class MtpDrafter {
   bool run_head_argmax(const float* x_dev, int n, float* logits_out, int* tokens_dev_out, std::string* error);
 
   int device_ = -1;
+  int sm_count_ = 0;
   int max_pos_ = 0;
   MtpKvType kv_type_ = MtpKvType::Q4_0;
   cudaStream_t stream_ = nullptr;

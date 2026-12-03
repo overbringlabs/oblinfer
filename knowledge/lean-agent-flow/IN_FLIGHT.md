@@ -6,6 +6,16 @@ A claim older than ~15 minutes with no matching fresh write is stale — delete 
 This file is a whiteboard, not a ledger.
 
 ```
+## agent: qwen35moe-serve-cutover   since: 2026-12-03T20:15Z
+writing: native/src/arch/qwen35moe/model/{mtp.cu,decoder.h,decoder.cu,placement.h,placement.cpp,uploader.h,uploader.cpp,generator.cpp}
+         native/src/arch/qwen35moe/CMakeLists.txt
+         knowledge/lean-agent-flow/{IN_FLIGHT.md,PROGRESS.md,DECISIONS.md,decisions/}
+released: (none yet)
+next:    Lever 1: kAttnMma tensor-core MTP drafter attention -> Lever 2: default flips (tp-megatron, chunk512, attn-v2, prefill-fp4/fp8ma) + device-pair selection -> Lever 3: qwen35moe generator.cpp + ingine-serve build & smoke -> Lever 4: turbo 2x 5060 Ti topology verify.
+aware:   qwen38/inkling/lfm3 foreign; GPU per-run only via /tmp/gpu-run.sh on supra, clean GPU1/desktop GPU0 on turbo; llama-swap outranks.
+```
+
+```
 ## agent: qwen35moe-chunk512-remtest   released 2026-12-03 ~18:30Z
 DONE. Audit item (B) = REAL GAIN. Layer mode: chunk 512 vs 256 -> pp +6.4% @258048 / +16% @32768 (f16),
 +7.4% / +19% (fp8); 512+fp8 = 3264 tok/s @258048 (+10.2% over today's 2962 control). Decode unchanged

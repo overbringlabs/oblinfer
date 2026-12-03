@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <utility>
@@ -705,6 +706,7 @@ bool MtpDrafter::init(const std::filesystem::path& snapshot_dir, const MtpTrunkH
   }
   device_ = cuda_device;
   try {
+    cudaDeviceGetAttribute(&sm_count_, cudaDevAttrMultiProcessorCount, device_);
     check(cudaSetDevice(device_), "set device");
     check(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking), "stream");
     for (cudaEvent_t& ev : events_) check(cudaEventCreate(&ev), "event");
@@ -783,6 +785,7 @@ bool MtpDrafter::init_from_arena(const TextArena& arena, const MtpTrunkHead& tru
   try {
     check(cudaSetDevice(device_), "set device");
     check(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking), "stream");
+    cudaDeviceGetAttribute(&sm_count_, cudaDevAttrMultiProcessorCount, device_);
     for (cudaEvent_t& ev : events_) check(cudaEventCreate(&ev), "event");
     auto* const base = static_cast<std::byte*>(arena.spans[0].device);
     auto placed_on = [&](const char* name) -> const PlacedTensor* {
@@ -927,20 +930,32 @@ bool MtpDrafter::forward(int token, const __nv_bfloat16* hidden, int pos, float*
     dec.pos = pos;
     dec.max_pos = max_pos_;
     dec.partial = partial_;
-    dec.splits = splits_at(pos);
-    if (kv_type_ == MtpKvType::Bf16) {
-      dec.kv_type_k = attn::KvType::Bf16;
-      dec.kv_type_v = attn::KvType::Bf16;
-      check(attn::decode_attention(dec, s), "attention bf16");
-    } else if (kv_type_ == MtpKvType::Q8_0) {
-      dec.kv_type_k = attn::KvType::Q8_0;
-      dec.kv_type_v = attn::KvType::Q8_0;
-      check(attn::decode_attention(dec, s), "attention q8_0");
+    const bool use_mma = kv_type_ != MtpKvType::Bf16 && std::getenv("QWEN35MOE_MTP_ATTN_FFMA") == nullptr;
+    if (use_mma) {
+      const int wave_splits = std::min(attn::kMaxSplits, std::max(1, sm_count_ > 0 ? sm_count_ : 64));
+      dec.splits = pos + 1 < 2048 ? std::min(wave_splits, std::max(1, (pos + 256) / 256)) : wave_splits;
+      dec.impl = attn::kAttnMma;
+      const attn::KvType kt = kv_type_ == MtpKvType::Bf16
+                                  ? attn::KvType::Bf16
+                                  : (kv_type_ == MtpKvType::Q8_0 ? attn::KvType::Q8_0 : attn::KvType::Q4_0);
+      dec.kv_type_k = kt;
+      dec.kv_type_v = kt;
+      check(attn::decode_attention(dec, s), "attention mma");
     } else {
-      // Q4_0: the store and the split are this module's, the merge is the shipped combine kernel.
-      check(kernels::mtp_kv_store_q4(dec, s), "kv store q4_0");
-      check(kernels::mtp_decode_split_q4(dec, dec.splits, s), "attention q4_0 split");
-      check(attn::decode_combine(dec, s), "attention q4_0 combine");
+      dec.splits = splits_at(pos);
+      if (kv_type_ == MtpKvType::Bf16) {
+        dec.kv_type_k = attn::KvType::Bf16;
+        dec.kv_type_v = attn::KvType::Bf16;
+        check(attn::decode_attention(dec, s), "attention bf16");
+      } else if (kv_type_ == MtpKvType::Q8_0) {
+        dec.kv_type_k = attn::KvType::Q8_0;
+        dec.kv_type_v = attn::KvType::Q8_0;
+        check(attn::decode_attention(dec, s), "attention q8_0");
+      } else {
+        check(kernels::mtp_kv_store_q4(dec, s), "kv store q4_0");
+        check(kernels::mtp_decode_split_q4(dec, dec.splits, s), "attention q4_0 split");
+        check(attn::decode_combine(dec, s), "attention q4_0 combine");
+      }
     }
     mark(2);
 
