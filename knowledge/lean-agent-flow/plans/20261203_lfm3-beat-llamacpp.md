@@ -65,9 +65,12 @@ nsys, not as 4.4 ms closers on paper.
 
 | test | llama | engine | gap |
 |---|---:|---:|---:|
-| pp512 | **15124 ± 2196** | 9226–9538 | 1.6× |
-| tg128 | **199.80 ± 0.58** (GPU1) / 168.78 (GPU0) | 163.1 (GPU1) / 134.1 (GPU0) | 1.22× |
-| tg graph @400 | — | 166.8 (GPU1) / 137.3 (GPU0) | — |
+| pp512 | **15124 ± 2196** | 10456 (GPU1) / 7163–9114 (GPU0, desktop) | 1.45× |
+| tg128 | **199.80 ± 0.58** | 164.5 (GPU1) / 121.6–141 (GPU0, desktop) | 1.21× |
+| tg graph @400 | — | 168.5 (GPU1) | — |
+
+GPU0 is now a bad instrument (desktop): the same HEAD build reads 121.6–141.1 tg and 7163–9114 pp
+within minutes. GPU1 is stable to ~1%. Report GPU1 unless a run is swapped and repeated.
 
 The 163 tok/s tg bar quoted earlier in this file was stale. Re-measured 2026-12-03 with
 `llama-bench -p 0 -n 128 -r 3 -fa 1 -ngl 99` on both cards.
@@ -107,9 +110,22 @@ llama's 5.01 ms = 330 GB/s. An isolated *cold* 250 MB stream in this kernel alre
 | 2 rows/warp (`LFM3_GEMV_RPW=2`) | — | 143.7 vs 143.3 | neutral |
 | 4 rows/warp (`LFM3_GEMV_RPW=4`) | 128.1 vs 124.4 | 143.5 vs 143.3 | +3% on GPU0 only = that card's noise |
 
-So memory-level parallelism per warp and L2 pollution are both already handled; the 1.38× is
-~97 short GEMM kernels per token each paying a DRAM ramp and tail (llama pays them once per
-much larger tile). All three reverted.
+So memory-level parallelism per warp and L2 pollution are both already handled. All three reverted.
+
+**Then the real decode waste was found: attention ran 16 warps on 36 SMs.** The split-K grid was
+`HEADS x (ctx/ATTN_CHUNK)` with 32-thread blocks, so a token at 1024 context launched 16 single-warp
+blocks. Fixed by making one block = one KV head x one chunk with **4 warps = the 4 Q heads of that
+GQA group** (they read the same K/V rows anyway) and dropping `ATTN_CHUNK` 1024 → 128 so the grid
+fills the device:
+
+| | GPU0 | GPU1 |
+|---|---:|---:|
+| eager tg before | 123.9 | 143.5 |
+| eager tg after | **134.1** | **163.1** |
+| graph @400 | 137.3 | **166.8** |
+| graph @32768 | 102.7 | 127.8 |
+
+ids: short 64/64, 32k near-tie soft-pass (margin 1.13 vs 1.29 before). Gate green.
 
 ## pp option A (tensor-core attention): quality probe, 2026-12-03
 
