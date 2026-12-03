@@ -89,6 +89,14 @@ void run_model(const char* env, const char* label) {
     pp.prefill(p512);
     auto pp_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     std::printf("%s: prefill 512  %.1f ms (%.0f tok/s)\n", label, pp_ms, 512.0 * 1000.0 / pp_ms);
+    // Greedy continuation from the prefill state: the only gate that exercises prefill numerics.
+    int nxt = pp.step(11);
+    std::printf("%s: prefill512 ids:", label);
+    for (int i = 0; i < 16; ++i) {
+      std::printf(" %d", nxt);
+      nxt = pp.step(nxt);
+    }
+    std::printf("\n");
   }
 
   // graph tg at depths: ONE capture per depth so the split-K grid matches the serving window

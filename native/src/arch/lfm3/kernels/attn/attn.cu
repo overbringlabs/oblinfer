@@ -2,6 +2,10 @@
 
 #include "arch/lfm3/model/model_data.h"
 
+#include <cuda_fp16.h>
+
+#include <cstdlib>
+
 namespace ingine::arch::lfm3 {
 namespace {
 
@@ -172,6 +176,8 @@ constexpr int K_OFF = HEADS * HEAD_DIM;
 constexpr int V_OFF = K_OFF + KV_HEADS * HEAD_DIM;
 constexpr int G_OFF = V_OFF + KV_HEADS * HEAD_DIM;
 
+__device__ bool g_probe_f16 = false;  // set from LFM3_ATTN_F16 by norm_rope_store_m's host launcher
+
 __global__ void norm_rope_store_m_kernel(float* __restrict__ qkv, int q_stride, const float* __restrict__ qn,
                                          const float* __restrict__ kn, const float* __restrict__ factors,
                                          float theta_scale, float eps, const int* __restrict__ pos_m, int ring_size,
@@ -219,8 +225,16 @@ __global__ void norm_rope_store_m_kernel(float* __restrict__ qkv, int q_stride, 
     if (factors) ang /= factors[d];
     const float co = cosf(ang);
     const float si = sinf(ang);
-    dst[d] = a * co - c * si;
-    dst[d + HEAD_DIM / 2] = c * co + a * si;
+    float q0 = a * co - c * si;
+    float q1 = c * co + a * si;
+    // LFM3_ATTN_F16=1 rounds the stored Q/K to the fp16 grid: a numerics probe for the
+    // tensor-core flash path (the mma would consume exactly these values). No speed effect.
+    if (g_probe_f16) {
+      q0 = __half2float(__float2half_rn(q0));
+      q1 = __half2float(__float2half_rn(q1));
+    }
+    dst[d] = q0;
+    dst[d + HEAD_DIM / 2] = q1;
   }
 }
 
@@ -308,6 +322,15 @@ cudaError_t norm_rope_store_m(float* qkv, int q_stride, const float* qn, const f
                               const float* factors, float theta_scale, float eps, const int* pos_m, int M,
                               int ring_size, float* k_base, float* v_base, cudaStream_t stream) {
   if (M < 1) return cudaErrorInvalidValue;
+  static const bool probe = [] {
+    const char* e = std::getenv("LFM3_ATTN_F16");
+    return e && e[0] == '1';
+  }();
+  static bool pushed = false;
+  if (probe && !pushed) {
+    cudaMemcpyToSymbol(g_probe_f16, &probe, sizeof(bool));
+    pushed = true;
+  }
   dim3 grid(HEADS + 2 * KV_HEADS, M);
   norm_rope_store_m_kernel<<<grid, HEAD_DIM, 0, stream>>>(qkv, q_stride, qn, kn, factors, theta_scale, eps, pos_m,
                                                           ring_size, k_base, v_base);
