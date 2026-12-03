@@ -40,6 +40,15 @@ cudaError_t attn_decode(const float* q_rot, const float* kc, const float* vc, co
                         const int* pos, int ring_size, float* scratch_m, float* scratch_l,
                         float* scratch_o, int max_chunks, float* y, cudaStream_t stream);
 
+// Prefill: M queries. pos_m[M] on device. q/k/v/gate packed as [M][q_stride]; y as [M][y_stride].
+// scratch_* laid out [M][HEADS*max_chunks] (o has *HEAD_DIM).
+cudaError_t norm_rope_store_m(float* qkv, int q_stride, const float* qn, const float* kn,
+                              const float* factors, float theta_scale, float eps, const int* pos_m, int M,
+                              int ring_size, float* k_base, float* v_base, cudaStream_t stream);
+cudaError_t attn_decode_m(const float* qkv, int q_stride, const float* kc, const float* vc, const int* pos_m,
+                          int M, int ring_size, float* scratch_m, float* scratch_l, float* scratch_o,
+                          int max_chunks, float* y, int y_stride, cudaStream_t stream);
+
 inline constexpr int ATTN_CHUNK = 1024;  // positions per split chunk (70-SM fill at depth)
 
 } // namespace ingine::arch::lfm3

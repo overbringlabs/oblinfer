@@ -168,4 +168,163 @@ cudaError_t attn_decode(const float* q_rot, const float* kc, const float* vc, co
   return cudaGetLastError();
 }
 
+constexpr int K_OFF = HEADS * HEAD_DIM;
+constexpr int V_OFF = K_OFF + KV_HEADS * HEAD_DIM;
+constexpr int G_OFF = V_OFF + KV_HEADS * HEAD_DIM;
+
+__global__ void norm_rope_store_m_kernel(float* __restrict__ qkv, int q_stride, const float* __restrict__ qn,
+                                         const float* __restrict__ kn, const float* __restrict__ factors,
+                                         float theta_scale, float eps, const int* __restrict__ pos_m, int ring_size,
+                                         float* __restrict__ k_base, float* __restrict__ v_base) {
+  const int m = blockIdx.y;
+  const int b = blockIdx.x;
+  const int d = threadIdx.x;
+  const int p = pos_m[m];
+  const float* q = qkv + std::size_t(m) * q_stride;
+  const float* k = q + K_OFF;
+  const float* v = q + V_OFF;
+  float* qo = qkv + std::size_t(m) * q_stride;  // rotate q in place
+
+  const bool is_q = b < HEADS;
+  const bool is_k = !is_q && b < HEADS + KV_HEADS;
+  const int row = ring_size ? (p % ring_size) : p;
+
+  __shared__ float sm[HEAD_DIM];
+  __shared__ float red[4];
+
+  if (!is_q && !is_k) {
+    v_base[(std::size_t(row) * KV_HEADS + (b - HEADS - KV_HEADS)) * HEAD_DIM + d] =
+        v[(b - HEADS - KV_HEADS) * HEAD_DIM + d];
+    return;
+  }
+
+  const float* src = (is_q ? q + b * HEAD_DIM : k + (b - HEADS) * HEAD_DIM);
+  const float* w = is_q ? qn : kn;
+  const float x = src[d];
+  float ss = x * x;
+  for (int off = 16; off > 0; off >>= 1) ss += __shfl_down_sync(0xffffffffu, ss, off);
+  if ((d & 31) == 0) red[d >> 5] = ss;
+  __syncthreads();
+  const float ms = (red[0] + red[1] + red[2] + red[3]) / float(HEAD_DIM);
+  const float xn = x * rsqrtf(ms + eps) * w[d];
+  sm[d] = xn;
+  __syncthreads();
+  float* dst =
+      is_q ? (qo + b * HEAD_DIM)
+           : (k_base + std::size_t(row) * (KV_HEADS * HEAD_DIM) + (b - HEADS) * HEAD_DIM);
+  if (d < HEAD_DIM / 2) {
+    const float a = sm[d];
+    const float c = sm[d + HEAD_DIM / 2];
+    float ang = float(p) * powf(theta_scale, float(d));
+    if (factors) ang /= factors[d];
+    const float co = cosf(ang);
+    const float si = sinf(ang);
+    dst[d] = a * co - c * si;
+    dst[d + HEAD_DIM / 2] = c * co + a * si;
+  }
+}
+
+__global__ void attn_split_m_kernel(const float* __restrict__ qkv, int q_stride, const float* __restrict__ kc,
+                                    const float* __restrict__ vc, const int* __restrict__ pos_m, int ring_size,
+                                    float* __restrict__ sm, float* __restrict__ sl, float* __restrict__ so,
+                                    int max_chunks) {
+  const int m = blockIdx.y;
+  const int h = blockIdx.x % HEADS;
+  const int c = blockIdx.x / HEADS;
+  const int lane = threadIdx.x;
+  const int p = pos_m[m];
+  const float* q = qkv + std::size_t(m) * q_stride;
+
+  const int t_begin = ring_size ? (p - ring_size + 1 > 0 ? p - ring_size + 1 : 0) : 0;
+  const int n = p - t_begin + 1;
+  if (c * ATTN_CHUNK >= n) return;
+  const int t0 = t_begin + c * ATTN_CHUNK;
+  const int t1 = min(t0 + ATTN_CHUNK, p + 1);
+
+  float ql[4];
+#pragma unroll
+  for (int j = 0; j < 4; ++j) ql[j] = q[h * HEAD_DIM + lane + j * 32];
+
+  float mv = -INFINITY;
+  float l = 0.f;
+  float o[4] = {0.f, 0.f, 0.f, 0.f};
+  const int kvb = h / (HEADS / KV_HEADS);
+
+  for (int t = t0; t < t1; ++t) {
+    const int row = ring_size ? (t % ring_size) : t;
+    const float* kr = kc + (std::size_t(row) * KV_HEADS + kvb) * HEAD_DIM;
+    float part = 0.f;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) part += ql[j] * kr[lane + j * 32];
+    for (int off = 16; off > 0; off >>= 1) part += __shfl_down_sync(0xffffffffu, part, off);
+    const float sc = __shfl_sync(0xffffffffu, part, 0) * 0.08838834764831845f;
+
+    const float m_new = sc > mv ? sc : mv;
+    const float corr = expf(mv - m_new);
+    const float w = expf(sc - m_new);
+    l = l * corr + w;
+    mv = m_new;
+    const float* vr = vc + (std::size_t(row) * KV_HEADS + kvb) * HEAD_DIM;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) o[j] = o[j] * corr + w * vr[lane + j * 32];
+  }
+
+  const std::size_t cell = (std::size_t(m) * HEADS + h) * max_chunks + c;
+  if (lane == 0) {
+    sm[cell] = mv;
+    sl[cell] = l;
+  }
+#pragma unroll
+  for (int j = 0; j < 4; ++j) so[cell * HEAD_DIM + lane + j * 32] = o[j];
+}
+
+__global__ void attn_merge_m_kernel(const float* __restrict__ sm, const float* __restrict__ sl,
+                                    const float* __restrict__ so, const float* __restrict__ qkv, int q_stride,
+                                    const int* __restrict__ pos_m, int ring_size, int max_chunks, float* __restrict__ y,
+                                    int y_stride) {
+  const int m = blockIdx.y;
+  const int h = blockIdx.x;
+  const int d = threadIdx.x;
+  const int p = pos_m[m];
+  const float* gate = qkv + std::size_t(m) * q_stride + G_OFF;
+  const int t_begin = ring_size ? (p - ring_size + 1 > 0 ? p - ring_size + 1 : 0) : 0;
+  const int n = p - t_begin + 1;
+  const int nch = (n + ATTN_CHUNK - 1) / ATTN_CHUNK;
+  const std::size_t base = (std::size_t(m) * HEADS + h) * max_chunks;
+
+  float mstar = -INFINITY;
+  for (int c = 0; c < nch; ++c) mstar = fmaxf(mstar, sm[base + c]);
+  float l = 0.f;
+  for (int c = 0; c < nch; ++c) l += sl[base + c] * expf(sm[base + c] - mstar);
+  float acc = 0.f;
+  for (int c = 0; c < nch; ++c) {
+    acc += so[(base + c) * HEAD_DIM + d] * expf(sm[base + c] - mstar);
+  }
+  const float g = 1.0f / (1.0f + expf(-gate[h]));
+  y[std::size_t(m) * y_stride + h * HEAD_DIM + d] = (acc / l) * g;
+}
+
+cudaError_t norm_rope_store_m(float* qkv, int q_stride, const float* qn, const float* kn,
+                              const float* factors, float theta_scale, float eps, const int* pos_m, int M,
+                              int ring_size, float* k_base, float* v_base, cudaStream_t stream) {
+  if (M < 1) return cudaErrorInvalidValue;
+  dim3 grid(HEADS + 2 * KV_HEADS, M);
+  norm_rope_store_m_kernel<<<grid, HEAD_DIM, 0, stream>>>(qkv, q_stride, qn, kn, factors, theta_scale, eps, pos_m,
+                                                          ring_size, k_base, v_base);
+  return cudaGetLastError();
+}
+
+cudaError_t attn_decode_m(const float* qkv, int q_stride, const float* kc, const float* vc, const int* pos_m,
+                          int M, int ring_size, float* scratch_m, float* scratch_l, float* scratch_o,
+                          int max_chunks, float* y, int y_stride, cudaStream_t stream) {
+  if (M < 1 || max_chunks < 1) return cudaErrorInvalidValue;
+  dim3 split(HEADS * max_chunks, M);
+  attn_split_m_kernel<<<split, 32, 0, stream>>>(qkv, q_stride, kc, vc, pos_m, ring_size, scratch_m, scratch_l,
+                                                scratch_o, max_chunks);
+  dim3 merge(HEADS, M);
+  attn_merge_m_kernel<<<merge, HEAD_DIM, 0, stream>>>(scratch_m, scratch_l, scratch_o, qkv, q_stride, pos_m,
+                                                      ring_size, max_chunks, y, y_stride);
+  return cudaGetLastError();
+}
+
 } // namespace ingine::arch::lfm3

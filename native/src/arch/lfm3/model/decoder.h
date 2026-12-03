@@ -89,6 +89,8 @@ class Lfm3Decoder {
   float *px_ = nullptr, *pn1_ = nullptr, *ph_ = nullptr, *pq_ = nullptr, *pz_ = nullptr, *py_ = nullptr,
         *pgu_ = nullptr, *pact_ = nullptr;
   int* d_toks_ = nullptr;
+  int* d_pos_ = nullptr;
+  float *psm_ = nullptr, *psl_ = nullptr, *pso_ = nullptr;
 };
 
 } // namespace ingine::arch::lfm3

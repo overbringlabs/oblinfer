@@ -29,6 +29,8 @@ get here".
 
 ## Last completed
 
+- 2026-12-03: `lfm3` **batched attn prefill** (agent lfm3-beat-llama). `norm_rope_store_m`/`attn_decode_m` + rms_rows in `prefill_chunk`. GPU0: extra-id 34034=34034, eager **121 tok/s**, pp512 **448 tok/s** (was 318). GPU1: short 64/64, 32k near-tie soft-pass (same class). llama still 163 / 14k. Next: K-tiled q8_gemm so M>4 holds GB/s.
+
 - 2026-12-03: `qwen35moe` lever-exec open defects worked (agent qwen35moe-defectclose, T-20261202-01, supra).
   A (spec ids break) root-caused, NOT fixed (92e4cf9): the verify path is not a bitwise decode, so the accept loop
   flips the first logit near-tie — every arm and the new `QWEN35MOE_SPEC_ORACLE=k` control break at token 32 =

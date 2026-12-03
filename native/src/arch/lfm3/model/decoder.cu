@@ -48,6 +48,29 @@ __global__ void swiglu_kernel(const float* __restrict__ g, const float* __restri
   a[i] = (g[i] / (1.0f + expf(-g[i]))) * u[i];
 }
 
+__global__ void rms_rows_kernel(const float* __restrict__ x, const float* __restrict__ weight, float* __restrict__ y,
+                                int n, float eps) {
+  constexpr int kT = 256;
+  __shared__ float warp_sums[kT / 32];
+  __shared__ float inv;
+  const float* xr = x + std::size_t(blockIdx.x) * n;
+  float* yr = y + std::size_t(blockIdx.x) * n;
+  const int lane = threadIdx.x & 31;
+  const int warp = threadIdx.x >> 5;
+  float sum = 0.f;
+  for (int i = threadIdx.x; i < n; i += kT) sum += xr[i] * xr[i];
+  for (int off = 16; off > 0; off >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, off);
+  if (lane == 0) warp_sums[warp] = sum;
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    float total = 0.f;
+    for (int w = 0; w < kT / 32; ++w) total += warp_sums[w];
+    inv = rsqrtf(total / float(n) + eps);
+  }
+  __syncthreads();
+  for (int i = threadIdx.x; i < n; i += kT) yr[i] = xr[i] * inv * weight[i];
+}
+
 void sync_or_throw(const char* where, cudaStream_t s) {
   const cudaError_t e = cudaStreamSynchronize(s);
   if (e != cudaSuccess) throw std::runtime_error(std::string("lfm3 decoder: ") + where + ": " +
@@ -148,6 +171,10 @@ Lfm3Decoder::~Lfm3Decoder() {
   cudaFreeHost(pin_hid_);
   cudaFree(pws_);
   cudaFree(d_toks_);
+  cudaFree(d_pos_);
+  cudaFree(psm_);
+  cudaFree(psl_);
+  cudaFree(pso_);
 }
 
 void Lfm3Decoder::reset() {
@@ -340,6 +367,12 @@ void Lfm3Decoder::ensure_prefill() {
   pact_ = reinterpret_cast<float*>(base + o_act);
   if (cudaMalloc(&d_toks_, kPrefillM * sizeof(int)) != cudaSuccess)
     throw std::runtime_error("lfm3 prefill: toks");
+  if (cudaMalloc(&d_pos_, kPrefillM * sizeof(int)) != cudaSuccess)
+    throw std::runtime_error("lfm3 prefill: pos");
+  const std::size_t cells = std::size_t(kPrefillM) * HEADS * maxch_;
+  if (cudaMalloc(&psm_, cells * 4) != cudaSuccess || cudaMalloc(&psl_, cells * 4) != cudaSuccess ||
+      cudaMalloc(&pso_, cells * HEAD_DIM * 4) != cudaSuccess)
+    throw std::runtime_error("lfm3 prefill: attn scratch");
 }
 
 void Lfm3Decoder::prefill(const std::vector<std::int32_t>& ids) {
@@ -372,19 +405,14 @@ void Lfm3Decoder::prefill_chunk(const std::int32_t* toks, int M) {
 
   int conv_slot = 0;
   for (int l = 0; l < LAYERS; ++l) {
-    for (int m = 0; m < M; ++m)
-      kernels::dense::rms_norm(px_ + std::size_t(m) * HIDDEN,
-                               static_cast<const float*>(w_.at(Role::AttnNorm, l).data),
-                               pn1_ + std::size_t(m) * HIDDEN, HIDDEN, EPS, s_);
+    rms_rows_kernel<<<M, 256, 0, s_>>>(px_, static_cast<const float*>(w_.at(Role::AttnNorm, l).data), pn1_,
+                                       HIDDEN, EPS);
     if (is_conv_layer(l)) {
       float* st = static_cast<float*>(st_) + std::size_t(conv_slot) * HIDDEN * 6;
       gemm(w_.at(Role::ConvIn, l), pn1_, pz_, M);
-      for (int m = 0; m < M; ++m) {
-        if (shortconv_decode(pz_ + std::size_t(m) * 3 * HIDDEN,
-                             static_cast<const float*>(w_.at(Role::ConvKernel, l).data), st,
-                             py_ + std::size_t(m) * HIDDEN, s_) != cudaSuccess)
-          throw std::runtime_error("lfm3 prefill: shortconv");
-      }
+      if (shortconv_chunk(pz_, static_cast<const float*>(w_.at(Role::ConvKernel, l).data), st, py_, M, s_) !=
+          cudaSuccess)
+        throw std::runtime_error("lfm3 prefill: shortconv");
       gemm(w_.at(Role::ConvOut, l), py_, ph_, M);
       ++conv_slot;
     } else {
@@ -405,30 +433,23 @@ void Lfm3Decoder::prefill_chunk(const std::int32_t* toks, int M) {
       const float* fr = swa ? nullptr : static_cast<const float*>(w_.at(Role::RopeFreqs).data);
       int hp[kPrefillM];
       for (int m = 0; m < M; ++m) hp[m] = pos_ + m;
-      for (int m = 0; m < M; ++m) {
-        cudaMemcpyAsync(d_ctl_ + 1, hp + m, sizeof(int), cudaMemcpyHostToDevice, s_);
-        float* qm = pq_ + std::size_t(m) * QKV_ROWS;
-        float* km = qm + HEADS * HEAD_DIM;
-        float* vm = km + KV_HEADS * HEAD_DIM;
-        float* gm = vm + KV_HEADS * HEAD_DIM;
-        norm_rope_store(qm, km, vm, static_cast<const float*>(w_.at(Role::QNorm, l).data),
-                        static_cast<const float*>(w_.at(Role::KNorm, l).data), fr,
-                        swa ? theta_scale_swa() : theta_scale_full(), EPS, d_ctl_ + 1, swa ? SWA_WINDOW : 0, qm,
-                        k_base(slot), v_base(slot), s_);
-        attn_decode(qm, k_base(slot), v_base(slot), gm, d_ctl_ + 1, swa ? SWA_WINDOW : 0, sm_, sl_, so_, maxch_,
-                    py_ + std::size_t(m) * HIDDEN, s_);
-      }
+      cudaMemcpyAsync(d_pos_, hp, M * sizeof(int), cudaMemcpyHostToDevice, s_);
+      if (norm_rope_store_m(pq_, QKV_ROWS, static_cast<const float*>(w_.at(Role::QNorm, l).data),
+                            static_cast<const float*>(w_.at(Role::KNorm, l).data), fr,
+                            swa ? theta_scale_swa() : theta_scale_full(), EPS, d_pos_, M, swa ? SWA_WINDOW : 0,
+                            k_base(slot), v_base(slot), s_) != cudaSuccess)
+        throw std::runtime_error("lfm3 prefill: rope");
+      if (attn_decode_m(pq_, QKV_ROWS, k_base(slot), v_base(slot), d_pos_, M, swa ? SWA_WINDOW : 0, psm_, psl_,
+                        pso_, maxch_, py_, HIDDEN, s_) != cudaSuccess)
+        throw std::runtime_error("lfm3 prefill: attn");
       gemm(w_.at(Role::AttnO, l), py_, ph_, M);
     }
-    for (int m = 0; m < M; ++m) {
-      kernels::dense::rms_norm(ph_ + std::size_t(m) * HIDDEN,
-                               static_cast<const float*>(w_.at(Role::PostAttnNorm, l).data),
-                               pn1_ + std::size_t(m) * HIDDEN, HIDDEN, EPS, s_);
+    rms_rows_kernel<<<M, 256, 0, s_>>>(ph_, static_cast<const float*>(w_.at(Role::PostAttnNorm, l).data), pn1_,
+                                       HIDDEN, EPS);
+    for (int m = 0; m < M; ++m)
       add_kernel<<<HIDDEN / 256, 256, 0, s_>>>(px_ + std::size_t(m) * HIDDEN, pn1_ + std::size_t(m) * HIDDEN);
-      kernels::dense::rms_norm(px_ + std::size_t(m) * HIDDEN,
-                               static_cast<const float*>(w_.at(Role::FfnNorm, l).data),
-                               pn1_ + std::size_t(m) * HIDDEN, HIDDEN, EPS, s_);
-    }
+    rms_rows_kernel<<<M, 256, 0, s_>>>(px_, static_cast<const float*>(w_.at(Role::FfnNorm, l).data), pn1_,
+                                       HIDDEN, EPS);
     {
       const Group& ggu = w_.gateup_group(l);
       if (ggu.rows > 0) gemm_group(ggu, pn1_, pgu_, M);

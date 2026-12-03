@@ -46,7 +46,8 @@ nsys, not as 4.4 ms closers on paper.
 | 4 | Hill-climb `q8_gemv` for **cold** streams on sm_120 (occupancy, x in smem, quantize-once as ILP) | `native/src/arch/lfm3/kernels/quant/**` | 3 | DONE — qonce default. w4 killed (lost on 2048-col). e2e 93→121 eager |
 | 5 | Drain tails (PDL) only after gemv GB/s matches llama | lfm3 decoder + gemv | 4 | DONE — LFM3_PDL=1 is +0 (126.1 vs 125.9). Leave opt-in. |
 | 6 | Fold tiny rms/add/swiglu into GEMV epilogue only if nsys says they are ≥10% | lfm3 decoder | 5 | KILL for now (engine tiny = 5% of kernel time) |
-| 7 | T-row prefill driver (pp). Separate slice | lfm3 prefill | 3 | DONE-ish: qkv else was only-Q (Flash). Prefill ids **ok**. Packed groups (data then scales). pp512 **318 tok/s** vs llama 14k. Default chunk M=4. |
+| 7 | T-row prefill driver (pp). Separate slice | lfm3 prefill | 3 | DONE: packed groups + batched attn/rms. extra-id 34034=34034, ids 64/64. pp512 **448 tok/s** (was 318). M=4 gemm still occupancy-capped (M=8 192, M=16 81). |
+| 8 | K-tiled q8_gemm (BX output tile, x streamed per 32-block chunk) | `q8_gemv.cu` | 7 | IN PROGRESS — full-x smem is why M>4 dies. Target: M=32/64 at ≥250 GB/s, then bump kPrefillM. |
 
 ## Step 2–3 numbers (2026-12-03, GPU0, mem 13801 MHz P1)
 
