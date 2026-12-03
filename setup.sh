@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
-# Install, update, download, start the foreground server, or install the ingine command.
+# Install, update, download, start the foreground server, or install the oblinfer command.
 set -euo pipefail
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 export PATH="$ROOT/.tools/bin:$PATH"
 
 if [[ "${1:-}" == --help || "${1:-}" == -h ]]; then
-  printf 'Usage: bash setup.sh [--update]\n\nChoose 1 to install ingine (build tools and a private CUDA 13.4 toolkit, then build the\nC++ server) and download the pinned Inkling-2-Mini checkpoint plus the abliteration file.\nChoose 2 to download or resume that model download (weights and ablation).\nChoose 3 to start the server in the foreground with the two-GPU serving profile.\nChoose 4, or run bash setup.sh --update, to update this installer, rebuild the server (only\nwhat changed) and rerun the install steps; the model is downloaded again only when its\npinned revision changed (mismatching files are moved to <model folder>.previous-<time>/,\nnot deleted).\nChoose 5 to install the ingine command (start, stop, status, logs, update) as\n~/.local/bin/ingine.\n\nINGINE_MODEL_DIR reuses an existing download. Serving needs Linux x86_64, two Blackwell\nGPUs (compute 12.0, 16 GB each) and an NVIDIA driver for CUDA 13 (580 or newer). Allow\nabout 20.2 GB for the model plus about 3 GB for software. INGINE_ABLATION= serves the\noriginal (non-abliterated) weights.\n'
+  printf 'Usage: bash setup.sh [--update]\n\nChoose 1 to install oblinfer (build tools and a private CUDA 13.4 toolkit, then build the\nC++ server) and download the pinned Inkling-2-Mini checkpoint plus the abliteration file.\nChoose 2 to download or resume that model download (weights and ablation).\nChoose 3 to start the server in the foreground with the two-GPU serving profile.\nChoose 4, or run bash setup.sh --update, to update this installer, rebuild the server (only\nwhat changed) and rerun the install steps; the model is downloaded again only when its\npinned revision changed (mismatching files are moved to <model folder>.previous-<time>/,\nnot deleted).\nChoose 5 to install the oblinfer command (start, stop, status, logs, update) as\n~/.local/bin/oblinfer.\n\nOBLINFER_MODEL_DIR reuses an existing download. Serving needs Linux x86_64, two Blackwell\nGPUs (compute 12.0, 16 GB each) and an NVIDIA driver for CUDA 13 (580 or newer). Allow\nabout 20.2 GB for the model plus about 3 GB for software. OBLINFER_ABLATION= serves the\noriginal (non-abliterated) weights.\n'
   exit 0
 fi
 # --update-continue is internal: after --update (or option 4) pulls the installer, the pulled
 # setup.sh finishes the update, then shows the menu if --menu follows. Keep accepting it, so
-# older copies can hand an update over to newer ones. INGINE_UPDATE_FROM carries the previous commit.
+# older copies can hand an update over to newer ones. OBLINFER_UPDATE_FROM carries the previous commit.
 update=""
 show_menu=1
 case "$*" in
@@ -143,8 +143,8 @@ download_model() {
 }
 
 next_steps() {
-  printf 'Start the server with option 3 (foreground), or with ingine start in the background\n'
-  printf '(option 5 installs the ingine command). API: http://127.0.0.1:8003/v1\n'
+  printf 'Start the server with option 3 (foreground), or with oblinfer start in the background\n'
+  printf '(option 5 installs the oblinfer command). API: http://127.0.0.1:8003/v1\n'
 }
 
 install_everything() {
@@ -155,16 +155,16 @@ install_everything() {
 }
 
 install_command() {
-  local bin="$HOME/.local/bin" link="$HOME/.local/bin/ingine" target="$ROOT/scripts/ingine"
+  local bin="$HOME/.local/bin" link="$HOME/.local/bin/oblinfer" target="$ROOT/scripts/oblinfer"
   mkdir -p -- "$bin" || return 1
   if [[ -L "$link" && "$(readlink -- "$link")" == "$target" ]]; then
-    echo "The ingine command is already installed: $link -> $target"
+    echo "The oblinfer command is already installed: $link -> $target"
   elif [[ -e "$link" || -L "$link" ]]; then
     echo "$link already exists and is not this installer's command. Move it aside, then choose 5 again; it was not changed." >&2
     return 1
   else
     ln -s -- "$target" "$link" || return 1
-    echo "Installed the ingine command: $link -> $target"
+    echo "Installed the oblinfer command: $link -> $target"
   fi
   case ":$PATH:" in
     *":$bin:"*) ;;
@@ -174,7 +174,7 @@ install_command() {
       printf '  export PATH="$HOME/.local/bin:$PATH"\n'
       ;;
   esac
-  printf 'Use: ingine start | stop | status | logs | serve | update (ingine help for details)\n'
+  printf 'Use: oblinfer start | stop | status | logs | serve | update (oblinfer help for details)\n'
 }
 
 # Fast-forwards this clone to the published installer, whose manifest pins the current model.
@@ -206,14 +206,14 @@ update_installer() {
     printf 'Installer updated from %s to %s:\n' "${before:0:7}" "${after:0:7}"
     git -C "$ROOT" log -n 10 --format='  %s' "$before..$after" || true
   fi
-  export INGINE_UPDATE_FROM="$before"
+  export OBLINFER_UPDATE_FROM="$before"
 }
 
 # Reruns the idempotent install steps at the new pins; the model only when its revision changed.
 finish_update() {
   ensure_system_tools || return 1
-  run_step bash "$ROOT/scripts/install.sh" --update-from "${INGINE_UPDATE_FROM:-}" || return 1
-  printf '\nUpdate complete. Restart a running server so it uses the update: ingine stop && ingine start\n'
+  run_step bash "$ROOT/scripts/install.sh" --update-from "${OBLINFER_UPDATE_FROM:-}" || return 1
+  printf '\nUpdate complete. Restart a running server so it uses the update: oblinfer stop && oblinfer start\n'
   if [[ "$show_menu" == 1 ]]; then
     echo "(or, for a server started with option 3, stop it with Ctrl-C and choose 3 again)."
   fi
@@ -233,17 +233,17 @@ if [[ "$update" == continue ]]; then
   fi
   [[ "$show_menu" == 1 ]] || exit 0
   update=""
-  unset INGINE_UPDATE_FROM
+  unset OBLINFER_UPDATE_FROM
 fi
 
 while true; do
-  printf '\nInkling-2-Mini abliterated - ingine\n'
+  printf '\nInkling-2-Mini abliterated - oblinfer\n'
   printf 'Two Blackwell 16 GB GPUs, 262,144-token context, NVFP4/MXFP8, DSpark\n\n'
   printf '  1) Install everything (software + C++ engine build + model)\n'
   printf '  2) Download / resume model\n'
   printf '  3) Start the server (Ctrl-C to stop)\n'
   printf '  4) Update to the latest version\n'
-  printf '  5) Install the ingine command (~/.local/bin/ingine)\n'
+  printf '  5) Install the oblinfer command (~/.local/bin/oblinfer)\n'
   printf '  0) Exit\n\n'
   printf 'Space: ~20.2 GB model files, plus ~3 GB software.\n'
   if ! read -r -p "Choose an option: " choice; then
@@ -265,7 +265,7 @@ while true; do
       if [[ ! -x "$ROOT/native/build-install/apps/serve/oblinfer" || ! -r "$ROOT/native/build-install/profile.env" ]]; then
         echo "Choose 1 to install the engine and download the model first." >&2
       else
-        exec bash "$ROOT/scripts/ingine" serve
+        exec bash "$ROOT/scripts/oblinfer" serve
       fi
       ;;
     4)
@@ -278,7 +278,7 @@ while true; do
       ;;
     5)
       if ! install_command; then
-        printf '\nThe ingine command was not installed. Fix the error above, then choose 5 again.\n' >&2
+        printf '\nThe oblinfer command was not installed. Fix the error above, then choose 5 again.\n' >&2
       fi
       ;;
     0|q|Q) exit 0 ;;

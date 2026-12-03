@@ -1,4 +1,4 @@
-// OpenAI-compatible HTTP server (mirror of engine/ingine/server.py App/Handler/ChatServer): POST
+// OpenAI-compatible HTTP server (mirror of engine/oblinfer/server.py App/Handler/ChatServer): POST
 // /v1/chat/completions (streaming SSE and non-streaming), GET /v1/models[/<id>], GET /health.
 //
 // cpp-httplib gives each connection a pool thread that validates the request, renders the prompt and submits a
@@ -8,7 +8,7 @@
 #pragma once
 
 #include "engine/scheduler.h"
-#include "ingine/generator.h"
+#include "oblinfer/generator.h"
 #include "serve/openai.h"
 #include "text/chat.h"
 
@@ -19,7 +19,7 @@
 #include <string>
 #include <thread>
 
-namespace ingine::serve {
+namespace oblinfer::serve {
 
 struct ServerOptions {
   int max_queue = 4;      // requests allowed to wait behind the running one
@@ -69,4 +69,4 @@ class ChatServer {
   std::thread thread_;
 };
 
-}  // namespace ingine::serve
+}  // namespace oblinfer::serve

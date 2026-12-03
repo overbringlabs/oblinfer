@@ -23,8 +23,8 @@
 #include <string>
 #include <vector>
 
-namespace qwen = ingine::arch::qwen38;
-using S = ingine::arch::qwen38::Qwen38Shape;
+namespace qwen = oblinfer::arch::qwen38;
+using S = oblinfer::arch::qwen38::Qwen38Shape;
 
 namespace {
 
@@ -77,7 +77,7 @@ int main(int argc, char** argv) {
   }();
 
   std::printf("INFO snapshot: %s (gen %d, chain %d)\n", snapshot, gen, chain);
-  ingine::SafetensorsModel model{std::filesystem::path(snapshot)};
+  oblinfer::SafetensorsModel model{std::filesystem::path(snapshot)};
   qwen::TextArena arena;
   std::string error;
   if (!qwen::upload_text_model(snapshot, &arena, &error)) {

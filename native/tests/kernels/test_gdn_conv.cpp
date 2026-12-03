@@ -12,11 +12,11 @@
 #include <string>
 #include <vector>
 
-using namespace ingine::test;
+using namespace oblinfer::test;
 
 namespace {
 
-namespace gdn = ingine::kernels::gdn;
+namespace gdn = oblinfer::kernels::gdn;
 constexpr int K = gdn::CONV_K;
 constexpr int VD = 128;
 
@@ -200,7 +200,7 @@ int cuda_case() {
     std::printf("FAIL conv launch\n");
     return 1;
   }
-  INGINE_TEST_CUDA(cudaStreamSynchronize(nullptr));
+  OBLINFER_TEST_CUDA(cudaStreamSynchronize(nullptr));
   bool ok = true;
   {
     const std::vector<float> gy = dy.download(), gh = dh.download();
@@ -235,7 +235,7 @@ int cuda_case() {
     std::printf("FAIL gated norm launch\n");
     return 1;
   }
-  INGINE_TEST_CUDA(cudaStreamSynchronize(nullptr));
+  OBLINFER_TEST_CUDA(cudaStreamSynchronize(nullptr));
   {
     const std::vector<float> g = dgx.download();
     std::vector<double> r(cpu_gx.begin(), cpu_gx.end());

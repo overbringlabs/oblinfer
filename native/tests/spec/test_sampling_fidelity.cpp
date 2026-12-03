@@ -26,9 +26,9 @@
 #include <string>
 #include <vector>
 
-using namespace ingine::test;
-namespace head = ingine::kernels::head;
-namespace kd = ingine::kernels::draft;
+using namespace oblinfer::test;
+namespace head = oblinfer::kernels::head;
+namespace kd = oblinfer::kernels::draft;
 
 namespace {
 
@@ -39,14 +39,14 @@ constexpr int kCand = 1024;
 template <class T>
 struct Dev {
   T* p = nullptr;
-  explicit Dev(std::size_t n) { INGINE_TEST_CUDA(cudaMalloc(&p, std::max<std::size_t>(n, 1) * sizeof(T))); }
+  explicit Dev(std::size_t n) { OBLINFER_TEST_CUDA(cudaMalloc(&p, std::max<std::size_t>(n, 1) * sizeof(T))); }
   Dev(const std::vector<T>& h) : Dev(h.size()) {
-    INGINE_TEST_CUDA(cudaMemcpy(p, h.data(), h.size() * sizeof(T), cudaMemcpyHostToDevice));
+    OBLINFER_TEST_CUDA(cudaMemcpy(p, h.data(), h.size() * sizeof(T), cudaMemcpyHostToDevice));
   }
   ~Dev() { cudaFree(p); }
   std::vector<T> get(std::size_t n) const {
     std::vector<T> h(n);
-    INGINE_TEST_CUDA(cudaMemcpy(h.data(), p, n * sizeof(T), cudaMemcpyDeviceToHost));
+    OBLINFER_TEST_CUDA(cudaMemcpy(h.data(), p, n * sizeof(T), cudaMemcpyDeviceToHost));
     return h;
   }
 };
@@ -59,7 +59,7 @@ struct Row {
 };
 
 Row golden_row(const std::string& file, int step, Rng& rng) {
-  const auto j = nlohmann::json::parse(std::ifstream(std::string(INGINE_GOLDEN_DIR) + "/model/" + file));
+  const auto j = nlohmann::json::parse(std::ifstream(std::string(OBLINFER_GOLDEN_DIR) + "/model/" + file));
   const auto& s = j.at("decode").at(step);
   const auto ids = s.at("top_ids").get<std::vector<int>>();
   const auto top = s.at("top_logits").get<std::vector<double>>();
@@ -121,7 +121,7 @@ std::vector<int> plain_draws(const Row& r, int rows, std::uint64_t seed) {
   head::SamplerRng rng{seed, 0};
   const head::SamplingParams plain{1.0f, 0, 1.0f};
   for (int c = 0; c < calls; ++c) head::sample(dl.p, rows, V, V, plain, rng, out.p + std::size_t(c) * rows, nullptr);
-  INGINE_TEST_CUDA(cudaDeviceSynchronize());
+  OBLINFER_TEST_CUDA(cudaDeviceSynchronize());
   auto d = out.get(std::size_t(calls) * rows);
   d.resize(kDraws);
   return d;
@@ -169,16 +169,16 @@ std::vector<int> spec_draws(const Row& r, bool one_cta, std::uint64_t seed, Rng&
     if (one_cta) {
       // 9 rows (the first is the residual, the others zero-padded copies of it) select the one-CTA kernel
       for (int k = 1; k < 9; ++k)
-        INGINE_TEST_CUDA(cudaMemcpyAsync(resid.p + std::size_t(k) * V, resid.p, std::size_t(V) * 4,
+        OBLINFER_TEST_CUDA(cudaMemcpyAsync(resid.p + std::size_t(k) * V, resid.p, std::size_t(V) * 4,
                                          cudaMemcpyDeviceToDevice, nullptr));
       static Dev<int> nine(9);
       head::sample_from_probs(resid.p, 9, V, V, rng, nine.p, nullptr);
-      INGINE_TEST_CUDA(cudaMemcpyAsync(&res.p[i].next, nine.p, 4, cudaMemcpyDeviceToDevice, nullptr));
+      OBLINFER_TEST_CUDA(cudaMemcpyAsync(&res.p[i].next, nine.p, 4, cudaMemcpyDeviceToDevice, nullptr));
     } else {
       head::sample_from_probs(resid.p, 1, V, V, rng, &res.p[i].next, nullptr);
     }
   }
-  INGINE_TEST_CUDA(cudaDeviceSynchronize());
+  OBLINFER_TEST_CUDA(cudaDeviceSynchronize());
   const auto out = res.get(kDraws);
   std::vector<int> emitted(kDraws);
   long acc = 0;

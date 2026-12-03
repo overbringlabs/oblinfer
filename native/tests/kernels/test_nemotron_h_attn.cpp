@@ -15,7 +15,7 @@
 
 #include "kernels/quant/gemv.h"
 
-using namespace ingine::arch::nemotron_h::kernels;
+using namespace oblinfer::arch::nemotron_h::kernels;
 
 namespace {
 
@@ -46,7 +46,7 @@ std::uint8_t fp8() {
   return codes[(i++ * 5) % 8];
 }
 
-double decode_fp8(std::uint8_t code) { return ingine::kernels::quant::fp8_e4m3_to_float(code); }
+double decode_fp8(std::uint8_t code) { return oblinfer::kernels::quant::fp8_e4m3_to_float(code); }
 
 std::uint8_t nearest_code(float v) {
   static constexpr std::uint8_t codes[] = {0x30, 0x34, 0x38, 0x3c, 0xb0, 0xb4, 0xb8, 0xbc};

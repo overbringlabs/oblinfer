@@ -66,10 +66,10 @@
 
 namespace {
 
-using ingine::arch::qwen35moe::ExchangeRing;
-using ingine::arch::qwen35moe::ExchangeSlot;
-using ingine::arch::qwen35moe::GatherShape;
-using ingine::arch::qwen35moe::TwoCardSum;
+using oblinfer::arch::qwen35moe::ExchangeRing;
+using oblinfer::arch::qwen35moe::ExchangeSlot;
+using oblinfer::arch::qwen35moe::GatherShape;
+using oblinfer::arch::qwen35moe::TwoCardSum;
 
 constexpr int kThreads = 1024;
 constexpr int kSlots = 4;        // ring slots and distinct input sets (TwoCardSum allows at most four)
@@ -761,7 +761,7 @@ __global__ __launch_bounds__(256) void prod_gemv(ProdGemv a, ExchangeSlot slot) 
   if (kPost) exchange_acquire(slot);
   if (row < a.rows && lane == 0) {
     a.y[row] = acc;
-    if (kPost) ingine::arch::qwen35moe::exchange_store(slot.own + row, acc);
+    if (kPost) oblinfer::arch::qwen35moe::exchange_store(slot.own + row, acc);
   }
   if (kPost) exchange_publish(slot);
 }

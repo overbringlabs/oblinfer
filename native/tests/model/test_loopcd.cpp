@@ -2,12 +2,12 @@
 // Part 1 (always runs, <1s, no model weights): FP64 CPU oracle checks for loopcd_guide_hidden (plain, ablated,
 // ablated+detector), loopcd_guide_logits (fixed, adaptive, plausibility cutoff, answer_only mask),
 // loopcd_answer_flags, and loopcd_in_answer.
-// Part 2 (when INGINE_LOOPCD_MODEL_TEST=1): real Inkling-2-Mini dual-GPU checks for omega=0 exactness,
+// Part 2 (when OBLINFER_LOOPCD_MODEL_TEST=1): real Inkling-2-Mini dual-GPU checks for omega=0 exactness,
 // answer_only zero-change inside thinking blocks, non-zero adaptive guidance inside answer blocks,
 // and prefill-vs-decode KL consistency for both LoopCdMode::Hidden and LoopCdMode::Logits.
 #include "core/arena.h"
 #include "core/device.h"
-#include "ingine/generator.h"
+#include "oblinfer/generator.h"
 #include "model/model_data.h"
 #include "model/model_kernels.h"
 #include "model/prefill.h"
@@ -25,8 +25,8 @@
 #include <string>
 #include <vector>
 
-using namespace ingine;
-using namespace ingine::model;
+using namespace oblinfer;
+using namespace oblinfer::model;
 
 namespace {
 
@@ -259,15 +259,15 @@ bool test_guide_logits() {
 }
 
 bool test_model_loopcd() {
-  const char* env = std::getenv("INGINE_LOOPCD_MODEL_TEST");
+  const char* env = std::getenv("OBLINFER_LOOPCD_MODEL_TEST");
   if (!env || env[0] != '1') {
-    std::printf("SKIP real-model LoopCD tests (set INGINE_LOOPCD_MODEL_TEST=1 to run)\n");
+    std::printf("SKIP real-model LoopCD tests (set OBLINFER_LOOPCD_MODEL_TEST=1 to run)\n");
     return true;
   }
   const std::string model_dir =
-      std::getenv("INGINE_MODEL_DIR") ? std::getenv("INGINE_MODEL_DIR") : "/mnt/nvme/llm/ingine/Inkling-2-Mini";
-  const int dev0 = std::getenv("INGINE_TEST_DEV0") ? std::atoi(std::getenv("INGINE_TEST_DEV0")) : 1;
-  const int dev1 = std::getenv("INGINE_TEST_DEV1") ? std::atoi(std::getenv("INGINE_TEST_DEV1")) : 0;
+      std::getenv("OBLINFER_MODEL_DIR") ? std::getenv("OBLINFER_MODEL_DIR") : "/mnt/nvme/llm/oblinfer/Inkling-2-Mini";
+  const int dev0 = std::getenv("OBLINFER_TEST_DEV0") ? std::atoi(std::getenv("OBLINFER_TEST_DEV0")) : 1;
+  const int dev1 = std::getenv("OBLINFER_TEST_DEV1") ? std::atoi(std::getenv("OBLINFER_TEST_DEV1")) : 0;
 
   // Test prompt ending inside thinking vs ending inside text answer
   const std::vector<std::int32_t> prompt_think = {200001, 1009, 319, 25, 200008, 4704, 3203, 62, 83, 151566, 196977};

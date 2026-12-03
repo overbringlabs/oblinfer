@@ -4,7 +4,7 @@
 #include <chrono>
 #include <stdexcept>
 
-namespace ingine::arch::nemotron_h {
+namespace oblinfer::arch::nemotron_h {
 
 bool prefill_bounds_ok(const ResolvedConfig& cfg, std::int64_t start_pos, std::size_t count) {
   if (start_pos < 0 || start_pos >= cfg.max_pos) return false;
@@ -30,4 +30,4 @@ PrefillStats prefill_chunked(NemotronDecoder* decoder, std::span<const int32_t> 
   return {std::chrono::duration<double>(t1 - t0).count(), chunks};
 }
 
-}  // namespace ingine::arch::nemotron_h
+}  // namespace oblinfer::arch::nemotron_h

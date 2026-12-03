@@ -24,7 +24,7 @@
 
 #include <cuda_runtime.h>
 
-namespace ingine::arch::qwen38 {
+namespace oblinfer::arch::qwen38 {
 
 // One direction and slot of the ring, as a kernel sees it. `own`, `peer` and the four counters are device
 // views of mapped host memory valid on both cards; `arrived` is device memory on the current card.
@@ -106,4 +106,4 @@ class ExchangeRing {
   bool dma_ev_ready_ = false;
 };
 
-}  // namespace ingine::arch::qwen38
+}  // namespace oblinfer::arch::qwen38

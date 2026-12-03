@@ -1,25 +1,25 @@
 #!/usr/bin/env bash
-# One Nemotron-H benchmark row: start llama.cpp or ingine on port 8936, measure, stop, write JSON.
+# One Nemotron-H benchmark row: start llama.cpp or oblinfer on port 8936, measure, stop, write JSON.
 #   bash tools/nemotron_h/parity.sh llama light 1024 0
-#   bash tools/nemotron_h/parity.sh ingine light 524288 1
+#   bash tools/nemotron_h/parity.sh oblinfer light 524288 1
 #
-# Paths can be overridden: LLAMA_SERVER, INGINE_SERVE, LIGHT_GGUF, LIGHT_DRAFT_GGUF, BOLT_GGUF,
+# Paths can be overridden: LLAMA_SERVER, OBLINFER_SERVE, LIGHT_GGUF, LIGHT_DRAFT_GGUF, BOLT_GGUF,
 # LIGHT_SNAPSHOT, BOLT_SNAPSHOT, DFLASH_SNAPSHOT, HF_HOME, PORT, LOAD_TIMEOUT.
 set -euo pipefail
 
 usage() {
-  echo "usage: $0 <llama|ingine> <light|bolt> <context> <0|1 (spec)>" >&2
+  echo "usage: $0 <llama|oblinfer> <light|bolt> <context> <0|1 (spec)>" >&2
   exit 2
 }
 [[ $# -eq 4 ]] || usage
 ENGINE=$1 MODEL=$2 CONTEXT=$3 SPEC=$4
-[[ $ENGINE == llama || $ENGINE == ingine ]] || usage
+[[ $ENGINE == llama || $ENGINE == oblinfer ]] || usage
 [[ $MODEL == light || $MODEL == bolt ]] || usage
 [[ $SPEC == 0 || $SPEC == 1 ]] || usage
 [[ $CONTEXT =~ ^[1-9][0-9]*$ ]] || usage
 
 # On turbo, physical GPU0 carries an auxiliary audio worker; put the free card first when unset.
-[[ $ENGINE == ingine ]] && export CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-1,0}
+[[ $ENGINE == oblinfer ]] && export CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-1,0}
 
 HERE=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 ROOT=$(cd -- "$HERE/../.." && pwd)
@@ -30,7 +30,7 @@ HF=${HF_MODELS:-${HF_HOME:-/mnt/nvme/llm/huggingface}}
 [[ -d $HF/hub ]] && HF=$HF/hub
 
 LLAMA_SERVER=${LLAMA_SERVER:-$HOME/.unsloth/llama.cpp/llama-server}
-INGINE_SERVE=${INGINE_SERVE:-$ROOT/native/build-nh/apps/serve/oblinfer}
+OBLINFER_SERVE=${OBLINFER_SERVE:-$ROOT/native/build-nh/apps/serve/oblinfer}
 PYTHON=${PYTHON:-python3}
 
 snapshot() {  # snapshot <org--repo>; newest snapshot directory
@@ -122,7 +122,7 @@ if [[ $ENGINE == llama ]]; then
   echo "parity.sh: $LABEL -> $LLAMA_SERVER ${ARGS[*]}" | tee "$LOG"
   "$LLAMA_SERVER" "${ARGS[@]}" >>"$LOG" 2>&1 &
 else
-  need_file "$INGINE_SERVE"
+  need_file "$OBLINFER_SERVE"
   if [[ $MODEL == light ]]; then
     MODEL_DIR=$LIGHT_SNAPSHOT
   else
@@ -149,8 +149,8 @@ else
   else
     unset NEMOTRON_H_LOAD_DRAFTER NEMOTRON_H_DFLASH_SNAPSHOT NEMOTRON_H_SPEC_TRACE
   fi
-  echo "parity.sh: $LABEL -> $INGINE_SERVE ${ARGS[*]}" | tee "$LOG"
-  "$INGINE_SERVE" "${ARGS[@]}" >>"$LOG" 2>&1 &
+  echo "parity.sh: $LABEL -> $OBLINFER_SERVE ${ARGS[*]}" | tee "$LOG"
+  "$OBLINFER_SERVE" "${ARGS[@]}" >>"$LOG" 2>&1 &
 fi
 SERVER_PID=$!
 
@@ -171,7 +171,7 @@ if [[ $ready == 0 ]]; then
 fi
 
 TOKENIZER_ARG=()
-[[ $ENGINE == ingine ]] && TOKENIZER_ARG=(--tokenizer "$MODEL_DIR/tokenizer.json")
+[[ $ENGINE == oblinfer ]] && TOKENIZER_ARG=(--tokenizer "$MODEL_DIR/tokenizer.json")
 "$PYTHON" "$HERE/measure.py" --engine "$ENGINE" --model "$MODEL" --context "$CONTEXT" --spec "$SPEC" \
     --base-url "http://$HOST:$PORT" --out "$OUT" "${TOKENIZER_ARG[@]}" "${TRACE_ARGS[@]}"
 

@@ -15,7 +15,7 @@
 
 namespace {
 
-using namespace ingine::arch::lfm3;
+using namespace oblinfer::arch::lfm3;
 
 std::vector<int> synth_prompt(int n, int seed) {
   std::vector<int> v(n);
@@ -122,7 +122,7 @@ int main() {
     std::fprintf(stderr, "SKIP model_lfm3_bench: no CUDA device\n");
     return 0;
   }
-  run_model("INGINE_LFM3_Q8_GGUF", "Q8_0");
-  run_model("INGINE_LFM3_NVFP4_GGUF", "NVFP4");
+  run_model("OBLINFER_LFM3_Q8_GGUF", "Q8_0");
+  run_model("OBLINFER_LFM3_NVFP4_GGUF", "NVFP4");
   return 0;
 }

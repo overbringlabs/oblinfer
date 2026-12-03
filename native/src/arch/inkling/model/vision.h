@@ -21,7 +21,7 @@
 #include <functional>
 #include <vector>
 
-namespace ingine::model {
+namespace oblinfer::model {
 
 inline constexpr int VISION_LAYERS = 23;
 inline constexpr int VISION_OUT = 2304;  // the language model's hidden size
@@ -83,4 +83,4 @@ class VisionEncoder {
   std::size_t score_bytes_ = std::size_t(256) << 20;
 };
 
-}  // namespace ingine::model
+}  // namespace oblinfer::model

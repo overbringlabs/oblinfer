@@ -25,7 +25,7 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
-namespace ingine::arch::qwen35moe::kernels {
+namespace oblinfer::arch::qwen35moe::kernels {
 
 // Upper bound of the verify width these kernels are instantiated for (1..BATCH_MAX). Eight, so a drafter chain
 // of up to eight drafts pays one pass over the weights instead of two: the draft count that pays for itself
@@ -103,4 +103,4 @@ cudaError_t embedding_rows(const __nv_bfloat16* table, const int* row_ids, float
 // index[t] = argmax(x[t, 0..width)), ties to the lower index, as dense::argmax.
 cudaError_t argmax_rows(const float* x, int rows, int width, int* index, cudaStream_t stream);
 
-}  // namespace ingine::arch::qwen35moe::kernels
+}  // namespace oblinfer::arch::qwen35moe::kernels

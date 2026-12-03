@@ -4,9 +4,9 @@
 // plain decode's tokens: the accept rule only takes drafts equal to the target's argmax. The prompt goes
 // through the chunked Prefiller, whose remote layers hop
 // their grouped expert GEMM, so this covers that path too.
-// Two GPUs and the whole checkpoint (~16.5 GB across both cards): skips (77) unless INGINE_RESIDENCY_TEST=1.
+// Two GPUs and the whole checkpoint (~16.5 GB across both cards): skips (77) unless OBLINFER_RESIDENCY_TEST=1.
 #include "common/test_util.h"
-#include "ingine/generator.h"
+#include "oblinfer/generator.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -14,9 +14,9 @@
 #include <span>
 #include <vector>
 
-using namespace ingine;
-using namespace ingine::test;
-namespace model = ingine::model;
+using namespace oblinfer;
+using namespace oblinfer::test;
+namespace model = oblinfer::model;
 
 namespace {
 
@@ -61,16 +61,16 @@ model::RuntimeOptions options(const std::filesystem::path& dir) {
 int main() {
   if (skip_without_gpu()) return kSkip;
   int devices = 0;
-  INGINE_TEST_CUDA(cudaGetDeviceCount(&devices));
+  OBLINFER_TEST_CUDA(cudaGetDeviceCount(&devices));
   if (devices < 2) {
     std::printf("skip: needs two CUDA devices, found %d\n", devices);
     return kSkip;
   }
-  if (std::getenv("INGINE_RESIDENCY_TEST") == nullptr) {
-    std::printf("skip: set INGINE_RESIDENCY_TEST=1 (loads the whole model, ~16.5 GB across both cards)\n");
+  if (std::getenv("OBLINFER_RESIDENCY_TEST") == nullptr) {
+    std::printf("skip: set OBLINFER_RESIDENCY_TEST=1 (loads the whole model, ~16.5 GB across both cards)\n");
     return kSkip;
   }
-  const std::filesystem::path dir = INGINE_MODEL_DIR;
+  const std::filesystem::path dir = OBLINFER_MODEL_DIR;
   if (!std::filesystem::exists(dir / "mtp.safetensors")) {
     std::printf("skip: no model at %s\n", dir.c_str());
     return kSkip;

@@ -15,11 +15,11 @@
 #include <string>
 #include <vector>
 
-using namespace ingine::test;
+using namespace oblinfer::test;
 
 namespace {
 
-namespace attn = ingine::arch::qwen35moe::kernels;
+namespace attn = oblinfer::arch::qwen35moe::kernels;
 constexpr int H = attn::ATTN_HEADS;
 constexpr int KV = attn::ATTN_KV_HEADS;
 constexpr int D = attn::ATTN_HEAD_DIM;
@@ -125,7 +125,7 @@ bool run_case(const char* tag, int pos, unsigned seed) {
     std::printf("FAIL %s: launch\n", tag);
     return false;
   }
-  INGINE_TEST_CUDA(cudaStreamSynchronize(nullptr));
+  OBLINFER_TEST_CUDA(cudaStreamSynchronize(nullptr));
   dev_out = dout.download();
 
   bool ok = close(tag, dev_out, ref_out);
@@ -253,7 +253,7 @@ bool launch(const attn::DecodeAttnArgs& a, const char* tag) {
     std::printf("FAIL %s: launch\n", tag);
     return false;
   }
-  INGINE_TEST_CUDA(cudaStreamSynchronize(nullptr));
+  OBLINFER_TEST_CUDA(cudaStreamSynchronize(nullptr));
   return true;
 }
 
@@ -375,7 +375,7 @@ bool quantised_device_case(attn::KvType type) {
     std::printf("FAIL %s launch\n", kv_label(type));
     return false;
   }
-  INGINE_TEST_CUDA(cudaStreamSynchronize(nullptr));
+  OBLINFER_TEST_CUDA(cudaStreamSynchronize(nullptr));
   dev_out = dout.download();
   char tag[64];
   std::snprintf(tag, sizeof tag, "%s vs reference", kv_label(type));

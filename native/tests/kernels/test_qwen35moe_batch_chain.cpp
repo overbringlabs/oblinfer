@@ -43,13 +43,13 @@
 #include <string>
 #include <vector>
 
-using namespace ingine;
-using namespace ingine::test;
-namespace qwen = ingine::arch::qwen35moe;
-namespace bk = ingine::arch::qwen35moe::kernels;
-namespace dense = ingine::kernels::dense;
-namespace gdn = ingine::kernels::gdn;
-namespace quant = ingine::kernels::quant;
+using namespace oblinfer;
+using namespace oblinfer::test;
+namespace qwen = oblinfer::arch::qwen35moe;
+namespace bk = oblinfer::arch::qwen35moe::kernels;
+namespace dense = oblinfer::kernels::dense;
+namespace gdn = oblinfer::kernels::gdn;
+namespace quant = oblinfer::kernels::quant;
 
 namespace {
 

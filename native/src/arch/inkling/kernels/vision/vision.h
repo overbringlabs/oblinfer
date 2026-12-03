@@ -18,7 +18,7 @@
 
 #include <cstdint>
 
-namespace ingine::kernels::vision {
+namespace oblinfer::kernels::vision {
 
 inline constexpr int HIDDEN = 1024;        // residual width
 inline constexpr int HEADS = 16;
@@ -73,4 +73,4 @@ void bias_scale_residual(const float* y, const float* bias, const float* gamma, 
 // dropped), for t < N; rows N .. out_rows are zero. h f32 [>= 1 + 4N, 1024], out bf16 [out_rows, 4096].
 void merge_rows(const float* h, int N, int out_rows, __nv_bfloat16* out, cudaStream_t stream);
 
-}  // namespace ingine::kernels::vision
+}  // namespace oblinfer::kernels::vision

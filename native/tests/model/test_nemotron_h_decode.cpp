@@ -4,7 +4,7 @@
 #include "arch/nemotron_h/model/config.h"
 #include "arch/nemotron_h/model/decoder.h"
 #include "arch/nemotron_h/model/uploader.h"
-#include "ingine/generator.h"
+#include "oblinfer/generator.h"
 #include "kernels/dense/dense_ops.h"
 
 #include <cuda_runtime.h>
@@ -17,8 +17,8 @@
 #include <string>
 #include <vector>
 
-using namespace ingine;
-using namespace ingine::arch::nemotron_h;
+using namespace oblinfer;
+using namespace oblinfer::arch::nemotron_h;
 
 namespace {
 
@@ -71,11 +71,11 @@ std::vector<int> continuation(const std::filesystem::path& dir, const ResolvedCo
   std::vector<float> logits;
   for (std::size_t i = 0; i < prompt.size(); ++i) decoder.step(prompt[i], static_cast<std::int64_t>(i), &logits);
   std::vector<int> out;
-  int token = ingine::kernels::dense::argmax_cpu(logits.data(), static_cast<int>(logits.size()));
+  int token = oblinfer::kernels::dense::argmax_cpu(logits.data(), static_cast<int>(logits.size()));
   for (int i = 0; i < count; ++i) {
     out.push_back(token);
     decoder.step(token, static_cast<std::int64_t>(prompt.size() + i), &logits);
-    token = ingine::kernels::dense::argmax_cpu(logits.data(), static_cast<int>(logits.size()));
+    token = oblinfer::kernels::dense::argmax_cpu(logits.data(), static_cast<int>(logits.size()));
   }
   return out;
 }

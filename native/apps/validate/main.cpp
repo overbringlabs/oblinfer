@@ -21,7 +21,7 @@
 // lose to the plain argmax by more than --tie-margin (single positions of this model can move by several
 // logits between kernel widths, so one long path is not evidence either way). Prints the gap distribution.
 // N > 1024 covers the sliding-window ring wrap and the drafter's context buckets.
-#include "ingine/generator.h"
+#include "oblinfer/generator.h"
 
 #include "core/arena.h"
 #include "core/device.h"
@@ -41,21 +41,21 @@
 #include <vector>
 
 namespace fs = std::filesystem;
-using ingine::DeviceBuffer;
-using namespace ingine::model;
+using oblinfer::DeviceBuffer;
+using namespace oblinfer::model;
 
 namespace {
 
-// $INGINE_MODEL_DIR, else the installer's download location (as oblinfer-bench)
+// $OBLINFER_MODEL_DIR, else the installer's download location (as oblinfer-bench)
 fs::path default_model_dir() {
-  if (const char* env = std::getenv("INGINE_MODEL_DIR"); env != nullptr && *env != '\0') return env;
-  return fs::path(INGINE_REPO_DIR) / "models" / "Inkling-2-Mini";
+  if (const char* env = std::getenv("OBLINFER_MODEL_DIR"); env != nullptr && *env != '\0') return env;
+  return fs::path(OBLINFER_REPO_DIR) / "models" / "Inkling-2-Mini";
 }
 
 struct Args {
   fs::path model_dir = default_model_dir();
   fs::path ablation;  // --ablation; default: the file the goldens were made with, <golden>/ablation.safetensors
-  fs::path golden = fs::path(INGINE_REPO_DIR) / "native" / "tests" / "golden" / "model";
+  fs::path golden = fs::path(OBLINFER_REPO_DIR) / "native" / "tests" / "golden" / "model";
   std::string filter;
   bool generate = false;
   bool spec = false;  // --generate / --path with DSpark speculative decoding

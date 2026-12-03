@@ -5,7 +5,7 @@
 #include <string>
 #include <vector>
 
-namespace ingine::arch::nemotron_h {
+namespace oblinfer::arch::nemotron_h {
 namespace {
 
 // shortcut: fixed lower-bound placeholder for recurrent state; replace with the measured per-layer state size
@@ -114,4 +114,4 @@ PlacementPlan plan_placement(const SafetensorsModel& model, const ResolvedConfig
   return plan;
 }
 
-}  // namespace ingine::arch::nemotron_h
+}  // namespace oblinfer::arch::nemotron_h

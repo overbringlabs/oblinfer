@@ -24,7 +24,7 @@
 #include <string>
 #include <vector>
 
-namespace ingine::arch::lfm3 {
+namespace oblinfer::arch::lfm3 {
 
 enum class Stored : std::uint8_t { F32, Q8, Nvfp4 };
 
@@ -75,4 +75,4 @@ class Lfm3Weights {
   static long key(Role r, int layer) { return static_cast<long>(r) * 64 + (layer + 1); }
 };
 
-} // namespace ingine::arch::lfm3
+} // namespace oblinfer::arch::lfm3

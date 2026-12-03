@@ -37,9 +37,9 @@
 #include "kernels/dense/dense_ops.h"
 #include "kernels/quant/gemv.h"
 
-namespace quant = ingine::kernels::quant;
-namespace dense = ingine::kernels::dense;
-namespace pk = ingine::arch::qwen35moe::kernels;
+namespace quant = oblinfer::kernels::quant;
+namespace dense = oblinfer::kernels::dense;
+namespace pk = oblinfer::arch::qwen35moe::kernels;
 
 namespace {
 
@@ -1062,7 +1062,7 @@ __global__ __launch_bounds__(pk::prefill::kThreads) void ablate_gate_kernel(
     const int* __restrict__ tile_count, const int* __restrict__ slot_pair, const float* __restrict__ x,
     float* __restrict__ y) {
   namespace pf = pk::prefill;
-  INGINE_BATCH_E2M1_TABLE(s_lut, pf::kThreads);
+  OBLINFER_BATCH_E2M1_TABLE(s_lut, pf::kThreads);
   if (blockIdx.x >= *tile_count) return;
   const int4 td = tiles[blockIdx.x];
   const int n0 = blockIdx.y * NT;

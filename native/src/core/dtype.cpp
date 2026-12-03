@@ -1,10 +1,10 @@
-// Adapted from fngine (github.com/satellitedown/fngine, Apache-2.0) for ingine.
+// Adapted from fngine (github.com/satellitedown/fngine, Apache-2.0) for oblinfer.
 // Modified for fngine from cinference:src/core/dtype.cpp @ 383e5db. See NOTICE.
 #include "core/dtype.h"
 
 #include <stdexcept>
 
-namespace ingine {
+namespace oblinfer {
 
 std::size_t dtype_size(DType dtype) {
     switch (dtype) {
@@ -50,4 +50,4 @@ const char* dtype_name(DType dtype) {
     return "invalid";
 }
 
-} // namespace ingine
+} // namespace oblinfer

@@ -7,7 +7,7 @@
 #include <cstdlib>
 #include <string>
 
-namespace ingine::arch::qwen35moe {
+namespace oblinfer::arch::qwen35moe {
 
 using kernels::ATTN_HEAD_DIM;
 using kernels::ATTN_HEADS;
@@ -535,4 +535,4 @@ bool decode_attention_bands(const DecodeAttnArgs& args, const KvBands& bands, Sp
   return ok(kernels::decode_combine(merged, s0), "decode_combine", error);
 }
 
-}  // namespace ingine::arch::qwen35moe
+}  // namespace oblinfer::arch::qwen35moe

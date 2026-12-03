@@ -23,7 +23,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
-namespace ingine::arch::qwen35moe::kernels {
+namespace oblinfer::arch::qwen35moe::kernels {
 
 inline constexpr int ATTN_HEADS = 16;
 inline constexpr int ATTN_KV_HEADS = 2;
@@ -174,4 +174,4 @@ cudaError_t decode_combine(const DecodeAttnArgs& args, cudaStream_t stream);
 // cache, which is how the banded tests feed it).
 void decode_attention_cpu(const DecodeAttnArgs& args);
 
-}  // namespace ingine::arch::qwen35moe::kernels
+}  // namespace oblinfer::arch::qwen35moe::kernels

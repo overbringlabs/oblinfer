@@ -5,7 +5,7 @@
 #include <stdexcept>
 #include <string>
 
-namespace ingine::kernels::draft {
+namespace oblinfer::kernels::draft {
 namespace {
 
 void lt_check(cublasStatus_t s, const char* what) {
@@ -75,4 +75,4 @@ void Bf16Gemm::run(const __nv_bfloat16* a, int n, const __nv_bfloat16* w, int N,
            "matmul");
 }
 
-}  // namespace ingine::kernels::draft
+}  // namespace oblinfer::kernels::draft

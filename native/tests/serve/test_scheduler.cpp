@@ -15,11 +15,11 @@
 
 namespace {
 
-using ingine::engine::Job;
-using ingine::engine::JobBatch;
-using ingine::engine::Scheduler;
-using ingine::model::GenerateStats;
-using ingine::model::Sampling;
+using oblinfer::engine::Job;
+using oblinfer::engine::JobBatch;
+using oblinfer::engine::Scheduler;
+using oblinfer::model::GenerateStats;
+using oblinfer::model::Sampling;
 
 int g_failures = 0;
 #define CHECK(cond)                                                                   \
@@ -31,7 +31,7 @@ int g_failures = 0;
   } while (0)
 
 // Emits tokens 100, 101, ... in rounds of `round` tokens until on_tokens refuses; throws if prompt[0] < 0.
-class RoundGenerator final : public ingine::model::Generator {
+class RoundGenerator final : public oblinfer::model::Generator {
  public:
   explicit RoundGenerator(int round, std::chrono::milliseconds pause = {}) : round_(round), pause_(pause) {}
   std::string model_id() const override { return "round"; }

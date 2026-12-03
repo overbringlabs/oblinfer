@@ -11,11 +11,11 @@
 #include <cstdio>
 #include <vector>
 
-using namespace ingine::test;
+using namespace oblinfer::test;
 
 namespace {
 
-namespace moe = ingine::arch::qwen35moe::kernels;
+namespace moe = oblinfer::arch::qwen35moe::kernels;
 constexpr int E = moe::ROUTER_EXPERTS;
 constexpr int K = moe::ROUTER_TOP_K;
 constexpr int H = moe::ROUTER_HIDDEN;
@@ -113,7 +113,7 @@ bool random_case(bool cuda) {
     std::printf("FAIL route launch\n");
     return false;
   }
-  INGINE_TEST_CUDA(cudaStreamSynchronize(nullptr));
+  OBLINFER_TEST_CUDA(cudaStreamSynchronize(nullptr));
   got_ids = di.download();
   got_w = dwn.download();
 

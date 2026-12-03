@@ -6,7 +6,7 @@ set -uo pipefail
 
 GPU_RUN=${GPU_RUN:-/tmp/gpu-run.sh}
 BENCH=${BENCH:?set BENCH}
-MODEL=${INGINE_MODEL_DIR:-/DATA/llm/ingine/Inkling-2-Mini}
+MODEL=${OBLINFER_MODEL_DIR:-/DATA/llm/oblinfer/Inkling-2-Mini}
 ABL=${ABL:-$MODEL/inkling-2-mini-abliterated.safetensors}
 OUT=${OUT:-/tmp/inkling-pp-ab}
 mkdir -p "$OUT"
@@ -15,7 +15,7 @@ run() {  # run <tag> <compact> <depth> <tokens> <runs>
   local tag=$1 compact=$2 depth=$3 toks=$4 runs=$5
   local log=$OUT/$tag.log
   echo "== $tag compact=$compact depth=$depth $(date -u +%H:%M:%S)" | tee "$log"
-  timeout 1800 $GPU_RUN env INGINE_HOP_COMPACT=$compact "$BENCH" \
+  timeout 1800 $GPU_RUN env OBLINFER_HOP_COMPACT=$compact "$BENCH" \
     --model-dir "$MODEL" --ablation "$ABL" \
     --second-gpu 1 --expert-split 64 --kv-split --dense-fp8 --kv-fp8 --spec \
     --max-ctx 8192 --long-prompt "$depth" --tokens "$toks" --runs "$runs" >>"$log" 2>&1

@@ -7,7 +7,7 @@
 // second device it hops each remote layer's grouped expert GEMM and, under the KV-head split, the second
 // device's 3 full-attention heads. With experts on the second device a decode step is one graph over both
 // devices; the speculative loop reads the verify width back and replays that width's graph.
-#include "ingine/generator.h"
+#include "oblinfer/generator.h"
 
 #include "core/arena.h"
 #include "core/device.h"
@@ -28,7 +28,7 @@
 #include <stdexcept>
 #include <string>
 
-namespace ingine::model {
+namespace oblinfer::model {
 namespace {
 
 namespace head = kernels::head;
@@ -547,4 +547,4 @@ std::unique_ptr<Generator> make_generator(const RuntimeOptions& options, Weights
   return std::make_unique<EngineGenerator>(options, std::move(weights), std::move(ablation));
 }
 
-}  // namespace ingine::model
+}  // namespace oblinfer::model

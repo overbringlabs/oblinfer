@@ -5,7 +5,7 @@
 #include <set>
 #include <tuple>
 
-namespace ingine::arch::qwen35moe {
+namespace oblinfer::arch::qwen35moe {
 namespace {
 
 int projection_rank(Projection p) {
@@ -546,4 +546,4 @@ ExpertSplit plan_expert_split(const ExpertFit& fit) {
   return out;
 }
 
-}  // namespace ingine::arch::qwen35moe
+}  // namespace oblinfer::arch::qwen35moe

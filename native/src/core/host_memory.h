@@ -1,11 +1,11 @@
-// Adapted from fngine (github.com/satellitedown/fngine, Apache-2.0) for ingine.
+// Adapted from fngine (github.com/satellitedown/fngine, Apache-2.0) for oblinfer.
 #pragma once
 
 // Large host memory regions (pinned or registered staging) and device-mapped exchange buffers.
 #include <cstddef>
 #include <cstdint>
 
-namespace ingine {
+namespace oblinfer {
 
 inline constexpr std::size_t kHugePageBytes = 2ull << 20;
 
@@ -76,4 +76,4 @@ private:
 // /proc/meminfo MemAvailable in bytes (0 when unreadable).
 std::uint64_t mem_available_bytes();
 
-} // namespace ingine
+} // namespace oblinfer

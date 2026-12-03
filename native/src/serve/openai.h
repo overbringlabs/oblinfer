@@ -1,9 +1,9 @@
-// OpenAI Chat Completions request parsing and JSON shapes, exactly as engine/ingine/server.py
+// OpenAI Chat Completions request parsing and JSON shapes, exactly as engine/oblinfer/server.py
 // (Handler._parse_request, _num, _send_error, _delta_json).
 #pragma once
 
 #include "image/image.h"
-#include "ingine/generator.h"
+#include "oblinfer/generator.h"
 #include "text/chat.h"
 
 #include <nlohmann/json.hpp>
@@ -15,7 +15,7 @@
 #include <string_view>
 #include <vector>
 
-namespace ingine::serve {
+namespace oblinfer::serve {
 
 using Json = nlohmann::ordered_json;
 
@@ -71,4 +71,4 @@ std::string dump(const Json& value);
 // Python truthiness of a JSON value.
 bool truthy(const Json& value);
 
-}  // namespace ingine::serve
+}  // namespace oblinfer::serve

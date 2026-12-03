@@ -1,4 +1,4 @@
-// Adapted from fngine (github.com/satellitedown/fngine, Apache-2.0) for ingine.
+// Adapted from fngine (github.com/satellitedown/fngine, Apache-2.0) for oblinfer.
 // Token selection over FP32 logits rows (vocabulary 200058): greedy argmax and engine.Engine's sampling
 // (temperature, top-k, top-p, then a multinomial draw), plus the distribution and random draws the
 // speculative acceptance (engine._accept) needs.
@@ -22,7 +22,7 @@
 
 #include <cstdint>
 
-namespace ingine::kernels::head {
+namespace oblinfer::kernels::head {
 
 struct SamplerRng {
   std::uint64_t seed = 0;
@@ -54,4 +54,4 @@ void sample_from_probs(const float* probs, int rows, int V, std::int64_t stride,
 // out[i] = uniform in [0, 1), i < n (24-bit resolution, like torch.rand for FP32).
 void uniform(int n, SamplerRng& rng, float* out, cudaStream_t stream);
 
-}  // namespace ingine::kernels::head
+}  // namespace oblinfer::kernels::head

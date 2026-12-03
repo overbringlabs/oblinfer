@@ -21,7 +21,7 @@
 #include <string_view>
 #include <vector>
 
-namespace ingine::arch::lfm3 {
+namespace oblinfer::arch::lfm3 {
 
 enum class Role : std::uint8_t {
   TokEmb, OutNorm, RopeFreqs,
@@ -65,4 +65,4 @@ struct InventoryIssue {
 // carry ffn NVFP4 + scale/input_scale triples and q8_0/f32 elsewhere; pure files have no NVFP4).
 std::vector<InventoryIssue> check_inventory(std::span<const RawTensor> tensors);
 
-} // namespace ingine::arch::lfm3
+} // namespace oblinfer::arch::lfm3

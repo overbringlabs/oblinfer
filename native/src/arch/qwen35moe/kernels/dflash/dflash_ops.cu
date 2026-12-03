@@ -3,7 +3,7 @@
 #include <cmath>
 #include <cstddef>
 
-namespace ingine::arch::qwen35moe::kernels {
+namespace oblinfer::arch::qwen35moe::kernels {
 namespace {
 
 constexpr int kThreads = 256;
@@ -212,4 +212,4 @@ cudaError_t dflash_argmax_rows(const float* x, int rows, int width, int* index, 
   return cudaGetLastError();
 }
 
-}  // namespace ingine::arch::qwen35moe::kernels
+}  // namespace oblinfer::arch::qwen35moe::kernels

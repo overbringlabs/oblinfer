@@ -30,7 +30,7 @@ int failures = 0;
         }                                                                                 \
     } while (0)
 
-using namespace ingine::arch::lfm3;
+using namespace oblinfer::arch::lfm3;
 
 constexpr float EPS = 1e-5f;
 
@@ -366,9 +366,9 @@ void real_chain(Lfm3Weights& W, int il, bool swa) {
 }
 
 void test_real() {
-    const char* path = std::getenv("INGINE_LFM3_Q8_GGUF");
+    const char* path = std::getenv("OBLINFER_LFM3_Q8_GGUF");
     if (!path) {
-        std::fprintf(stderr, "SKIP real attn: set INGINE_LFM3_Q8_GGUF\n");
+        std::fprintf(stderr, "SKIP real attn: set OBLINFER_LFM3_Q8_GGUF\n");
         return;
     }
     Lfm3Weights W(path);

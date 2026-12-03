@@ -17,7 +17,7 @@
 
 #include <cuda_runtime.h>
 
-namespace ingine::kernels::gdn {
+namespace oblinfer::kernels::gdn {
 
 // Shared shapes: linear_num_key_heads 16, linear_key_head_dim 128, linear_value_head_dim 128.
 inline constexpr int GDN_K_HEADS = 16;
@@ -44,4 +44,4 @@ cudaError_t gdn_recurrent_step(const GdnStepArgs& args, cudaStream_t stream);
 // both FP64.
 void gdn_recurrent_step_cpu(const GdnStepArgs& args, double* state, double* out);
 
-}  // namespace ingine::kernels::gdn
+}  // namespace oblinfer::kernels::gdn

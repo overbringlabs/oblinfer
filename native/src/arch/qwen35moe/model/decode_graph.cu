@@ -7,10 +7,10 @@
 #include "arch/qwen35moe/kernels/attn/decode_attn.h"
 #include "arch/qwen35moe/model/decoder.h"
 
-namespace ingine::arch::qwen35moe {
+namespace oblinfer::arch::qwen35moe {
 namespace {
 
-namespace attn = ingine::arch::qwen35moe::kernels;
+namespace attn = oblinfer::arch::qwen35moe::kernels;
 
 constexpr int kEmbedThreads = 256;  // dense_ops.cu's kThreads: same blocking, same result
 
@@ -357,4 +357,4 @@ bool decode_graph_run(DecodeGraph* g, int token, int pos, std::string* error) {
   return true;
 }
 
-}  // namespace ingine::arch::qwen35moe
+}  // namespace oblinfer::arch::qwen35moe

@@ -8,7 +8,7 @@
 #include <string>
 #include <utility>
 
-namespace ingine::arch::nemotron_h {
+namespace oblinfer::arch::nemotron_h {
 namespace {
 
 using json = nlohmann::json;
@@ -97,4 +97,4 @@ ResolvedConfig resolve_config(const std::filesystem::path& model_dir, const std:
   return cfg;
 }
 
-}  // namespace ingine::arch::nemotron_h
+}  // namespace oblinfer::arch::nemotron_h

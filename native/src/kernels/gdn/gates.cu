@@ -2,7 +2,7 @@
 
 #include <cmath>
 
-namespace ingine::kernels::gdn {
+namespace oblinfer::kernels::gdn {
 namespace {
 
 __global__ void gdn_gates_kernel(GdnGateArgs args) {
@@ -34,4 +34,4 @@ void gdn_gates_cpu(const GdnGateArgs& args) {
   }
 }
 
-}  // namespace ingine::kernels::gdn
+}  // namespace oblinfer::kernels::gdn

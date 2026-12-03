@@ -1,6 +1,6 @@
 // Prefill throughput with the real weights in the served profile (max_ctx 262144, FP8 dense, FP8 full caches):
 // tokens/s of each 2048-token chunk up to 16K context (target: >= 3000 for the chunk ending at 16K) and, with
-// INGINE_PREFILL_LONG=1, the average over a 255K prompt (target: >= 1000). Runs only with INGINE_BENCH=1.
+// OBLINFER_PREFILL_LONG=1, the average over a 255K prompt (target: >= 1000). Runs only with OBLINFER_BENCH=1.
 #include "model/prefill.h"
 #include "model/runtime.h"
 #include "common/test_util.h"
@@ -12,27 +12,27 @@
 #include <string>
 #include <vector>
 
-using namespace ingine;
-using namespace ingine::model;
-using namespace ingine::test;
+using namespace oblinfer;
+using namespace oblinfer::model;
+using namespace oblinfer::test;
 
 int main() {
-  const char* on = std::getenv("INGINE_BENCH");
+  const char* on = std::getenv("OBLINFER_BENCH");
   if (!on || std::string(on) != "1") {
-    std::printf("skip: set INGINE_BENCH=1 to run the prefill model benchmark\n");
+    std::printf("skip: set OBLINFER_BENCH=1 to run the prefill model benchmark\n");
     return kSkip;
   }
   if (skip_without_gpu()) return kSkip;
-  const std::string model_dir = INGINE_MODEL_DIR;
+  const std::string model_dir = OBLINFER_MODEL_DIR;
   if (!std::ifstream(model_dir + "/config.json")) {
     std::printf("skip: no model at %s\n", model_dir.c_str());
     return kSkip;
   }
-  const char* long_env = std::getenv("INGINE_PREFILL_LONG");
+  const char* long_env = std::getenv("OBLINFER_PREFILL_LONG");
   const bool longrun = long_env && std::string(long_env) == "1";
   RuntimeOptions opt;
   opt.model_dir = model_dir;
-  const std::string abl = std::string(INGINE_SOURCE_DIR) + "/../ablation/inkling-2-mini-abliterated.safetensors";
+  const std::string abl = std::string(OBLINFER_SOURCE_DIR) + "/../ablation/inkling-2-mini-abliterated.safetensors";
   if (std::ifstream(abl)) opt.ablation = abl;
   opt.max_ctx = 262144;
   opt.dense_fp8 = true;
@@ -47,15 +47,15 @@ int main() {
   for (auto& t : ids) t = int32_t(rng.next() % 200000);
   int32_t* d_ids = nullptr;
   float* d_logits = nullptr;
-  INGINE_TEST_CUDA(cudaMalloc(&d_ids, size_t(N) * 4));
-  INGINE_TEST_CUDA(cudaMalloc(&d_logits, size_t(UNPADDED_VOCAB) * 4));
-  INGINE_TEST_CUDA(cudaMemcpy(d_ids, ids.data(), size_t(N) * 4, cudaMemcpyHostToDevice));
+  OBLINFER_TEST_CUDA(cudaMalloc(&d_ids, size_t(N) * 4));
+  OBLINFER_TEST_CUDA(cudaMalloc(&d_logits, size_t(UNPADDED_VOCAB) * 4));
+  OBLINFER_TEST_CUDA(cudaMemcpy(d_ids, ids.data(), size_t(N) * 4, cudaMemcpyHostToDevice));
   State& st = rt.state();
 
   // warm-up chunk (cuBLASLt heuristics, block tables)
   reset_state(st, s);
   pre.run(st, d_ids, chunk, 0, d_logits, nullptr);
-  INGINE_TEST_CUDA(cudaStreamSynchronize(s));
+  OBLINFER_TEST_CUDA(cudaStreamSynchronize(s));
 
   reset_state(st, s);
   cudaEvent_t e0, e1;
@@ -66,7 +66,7 @@ int main() {
     cudaEventRecord(e0, s);
     pre.run(st, d_ids + p0, T, p0, d_logits, nullptr);
     cudaEventRecord(e1, s);
-    INGINE_TEST_CUDA(cudaEventSynchronize(e1));
+    OBLINFER_TEST_CUDA(cudaEventSynchronize(e1));
     float ms;
     cudaEventElapsedTime(&ms, e0, e1);
     total_ms += ms;

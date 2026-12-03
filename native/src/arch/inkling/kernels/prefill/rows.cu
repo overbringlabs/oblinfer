@@ -9,7 +9,7 @@
 #include <cmath>
 #include <stdexcept>
 
-namespace ingine::kernels::prefill {
+namespace oblinfer::kernels::prefill {
 namespace {
 
 constexpr int H = kHidden;
@@ -638,4 +638,4 @@ void scale_bf16_rows_cols(__nv_bfloat16* C, int ldc, const float* row_scale, con
                                                         N);
 }
 
-}  // namespace ingine::kernels::prefill
+}  // namespace oblinfer::kernels::prefill

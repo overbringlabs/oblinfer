@@ -1,4 +1,4 @@
-// Adapted from fngine (github.com/satellitedown/fngine, Apache-2.0) for ingine.
+// Adapted from fngine (github.com/satellitedown/fngine, Apache-2.0) for oblinfer.
 #include "text/tokenizer.h"
 
 #include "text/unicode.h"
@@ -13,7 +13,7 @@
 #include <sstream>
 #include <stdexcept>
 
-namespace ingine::text {
+namespace oblinfer::text {
 namespace {
 
 using Json = nlohmann::json;
@@ -552,4 +552,4 @@ std::optional<int32_t> Tokenizer::token_id(std::string_view added_token) const {
   return it->second;
 }
 
-}  // namespace ingine::text
+}  // namespace oblinfer::text

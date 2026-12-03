@@ -2,7 +2,7 @@
 
 #include "arch/lfm3/model/model_data.h"
 
-namespace ingine::arch::lfm3 {
+namespace oblinfer::arch::lfm3 {
 namespace {
 
 constexpr int kThreads = 256;
@@ -71,4 +71,4 @@ cudaError_t shortconv_chunk(const float* z, const float* conv_w, float* state, f
   return cudaGetLastError();
 }
 
-} // namespace ingine::arch::lfm3
+} // namespace oblinfer::arch::lfm3

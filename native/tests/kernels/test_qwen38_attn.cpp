@@ -22,11 +22,11 @@
 #include <string>
 #include <vector>
 
-using namespace ingine::test;
+using namespace oblinfer::test;
 
 namespace {
 
-namespace attn = ingine::arch::qwen38::kernels;
+namespace attn = oblinfer::arch::qwen38::kernels;
 constexpr int H = attn::ATTN_HEADS;      // 24
 constexpr int KV = attn::ATTN_KV_HEADS;  // 4
 constexpr int D = attn::ATTN_HEAD_DIM;   // 256
@@ -293,7 +293,7 @@ bool run_device_case(const char* tag, int pos, unsigned seed, double tol = 1e-5)
     std::printf("FAIL %s: launch\n", tag);
     return false;
   }
-  INGINE_TEST_CUDA(cudaStreamSynchronize(nullptr));
+  OBLINFER_TEST_CUDA(cudaStreamSynchronize(nullptr));
   dev_out = dout.download();
   bool ok = close(tag, dev_out, ref_out, tol);
   // the store wrote the new row as bf16, including the grouped placement for the plane
@@ -341,7 +341,7 @@ bool head_plane_split_case(int pos, unsigned seed) {
       std::printf("FAIL plane split: whole launch\n");
       return false;
     }
-    INGINE_TEST_CUDA(cudaStreamSynchronize(nullptr));
+    OBLINFER_TEST_CUDA(cudaStreamSynchronize(nullptr));
     whole_dev = dout.download();
   }
   // Two plane caches: card d holds the global KV heads 2d, 2d+1 rows, compacted to local slots 0, 1.
@@ -384,7 +384,7 @@ bool head_plane_split_case(int pos, unsigned seed) {
       std::printf("FAIL plane split card %d: launch\n", d);
       return false;
     }
-    INGINE_TEST_CUDA(cudaStreamSynchronize(nullptr));
+    OBLINFER_TEST_CUDA(cudaStreamSynchronize(nullptr));
     dst = dout.download();
   }
   // bitwise vs the device whole-cache run; heads outside each card's range must stay zero (untouched)
@@ -485,7 +485,7 @@ bool quantised_device_case(attn::KvType type, int pos, unsigned seed) {
     std::printf("FAIL %s device: launch\n", kv_label(type));
     return false;
   }
-  INGINE_TEST_CUDA(cudaStreamSynchronize(nullptr));
+  OBLINFER_TEST_CUDA(cudaStreamSynchronize(nullptr));
   dev_out = dout.download();
   const std::string tag = std::string("device ") + kv_label(type) + " vs cpu";
   return close(tag.c_str(), dev_out, ref_out, type == attn::KvType::Q4_0 ? 1e-2 : 1e-4);

@@ -72,10 +72,10 @@ The default pack stays `inkling`. `native/CMakeLists.txt` adds this directory un
 header is always compiled, but it links `qwen35moe_data` into `oblinfer` only when the pack is selected:
 
 ```bash
-# default: Inkling, oblinfer links ingine_model
+# default: Inkling, oblinfer links oblinfer_model
 cmake --preset release
 
 # the header-only pack: oblinfer builds --fake only, oblinfer-bench is skipped, and oblinfer-validate does not
 # build (it includes the Inkling pack's model headers) until this pack has a model target
-cmake -S native -B native/build-qwen35moe -DINGINE_ARCH_PACK=qwen35moe
+cmake -S native -B native/build-qwen35moe -DOBLINFER_XARCH_PACK=qwen35moe
 ```

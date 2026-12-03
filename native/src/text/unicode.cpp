@@ -1,11 +1,11 @@
-// Adapted from fngine (github.com/satellitedown/fngine, Apache-2.0) for ingine.
+// Adapted from fngine (github.com/satellitedown/fngine, Apache-2.0) for oblinfer.
 #include "text/unicode.h"
 
 #include <utf8proc/utf8proc.h>
 
 #include <stdexcept>
 
-namespace ingine::text::unicode {
+namespace oblinfer::text::unicode {
 
 CodepointSpan utf8_codepoint_at(std::string_view text, std::size_t offset, std::string_view context) {
   if (offset >= text.size()) {
@@ -253,4 +253,4 @@ std::string py_lower(std::string_view text) {
   return out;
 }
 
-}  // namespace ingine::text::unicode
+}  // namespace oblinfer::text::unicode

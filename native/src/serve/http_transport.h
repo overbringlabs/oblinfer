@@ -1,4 +1,4 @@
-// Adapted from fngine (github.com/satellitedown/fngine, Apache-2.0) for ingine.
+// Adapted from fngine (github.com/satellitedown/fngine, Apache-2.0) for oblinfer.
 // SSE transport over a cpp-httplib chunked response (keep-alive comments, client-disconnect detection) and the
 // server socket options.
 #pragma once
@@ -10,7 +10,7 @@
 #include <exception>
 #include <string_view>
 
-namespace ingine::serve {
+namespace oblinfer::serve {
 
 class ClientDisconnected final : public std::exception {
  public:
@@ -46,4 +46,4 @@ class SseTransport final {
 
 void configure_http_server_socket(socket_t socket) noexcept;
 
-}  // namespace ingine::serve
+}  // namespace oblinfer::serve

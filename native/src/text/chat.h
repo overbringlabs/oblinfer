@@ -1,4 +1,4 @@
-// Inkling-2 chat format (port of engine/ingine/chat.py): prompt rendering through the checkpoint's
+// Inkling-2 chat format (port of engine/oblinfer/chat.py): prompt rendering through the checkpoint's
 // chat_template.jinja and an incremental parser of the model's output into OpenAI-style deltas.
 //
 // Output grammar (tokenizer_config.json response_template)::
@@ -29,7 +29,7 @@
 #include <string_view>
 #include <vector>
 
-namespace ingine::text {
+namespace oblinfer::text {
 
 inline constexpr std::string_view MESSAGE_MODEL = "<|message_model|>";
 inline constexpr std::string_view MESSAGE_USER = "<|message_user|>";
@@ -195,4 +195,4 @@ class ChatFormat {
   std::shared_ptr<const detail::FormatData> data_;
 };
 
-}  // namespace ingine::text
+}  // namespace oblinfer::text

@@ -33,7 +33,7 @@
 #include "arch/qwen35moe/kernels/moe/router.h"
 #include "arch/qwen35moe/kernels/prefill/prefill_gemm.h"
 
-namespace ingine::arch::qwen35moe::kernels {
+namespace oblinfer::arch::qwen35moe::kernels {
 
 inline constexpr int PREFILL_EXPERTS = ROUTER_EXPERTS;
 inline constexpr int PREFILL_PAIRS = PREFILL_MAX_M * MOE_TOP_K;  // 4096
@@ -92,4 +92,4 @@ struct PrefillMoeArgs {
 // own scratch; they share the tile list.
 cudaError_t prefill_moe_apply(const PrefillMoeArgs& args, cudaStream_t stream);
 
-}  // namespace ingine::arch::qwen35moe::kernels
+}  // namespace oblinfer::arch::qwen35moe::kernels

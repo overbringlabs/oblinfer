@@ -10,7 +10,7 @@
 #include <stdexcept>
 #include <string>
 
-namespace ingine::model {
+namespace oblinfer::model {
 
 namespace {
 
@@ -256,4 +256,4 @@ DeviceBuffer VisionEncoder::encode(const std::uint8_t* rgb, int height, int widt
   return out;
 }
 
-}  // namespace ingine::model
+}  // namespace oblinfer::model

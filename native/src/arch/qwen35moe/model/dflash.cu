@@ -10,11 +10,11 @@
 #include "core/safetensors.h"
 #include "kernels/quant/gemv.h"
 
-namespace ingine::arch::qwen35moe {
+namespace oblinfer::arch::qwen35moe {
 namespace {
 
-namespace dfl = ingine::arch::qwen35moe::kernels;
-namespace quant = ingine::kernels::quant;
+namespace dfl = oblinfer::arch::qwen35moe::kernels;
+namespace quant = oblinfer::kernels::quant;
 
 // The checkpoint's 69 tensors, as its own safetensors header lists them (rev 942d20fe, model.safetensors,
 // 7320-byte header): one FC fusion, `hidden_norm`, six dense layers, one final norm.
@@ -621,4 +621,4 @@ bool DFlashDrafter::draft(const __nv_bfloat16* taps, int ctx_rows, int pos, cons
   }
 }
 
-}  // namespace ingine::arch::qwen35moe
+}  // namespace oblinfer::arch::qwen35moe

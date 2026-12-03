@@ -13,7 +13,7 @@
 
 #include <cuda_runtime.h>
 
-namespace ingine::kernels::gdn {
+namespace oblinfer::kernels::gdn {
 
 inline constexpr int CONV_K = 4;  // linear_conv_kernel_dim in every Qwen3.x config
 
@@ -61,4 +61,4 @@ struct GatedNormArgs {
 cudaError_t gated_norm(GatedNormArgs args, cudaStream_t stream);
 void gated_norm_cpu(GatedNormArgs args);
 
-}  // namespace ingine::kernels::gdn
+}  // namespace oblinfer::kernels::gdn

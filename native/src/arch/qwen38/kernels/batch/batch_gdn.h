@@ -21,7 +21,7 @@
 
 #include "kernels/gdn/gdn.h"
 
-namespace ingine::arch::qwen38::kernels {
+namespace oblinfer::arch::qwen38::kernels {
 
 struct GdnStepsArgs {
   const float* q = nullptr;     // [n, GDN_K_HEADS, GDN_K_DIM]
@@ -140,4 +140,4 @@ cudaError_t gated_norm_rows(const GatedNormRowsArgs& args, cudaStream_t stream);
 // GDN_V_DIM]. Mirrors kernels/gdn/gdn.cu's reference, unrolled over positions.
 void gdn_recurrent_steps_cpu(const GdnStepsArgs& args, double* state, double* out);
 
-}  // namespace ingine::arch::qwen38::kernels
+}  // namespace oblinfer::arch::qwen38::kernels

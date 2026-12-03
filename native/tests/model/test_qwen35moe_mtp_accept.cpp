@@ -41,11 +41,11 @@
 #include <string>
 #include <vector>
 
-using namespace ingine;
-using namespace ingine::test;
+using namespace oblinfer;
+using namespace oblinfer::test;
 
-namespace qwen = ingine::arch::qwen35moe;
-namespace mtpk = ingine::arch::qwen35moe::kernels;
+namespace qwen = oblinfer::arch::qwen35moe;
+namespace mtpk = oblinfer::arch::qwen35moe::kernels;
 
 namespace {
 
@@ -80,7 +80,7 @@ const void* arena_tensor(const qwen::TextArena& arena, const char* name) {
 float arena_scalar(const qwen::TextArena& arena, const char* name) {
   const void* at = arena_tensor(arena, name);
   float v = 1.0f;
-  if (at) INGINE_TEST_CUDA(cudaMemcpy(&v, at, 4, cudaMemcpyDeviceToHost));
+  if (at) OBLINFER_TEST_CUDA(cudaMemcpy(&v, at, 4, cudaMemcpyDeviceToHost));
   return v;
 }
 
@@ -357,7 +357,7 @@ bool run_chain(qwen::MtpDrafter& drafter, const TrunkRun& run, int prompt_len, C
   // What draft() takes is a BF16 row; the trunk's residual and the drafter's h' are both FP32 on the device.
   auto upload_row = [&](const float* src) {
     for (int i = 0; i < HIDDEN; ++i) row[std::size_t(i)] = float_to_bf16(src[i]);
-    INGINE_TEST_CUDA(cudaMemcpy(d_hidden.get(), row.data(), HIDDEN * sizeof(__nv_bfloat16),
+    OBLINFER_TEST_CUDA(cudaMemcpy(d_hidden.get(), row.data(), HIDDEN * sizeof(__nv_bfloat16),
                                 cudaMemcpyHostToDevice));
   };
 
@@ -517,8 +517,8 @@ bool ingest_with_drafter(qwen::Decoder& decoder, qwen::MtpDrafter& drafter, cons
                          double* prefill_ms, std::string* error) {
   const int depth = int(prompt.size());
   float* prev = nullptr;
-  INGINE_TEST_CUDA(cudaSetDevice(0));
-  INGINE_TEST_CUDA(cudaMalloc(reinterpret_cast<void**>(&prev), std::size_t(HIDDEN) * 4));
+  OBLINFER_TEST_CUDA(cudaSetDevice(0));
+  OBLINFER_TEST_CUDA(cudaMalloc(reinterpret_cast<void**>(&prev), std::size_t(HIDDEN) * 4));
   auto fill = [&](const int* tokens, const float* hidden, int rows, int at) {
     return batched ? drafter.fill_cache_batch(tokens, hidden, rows, at, error)
                    : drafter.fill_cache(tokens, hidden, rows, at, error);
@@ -539,7 +539,7 @@ bool ingest_with_drafter(qwen::Decoder& decoder, qwen::MtpDrafter& drafter, cons
       cudaFree(prev);
       return false;
     }
-    INGINE_TEST_CUDA(cudaDeviceSynchronize());
+    OBLINFER_TEST_CUDA(cudaDeviceSynchronize());
     const auto t_fill = std::chrono::steady_clock::now();
     const float* residuals = decoder.chunk_residual_dev(0);
     if (!residuals) {
@@ -565,15 +565,15 @@ bool ingest_with_drafter(qwen::Decoder& decoder, qwen::MtpDrafter& drafter, cons
       return false;
     }
     filled += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_fill).count();
-    INGINE_TEST_CUDA(cudaSetDevice(0));
-    INGINE_TEST_CUDA(cudaMemcpy(prev, residuals + std::size_t(rows - 1) * HIDDEN, std::size_t(HIDDEN) * 4,
+    OBLINFER_TEST_CUDA(cudaSetDevice(0));
+    OBLINFER_TEST_CUDA(cudaMemcpy(prev, residuals + std::size_t(rows - 1) * HIDDEN, std::size_t(HIDDEN) * 4,
                                 cudaMemcpyDeviceToDevice));
     if (last_chunk) {
       *last_logits = std::move(logits);
       *last_hidden = decoder.chunk_residual_dev(rows - 1);
     }
   }
-  INGINE_TEST_CUDA(cudaFree(prev));
+  OBLINFER_TEST_CUDA(cudaFree(prev));
   *fill_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
   *prefill_ms = *fill_ms - filled;
   return true;
@@ -649,23 +649,23 @@ bool spec_depth_case(qwen::Decoder& decoder, qwen::MtpDrafter& drafter, const st
   {
     std::vector<float> hidden_f32(qwen::HIDDEN);
     std::vector<__nv_bfloat16> hidden_bf16(qwen::HIDDEN);
-    INGINE_TEST_CUDA(cudaMemcpy(hidden_f32.data(), start_hidden, std::size_t(qwen::HIDDEN) * sizeof(float),
+    OBLINFER_TEST_CUDA(cudaMemcpy(hidden_f32.data(), start_hidden, std::size_t(qwen::HIDDEN) * sizeof(float),
                                 cudaMemcpyDeviceToHost));
     for (int i = 0; i < qwen::HIDDEN; ++i) {
       hidden_bf16[std::size_t(i)] = __float2bfloat16(hidden_f32[std::size_t(i)]);
     }
     __nv_bfloat16* hidden_dev = nullptr;
-    INGINE_TEST_CUDA(cudaMalloc(reinterpret_cast<void**>(&hidden_dev),
+    OBLINFER_TEST_CUDA(cudaMalloc(reinterpret_cast<void**>(&hidden_dev),
                                 std::size_t(qwen::HIDDEN) * sizeof(__nv_bfloat16)));
-    INGINE_TEST_CUDA(cudaMemcpy(hidden_dev, hidden_bf16.data(), std::size_t(qwen::HIDDEN) * sizeof(__nv_bfloat16),
+    OBLINFER_TEST_CUDA(cudaMemcpy(hidden_dev, hidden_bf16.data(), std::size_t(qwen::HIDDEN) * sizeof(__nv_bfloat16),
                                 cudaMemcpyHostToDevice));
     std::vector<int> chain_seed{seed};
     std::vector<int> got(1, -1);
     if (!drafter.draft_chain(chain_seed.data(), hidden_dev, 1, depth, got.data(), error)) return false;
     std::vector<float> row(qwen::VOCAB);
-    INGINE_TEST_CUDA(cudaMemcpy(row.data(), drafter.chain_logits(), std::size_t(qwen::VOCAB) * sizeof(float),
+    OBLINFER_TEST_CUDA(cudaMemcpy(row.data(), drafter.chain_logits(), std::size_t(qwen::VOCAB) * sizeof(float),
                                 cudaMemcpyDeviceToHost));
-    INGINE_TEST_CUDA(cudaFree(hidden_dev));
+    OBLINFER_TEST_CUDA(cudaFree(hidden_dev));
     const int want = argmax_host(row);
     std::printf("  depth %-7d fused argmax %d against the argmax of the row it wrote %d: %s\n", depth, got[0], want,
                 got[0] == want ? "PASS" : "FAIL");
@@ -822,14 +822,14 @@ bool fill_gate_case(qwen::Decoder& decoder, qwen::MtpDrafter& drafter, const std
     const int n = std::min<int>(qwen::kPrefillChunk, depth - start);
     const auto t0 = std::chrono::steady_clock::now();
     if (!decoder.step_chunk_ingest(prompt.data() + start, n, start, nullptr, 0, nullptr, error)) return false;
-    INGINE_TEST_CUDA(cudaDeviceSynchronize());
+    OBLINFER_TEST_CUDA(cudaDeviceSynchronize());
     trunk_ms += ms_since(t0);
     const float* residuals = decoder.chunk_residual_dev(0);
     if (!residuals) {
       *error = "the chunk left no residual rows";
       return false;
     }
-    INGINE_TEST_CUDA(cudaMemcpy(&rows[std::size_t(start) * HIDDEN], residuals, std::size_t(n) * HIDDEN * 4,
+    OBLINFER_TEST_CUDA(cudaMemcpy(&rows[std::size_t(start) * HIDDEN], residuals, std::size_t(n) * HIDDEN * 4,
                                 cudaMemcpyDeviceToHost));
   }
 
@@ -837,12 +837,12 @@ bool fill_gate_case(qwen::Decoder& decoder, qwen::MtpDrafter& drafter, const std
   // block to spare beside the trunk. Stage row 0 is the hidden of the chunk's first cache row, stages 1.. are the
   // rows the rest of the chunk reads, so both fills get their rows in the order the driver hands them over.
   float* stage = nullptr;
-  INGINE_TEST_CUDA(cudaMalloc(reinterpret_cast<void**>(&stage), std::size_t(qwen::kPrefillChunk) * HIDDEN * 4));
+  OBLINFER_TEST_CUDA(cudaMalloc(reinterpret_cast<void**>(&stage), std::size_t(qwen::kPrefillChunk) * HIDDEN * 4));
   auto upload_chunk = [&](int start, int n) {
     const float* first = start > 0 ? &rows[std::size_t(start - 1) * HIDDEN] : &rows[0];
-    INGINE_TEST_CUDA(cudaMemcpy(stage, first, std::size_t(HIDDEN) * 4, cudaMemcpyHostToDevice));
+    OBLINFER_TEST_CUDA(cudaMemcpy(stage, first, std::size_t(HIDDEN) * 4, cudaMemcpyHostToDevice));
     if (n > 1) {
-      INGINE_TEST_CUDA(cudaMemcpy(stage + HIDDEN, &rows[std::size_t(start) * HIDDEN],
+      OBLINFER_TEST_CUDA(cudaMemcpy(stage + HIDDEN, &rows[std::size_t(start) * HIDDEN],
                                   std::size_t(n - 1) * HIDDEN * 4, cudaMemcpyHostToDevice));
     }
   };
@@ -851,13 +851,13 @@ bool fill_gate_case(qwen::Decoder& decoder, qwen::MtpDrafter& drafter, const std
   const std::uint64_t side = drafter.cache_bytes() / 2;
   std::vector<std::uint8_t> batched(2 * std::size_t(side)), per_row(2 * std::size_t(side));
   auto snapshot = [&](std::vector<std::uint8_t>* out) {
-    INGINE_TEST_CUDA(cudaMemcpy(out->data(), drafter.k_cache(), std::size_t(side), cudaMemcpyDeviceToHost));
-    INGINE_TEST_CUDA(cudaMemcpy(out->data() + side, drafter.v_cache(), std::size_t(side), cudaMemcpyDeviceToHost));
+    OBLINFER_TEST_CUDA(cudaMemcpy(out->data(), drafter.k_cache(), std::size_t(side), cudaMemcpyDeviceToHost));
+    OBLINFER_TEST_CUDA(cudaMemcpy(out->data() + side, drafter.v_cache(), std::size_t(side), cudaMemcpyDeviceToHost));
   };
   auto clear = [&]() {
-    INGINE_TEST_CUDA(cudaMemset(const_cast<void*>(drafter.k_cache()), 0, std::size_t(side)));
-    INGINE_TEST_CUDA(cudaMemset(const_cast<void*>(drafter.v_cache()), 0, std::size_t(side)));
-    INGINE_TEST_CUDA(cudaDeviceSynchronize());
+    OBLINFER_TEST_CUDA(cudaMemset(const_cast<void*>(drafter.k_cache()), 0, std::size_t(side)));
+    OBLINFER_TEST_CUDA(cudaMemset(const_cast<void*>(drafter.v_cache()), 0, std::size_t(side)));
+    OBLINFER_TEST_CUDA(cudaDeviceSynchronize());
   };
 
   clear();
@@ -870,7 +870,7 @@ bool fill_gate_case(qwen::Decoder& decoder, qwen::MtpDrafter& drafter, const std
       return false;
     }
   }
-  INGINE_TEST_CUDA(cudaDeviceSynchronize());
+  OBLINFER_TEST_CUDA(cudaDeviceSynchronize());
   const double batch_ms = ms_since(t_batch);
   snapshot(&batched);
 
@@ -886,10 +886,10 @@ bool fill_gate_case(qwen::Decoder& decoder, qwen::MtpDrafter& drafter, const std
       }
     }
   }
-  INGINE_TEST_CUDA(cudaDeviceSynchronize());
+  OBLINFER_TEST_CUDA(cudaDeviceSynchronize());
   const double row_ms = ms_since(t_row);
   snapshot(&per_row);
-  INGINE_TEST_CUDA(cudaFree(stage));
+  OBLINFER_TEST_CUDA(cudaFree(stage));
 
   std::size_t at = 0;
   while (at < batched.size() && batched[at] == per_row[at]) ++at;

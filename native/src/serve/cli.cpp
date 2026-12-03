@@ -11,7 +11,7 @@
 #include <iostream>
 #include <stdexcept>
 
-namespace ingine::serve {
+namespace oblinfer::serve {
 namespace {
 
 bool parse_int(const std::string& s, int* out) {
@@ -233,4 +233,4 @@ bool parse_layer_range(const std::string& text, int layers, int* lo, int* hi) {
   return true;
 }
 
-}  // namespace ingine::serve
+}  // namespace oblinfer::serve

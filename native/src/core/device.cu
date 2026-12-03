@@ -1,4 +1,4 @@
-// Adapted from fngine (github.com/satellitedown/fngine, Apache-2.0) for ingine.
+// Adapted from fngine (github.com/satellitedown/fngine, Apache-2.0) for oblinfer.
 // Modified for fngine from cinference:src/core/device.cu @ 383e5db. See NOTICE.
 // Modified by satellitedown for Cinference: the compute stream takes the greatest priority; a
 // concurrent compute stream with fork/join events.
@@ -11,7 +11,7 @@
 #include <string>
 #include <utility>
 
-namespace ingine {
+namespace oblinfer {
 namespace {
 
 std::string cuda_error_message(const char* prefix, cudaError_t err) {
@@ -287,4 +287,4 @@ void CudaCompletionEvent::synchronize() const {
     CUDA_CHECK(cudaEventSynchronize(event_));
 }
 
-} // namespace ingine
+} // namespace oblinfer

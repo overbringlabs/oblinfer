@@ -31,7 +31,7 @@
 
 namespace cg = cooperative_groups;
 
-namespace ingine::kernels::dense {
+namespace oblinfer::kernels::dense {
 namespace {
 
 constexpr int EXPERTS = 128, TOPK = 8;
@@ -225,4 +225,4 @@ void router(const __nv_bfloat16* x, int M, const void* w, bool w_fp32, const flo
   }
 }
 
-}  // namespace ingine::kernels::dense
+}  // namespace oblinfer::kernels::dense

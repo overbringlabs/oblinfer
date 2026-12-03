@@ -5,7 +5,7 @@
 
 namespace {
 
-using namespace ingine::arch::qwen35moe;
+using namespace oblinfer::arch::qwen35moe;
 
 static_assert(LAYER_KIND.size() == LAYERS && FULL_INDEX.size() == LAYERS && LINEAR_INDEX.size() == LAYERS,
               "layer tables cover every decoder layer");

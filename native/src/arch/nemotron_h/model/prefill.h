@@ -8,7 +8,7 @@
 #include <cstdint>
 #include <span>
 
-namespace ingine::arch::nemotron_h {
+namespace oblinfer::arch::nemotron_h {
 
 struct PrefillStats {
   double seconds = 0.0;
@@ -22,4 +22,4 @@ bool prefill_bounds_ok(const ResolvedConfig& cfg, std::int64_t start_pos, std::s
 PrefillStats prefill_chunked(NemotronDecoder* decoder, std::span<const int32_t> ids, std::int64_t start_pos,
                              int chunk, cudaStream_t stream);
 
-}  // namespace ingine::arch::nemotron_h
+}  // namespace oblinfer::arch::nemotron_h

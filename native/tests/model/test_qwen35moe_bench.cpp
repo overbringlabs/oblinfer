@@ -34,8 +34,8 @@
 #include <utility>
 #include <vector>
 
-using namespace ingine;
-namespace qwen = ingine::arch::qwen35moe;
+using namespace oblinfer;
+namespace qwen = oblinfer::arch::qwen35moe;
 
 namespace {
 

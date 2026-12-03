@@ -44,7 +44,7 @@
 
 namespace cg = cooperative_groups;
 
-namespace ingine::kernels::dense {
+namespace oblinfer::kernels::dense {
 namespace {
 
 constexpr int RANK = 64;
@@ -391,4 +391,4 @@ void message_gates(const float* h, bool h_shared, const float* msg, int G, int M
   }
 }
 
-}  // namespace ingine::kernels::dense
+}  // namespace oblinfer::kernels::dense

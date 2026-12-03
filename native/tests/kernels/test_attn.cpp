@@ -14,8 +14,8 @@
 #include <cstring>
 #include <string>
 
-using namespace ingine::test;
-namespace attn = ingine::kernels::attn;
+using namespace oblinfer::test;
+namespace attn = oblinfer::kernels::attn;
 
 namespace {
 
@@ -151,7 +151,7 @@ bool run(Rng& rng, const Case& cs) {
   a.workspace_size = ws.count;
   a.out = out.get();
   attn::attn_decode(a, g_stream);
-  INGINE_TEST_CUDA(cudaStreamSynchronize(g_stream));
+  OBLINFER_TEST_CUDA(cudaStreamSynchronize(g_stream));
   const std::vector<__nv_bfloat16> out_first = out.download();
 
   // ---- oracle: q / rel post-processing
@@ -297,7 +297,7 @@ bool run(Rng& rng, const Case& cs) {
       dck.upload(ck0);
       dcv.upload(cv0);
       attn::attn_decode(a, g_stream);
-      INGINE_TEST_CUDA(cudaStreamSynchronize(g_stream));
+      OBLINFER_TEST_CUDA(cudaStreamSynchronize(g_stream));
       const std::vector<__nv_bfloat16> again = out.download();
       for (size_t i = 0; i < again.size(); ++i) diff += std::memcmp(&again[i], &out_first[i], 2) != 0;
     }
@@ -327,7 +327,7 @@ std::vector<int64_t> ring(const std::string& kind, int& p0) {
 
 int main() {
   if (skip_without_gpu()) return kSkip;
-  INGINE_TEST_CUDA(cudaStreamCreateWithFlags(&g_stream, cudaStreamNonBlocking));
+  OBLINFER_TEST_CUDA(cudaStreamCreateWithFlags(&g_stream, cudaStreamNonBlocking));
   Rng rng(4242);
   bool ok = true;
   for (const char* kind : {"empty", "partial", "wrapped", "stale"})
@@ -359,7 +359,7 @@ int main() {
     c.name = "full fp8 p0=4637 M=" + std::to_string(M);
     ok &= run(rng, c);
   }
-  INGINE_TEST_CUDA(cudaStreamDestroy(g_stream));
+  OBLINFER_TEST_CUDA(cudaStreamDestroy(g_stream));
   std::printf("%s\n", ok ? "ALL PASS" : "SOME FAILED");
   return ok ? 0 : 1;
 }

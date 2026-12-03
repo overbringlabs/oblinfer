@@ -28,7 +28,7 @@
 
 #include "arch/qwen38/model/model_data.h"
 
-namespace ingine::arch::qwen38 {
+namespace oblinfer::arch::qwen38 {
 
 // The MTP block the checkpoint ships. The loader picks the drafter glue from this.
 enum class MtpVariant : std::uint8_t { Unknown, Native, Grafted };
@@ -78,4 +78,4 @@ std::optional<TensorName> parse_tensor_name(std::string_view name);
 // when it carries no MTP tensors at all. Cheap, O(names) with one pass.
 MtpVariant detect_mtp_variant(std::span<const std::string> names);
 
-}  // namespace ingine::arch::qwen38
+}  // namespace oblinfer::arch::qwen38

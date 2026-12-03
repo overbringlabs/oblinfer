@@ -14,7 +14,7 @@
 
 #include "kernels/quant/gemv.h"
 
-using namespace ingine::arch::nemotron_h::kernels;
+using namespace oblinfer::arch::nemotron_h::kernels;
 
 namespace {
 
@@ -100,7 +100,7 @@ void ref_token(const Weights& w, const float* input, std::vector<double>& conv, 
     double sum = 0.0;
     for (int col = 0; col < S.hidden; ++col) {
       const std::uint8_t code = w.in_w[size_t(row) * S.hidden + col];
-      if (code != 0) sum += double(ingine::kernels::quant::fp8_e4m3_to_float(code)) * input[col];
+      if (code != 0) sum += double(oblinfer::kernels::quant::fp8_e4m3_to_float(code)) * input[col];
     }
     proj[row] = sum * w.in_scale;
   }
@@ -154,7 +154,7 @@ void ref_token(const Weights& w, const float* input, std::vector<double>& conv, 
     double sum = 0.0;
     for (int col = 0; col < S.inner; ++col) {
       const std::uint8_t code = w.out_w[size_t(row) * S.inner + col];
-      if (code != 0) sum += double(ingine::kernels::quant::fp8_e4m3_to_float(code)) * y[col];
+      if (code != 0) sum += double(oblinfer::kernels::quant::fp8_e4m3_to_float(code)) * y[col];
     }
     out[row] = sum * w.out_scale;
   }

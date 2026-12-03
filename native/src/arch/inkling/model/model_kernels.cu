@@ -4,7 +4,7 @@
 
 #include <stdexcept>
 
-namespace ingine::model {
+namespace oblinfer::model {
 namespace {
 
 __global__ void f32_to_bf16_rows_kernel(const float* __restrict__ src, int rows, int cols,
@@ -522,4 +522,4 @@ bool loopcd_in_answer(const std::int32_t* tokens, std::size_t n) {
   }
   return false;
 }
-}  // namespace ingine::model
+}  // namespace oblinfer::model

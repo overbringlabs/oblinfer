@@ -33,7 +33,7 @@
 #include "arch/qwen35moe/model/decode_graph.h"
 #include "arch/qwen35moe/model/uploader.h"
 
-namespace ingine::arch::qwen35moe {
+namespace oblinfer::arch::qwen35moe {
 
 class Decoder {
  public:
@@ -1133,4 +1133,4 @@ class Decoder {
   void tp_moe_prof_flush();
 };
 
-}  // namespace ingine::arch::qwen35moe
+}  // namespace oblinfer::arch::qwen35moe

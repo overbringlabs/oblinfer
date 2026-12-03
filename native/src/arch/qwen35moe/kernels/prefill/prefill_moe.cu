@@ -3,7 +3,7 @@
 #include "arch/qwen35moe/kernels/batch/batch_gemv.h"
 #include "arch/qwen35moe/kernels/prefill/prefill_tile.cuh"
 
-namespace ingine::arch::qwen35moe::kernels {
+namespace oblinfer::arch::qwen35moe::kernels {
 namespace {
 
 namespace pf = prefill;
@@ -64,7 +64,7 @@ __global__ __launch_bounds__(pf::kThreads) void expert_kernel(const BatchExpertB
                                                              const float* __restrict__ pair_weight,
                                                              float* __restrict__ y,
                                                              const float* __restrict__ input_scale) {
-  INGINE_BATCH_E2M1_TABLE(s_lut, pf::kThreads);
+  OBLINFER_BATCH_E2M1_TABLE(s_lut, pf::kThreads);
   if (blockIdx.x >= *tile_count) return;
   const int4 td = tiles[blockIdx.x];
   const int n0 = blockIdx.y * pf::kNT;
@@ -240,4 +240,4 @@ cudaError_t prefill_moe_apply(const PrefillMoeArgs& args, cudaStream_t stream) {
   return cudaGetLastError();
 }
 
-}  // namespace ingine::arch::qwen35moe::kernels
+}  // namespace oblinfer::arch::qwen35moe::kernels

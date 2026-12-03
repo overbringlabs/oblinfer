@@ -2,7 +2,7 @@
 // own output must emit exactly that output and repeat its rounds (same drafts, widths and acceptances: the
 // forced token after each accepted run is the target's argmax there); a plain generator replays it too.
 #include "common/test_util.h"
-#include "ingine/generator.h"
+#include "oblinfer/generator.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -10,8 +10,8 @@
 #include <numeric>
 #include <vector>
 
-using namespace ingine::test;
-namespace model = ingine::model;
+using namespace oblinfer::test;
+namespace model = oblinfer::model;
 
 namespace {
 
@@ -43,7 +43,7 @@ model::GenerateStats run(model::Generator& gen, int tokens, const model::Samplin
 
 int main() {
   if (skip_without_gpu()) return kSkip;
-  const std::filesystem::path dir = INGINE_MODEL_DIR;
+  const std::filesystem::path dir = OBLINFER_MODEL_DIR;
   if (!std::filesystem::exists(dir / "mtp.safetensors")) {
     std::printf("skip: no model in %s\n", dir.c_str());
     return kSkip;

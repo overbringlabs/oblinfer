@@ -1,4 +1,4 @@
-// Adapted from fngine (github.com/satellitedown/fngine, Apache-2.0) for ingine.
+// Adapted from fngine (github.com/satellitedown/fngine, Apache-2.0) for oblinfer.
 // Modified for fngine from cinference:src/core/pdl.cuh @ 383e5db. See NOTICE.
 #pragma once
 
@@ -7,7 +7,7 @@
 #include <cstddef>
 #include <utility>
 
-namespace ingine::pdl {
+namespace oblinfer::pdl {
 
 struct LaunchConfig {
     dim3 grid;
@@ -44,4 +44,4 @@ __device__ __forceinline__ void trigger_dependents() { cudaTriggerProgrammaticLa
 // Call on every consumer control path before its first access to producer-dependent data.
 __device__ __forceinline__ void wait_for_dependencies() { cudaGridDependencySynchronize(); }
 
-} // namespace ingine::pdl
+} // namespace oblinfer::pdl

@@ -2,7 +2,7 @@
 
 #include <cuda_runtime.h>
 
-namespace ingine::arch::nemotron_h::kernels {
+namespace oblinfer::arch::nemotron_h::kernels {
 namespace {
 
 constexpr int kMaxExperts = 512;
@@ -52,4 +52,4 @@ void route_moe(const void* gate, const void* bias, const void* x, int tokens, in
                                         weights + size_t(t) * cfg.top_k);
 }
 
-}  // namespace ingine::arch::nemotron_h::kernels
+}  // namespace oblinfer::arch::nemotron_h::kernels

@@ -10,13 +10,13 @@
 #include "arch/qwen38/model/decoder.h"
 #include "kernels/dense/dense_ops.h"
 
-namespace ingine::arch::qwen38 {
+namespace oblinfer::arch::qwen38 {
 namespace {
 
 // The same alias map the step TU uses: the pack's attention/elementwise copy, the shared dense and
 // quant GEMV units, and this pack's batch kernels for the chain head.
 namespace attn = kernels;
-namespace dense = ::ingine::kernels::dense;
+namespace dense = ::oblinfer::kernels::dense;
 using S = Qwen38Shape;
 
 void check(cudaError_t status, const char* what) {
@@ -667,4 +667,4 @@ bool MtpDrafter::draft_chain(const int* tokens, const float* const* hidden0, int
   }
 }
 
-}  // namespace ingine::arch::qwen38
+}  // namespace oblinfer::arch::qwen38

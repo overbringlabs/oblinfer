@@ -16,7 +16,7 @@
 
 #include <cuda_runtime.h>
 
-namespace ingine::kernels::quant {
+namespace oblinfer::kernels::quant {
 
 struct Fp8GemvArgs {
   const std::uint8_t* w = nullptr;  // [rows, cols], e4m3, low byte first
@@ -78,4 +78,4 @@ cudaError_t nvfp4_gemv_argmax(const Nvfp4ArgmaxArgs& args, cudaStream_t stream);
 float fp8_e4m3_to_float(std::uint8_t code);
 float e2m1_to_float(std::uint8_t code);
 
-}  // namespace ingine::kernels::quant
+}  // namespace oblinfer::kernels::quant

@@ -23,7 +23,7 @@ namespace {
 
 int failures = 0;
 
-using namespace ingine::arch::lfm3;
+using namespace oblinfer::arch::lfm3;
 
 struct Golden {
   std::string model;
@@ -152,11 +152,11 @@ int main() {
     std::fprintf(stderr, "SKIP model_lfm3_ids: no CUDA device\n");
     return 0;
   }
-  const std::string gd = std::string(INGINE_GOLDEN_DIR) + "/model/";
-  run_case("INGINE_LFM3_Q8_GGUF", gd + "lfm3-ids-q8-short.json", "q8 short", 0);
-  run_case("INGINE_LFM3_Q8_GGUF", gd + "lfm3-ids-q8-32k.json", "q8 32k", 1);  // soft deep criterion
+  const std::string gd = std::string(OBLINFER_GOLDEN_DIR) + "/model/";
+  run_case("OBLINFER_LFM3_Q8_GGUF", gd + "lfm3-ids-q8-short.json", "q8 short", 0);
+  run_case("OBLINFER_LFM3_Q8_GGUF", gd + "lfm3-ids-q8-32k.json", "q8 32k", 1);  // soft deep criterion
   // quality profile, not an equality gate: the W4A16 engine over the Q8 anchor's continuation
-  run_case("INGINE_LFM3_NVFP4_GGUF", gd + "lfm3-ids-q8-short.json", "nvfp4 (W4A16) vs Q8 anchor", 2);
+  run_case("OBLINFER_LFM3_NVFP4_GGUF", gd + "lfm3-ids-q8-short.json", "nvfp4 (W4A16) vs Q8 anchor", 2);
   if (failures) {
     std::fprintf(stderr, "FAILED: %d cases\n", failures);
     return 1;

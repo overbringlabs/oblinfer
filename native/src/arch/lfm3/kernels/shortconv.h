@@ -15,7 +15,7 @@
 
 #include <cstdint>
 
-namespace ingine::arch::lfm3 {
+namespace oblinfer::arch::lfm3 {
 
 // One token (decode): z [3*HIDDEN] in, y [HIDDEN] out, state [HIDDEN][6] updated in place.
 cudaError_t shortconv_decode(const float* z, const float* conv_w, float* state, float* y,
@@ -26,4 +26,4 @@ cudaError_t shortconv_decode(const float* z, const float* conv_w, float* state, 
 cudaError_t shortconv_chunk(const float* z, const float* conv_w, float* state, float* y, int tokens,
                             cudaStream_t stream);
 
-} // namespace ingine::arch::lfm3
+} // namespace oblinfer::arch::lfm3

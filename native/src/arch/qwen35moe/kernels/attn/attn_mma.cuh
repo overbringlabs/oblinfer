@@ -30,7 +30,7 @@
 
 #include "arch/qwen35moe/kernels/attn/decode_attn.h"
 
-namespace ingine::arch::qwen35moe::kernels::attn_mma {
+namespace oblinfer::arch::qwen35moe::kernels::attn_mma {
 
 constexpr int kDim = ATTN_HEAD_DIM;
 // Staged row pitch in halfs: 256 + 8 keeps a 16-byte row store aligned and puts consecutive rows 16 banks apart.
@@ -116,4 +116,4 @@ __device__ __forceinline__ std::uint32_t half2_at(const __half* p, int stride) {
 // orders below the cache quantisation the weight multiplies anyway.
 __device__ __forceinline__ float exp_weight(float x) { return __expf(x); }
 
-}  // namespace ingine::arch::qwen35moe::kernels::attn_mma
+}  // namespace oblinfer::arch::qwen35moe::kernels::attn_mma

@@ -33,9 +33,9 @@
 namespace {
 
 using Json = nlohmann::ordered_json;
-using ingine::engine::FakeGenerator;
-using ingine::serve::ChatServer;
-using ingine::text::ChatFormat;
+using oblinfer::engine::FakeGenerator;
+using oblinfer::serve::ChatServer;
+using oblinfer::text::ChatFormat;
 
 int g_failures = 0;
 
@@ -71,8 +71,8 @@ const std::set<std::string> FINISH = {"stop", "length", "tool_calls"};
 
 const ChatFormat* g_fmt = nullptr;
 
-ingine::text::RenderedPrompt render(const Json& messages, Json effort = Json(), bool enable_thinking = true) {
-  ingine::text::ChatOptions options;
+oblinfer::text::RenderedPrompt render(const Json& messages, Json effort = Json(), bool enable_thinking = true) {
+  oblinfer::text::ChatOptions options;
   options.reasoning_effort = std::move(effort);
   options.enable_thinking = enable_thinking;
   return g_fmt->render(messages, Json(), options);
@@ -89,11 +89,11 @@ struct Served {
 
 std::unique_ptr<Served> serve(std::string text = THINK_TEXT, double delay = 0.0, int max_queue = 4,
                               int max_model_len = 0, FakeGenerator::Responder responder = {},
-                              ingine::model::Sampling sampling = {}) {
+                              oblinfer::model::Sampling sampling = {}) {
   auto s = std::make_unique<Served>();
   if (!responder) responder = [text](std::span<const int32_t>) { return FakeGenerator::Output(text); };
   s->gen = std::make_unique<FakeGenerator>(g_fmt->tokenizer(), "inkling-test", 1 << 20, responder, delay);
-  ingine::serve::ServerOptions options;
+  oblinfer::serve::ServerOptions options;
   options.max_queue = max_queue;
   options.max_model_len = max_model_len;
   options.sampling = sampling;
@@ -448,7 +448,7 @@ void test_sampling_and_max_tokens() {
 // ServerOptions::sampling (oblinfer --temperature / --top-p / --top-k) fills the fields a request omits;
 // fields the request sets win.
 void test_sampling_defaults() {
-  ingine::model::Sampling defaults;
+  oblinfer::model::Sampling defaults;
   defaults.temperature = 0.7f;
   defaults.top_p = 0.95f;
   defaults.top_k = 40;
@@ -656,7 +656,7 @@ void test_echo() {
 // ---- images
 
 std::string data_uri(const std::string& fixture) {
-  const std::filesystem::path path = std::filesystem::path(INGINE_GOLDEN_DIR) / "vision" / "fixtures" / fixture;
+  const std::filesystem::path path = std::filesystem::path(OBLINFER_GOLDEN_DIR) / "vision" / "fixtures" / fixture;
   std::ifstream in(path, std::ios::binary);
   if (!in) throw std::runtime_error("cannot read " + path.string());
   const std::string bytes{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
@@ -771,10 +771,10 @@ void test_images() {
   CHECK(r.status == 200 && s->gen->calls().back().images == 0);
 
   // limits: images per request, image tokens per request, tokens per image (reduced, not rejected), context
-  auto limited = [](ingine::serve::ImageOptions images, int max_model_len = 0) {
+  auto limited = [](oblinfer::serve::ImageOptions images, int max_model_len = 0) {
     auto served = std::make_unique<Served>();
     served->gen = std::make_unique<FakeGenerator>(g_fmt->tokenizer(), "inkling-test");
-    ingine::serve::ServerOptions options;
+    oblinfer::serve::ServerOptions options;
     options.images = images;
     options.max_model_len = max_model_len;
     served->srv = std::make_unique<ChatServer>(*served->gen, *g_fmt, options);
@@ -782,7 +782,7 @@ void test_images() {
     served->srv->start();
     return served;
   };
-  ingine::serve::ImageOptions options;
+  oblinfer::serve::ImageOptions options;
   options.max_images = 1;
   auto few = limited(options);
   CHECK(chat(few->port(), {{"messages", user(Json::array({image_part(red)}))}}).status == 200);
@@ -821,8 +821,8 @@ void test_images() {
 }
 
 int main() {
-  const char* env = std::getenv("INGINE_MODEL_DIR");
-  const std::filesystem::path model_dir = env && *env ? env : INGINE_MODEL_DIR;
+  const char* env = std::getenv("OBLINFER_MODEL_DIR");
+  const std::filesystem::path model_dir = env && *env ? env : OBLINFER_MODEL_DIR;
   if (!std::filesystem::exists(model_dir / "tokenizer.json") || !std::filesystem::exists(model_dir / "chat_template.jinja")) {
     std::printf("skip: no tokenizer/chat template in %s\n", model_dir.c_str());
     return 77;

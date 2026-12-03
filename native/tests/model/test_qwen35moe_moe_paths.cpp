@@ -19,11 +19,11 @@
 #include <string>
 #include <vector>
 
-using namespace ingine;
-using namespace ingine::test;
-namespace qwen = ingine::arch::qwen35moe;
-namespace moe = ingine::arch::qwen35moe::kernels;
-namespace quant = ingine::kernels::quant;
+using namespace oblinfer;
+using namespace oblinfer::test;
+namespace qwen = oblinfer::arch::qwen35moe;
+namespace moe = oblinfer::arch::qwen35moe::kernels;
+namespace quant = oblinfer::kernels::quant;
 
 namespace {
 
@@ -114,8 +114,8 @@ int main() {
   std::vector<float> ref(moe::MOE_HIDDEN, 0.0f);
   {
     // moe_apply indexes the expert array by expert id, so the table needs every expert.
-    std::vector<moe::MoeExpert> experts(ingine::arch::qwen35moe::EXPERTS);
-    for (int e = 0; e < ingine::arch::qwen35moe::EXPERTS; ++e) {
+    std::vector<moe::MoeExpert> experts(oblinfer::arch::qwen35moe::EXPERTS);
+    for (int e = 0; e < oblinfer::arch::qwen35moe::EXPERTS; ++e) {
       const std::string base = L + "mlp.experts." + std::to_string(e) + ".";
       auto args = [&](const char* proj, int rows, int cols) {
         quant::Nvfp4GemvArgs a;
@@ -161,10 +161,10 @@ int main() {
   int off[3][4] = {};
   std::string gate_source;
   for (const auto& slot : lp.experts.slots) {
-    const int proj = slot.projection == ingine::arch::qwen35moe::Projection::GateProj ? 0 : slot.projection == ingine::arch::qwen35moe::Projection::UpProj ? 1 : 2;
-    const int art = slot.artifact == ingine::arch::qwen35moe::Artifact::Weight ? 0
-                    : slot.artifact == ingine::arch::qwen35moe::Artifact::WeightScale ? 1
-                    : slot.artifact == ingine::arch::qwen35moe::Artifact::WeightScale2 ? 2
+    const int proj = slot.projection == oblinfer::arch::qwen35moe::Projection::GateProj ? 0 : slot.projection == oblinfer::arch::qwen35moe::Projection::UpProj ? 1 : 2;
+    const int art = slot.artifact == oblinfer::arch::qwen35moe::Artifact::Weight ? 0
+                    : slot.artifact == oblinfer::arch::qwen35moe::Artifact::WeightScale ? 1
+                    : slot.artifact == oblinfer::arch::qwen35moe::Artifact::WeightScale2 ? 2
                                                                    : 3;
     off[proj][art] = int(slot.offset);
     if (proj == 0 && art == 0) gate_source = slot.source;
@@ -172,9 +172,9 @@ int main() {
   const int stride = int(lp.experts.stride);
 
   std::vector<moe::FusedExpertLayer> host_tables[2];
-  for (int d = 0; d < 2; ++d) host_tables[d].assign(ingine::arch::qwen35moe::EXPERTS, moe::FusedExpertLayer{});
+  for (int d = 0; d < 2; ++d) host_tables[d].assign(oblinfer::arch::qwen35moe::EXPERTS, moe::FusedExpertLayer{});
   int mismatched_bases = 0;
-  for (int e = 0; e < ingine::arch::qwen35moe::EXPERTS; ++e) {
+  for (int e = 0; e < oblinfer::arch::qwen35moe::EXPERTS; ++e) {
     const std::string gate_e = L + "mlp.experts." + std::to_string(e) + ".gate_proj";
     const int span = placed[gate_e + ".weight"]->span;
     for (int d = 0; d < 2; ++d) {

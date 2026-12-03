@@ -14,8 +14,8 @@
 #include <numeric>
 #include <vector>
 
-using namespace ingine::test;
-namespace kd = ingine::kernels::draft;
+using namespace oblinfer::test;
+namespace kd = oblinfer::kernels::draft;
 using bf16 = __nv_bfloat16;
 
 namespace {
@@ -161,7 +161,7 @@ void set_params(kd::DraftParams* p, int anchor, int P, float T, int start, uint6
   kd::set_seed(p, seed, nullptr);
   kd::set_draft_inputs(p, anchor, P, T, nullptr);
   kd::set_commit_start(p, start, nullptr);
-  INGINE_TEST_CUDA(cudaDeviceSynchronize());
+  OBLINFER_TEST_CUDA(cudaDeviceSynchronize());
 }
 
 // ---- tests -------------------------------------------------------------------------------------------
@@ -173,7 +173,7 @@ void test_mix_rmsnorm(Rng& r) {
   auto w = rand_bf16(r, H, 0.3);
   DeviceArray<bf16> d_feats(feats), d_alpha(alpha), d_w(w), d_out(size_t(n) * H);
   kd::mix_rmsnorm(d_feats.get(), n, d_alpha.get(), d_w.get(), d_out.get(), nullptr);
-  INGINE_TEST_CUDA(cudaDeviceSynchronize());
+  OBLINFER_TEST_CUDA(cudaDeviceSynchronize());
   const auto f = to_float(feats), a = to_float(alpha), wf = to_float(w);
   std::vector<float> ref;
   for (int i = 0; i < n; ++i) {
@@ -200,7 +200,7 @@ void test_ctx_kv_store(Rng& r) {
     DeviceArray<int32_t> d_pos(std::vector<int32_t>(size, -1));
     kd::ctx_kv_store(d_kv.get(), n, p.get(), row0, keep_from, d_kn.get(), d_k.get(), d_v.get(), false, size,
                      d_pos.get(), nullptr);
-    INGINE_TEST_CUDA(cudaDeviceSynchronize());
+    OBLINFER_TEST_CUDA(cudaDeviceSynchronize());
     const auto kvf = to_float(kv), knf = to_float(kn);
     std::vector<float> ref_k(size_t(size) * kd::KV_DIM, 0.f), ref_v(size_t(size) * kd::KV_DIM, 0.f);
     std::vector<int32_t> ref_pos(size, -1);
@@ -222,7 +222,7 @@ void test_ctx_kv_store(Rng& r) {
     DeviceArray<uint8_t> d_k8(size_t(size) * kd::KV_DIM), d_v8(size_t(size) * kd::KV_DIM);
     kd::ctx_kv_store(d_kv.get(), n, p.get(), row0, keep_from, d_kn.get(), d_k8.get(), d_v8.get(), true, size, nullptr,
                      nullptr);
-    INGINE_TEST_CUDA(cudaDeviceSynchronize());
+    OBLINFER_TEST_CUDA(cudaDeviceSynchronize());
     check_cache(cache_floats(d_k8, true), ref_k, true, "ctx_kv_store k (E4M3)");
     check_cache(cache_floats(d_v8, true), ref_v, true, "ctx_kv_store v (E4M3)", 0.0, 1e-30);
   }
@@ -303,7 +303,7 @@ void test_small_commit(Rng& r) {
     in.next_sampled = d_next_s.get();
     kd::round_begin(p.get(), in, d_alpha.get(), L, d_f_norm.get(), d_embed.get(), d_en.get(), d_mask.get(), d_in.get(),
                     d_xin.get(), d_f_rnn.get(), d_res.get(), d_xn.get(), d_picks.get(), nullptr);
-    INGINE_TEST_CUDA(cudaDeviceSynchronize());
+    OBLINFER_TEST_CUDA(cudaDeviceSynchronize());
     const int wi = c.m == 2 ? 0 : (c.m == 4 ? 1 : 2), n = c.acc + 1;
     const kd::DraftParams got = p.download()[0];
     char what[96];
@@ -315,7 +315,7 @@ void test_small_commit(Rng& r) {
     // its block rows are embed_block's for the published anchor
     kd::embed_block(d_embed.get(), d_en.get(), d_mask.get(), d_in.get(), p.get(), d_res2.get(), d_xn2.get(),
                     d_picks2.get(), nullptr);
-    INGINE_TEST_CUDA(cudaDeviceSynchronize());
+    OBLINFER_TEST_CUDA(cudaDeviceSynchronize());
     const auto picks = d_picks.download();
     expect(download_bf16(d_res) == download_bf16(d_res2) && download_bf16(d_xn) == download_bf16(d_xn2) &&
                std::all_of(picks.begin(), picks.end(), [](auto v) { return v == 0; }),
@@ -325,7 +325,7 @@ void test_small_commit(Rng& r) {
     for (auto& x : kv) x = bfr(float(r.normal()));
     DeviceArray<float> d_kv(kv);
     kd::commit_store(d_kv.get(), p.get(), L, nullptr);
-    INGINE_TEST_CUDA(cudaDeviceSynchronize());
+    OBLINFER_TEST_CUDA(cudaDeviceSynchronize());
 
     const auto tf = to_float(taps[wi]);
     auto mix = [&](int row, int a, const std::vector<float>& w) {
@@ -391,7 +391,7 @@ void test_embed_block(Rng& r) {
   set_params(p.get(), anchor, 0, 0.f, 0, 1);
   kd::embed_block(d_embed.get(), d_en.get(), d_mask.get(), d_in.get(), p.get(), d_res.get(), d_xn.get(),
                   d_picks.get(), nullptr);
-  INGINE_TEST_CUDA(cudaDeviceSynchronize());
+  OBLINFER_TEST_CUDA(cudaDeviceSynchronize());
   const auto ef = to_float(embed), mf = to_float(mask), inf = to_float(in_norm);
   std::vector<float> ref_res, ref_xn;
   auto x0 = rms_row(ef.data() + size_t(anchor) * H, H, en.data());
@@ -433,7 +433,7 @@ void test_qkv_rope(Rng& r) {
         d_v(size_t(slots) * kd::KV_DIM * (kind.fp8 ? 1 : 2));
     kd::qkv_rope(d_qkv.get(), d_qn.get(), d_kn.get(), p.get(), d_q.get(), d_k.get(), d_v.get(), kind.fp8, local, ctx,
                  nullptr);
-    INGINE_TEST_CUDA(cudaDeviceSynchronize());
+    OBLINFER_TEST_CUDA(cudaDeviceSynchronize());
     std::vector<float> ref_q(size_t(8) * kd::Q_DIM), ref_k(size_t(slots) * kd::KV_DIM, 0.f),
         ref_v(size_t(slots) * kd::KV_DIM, 0.f);
     for (int i = 0; i < 8; ++i) {
@@ -505,7 +505,7 @@ void test_block_attention(Rng& r) {
     DeviceArray<float> ws(kd::attention_workspace_floats(c.nkeys));
     kd::block_attention(d_q.get(), d_k.get(), d_v.get(), c.nkeys, c.local ? d_cpos.get() : nullptr, c.fp8, p.get(),
                         ws.get(), d_o.get(), nullptr);
-    INGINE_TEST_CUDA(cudaDeviceSynchronize());
+    OBLINFER_TEST_CUDA(cudaDeviceSynchronize());
     const auto qf = to_float(q);
     // The kernel rounds the probabilities to BF16 (the value mma's operand): the error of an output is
     // bounded by 2^-9 of sum_j p_j |v_j| (plus the FP32 score and softmax errors), not by an ulp of the
@@ -567,7 +567,7 @@ void test_add_rmsnorm_silu(Rng& r) {
   DeviceArray<float> d_gu(gu);
   DeviceArray<bf16> d_act(size_t(rows) * inter);
   kd::silu_mul(d_gu.get(), rows, inter, d_act.get(), nullptr);
-  INGINE_TEST_CUDA(cudaDeviceSynchronize());
+  OBLINFER_TEST_CUDA(cudaDeviceSynchronize());
   const auto rf = to_float(res), df = to_float(delta), wf = to_float(w);
   std::vector<float> ref_res(rf.size()), ref_xn;
   for (size_t i = 0; i < rf.size(); ++i) ref_res[i] = bfr(rf[i] + df[i]);
@@ -624,7 +624,7 @@ void test_topk(Rng& r) {
     DeviceArray<int32_t> d_map(map);
     kd::topk_candidates(d_base.get(), rows, V, nullptr, d_val.get(), d_idx.get(), ws.get(), nullptr);
     kd::topk_candidates(d_base.get(), rows, V, d_map.get(), d_val.get(), d_mapped.get(), ws.get(), nullptr);
-    INGINE_TEST_CUDA(cudaDeviceSynchronize());
+    OBLINFER_TEST_CUDA(cudaDeviceSynchronize());
     const auto val = d_val.download();
     const auto idx = d_idx.download();
     const auto mapped = d_mapped.download();
@@ -661,7 +661,7 @@ void test_shortlist_head(Rng& r) {
     // rows from 5 on, as for context rows appended to a shortlist
     kd::gather_head_rows(d_src.get(), fp8 ? d_scale.get() : nullptr, row_bytes, d_ids.get(), n,
                          d_dst.get() + 5 * row_bytes, fp8 ? d_dscale.get() + 5 : nullptr, d_map.get() + 5, nullptr);
-    INGINE_TEST_CUDA(cudaDeviceSynchronize());
+    OBLINFER_TEST_CUDA(cudaDeviceSynchronize());
     const auto dst = d_dst.download();
     const auto dscale = d_dscale.download();
     const auto map = d_map.download();
@@ -701,7 +701,7 @@ void test_markov(Rng& r) {
   DeviceArray<uint8_t> topk_ws(kd::topk_workspace_bytes(kd::GAMMA, V));
   kd::topk_candidates(d_base.get(), kd::GAMMA, V, nullptr, d_val.get(), d_idx.get(), topk_ws.get(), nullptr);
   kd::markov_pre(d_rnn_w.get(), d_h.get(), d_f.get(), d_part.get(), nullptr);
-  INGINE_TEST_CUDA(cudaDeviceSynchronize());
+  OBLINFER_TEST_CUDA(cudaDeviceSynchronize());
   const auto cand_val = d_val.download();
   const auto cand_idx = d_idx.download();
 
@@ -723,8 +723,8 @@ void test_markov(Rng& r) {
 
   for (const float T : {0.f, 0.7f}) {
     set_params(p.get(), anchor, 100, T, 0, 42);
-    INGINE_TEST_CUDA(cudaMemset(d_state.get(), 0, sizeof(bf16) * (kd::GAMMA + 1) * kd::RANK));
-    INGINE_TEST_CUDA(cudaMemset(d_picks.get(), 0, sizeof(unsigned long long) * kd::GAMMA));
+    OBLINFER_TEST_CUDA(cudaMemset(d_state.get(), 0, sizeof(bf16) * (kd::GAMMA + 1) * kd::RANK));
+    OBLINFER_TEST_CUDA(cudaMemset(d_picks.get(), 0, sizeof(unsigned long long) * kd::GAMMA));
     std::vector<float> state(kd::RANK, 0.f);
     int prev = anchor;
     std::vector<int> picks_host(kd::GAMMA);
@@ -732,7 +732,7 @@ void test_markov(Rng& r) {
     for (int i = 0; i < kd::GAMMA; ++i) {
       kd::markov_step(i, d_rnn_w.get(), d_rnn_b.get(), d_w1.get(), d_part.get(), d_picks.get(), d_idx.get(), p.get(),
                       d_state.get(), d_latent.get(), nullptr);
-      INGINE_TEST_CUDA(cudaDeviceSynchronize());
+      OBLINFER_TEST_CUDA(cudaDeviceSynchronize());
       const auto part = d_part.download();
       std::vector<float> raw(kd::RNN_OUT);
       for (int row = 0; row < kd::RNN_OUT; ++row) {
@@ -761,7 +761,7 @@ void test_markov(Rng& r) {
 
       kd::markov_logits(i, d_fw.get(), d_fb.get(), d_val.get(), d_idx.get(), d_latent.get(), p.get(), d_logits.get(),
                         d_picks.get(), nullptr);
-      INGINE_TEST_CUDA(cudaDeviceSynchronize());
+      OBLINFER_TEST_CUDA(cudaDeviceSynchronize());
       const auto logits = d_logits.download();
       std::vector<float> ref_logits(kd::CANDIDATES), got_logits(kd::CANDIDATES);
       for (int k = 0; k < kd::CANDIDATES; ++k) {
@@ -805,7 +805,7 @@ void test_markov(Rng& r) {
       }
       kd::markov_finish(d_idx.get(), d_logits.get(), d_picks.get(), d_prev.get(), d_draft.get(), V, d_tokens.get(),
                         d_conf.get(), d_qstats.get(), p.get(), nullptr);
-      INGINE_TEST_CUDA(cudaDeviceSynchronize());
+      OBLINFER_TEST_CUDA(cudaDeviceSynchronize());
     }
     const auto idx_now = d_idx.download();
     d_idx.upload(cand_idx);
@@ -905,7 +905,7 @@ void test_fold(Rng& r) {
     DeviceArray<float> d_scale(scale);
     kd::fold_head(fp8 ? static_cast<const void*>(d_codes.get()) : d_ubf.get(), fp8 ? d_scale.get() : nullptr, rows,
                   d_hw.get(), d_hb.get(), d_fw.get(), d_fb.get(), nullptr);
-    INGINE_TEST_CUDA(cudaDeviceSynchronize());
+    OBLINFER_TEST_CUDA(cudaDeviceSynchronize());
     std::vector<float> ref_w(size_t(rows) * kd::RANK), ref_b(rows);
     for (int i = 0; i < rows; ++i) {
       double sb = 0;
@@ -937,7 +937,7 @@ void test_greedy_accept() {
   for (const Case& c : cases) {
     DeviceArray<int32_t> d(c.drafts), t(c.target);
     kd::greedy_accept(t.get(), d.get(), int(c.drafts.size()), out.get(), nullptr);
-    INGINE_TEST_CUDA(cudaDeviceSynchronize());
+    OBLINFER_TEST_CUDA(cudaDeviceSynchronize());
     const auto res = out.download()[0];
     ok &= res.accepted == c.acc && res.next == c.next;
   }

@@ -2,7 +2,7 @@
 
 #include <cmath>
 
-namespace ingine::arch::qwen35moe::kernels {
+namespace oblinfer::arch::qwen35moe::kernels {
 namespace {
 
 __global__ void silu_mul_kernel(float* out, const float* g, const float* u, int n) {
@@ -77,4 +77,4 @@ cudaError_t moe_apply(const MoeApplyArgs& args, cudaStream_t stream) {
   return cudaSuccess;
 }
 
-}  // namespace ingine::arch::qwen35moe::kernels
+}  // namespace oblinfer::arch::qwen35moe::kernels

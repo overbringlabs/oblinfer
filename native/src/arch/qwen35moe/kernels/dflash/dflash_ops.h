@@ -12,7 +12,7 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
-namespace ingine::arch::qwen35moe::kernels {
+namespace oblinfer::arch::qwen35moe::kernels {
 
 // y[t, r] = W[r, :] . x[t, :], W BF16 [rows, cols], x and y FP32 [rows are t], t < n. One warp per (output row,
 // block position), so the weight row is read once per position: n context rows cost n passes over W (measured on
@@ -57,4 +57,4 @@ cudaError_t silu_mul(float* g, const float* u, int count, cudaStream_t stream);
 // index[t] = argmax(x[t, :]), ties to the lower index, as kernels/dense's argmax.
 cudaError_t dflash_argmax_rows(const float* x, int rows, int width, int* index, cudaStream_t stream);
 
-}  // namespace ingine::arch::qwen35moe::kernels
+}  // namespace oblinfer::arch::qwen35moe::kernels

@@ -1,7 +1,7 @@
-// Canned-output generator (mirror of engine/ingine/server.py FakeGenerator) for tests and `oblinfer --fake`.
+// Canned-output generator (mirror of engine/oblinfer/server.py FakeGenerator) for tests and `oblinfer --fake`.
 #pragma once
 
-#include "ingine/generator.h"
+#include "oblinfer/generator.h"
 
 #include <cstdint>
 #include <functional>
@@ -11,11 +11,11 @@
 #include <variant>
 #include <vector>
 
-namespace ingine::text {
+namespace oblinfer::text {
 class Tokenizer;
 }
 
-namespace ingine::engine {
+namespace oblinfer::engine {
 
 // Replays canned token ids, honouring max_new_tokens, stop_ids and cancellation. responder(prompt_ids) returns
 // the full output as token ids or as text (encoded with added tokens recognised); the default echoes the last
@@ -65,4 +65,4 @@ class FakeGenerator final : public model::Generator {
   std::vector<Call> calls_;
 };
 
-}  // namespace ingine::engine
+}  // namespace oblinfer::engine

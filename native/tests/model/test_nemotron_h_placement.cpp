@@ -19,11 +19,11 @@ namespace {
 
 namespace fs = std::filesystem;
 using json = nlohmann::json;
-using ingine::test::FixtureTensor;
-using ingine::test::TempDir;
-using ingine::test::pattern_bytes;
-using ingine::test::write_safetensors;
-using namespace ingine::arch::nemotron_h;
+using oblinfer::test::FixtureTensor;
+using oblinfer::test::TempDir;
+using oblinfer::test::pattern_bytes;
+using oblinfer::test::write_safetensors;
+using namespace oblinfer::arch::nemotron_h;
 
 bool ok = true;
 
@@ -93,7 +93,7 @@ void synthetic() {
   write_safetensors(dir.path / "model.safetensors", tensors);
 
   const ResolvedConfig cfg = resolve_config(dir.path);
-  const ingine::SafetensorsModel model(dir.path);
+  const oblinfer::SafetensorsModel model(dir.path);
   expect(cfg.layers == 88 && cfg.shape == ShapeId::Bolt74, "synthetic config resolved");
 
   const PlacementPlan small = plan_placement(model, cfg, 1ull << 20);
@@ -118,7 +118,7 @@ void real_index() {
   }
 
   const ResolvedConfig cfg = resolve_config(dir);
-  const ingine::SafetensorsModel model(dir);
+  const oblinfer::SafetensorsModel model(dir);
   constexpr std::uint64_t budget = 15ull << 30;
   const PlacementPlan plan = plan_placement(model, cfg, budget);
   invariants(plan, budget, cfg.layers);

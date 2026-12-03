@@ -30,7 +30,7 @@
 #include "arch/qwen35moe/kernels/moe/moe_apply.h"
 #include "arch/qwen35moe/kernels/batch/batch_gemv.h"
 
-namespace ingine::arch::qwen35moe::kernels {
+namespace oblinfer::arch::qwen35moe::kernels {
 
 inline constexpr int BATCH_PAIRS = BATCH_MAX * MOE_TOP_K;  // 64 at BATCH_MAX = 8
 
@@ -115,4 +115,4 @@ cudaError_t route_rows(const BatchRouterArgs& args, cudaStream_t stream);
 cudaError_t scale_sigmoid_rows(float* y, const __nv_bfloat16* gate_weight, const float* x, int rows, int width,
                                cudaStream_t stream);
 
-}  // namespace ingine::arch::qwen35moe::kernels
+}  // namespace oblinfer::arch::qwen35moe::kernels

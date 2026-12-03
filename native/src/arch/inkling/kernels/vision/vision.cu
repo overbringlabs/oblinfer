@@ -3,7 +3,7 @@
 
 #include <cmath>
 
-namespace ingine::kernels::vision {
+namespace oblinfer::kernels::vision {
 
 namespace {
 
@@ -254,4 +254,4 @@ void merge_rows(const float* h, int N, int out_rows, __nv_bfloat16* out, cudaStr
                                                      reinterpret_cast<std::uint16_t*>(out));
 }
 
-}  // namespace ingine::kernels::vision
+}  // namespace oblinfer::kernels::vision

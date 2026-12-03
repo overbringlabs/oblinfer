@@ -9,7 +9,7 @@
 #include <string>
 #include <vector>
 
-namespace ingine::arch::nemotron_h {
+namespace oblinfer::arch::nemotron_h {
 
 struct PlacedTensor {
   std::string name;
@@ -26,7 +26,7 @@ struct PlacementPlan {
 };
 
 // Throws std::runtime_error when no cut fits both budgets. Unknown tensor names throw from the classifier.
-PlacementPlan plan_placement(const ingine::SafetensorsModel& model, const ResolvedConfig& cfg,
+PlacementPlan plan_placement(const oblinfer::SafetensorsModel& model, const ResolvedConfig& cfg,
                              std::uint64_t budget_bytes);
 
-}  // namespace ingine::arch::nemotron_h
+}  // namespace oblinfer::arch::nemotron_h

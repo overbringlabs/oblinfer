@@ -7,7 +7,7 @@
 #include "arch/qwen35moe/kernels/moe/router.h"
 #include "kernels/quant/gemv.h"
 
-namespace ingine::arch::qwen35moe::kernels {
+namespace oblinfer::arch::qwen35moe::kernels {
 namespace {
 
 namespace bd = batch::detail;
@@ -58,7 +58,7 @@ __global__ __launch_bounds__(kThreads) void batch_dedup_kernel(const BatchMoeArg
 // gate/up for one unique expert: the weight row is read once and dotted against every token that selected it.
 template <int N>
 __global__ __launch_bounds__(kThreads) void batch_gate_up_kernel(const BatchMoeArgs args) {
-  INGINE_BATCH_E2M1_TABLE(s_lut, kThreads);
+  OBLINFER_BATCH_E2M1_TABLE(s_lut, kThreads);
   const int u = blockIdx.x / kGateUpGroups;
   if (u >= *args.plan.unique_count) return;
   const int rows = args.plan.rows[u];
@@ -165,7 +165,7 @@ __global__ __launch_bounds__(kThreads) void batch_gate_up_kernel(const BatchMoeA
 // down for one unique expert: the weight row is read once for the group, the router weight folds in here.
 template <int N>
 __global__ __launch_bounds__(kThreads) void batch_down_kernel(const BatchMoeArgs args) {
-  INGINE_BATCH_E2M1_TABLE(s_lut, kThreads);
+  OBLINFER_BATCH_E2M1_TABLE(s_lut, kThreads);
   const int u = blockIdx.x / kDownGroups;
   if (u >= *args.plan.unique_count) return;
   const int rows = args.plan.rows[u];
@@ -502,4 +502,4 @@ void batch_moe_apply_cpu(const BatchMoeArgs& args, const BatchMoePlanHost& host)
   (void)host;
 }
 
-}  // namespace ingine::arch::qwen35moe::kernels
+}  // namespace oblinfer::arch::qwen35moe::kernels

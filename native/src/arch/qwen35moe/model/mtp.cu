@@ -18,12 +18,12 @@
 #include "kernels/dense/dense_ops.h"
 #include "kernels/quant/gemv.h"
 
-namespace ingine::arch::qwen35moe {
+namespace oblinfer::arch::qwen35moe {
 namespace {
 
-namespace attn = ingine::arch::qwen35moe::kernels;
-namespace dense = ingine::kernels::dense;
-namespace quant = ingine::kernels::quant;
+namespace attn = oblinfer::arch::qwen35moe::kernels;
+namespace dense = oblinfer::kernels::dense;
+namespace quant = oblinfer::kernels::quant;
 
 // The head as the NVIDIA NVFP4 export ships it (model-00003-of-00003.safetensors, rev 1355db6a0524): 19 BF16
 // tensors, 1,689,281,536 bytes. Ornith exports the same block per expert; that is not this shape.
@@ -1447,4 +1447,4 @@ bool MtpDrafter::fill_cache_batch(const int* tokens, const float* hidden, int n,
   }
 }
 
-}  // namespace ingine::arch::qwen35moe
+}  // namespace oblinfer::arch::qwen35moe

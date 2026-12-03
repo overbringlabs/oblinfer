@@ -15,11 +15,11 @@
 #include <cstdio>
 #include <vector>
 
-using namespace ingine::test;
+using namespace oblinfer::test;
 
 namespace {
 
-namespace gdn = ingine::kernels::gdn;
+namespace gdn = oblinfer::kernels::gdn;
 constexpr int KD = gdn::GDN_K_DIM;
 constexpr int VD = gdn::GDN_V_DIM;
 constexpr int KH = gdn::GDN_K_HEADS;
@@ -249,7 +249,7 @@ bool cuda_case(int v_heads, Rng& rng) {
     std::printf("FAIL cuda v_heads=%d: launch: %s\n", v_heads, cudaGetErrorString(err));
     return false;
   }
-  INGINE_TEST_CUDA(cudaStreamSynchronize(nullptr));
+  OBLINFER_TEST_CUDA(cudaStreamSynchronize(nullptr));
 
   const std::vector<float> state = dstate.download(), out = dout.download();
   const std::string tag = "cuda v_heads=" + std::to_string(v_heads);
@@ -276,7 +276,7 @@ int main() {
     bool finite = true;
     for (double x : r.out) finite = finite && std::isfinite(x);
     for (double x : r.state) finite = finite && std::isfinite(x);
-    INGINE_CHECK(finite);
+    OBLINFER_CHECK(finite);
     std::printf("PASS reference v_heads=%d: %zu state / %zu out values finite\n", v_heads, r.state.size(), r.out.size());
   }
 

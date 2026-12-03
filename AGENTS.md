@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Ingine: C++/CUDA OpenAI-compatible server for Inkling-2-Mini (`native/`). Single `DeviceContext`, kernels built for `sm_120a`. Serving profile in `runtime-manifest.json` (262144 ctx, dense-fp8, kv-fp8, spec).
+Oblinfer: C++/CUDA OpenAI-compatible server for Inkling-2-Mini (`native/`). Single `DeviceContext`, kernels built for `sm_120a`. Serving profile in `runtime-manifest.json` (262144 ctx, dense-fp8, kv-fp8, spec).
 
 This checkout's goal — running that engine on **2× RTX 5070 Ti 16 GB** (equal 70-SM cards, CC 12.0), PCIe 5.0
 x8/x8, no P2P, 16 GB host RAM (confirmed 2026-11-28; C-20261128-01) — is met: EP 64/64 and the 4+4 KV-head split

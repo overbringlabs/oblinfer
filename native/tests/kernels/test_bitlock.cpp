@@ -16,17 +16,17 @@
 
 #include <numeric>
 
-using namespace ingine::test;
-namespace attn = ingine::kernels::attn;
-namespace dense = ingine::kernels::dense;
-namespace moe = ingine::kernels::moe;
+using namespace oblinfer::test;
+namespace attn = oblinfer::kernels::attn;
+namespace dense = oblinfer::kernels::dense;
+namespace moe = oblinfer::kernels::moe;
 
 namespace {
 
 constexpr int H = 2304, I = 1152, TOPK = 8;
 cudaStream_t g_stream = nullptr;
 
-void sync() { INGINE_TEST_CUDA(cudaStreamSynchronize(g_stream)); }
+void sync() { OBLINFER_TEST_CUDA(cudaStreamSynchronize(g_stream)); }
 
 struct LockGen {  // integer generator, exact float conversion: the inputs do not depend on libm
   uint64_t s;
@@ -380,7 +380,7 @@ constexpr uint64_t kLock[8][kLocks] = {
 
 int main() {
   if (skip_without_gpu()) return kSkip;
-  INGINE_TEST_CUDA(cudaStreamCreateWithFlags(&g_stream, cudaStreamNonBlocking));
+  OBLINFER_TEST_CUDA(cudaStreamCreateWithFlags(&g_stream, cudaStreamNonBlocking));
   bool ok = true;
   uint64_t got[8][kLocks];
   {
@@ -454,7 +454,7 @@ int main() {
   std::printf("%s 64/64 shard passes + moe_rows_merge == moe_down, M = 1..8, both formats\n",
               shard_ok ? "PASS" : "FAIL");
   ok = ok && shard_ok;
-  INGINE_TEST_CUDA(cudaStreamDestroy(g_stream));
+  OBLINFER_TEST_CUDA(cudaStreamDestroy(g_stream));
   std::printf("%s\n", ok ? "ALL PASS" : "SOME FAILED");
   return ok ? 0 : 1;
 }

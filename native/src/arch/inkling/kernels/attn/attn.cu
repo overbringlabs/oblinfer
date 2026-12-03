@@ -97,7 +97,7 @@
 #include <string>
 #include <type_traits>
 
-namespace ingine::kernels::attn {
+namespace oblinfer::kernels::attn {
 namespace {
 
 constexpr int HKV = 8, D = 128, DREL = 16, EXT = 1024, WIN = 1024, GQA = 3;
@@ -1250,9 +1250,9 @@ cudaLaunchConfig_t launch_config(const Kernel& k, int cs, int heads, cudaStream_
 // A 16-block cluster needs the non-portable opt-in and a GPC that holds 16 blocks at once: the 5090 has
 // it, the 70-SM 5070 Ti and 36-SM 5060 Ti reject such a launch with cudaErrorInvalidClusterSize. Same
 // numbers either way: the CS blocks split the head's keys round robin and D / CS output dims each.
-// `INGINE_ATTN_CS=8|16` forces a size (to exercise both paths on one device).
+// `OBLINFER_ATTN_CS=8|16` forces a size (to exercise both paths on one device).
 int probe_cluster_size() {
-    if (const char* e = std::getenv("INGINE_ATTN_CS")) {
+    if (const char* e = std::getenv("OBLINFER_ATTN_CS")) {
         const int v = std::atoi(e);
         if (v == 8 || v == MAX_CS) return v;
     }
@@ -1369,4 +1369,4 @@ void attn_decode(const DecodeArgs& a, cudaStream_t stream) {
     CUDA_CHECK(cudaLaunchKernelEx(&cfg, k.fn, p));
 }
 
-}  // namespace ingine::kernels::attn
+}  // namespace oblinfer::kernels::attn

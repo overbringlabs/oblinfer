@@ -12,7 +12,7 @@
 #include <cstdint>
 #include <cstring>
 
-namespace ingine::arch::qwen38 {
+namespace oblinfer::arch::qwen38 {
 
 inline float e4m3_code_to_float(std::uint8_t code) {
   const int sign = (code >> 7) & 1;
@@ -54,4 +54,4 @@ inline std::uint8_t float_to_e4m3_code(float value) {
   return std::uint8_t(sign | std::uint8_t(code));
 }
 
-}  // namespace ingine::arch::qwen38
+}  // namespace oblinfer::arch::qwen38

@@ -1,4 +1,4 @@
-// Adapted from fngine (github.com/satellitedown/fngine, Apache-2.0) for ingine.
+// Adapted from fngine (github.com/satellitedown/fngine, Apache-2.0) for oblinfer.
 // Token selection kernels (see head.h). fngine's sampler keeps a top-20 candidate list; engine.Engine
 // samples from the full top-k/top-p distribution, so this file keeps fngine's ordering key, argmax tie rule
 // and splitmix counter RNG and replaces the candidate pipeline with exact radix selections over the row:
@@ -24,7 +24,7 @@
 #include <stdexcept>
 #include <string>
 
-namespace ingine::kernels::head {
+namespace oblinfer::kernels::head {
 namespace {
 
 constexpr int kBlock = 1024;
@@ -883,4 +883,4 @@ void uniform(int n, SamplerRng& rng, float* out, cudaStream_t stream) {
   CUDA_CHECK(cudaGetLastError());
 }
 
-}  // namespace ingine::kernels::head
+}  // namespace oblinfer::kernels::head

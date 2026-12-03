@@ -30,7 +30,7 @@
 #include "core/host_memory.h"
 #include "kernels/attn/attn.h"
 
-#include "ingine/generator.h"
+#include "oblinfer/generator.h"
 
 #include <cuda_runtime.h>
 
@@ -42,7 +42,7 @@
 #include <span>
 #include <vector>
 
-namespace ingine::model {
+namespace oblinfer::model {
 
 // ---- loading (weights.load + FastDecoder._concat_projections/_stack_layer_params/_fp8_dense,
 // model.Ablation.load/none, model.State)
@@ -320,4 +320,4 @@ class Runtime {
 // (options.spec needs the drafter's files in model_dir).
 std::unique_ptr<Generator> make_generator(const RuntimeOptions& options, Weights weights, Ablation ablation);
 
-}  // namespace ingine::model
+}  // namespace oblinfer::model

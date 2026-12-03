@@ -14,7 +14,7 @@
 #include <unordered_map>
 #include <unordered_set>
 
-namespace ingine::text {
+namespace oblinfer::text {
 
 using Json = nlohmann::ordered_json;
 namespace uni = unicode;
@@ -766,4 +766,4 @@ void StreamParser::close_tool(std::vector<Delta>& out) {
   tool_args(t, arguments, out);
 }
 
-}  // namespace ingine::text
+}  // namespace oblinfer::text

@@ -6,7 +6,7 @@
 #include <cmath>
 #include <stdexcept>
 
-namespace ingine::image {
+namespace oblinfer::image {
 
 namespace {
 
@@ -192,4 +192,4 @@ std::vector<std::uint8_t> resize_bicubic(std::span<const std::uint8_t> rgb, int 
   return out;
 }
 
-}  // namespace ingine::image
+}  // namespace oblinfer::image

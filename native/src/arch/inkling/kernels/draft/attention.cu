@@ -20,7 +20,7 @@
 #include <algorithm>
 #include <stdexcept>
 
-namespace ingine::kernels::draft {
+namespace oblinfer::kernels::draft {
 namespace {
 
 constexpr int QH = HEADS / KV_HEADS;  // 3 query heads per kv head
@@ -335,4 +335,4 @@ void block_attention(const __nv_bfloat16* q, const void* k_cache, const void* v_
              static_cast<const float*>(ws_ml), chunks, out);
 }
 
-}  // namespace ingine::kernels::draft
+}  // namespace oblinfer::kernels::draft

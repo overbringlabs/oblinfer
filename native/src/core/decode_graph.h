@@ -1,4 +1,4 @@
-// Adapted from fngine (github.com/satellitedown/fngine, Apache-2.0) for ingine.
+// Adapted from fngine (github.com/satellitedown/fngine, Apache-2.0) for oblinfer.
 // Modified for fngine from cinference:src/core/decode_graph.h @ 383e5db. See NOTICE.
 // Modified by satellitedown for Cinference: expose captured CUDA Graph topology signatures.
 // See NOTICE and upstream-provenance.json for upstream attribution.
@@ -11,7 +11,7 @@
 #include <functional>
 #include <utility>
 
-namespace ingine {
+namespace oblinfer {
 
 class DecodeGraphDefinition {
 public:
@@ -58,4 +58,4 @@ private:
     cudaGraphExec_t exec_ = nullptr;
 };
 
-} // namespace ingine
+} // namespace oblinfer

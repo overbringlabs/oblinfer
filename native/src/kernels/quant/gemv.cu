@@ -6,7 +6,7 @@
 #include <cmath>
 #include <cstddef>
 
-namespace ingine::kernels::quant {
+namespace oblinfer::kernels::quant {
 namespace {
 
 constexpr int kThreads = 256;
@@ -313,34 +313,34 @@ cudaError_t nvfp4_gemv_argmax(const Nvfp4ArgmaxArgs& args, cudaStream_t stream) 
   kernel_args.chunks = chunks;
   const bool aligned = (reinterpret_cast<std::uintptr_t>(args.w) & 3u) == 0;
   // Every width is its own instantiation: a wider one would read activation rows the caller does not own.
-#define INGINE_ARGMAX_CASE(k, flag) \
+#define OBLINFER_ARGMAX_CASE(k, flag) \
   case k:                           \
     nvfp4_gemv_argmax_kernel<k, flag><<<chunks, kArgmaxThreads, 0, stream>>>(kernel_args); \
     break;
   if (aligned) {
     switch (args.n) {
-      INGINE_ARGMAX_CASE(1, true)
-      INGINE_ARGMAX_CASE(2, true)
-      INGINE_ARGMAX_CASE(3, true)
-      INGINE_ARGMAX_CASE(4, true)
-      INGINE_ARGMAX_CASE(5, true)
-      INGINE_ARGMAX_CASE(6, true)
-      INGINE_ARGMAX_CASE(7, true)
-      default: INGINE_ARGMAX_CASE(8, true)
+      OBLINFER_ARGMAX_CASE(1, true)
+      OBLINFER_ARGMAX_CASE(2, true)
+      OBLINFER_ARGMAX_CASE(3, true)
+      OBLINFER_ARGMAX_CASE(4, true)
+      OBLINFER_ARGMAX_CASE(5, true)
+      OBLINFER_ARGMAX_CASE(6, true)
+      OBLINFER_ARGMAX_CASE(7, true)
+      default: OBLINFER_ARGMAX_CASE(8, true)
     }
   } else {
     switch (args.n) {
-      INGINE_ARGMAX_CASE(1, false)
-      INGINE_ARGMAX_CASE(2, false)
-      INGINE_ARGMAX_CASE(3, false)
-      INGINE_ARGMAX_CASE(4, false)
-      INGINE_ARGMAX_CASE(5, false)
-      INGINE_ARGMAX_CASE(6, false)
-      INGINE_ARGMAX_CASE(7, false)
-      default: INGINE_ARGMAX_CASE(8, false)
+      OBLINFER_ARGMAX_CASE(1, false)
+      OBLINFER_ARGMAX_CASE(2, false)
+      OBLINFER_ARGMAX_CASE(3, false)
+      OBLINFER_ARGMAX_CASE(4, false)
+      OBLINFER_ARGMAX_CASE(5, false)
+      OBLINFER_ARGMAX_CASE(6, false)
+      OBLINFER_ARGMAX_CASE(7, false)
+      default: OBLINFER_ARGMAX_CASE(8, false)
     }
   }
-#undef INGINE_ARGMAX_CASE
+#undef OBLINFER_ARGMAX_CASE
   cudaError_t status = cudaGetLastError();
   if (status != cudaSuccess) return status;
   nvfp4_argmax_combine_kernel<<<args.n, kCombineThreads, 0, stream>>>(args.part_val, args.part_idx, chunks, args.n,
@@ -348,4 +348,4 @@ cudaError_t nvfp4_gemv_argmax(const Nvfp4ArgmaxArgs& args, cudaStream_t stream) 
   return cudaGetLastError();
 }
 
-}  // namespace ingine::kernels::quant
+}  // namespace oblinfer::kernels::quant

@@ -4,7 +4,7 @@
 // 2. prefill vs. decode: N - 8 tokens prefilled, then 8 decode steps (the decode kernels on the prefilled
 //    state): last-token logits agree with the full prefill (KL, top-1) and so do the DSpark taps of that row.
 // Tokens: the first 3000 of the t5000 model-golden prompt (repository text).
-// Thresholds are set from the Python reference itself (engine/ingine model.prefill + fast decode, same tokens,
+// Thresholds are set from the Python reference itself (engine/oblinfer model.prefill + fast decode, same tokens,
 // ablated, dense FP8): chunking KL 3.7e-3 (BF16 KV) / 2.3e-3 (FP8 KV); prefill vs decode KL 1.6e-3 / 1.4e-3;
 // tap rms rel diffs 3e-3, 5e-2, 9e-2, 1.6e-1 (BF16) / 3e-3, 5e-2, 7e-2, 1e-1 (FP8). The 48-visit stack amplifies
 // last-bit differences (MoE routing flips, FP8 cache rounding) to that level; Python with exact FP32 attention
@@ -21,16 +21,16 @@
 #include <string>
 #include <vector>
 
-using namespace ingine;
-using namespace ingine::model;
-using namespace ingine::test;
-using namespace ingine::test::prefill;
+using namespace oblinfer;
+using namespace oblinfer::model;
+using namespace oblinfer::test;
+using namespace oblinfer::test::prefill;
 
 namespace {
 
 std::vector<float> download(const float* p, size_t n) {
   std::vector<float> h(n);
-  INGINE_TEST_CUDA(cudaMemcpy(h.data(), p, n * 4, cudaMemcpyDeviceToHost));
+  OBLINFER_TEST_CUDA(cudaMemcpy(h.data(), p, n * 4, cudaMemcpyDeviceToHost));
   return h;
 }
 
@@ -59,7 +59,7 @@ bool compare(const char* what, const std::vector<float>& a, const std::vector<fl
 
 int main(int argc, char** argv) {
   if (skip_without_gpu()) return kSkip;
-  const std::string model_dir = INGINE_MODEL_DIR;
+  const std::string model_dir = OBLINFER_MODEL_DIR;
   if (!std::ifstream(model_dir + "/config.json")) {
     std::printf("skip: no model at %s\n", model_dir.c_str());
     return kSkip;
@@ -68,7 +68,7 @@ int main(int argc, char** argv) {
   RuntimeOptions opt;
   opt.model_dir = model_dir;
   // the plain-projection ablation the goldens were made with
-  const std::string abl = std::string(INGINE_GOLDEN_DIR) + "/model/ablation.safetensors";
+  const std::string abl = std::string(OBLINFER_GOLDEN_DIR) + "/model/ablation.safetensors";
   if (std::ifstream(abl)) opt.ablation = abl;
   opt.max_ctx = 8192;
   opt.dense_fp8 = true;
@@ -79,23 +79,23 @@ int main(int argc, char** argv) {
   std::printf("kv %s, ablation %s, prefill scratch %.0f MiB\n", kv_fp8 ? "fp8" : "bf16",
               opt.ablation.empty() ? "none" : "on", pre.device_bytes() / 1048576.0);
 
-  std::ifstream gf(std::string(INGINE_GOLDEN_DIR) + "/model/abl_kv16_t5000.json");
+  std::ifstream gf(std::string(OBLINFER_GOLDEN_DIR) + "/model/abl_kv16_t5000.json");
   if (!gf) {
     std::printf("skip: no model golden abl_kv16_t5000.json\n");
     return kSkip;
   }
   const int N = 3000;
   std::vector<int32_t> ids = nlohmann::json::parse(gf)["prompt_ids"].get<std::vector<int32_t>>();
-  INGINE_CHECK(int(ids.size()) >= N);
+  OBLINFER_CHECK(int(ids.size()) >= N);
   ids.resize(N);
 
   int32_t* d_ids = nullptr;
   float* d_logits = nullptr;
   __nv_bfloat16* d_taps = nullptr;
-  INGINE_TEST_CUDA(cudaMalloc(&d_ids, N * 4));
-  INGINE_TEST_CUDA(cudaMalloc(&d_logits, size_t(UNPADDED_VOCAB) * 4));
-  INGINE_TEST_CUDA(cudaMalloc(&d_taps, size_t(2048) * NUM_TAPS * HIDDEN * 2));
-  INGINE_TEST_CUDA(cudaMemcpy(d_ids, ids.data(), N * 4, cudaMemcpyHostToDevice));
+  OBLINFER_TEST_CUDA(cudaMalloc(&d_ids, N * 4));
+  OBLINFER_TEST_CUDA(cudaMalloc(&d_logits, size_t(UNPADDED_VOCAB) * 4));
+  OBLINFER_TEST_CUDA(cudaMalloc(&d_taps, size_t(2048) * NUM_TAPS * HIDDEN * 2));
+  OBLINFER_TEST_CUDA(cudaMemcpy(d_ids, ids.data(), N * 4, cudaMemcpyHostToDevice));
   State& st = rt.state();
 
   auto prefill = [&](int upto, int chunk, std::vector<uint16_t>* last_taps) {
@@ -106,12 +106,12 @@ int main(int argc, char** argv) {
       pre.run(st, d_ids + p0, T, p0, d_logits, last_taps ? &taps : nullptr);
       if (last_taps && p0 + T == upto) {
         last_taps->resize(size_t(NUM_TAPS) * HIDDEN);
-        INGINE_TEST_CUDA(cudaMemcpyAsync(last_taps->data(), d_taps + size_t(T - 1) * NUM_TAPS * HIDDEN,
+        OBLINFER_TEST_CUDA(cudaMemcpyAsync(last_taps->data(), d_taps + size_t(T - 1) * NUM_TAPS * HIDDEN,
                                          last_taps->size() * 2, cudaMemcpyDeviceToHost, s));
       }
     }
-    INGINE_TEST_CUDA(cudaStreamSynchronize(s));
-    INGINE_CHECK(st.length == upto);
+    OBLINFER_TEST_CUDA(cudaStreamSynchronize(s));
+    OBLINFER_CHECK(st.length == upto);
     return download(d_logits, UNPADDED_VOCAB);
   };
 
@@ -124,12 +124,12 @@ int main(int argc, char** argv) {
   prefill(N - 8, 2048, nullptr);
   const float* dl = nullptr;
   for (int i = N - 8; i < N; ++i) dl = rt.decode_logits(ids[i], i);
-  INGINE_TEST_CUDA(cudaStreamSynchronize(s));
+  OBLINFER_TEST_CUDA(cudaStreamSynchronize(s));
   const auto c = download(dl, UNPADDED_VOCAB);
   ok &= compare("prefill vs prefill + 8 decode steps", a, c, 1e-2);
   {
     std::vector<uint16_t> taps_c(size_t(NUM_TAPS) * HIDDEN);
-    INGINE_TEST_CUDA(cudaMemcpy(taps_c.data(), rt.buffers(1).taps.data, taps_c.size() * 2, cudaMemcpyDeviceToHost));
+    OBLINFER_TEST_CUDA(cudaMemcpy(taps_c.data(), rt.buffers(1).taps.data, taps_c.size() * 2, cudaMemcpyDeviceToHost));
     for (int k = 0; k < NUM_TAPS; ++k) {
       double num = 0, den = 0;
       for (int i = 0; i < HIDDEN; ++i) {

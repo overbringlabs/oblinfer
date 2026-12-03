@@ -24,13 +24,13 @@
 #include <utility>
 #include <vector>
 
-namespace ingine::arch::nemotron_h {
+namespace oblinfer::arch::nemotron_h {
 namespace {
 
 using json = nlohmann::json;
-namespace dfl = ingine::arch::qwen35moe::kernels;
-namespace dense = ingine::kernels::dense;
-namespace quant = ingine::kernels::quant;
+namespace dfl = oblinfer::arch::qwen35moe::kernels;
+namespace dense = oblinfer::kernels::dense;
+namespace quant = oblinfer::kernels::quant;
 
 constexpr int kHidden = Shape30::HIDDEN;
 constexpr int kQDIM = Shape30::Q_DIM;
@@ -530,4 +530,4 @@ void NemotronDflash::draft_block(const void* aux[12], int32_t anchor, int64_t po
 
 bool NemotronDflash::has_dspark() const { return impl_ != nullptr && impl_->dspark; }
 
-}  // namespace ingine::arch::nemotron_h
+}  // namespace oblinfer::arch::nemotron_h

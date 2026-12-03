@@ -12,12 +12,12 @@
 #include <cstdio>
 #include <vector>
 
-using namespace ingine::test;
+using namespace oblinfer::test;
 
 namespace {
 
-namespace moe = ingine::arch::qwen35moe::kernels;
-namespace quant = ingine::kernels::quant;
+namespace moe = oblinfer::arch::qwen35moe::kernels;
+namespace quant = oblinfer::kernels::quant;
 constexpr int K = moe::MOE_TOP_K;
 constexpr int INTER = moe::MOE_INTER;
 constexpr int HID = moe::MOE_HIDDEN;
@@ -145,7 +145,7 @@ bool run_case() {
     std::printf("FAIL moe launch\n");
     return false;
   }
-  INGINE_TEST_CUDA(cudaStreamSynchronize(nullptr));
+  OBLINFER_TEST_CUDA(cudaStreamSynchronize(nullptr));
   const std::vector<float> got = dy.download();
 
   double worst = 0.0, rms = 0.0;

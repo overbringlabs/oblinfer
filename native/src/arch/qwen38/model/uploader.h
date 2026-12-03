@@ -23,7 +23,7 @@
 
 #include "arch/qwen38/model/placement.h"
 
-namespace ingine::arch::qwen38 {
+namespace oblinfer::arch::qwen38 {
 
 // One device's arena. Both spans hold the model area and every layer area; `bytes` is the plan's total
 // for that span.
@@ -51,4 +51,4 @@ bool upload_text_model(const std::filesystem::path& snapshot_dir, TextArena* out
 
 void free_text_arena(TextArena* arena);
 
-}  // namespace ingine::arch::qwen38
+}  // namespace oblinfer::arch::qwen38

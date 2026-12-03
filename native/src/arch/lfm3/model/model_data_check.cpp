@@ -5,7 +5,7 @@
 
 namespace {
 
-using namespace ingine::arch::lfm3;
+using namespace oblinfer::arch::lfm3;
 
 constexpr bool layer_table_matches_counts() {
   int conv = 0, full = 0, swa = 0;

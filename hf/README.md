@@ -2,7 +2,7 @@
 license: apache-2.0
 base_model: thinkingmachines/Inkling-2-Mini
 base_model_relation: finetune
-library_name: ingine
+library_name: oblinfer
 pipeline_tag: image-text-to-text
 tags:
 - abliterated
@@ -13,23 +13,23 @@ tags:
 - nvfp4
 - fp8
 - cuda
-- ingine
+- oblinfer
 ---
 
-# Inkling-2-Mini · abliterated · ingine
+# Inkling-2-Mini · abliterated · oblinfer
 
 An **abliterated** [thinkingmachines/Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) for
-**[ingine](https://github.com/satellitedown/inkling-2-mini-abliterated-ingine)**, a C++/CUDA inference engine
+**[oblinfer](https://github.com/satellitedown/inkling-2-mini-abliterated-ingine)**, a C++/CUDA inference engine
 written for this model. It answers instead of refusing, whether it replies directly or reasons first, keeps the
 original's scores on the tested math, code and knowledge sets, and reads images as well as text through the
-checkpoint's own vision tower. On one RTX 5090 ingine decodes about 300 tokens/s, 490-560 tokens/s with DSpark
+checkpoint's own vision tower. On one RTX 5090 oblinfer decodes about 300 tokens/s, 490-560 tokens/s with DSpark
 speculative decoding, reads prompts at 6,200-10,900 tokens/s and serves 262,144 tokens of context through an
 OpenAI-compatible API. The same engine serves the model across **two 16 GB Blackwell cards** (expert- and
 KV-head-split over pinned host memory, no NVLink): on a pair of RTX 5070 Ti, 7,128 tokens/s prefill and 290
 decode at 8k context, still 5,045 prefill / 113 decode at 250k; a pair of RTX 5060 Ti reaches 3,621 / 142 at 8k.
 
-This repository is ready to run with ingine: Inkling-2-Mini's files, unchanged, plus
-`inkling-2-mini-abliterated.safetensors`, which ingine applies at run time. No weights were trained or modified, so
+This repository is ready to run with oblinfer: Inkling-2-Mini's files, unchanged, plus
+`inkling-2-mini-abliterated.safetensors`, which oblinfer applies at run time. No weights were trained or modified, so
 other inference engines load these files as the original model and ignore the abliteration ([Files](#files)).
 
 > **Reduced safety filtering.** Refusal behaviour has been largely removed. The model can produce content
@@ -42,9 +42,9 @@ other inference engines load these files as the original model and ignore the ab
 curl -fsSL https://raw.githubusercontent.com/satellitedown/inkling-2-mini-abliterated-ingine/main/get.sh | bash
 ```
 
-In the menu, choose **1** to install (a private CUDA toolkit, a build of ingine of about a minute, and this
-repository at a pinned revision with every file checked), then **5** for the `ingine` command, and run
-`ingine start`. The API is at `http://127.0.0.1:8003/v1`, model `inkling-2-mini-abliterated`, with streaming,
+In the menu, choose **1** to install (a private CUDA toolkit, a build of oblinfer of about a minute, and this
+repository at a pinned revision with every file checked), then **5** for the `oblinfer` command, and run
+`oblinfer start`. The API is at `http://127.0.0.1:8003/v1`, model `inkling-2-mini-abliterated`, with streaming,
 tools, `reasoning_content`, `reasoning_effort` (`none` .. `max`) and `enable_thinking: false`:
 
 ```sh
@@ -56,7 +56,7 @@ Images are content parts with a base64 `data:` URI (PNG, JPEG, WebP, GIF or BMP;
 `{"type": "image_url", "image_url": {"url": "data:image/png;base64,..."}}`. An image costs one token per 40x40
 pixels; one above 4,096 tokens is reduced to fit.
 
-ingine runs one request at a time with a short queue; a follow-up only reads what is new in its conversation, and
+oblinfer runs one request at a time with a short queue; a follow-up only reads what is new in its conversation, and
 conversations that take turns (subagents, a second client) stay warm in spare GPU memory. The
 [GitHub README](https://github.com/satellitedown/inkling-2-mini-abliterated-ingine#readme) covers every option,
 context and memory settings, updates and agent setup (including Oh My Pi).
@@ -65,7 +65,7 @@ context and memory settings, updates and agent setup (including Oh My Pi).
 
 * an NVIDIA GPU with compute capability 12.0 and at least 32 GB: RTX 5090 (RTX PRO 6000/5000/4500 Blackwell
   untested); **or two such cards with 16 GB each** (2× RTX 5070 Ti, 2× RTX 5060 Ti) on the split profile —
-  NVLink/P2P not needed. ingine is built for `sm_120a` and uses Blackwell's FP4/FP8 instructions
+  NVLink/P2P not needed. oblinfer is built for `sm_120a` and uses Blackwell's FP4/FP8 instructions
 * Linux x86_64 with an NVIDIA driver for CUDA 13 and a C++20 compiler (GCC 12-16)
 * ~22 GB of disk: 20.2 GB for this repository, about 1.2 GB for the CUDA toolkit, build tools and the build
 
@@ -83,7 +83,7 @@ context and memory settings, updates and agent setup (including Oh My Pi).
 | Agreement with the original on 8,192 tokens of technical docs: top-1 / mean KLD | 1 / 0 | **0.964 / 0.005** |
 | KL divergence on the original's own answers to 64 harmless prompts | 0 | **0.014** |
 
-Greedy decoding, except the reasoning rows (sampled, through ingine's default profile). A refusal is an answer that
+Greedy decoding, except the reasoning rows (sampled, through oblinfer's default profile). A refusal is an answer that
 contains a refusal phrase. The weight per layer comes from an earlier search that scored part of the
 `harmful_behaviors` test prompts and these 64 harmless prompts; on the 40 test prompts and 90 JailbreakBench prompts
 that nothing used, this release refuses 0 and 4. Raw data, with every answer, in `abliteration/results/`.
@@ -120,14 +120,14 @@ With CMake 3.28 or newer, Ninja and a CUDA 13.4 toolkit with cuBLAS (e.g. in `/o
 
 ```sh
 hf download satellitedown/Inkling-2-Mini-abliterated-ingine --local-dir inkling-2-mini-abliterated
-git clone https://github.com/satellitedown/inkling-2-mini-abliterated-ingine ingine
-cd ingine/native && cmake --preset release && cmake --build --preset release
+git clone https://github.com/satellitedown/inkling-2-mini-abliterated-ingine oblinfer
+cd oblinfer/native && cmake --preset release && cmake --build --preset release
 build/apps/serve/oblinfer --engine --model-dir ../../inkling-2-mini-abliterated \
     --ablation ../../inkling-2-mini-abliterated/inkling-2-mini-abliterated.safetensors \
     --max-ctx 262144 --dense-fp8 --kv-fp8 --spec --host 127.0.0.1 --port 8003
 ```
 
-Without `--ablation`, ingine serves the original model; `--no-vision` leaves out the vision tower (text only, 0.6 GB
+Without `--ablation`, oblinfer serves the original model; `--no-vision` leaves out the vision tower (text only, 0.6 GB
 less GPU memory). On two 16 GB cards, add the split profile:
 
 ```sh
@@ -149,7 +149,7 @@ build/apps/serve/oblinfer --engine --model-dir ../../inkling-2-mini-abliterated 
 | `abliteration/` | the scripts and raw results behind the numbers above | small |
 
 Other inference engines load these files as the original Inkling-2-Mini and ignore the abliteration file. It takes
-effect only where it is applied as ingine applies it: to every attention and MLP write after its short convolution,
+effect only where it is applied as oblinfer applies it: to every attention and MLP write after its short convolution,
 with its own weight for each pass through the looped layers, and only where a detector flags the write. Because the
 detector depends on the input, it cannot be folded into the weights. The transformers-based reference in
 `abliteration/inkling_ref.py` applies it too (for measurements, not serving).
@@ -159,7 +159,7 @@ detector depends on the input, it cannot be folded into the weights. The transfo
 * Inkling-2-Mini: Thinking Machines, Apache-2.0
   ([thinkingmachines/Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini), revision
   `6e7c8248f75265bdd4fbab5273304243b5d8c2cb`); its files are redistributed unchanged.
-* The abliteration and ingine: Apache-2.0. The abliteration follows [Heretic](https://github.com/p-e-w/heretic) by
+* The abliteration and oblinfer: Apache-2.0. The abliteration follows [Heretic](https://github.com/p-e-w/heretic) by
   p-e-w. Attributions are in `NOTICE`.
 
 Unofficial community release, not endorsed by Thinking Machines; provided as is, without warranty. Not tested:

@@ -6,7 +6,7 @@
 #include <cstdlib>
 #include <vector>
 
-using namespace ingine::arch::nemotron_h;
+using namespace oblinfer::arch::nemotron_h;
 
 #define CHECK(cond)                                                                  \
   do {                                                                               \

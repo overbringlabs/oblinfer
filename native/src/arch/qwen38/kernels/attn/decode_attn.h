@@ -25,7 +25,7 @@
 
 #include "arch/qwen38/model/model_data.h"
 
-namespace ingine::arch::qwen38::kernels {
+namespace oblinfer::arch::qwen38::kernels {
 
 inline constexpr int ATTN_HEADS = Qwen38Shape::HEADS;      // 24 / 16 / 16
 inline constexpr int ATTN_KV_HEADS = Qwen38Shape::KV_HEADS;  // 4 / 4 / 4
@@ -170,4 +170,4 @@ cudaError_t decode_combine(const DecodeAttnArgs& args, cudaStream_t stream);
 // cache, which is how the banded tests feed it).
 void decode_attention_cpu(const DecodeAttnArgs& args);
 
-}  // namespace ingine::arch::qwen38::kernels
+}  // namespace oblinfer::arch::qwen38::kernels

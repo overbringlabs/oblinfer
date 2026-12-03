@@ -4,7 +4,7 @@
 
 #include <cmath>
 
-namespace ingine::arch::nemotron_h::kernels {
+namespace oblinfer::arch::nemotron_h::kernels {
 namespace {
 
 using detail::decode_fp8;
@@ -129,4 +129,4 @@ bool decode_attn(const AttnArgs& args, cudaStream_t stream) {
   return true;
 }
 
-}  // namespace ingine::arch::nemotron_h::kernels
+}  // namespace oblinfer::arch::nemotron_h::kernels

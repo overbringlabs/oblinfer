@@ -11,9 +11,9 @@
 #include <numeric>
 #include <vector>
 
-using namespace ingine::test;
-using namespace ingine::test::prefill;
-namespace pk = ingine::kernels::prefill;
+using namespace oblinfer::test;
+using namespace oblinfer::test::prefill;
+namespace pk = oblinfer::kernels::prefill;
 
 namespace {
 
@@ -101,7 +101,7 @@ bool run(Rng& rng, int fmt, int T) {
                reinterpret_cast<__nv_bfloat16*>(down.get()), nullptr);
   pk::moe_combine(reinterpret_cast<const __nv_bfloat16*>(down.get()), d_wts.get(), T,
                   reinterpret_cast<__nv_bfloat16*>(out.get()), nullptr);
-  INGINE_TEST_CUDA(cudaDeviceSynchronize());
+  OBLINFER_TEST_CUDA(cudaDeviceSynchronize());
   bool ok = true;
 
   // router
@@ -257,7 +257,7 @@ bool run_compact(Rng& rng, int fmt, int T) {
   pk::moe_down(shard, ac, T, wk, reinterpret_cast<__nv_bfloat16*>(down_shard.get()), nullptr);
   const int rank_base = offs.download()[0];
   pk::moe_down(shard, ac, T, wk, reinterpret_cast<__nv_bfloat16*>(down_compact.get()), nullptr, rank_base);
-  INGINE_TEST_CUDA(cudaDeviceSynchronize());
+  OBLINFER_TEST_CUDA(cudaDeviceSynchronize());
 
   bool ok = true;
   ok &= rank_base > 0 && rank_base < T * TOPK;
@@ -295,7 +295,7 @@ bool run_compact(Rng& rng, int fmt, int T) {
                             split, E, reinterpret_cast<__half*>(sum1_f16.get()), nullptr);
   pk::moe_combine_add_f16(sum0.get(), reinterpret_cast<const __half*>(sum1_f16.get()), T,
                           reinterpret_cast<__nv_bfloat16*>(out_f16.get()), nullptr);
-  INGINE_TEST_CUDA(cudaDeviceSynchronize());
+  OBLINFER_TEST_CUDA(cudaDeviceSynchronize());
   const auto ref_o = out_exact.download(), g_f32 = out_f32.download(), g_f16 = out_f16.download();
   size_t diff_f32 = 0, bad_f32 = 0, diff_f16 = 0, bad_f16 = 0;
   for (size_t i = 0; i < ref_o.size(); ++i) {
@@ -368,7 +368,7 @@ int main() {
     pk::moe_quant_nvfp4(reinterpret_cast<const __nv_bfloat16*>(act_bf.get()), T * TOPK, I, af, nullptr);
     pk::moe_down(ex, reinterpret_cast<const __nv_bfloat16*>(act_bf.get()), T, wk,
                  reinterpret_cast<__nv_bfloat16*>(down_fp4.get()), nullptr, -1, &af);
-    INGINE_TEST_CUDA(cudaDeviceSynchronize());
+    OBLINFER_TEST_CUDA(cudaDeviceSynchronize());
     auto rel_rms = [](const std::vector<uint16_t>& a, const std::vector<uint16_t>& b) {
       double se = 0, sr = 0;
       for (size_t i = 0; i < a.size(); ++i) {

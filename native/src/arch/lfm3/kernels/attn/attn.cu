@@ -6,7 +6,7 @@
 
 #include <cstdlib>
 
-namespace ingine::arch::lfm3 {
+namespace oblinfer::arch::lfm3 {
 namespace {
 
 // LFM3_ATTN_F16=1 (diagnostic): round stored Q/K to the fp16 grid, i.e. the operands a
@@ -483,4 +483,4 @@ cudaError_t attn_prefill_m(const float* qkv, int q_stride, const float* kc, cons
   return cudaGetLastError();
 }
 
-} // namespace ingine::arch::lfm3
+} // namespace oblinfer::arch::lfm3

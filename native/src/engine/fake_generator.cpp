@@ -14,7 +14,7 @@
 #include <unordered_set>
 #include <utility>
 
-namespace ingine::engine {
+namespace oblinfer::engine {
 namespace {
 
 constexpr std::string_view kMessageModel = text::MESSAGE_MODEL;
@@ -153,4 +153,4 @@ std::vector<FakeGenerator::Call> FakeGenerator::calls() const {
   return calls_;
 }
 
-}  // namespace ingine::engine
+}  // namespace oblinfer::engine

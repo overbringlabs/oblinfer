@@ -52,7 +52,7 @@
 #include <cstdint>
 #include <type_traits>
 
-namespace ingine::kernels::dense {
+namespace oblinfer::kernels::dense {
 namespace {
 
 constexpr l2::Evict WEIGHT_L2 = l2::Evict::first;
@@ -499,4 +499,4 @@ void dequant_rows(const void* q, const float* scale, int rows, int K, __nv_bfloa
   CUDA_CHECK(cudaGetLastError());
 }
 
-}  // namespace ingine::kernels::dense
+}  // namespace oblinfer::kernels::dense

@@ -16,7 +16,7 @@
 #include <array>
 #include <cstdint>
 
-namespace ingine::arch::lfm3 {
+namespace oblinfer::arch::lfm3 {
 
 inline constexpr int LAYERS = 24;      // lfm3.block_count
 inline constexpr int HIDDEN = 2048;    // lfm3.embedding_length
@@ -74,4 +74,4 @@ inline constexpr bool is_attn_layer(int l) { return LAYER_KIND[l] != LayerKind::
 inline constexpr bool is_swa_layer(int l) { return LAYER_KIND[l] == LayerKind::Swa; }
 inline constexpr bool is_full_layer(int l) { return LAYER_KIND[l] == LayerKind::Full; }
 
-} // namespace ingine::arch::lfm3
+} // namespace oblinfer::arch::lfm3

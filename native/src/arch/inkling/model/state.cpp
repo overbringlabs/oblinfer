@@ -5,7 +5,7 @@
 
 #include <stdexcept>
 
-namespace ingine::model {
+namespace oblinfer::model {
 namespace {
 
 Tensor zeros(std::vector<DeviceBuffer>& storage, DType dt, std::initializer_list<std::int32_t> shape) {
@@ -171,4 +171,4 @@ std::vector<const float*> Buffers::blocks(int l, int p) const {
   return {f(B0), f(B1), f(B2[2]), f(E[2])};
 }
 
-}  // namespace ingine::model
+}  // namespace oblinfer::model

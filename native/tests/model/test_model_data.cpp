@@ -5,7 +5,7 @@
 #include <cstdint>
 #include <cstdio>
 
-using namespace ingine::model;
+using namespace oblinfer::model;
 
 int main() {
   bool ok = true;

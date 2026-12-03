@@ -4,7 +4,7 @@
 // rings hold positions ctx-1024..ctx-1 (zero keys/values) and the full caches are read up to ctx, so every
 // kernel does the work of a real append at that context; tokens are real text (the t5000 golden prompt), so the
 // expert routing is realistic. Each point: one warm-up run, then 3 timed runs inside the NVTX range p<T>_<ctx>
-// (nsys stats --filter-nvtx p<T>_<ctx> for its kernels). Runs only with INGINE_BENCH=1.
+// (nsys stats --filter-nvtx p<T>_<ctx> for its kernels). Runs only with OBLINFER_BENCH=1.
 #include "model/prefill.h"
 #include "model/runtime.h"
 #include "common/test_util.h"
@@ -20,19 +20,19 @@
 #include <utility>
 #include <vector>
 
-using namespace ingine;
-using namespace ingine::model;
-using namespace ingine::test;
+using namespace oblinfer;
+using namespace oblinfer::model;
+using namespace oblinfer::test;
 
 int main(int argc, char** argv) {
-  const char* on = std::getenv("INGINE_BENCH");
+  const char* on = std::getenv("OBLINFER_BENCH");
   if (!on || std::string(on) != "1") {
-    std::printf("skip: set INGINE_BENCH=1 to run the prefill profile\n");
+    std::printf("skip: set OBLINFER_BENCH=1 to run the prefill profile\n");
     return kSkip;
   }
   if (skip_without_gpu()) return kSkip;
-  const std::string model_dir = INGINE_MODEL_DIR;
-  std::ifstream gf(std::string(INGINE_GOLDEN_DIR) + "/model/abl_kv16_t5000.json");
+  const std::string model_dir = OBLINFER_MODEL_DIR;
+  std::ifstream gf(std::string(OBLINFER_GOLDEN_DIR) + "/model/abl_kv16_t5000.json");
   if (!std::ifstream(model_dir + "/config.json") || !gf) {
     std::printf("skip: no model or golden prompt\n");
     return kSkip;
@@ -52,9 +52,9 @@ int main(int argc, char** argv) {
   max_ctx = (max_ctx + 1023) / 1024 * 1024;
 
   cudaStream_t s;
-  INGINE_TEST_CUDA(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
+  OBLINFER_TEST_CUDA(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
   const Weights w = load_weights(model_dir, true, s);
-  const std::string abl_path = std::string(INGINE_SOURCE_DIR) + "/../ablation/inkling-2-mini-abliterated.safetensors";
+  const std::string abl_path = std::string(OBLINFER_SOURCE_DIR) + "/../ablation/inkling-2-mini-abliterated.safetensors";
   const Ablation abl = load_ablation(std::ifstream(abl_path) ? abl_path : std::string());
   State st = make_state(max_ctx, true);
   const int chunk = std::max(2048, max_t);
@@ -65,9 +65,9 @@ int main(int argc, char** argv) {
   for (int i = 0; i < chunk; ++i) ids[i] = text[i % text.size()];
   int32_t* d_ids = nullptr;
   float* d_logits = nullptr;
-  INGINE_TEST_CUDA(cudaMalloc(&d_ids, size_t(chunk) * 4));
-  INGINE_TEST_CUDA(cudaMalloc(&d_logits, size_t(UNPADDED_VOCAB) * 4));
-  INGINE_TEST_CUDA(cudaMemcpy(d_ids, ids.data(), size_t(chunk) * 4, cudaMemcpyHostToDevice));
+  OBLINFER_TEST_CUDA(cudaMalloc(&d_ids, size_t(chunk) * 4));
+  OBLINFER_TEST_CUDA(cudaMalloc(&d_logits, size_t(UNPADDED_VOCAB) * 4));
+  OBLINFER_TEST_CUDA(cudaMemcpy(d_ids, ids.data(), size_t(chunk) * 4, cudaMemcpyHostToDevice));
 
   cudaEvent_t e0, e1;
   cudaEventCreate(&e0), cudaEventCreate(&e1);
@@ -80,11 +80,11 @@ int main(int argc, char** argv) {
         rp[size_t(r) * WINDOW + slot] = p >= 0 ? p : -1;
       }
     auto run = [&] {
-      INGINE_TEST_CUDA(cudaMemcpyAsync(st.ring_pos.data, rp.data(), rp.size() * 8, cudaMemcpyHostToDevice, s));
+      OBLINFER_TEST_CUDA(cudaMemcpyAsync(st.ring_pos.data, rp.data(), rp.size() * 8, cudaMemcpyHostToDevice, s));
       pre.run(st, d_ids, T, ctx, d_logits, nullptr);
     };
     run();
-    INGINE_TEST_CUDA(cudaStreamSynchronize(s));
+    OBLINFER_TEST_CUDA(cudaStreamSynchronize(s));
     const std::string range = "p" + std::to_string(T) + "_" + std::to_string(ctx);
     nvtxRangePushA(range.c_str());
     float total = 0;
@@ -92,7 +92,7 @@ int main(int argc, char** argv) {
       cudaEventRecord(e0, s);
       run();
       cudaEventRecord(e1, s);
-      INGINE_TEST_CUDA(cudaEventSynchronize(e1));
+      OBLINFER_TEST_CUDA(cudaEventSynchronize(e1));
       float ms;
       cudaEventElapsedTime(&ms, e0, e1);
       total += ms;

@@ -6,7 +6,7 @@
 
 #include <stdexcept>
 
-namespace ingine::kernels::draft {
+namespace oblinfer::kernels::draft {
 namespace {
 
 // ---- top-k candidates ----------------------------------------------------------------------------------
@@ -467,4 +467,4 @@ void markov_finish(const std::int32_t* cand_idx, const float* cand_logits, const
              draft_logits, V, tokens, conf, qstats, p);
 }
 
-}  // namespace ingine::kernels::draft
+}  // namespace oblinfer::kernels::draft

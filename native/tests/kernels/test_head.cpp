@@ -11,15 +11,15 @@
 #include <algorithm>
 #include <numeric>
 
-using namespace ingine::test;
-namespace head = ingine::kernels::head;
+using namespace oblinfer::test;
+namespace head = oblinfer::kernels::head;
 
 namespace {
 
 constexpr int V = 200058;
 cudaStream_t g_stream = nullptr;
 
-void sync() { INGINE_TEST_CUDA(cudaStreamSynchronize(g_stream)); }
+void sync() { OBLINFER_TEST_CUDA(cudaStreamSynchronize(g_stream)); }
 
 // engine._probs in double (tokens tied with the last top-p token kept, as the kernel does)
 std::vector<double> probs_oracle(const std::vector<float>& logits, int n, const head::SamplingParams& p) {
@@ -201,16 +201,16 @@ bool test_fast_paths(Rng& rng) {
 
   // time per call, one row (plain decoding) and 8 rows (a verify call's probabilities)
   cudaEvent_t e0, e1;
-  INGINE_TEST_CUDA(cudaEventCreate(&e0));
-  INGINE_TEST_CUDA(cudaEventCreate(&e1));
+  OBLINFER_TEST_CUDA(cudaEventCreate(&e0));
+  OBLINFER_TEST_CUDA(cudaEventCreate(&e1));
   auto time_us = [&](auto&& call) {
     for (int i = 0; i < 10; ++i) call();
-    INGINE_TEST_CUDA(cudaEventRecord(e0, g_stream));
+    OBLINFER_TEST_CUDA(cudaEventRecord(e0, g_stream));
     for (int i = 0; i < 200; ++i) call();
-    INGINE_TEST_CUDA(cudaEventRecord(e1, g_stream));
-    INGINE_TEST_CUDA(cudaEventSynchronize(e1));
+    OBLINFER_TEST_CUDA(cudaEventRecord(e1, g_stream));
+    OBLINFER_TEST_CUDA(cudaEventSynchronize(e1));
     float ms = 0;
-    INGINE_TEST_CUDA(cudaEventElapsedTime(&ms, e0, e1));
+    OBLINFER_TEST_CUDA(cudaEventElapsedTime(&ms, e0, e1));
     return 1000.0 * ms / 200;
   };
   head::SamplerRng rt{1, 0};
@@ -219,8 +219,8 @@ bool test_fast_paths(Rng& rng) {
   const double t_p8 = time_us([&] { head::sampling_probs(dl.get(), 8, V, V, plain, p8.get(), g_stream); });
   const double t_m1 = time_us([&] { head::sample_from_probs(p8.get(), 1, V, V, rt, m8.get(), g_stream); });
   const double t_s1k = time_us([&] { head::sample(dl.get(), 1, V, V, {1.0f, 50, 0.95f}, rt, s8.get(), g_stream); });
-  INGINE_TEST_CUDA(cudaEventDestroy(e0));
-  INGINE_TEST_CUDA(cudaEventDestroy(e1));
+  OBLINFER_TEST_CUDA(cudaEventDestroy(e0));
+  OBLINFER_TEST_CUDA(cudaEventDestroy(e1));
   std::printf("INFO us per call: argmax 1 row %.1f, sample T=1 1 row %.1f, sampling_probs 8 rows %.1f, "
               "sample_from_probs 1 row %.1f, sample top-k/top-p (one-CTA path) %.1f\n",
               t_arg, t_s1, t_p8, t_m1, t_s1k);
@@ -268,16 +268,16 @@ bool test_fast_truncation(Rng& rng) {
     ok &= pass;
   }
   cudaEvent_t e0, e1;
-  INGINE_TEST_CUDA(cudaEventCreate(&e0));
-  INGINE_TEST_CUDA(cudaEventCreate(&e1));
+  OBLINFER_TEST_CUDA(cudaEventCreate(&e0));
+  OBLINFER_TEST_CUDA(cudaEventCreate(&e1));
   auto time_us = [&](auto&& call) {
     for (int i = 0; i < 10; ++i) call();
-    INGINE_TEST_CUDA(cudaEventRecord(e0, g_stream));
+    OBLINFER_TEST_CUDA(cudaEventRecord(e0, g_stream));
     for (int i = 0; i < 100; ++i) call();
-    INGINE_TEST_CUDA(cudaEventRecord(e1, g_stream));
-    INGINE_TEST_CUDA(cudaEventSynchronize(e1));
+    OBLINFER_TEST_CUDA(cudaEventRecord(e1, g_stream));
+    OBLINFER_TEST_CUDA(cudaEventSynchronize(e1));
     float ms = 0;
-    INGINE_TEST_CUDA(cudaEventElapsedTime(&ms, e0, e1));
+    OBLINFER_TEST_CUDA(cudaEventElapsedTime(&ms, e0, e1));
     return 1000.0 * ms / 100;
   };
   head::SamplerRng rt{1, 0};
@@ -285,8 +285,8 @@ bool test_fast_truncation(Rng& rng) {
   const double t1 = time_us([&] { head::sample(dl.get(), 1, V, V, topp, rt, s8.get(), g_stream); });
   const double t2 = time_us([&] { head::sample(dl.get(), 1, V, V, both, rt, s8.get(), g_stream); });
   const double t3 = time_us([&] { head::sampling_probs(dl.get(), 8, V, V, topp, p8.get(), g_stream); });
-  INGINE_TEST_CUDA(cudaEventDestroy(e0));
-  INGINE_TEST_CUDA(cudaEventDestroy(e1));
+  OBLINFER_TEST_CUDA(cudaEventDestroy(e0));
+  OBLINFER_TEST_CUDA(cudaEventDestroy(e1));
   std::printf("INFO us per call (multi-block truncation): sample top-p 1 row %.1f, top-k + top-p 1 row %.1f, "
               "sampling_probs top-p 8 rows %.1f\n",
               t1, t2, t3);
@@ -331,7 +331,7 @@ bool test_fast_distribution(Rng& rng) {
 
 int main() {
   if (skip_without_gpu()) return kSkip;
-  INGINE_TEST_CUDA(cudaStreamCreateWithFlags(&g_stream, cudaStreamNonBlocking));
+  OBLINFER_TEST_CUDA(cudaStreamCreateWithFlags(&g_stream, cudaStreamNonBlocking));
   Rng rng(31337);
   bool ok = test_argmax(rng);
   ok &= test_probs(rng, {1.0f, 0, 1.0f});
@@ -344,7 +344,7 @@ int main() {
   ok &= test_fast_paths(rng);
   ok &= test_fast_distribution(rng);
   ok &= test_fast_truncation(rng);
-  INGINE_TEST_CUDA(cudaStreamDestroy(g_stream));
+  OBLINFER_TEST_CUDA(cudaStreamDestroy(g_stream));
   std::printf("%s\n", ok ? "ALL PASS" : "SOME FAILED");
   return ok ? 0 : 1;
 }

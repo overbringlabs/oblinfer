@@ -7,7 +7,7 @@
 //         item's prompt for len(output) tokens at the temperature: sampled A/B, where forced acceptance by
 //         equality under-counts)
 #include "forced.h"
-#include "ingine/generator.h"
+#include "oblinfer/generator.h"
 #include "serve/cli.h"
 #include "text/chat.h"
 
@@ -129,8 +129,8 @@ double median(std::vector<double> v) {
 }
 
 std::string default_model_dir() {
-  if (const char* env = std::getenv("INGINE_MODEL_DIR")) return env;
-  return std::string(INGINE_REPO_DIR) + "/models/Inkling-2-Mini";
+  if (const char* env = std::getenv("OBLINFER_MODEL_DIR")) return env;
+  return std::string(OBLINFER_REPO_DIR) + "/models/Inkling-2-Mini";
 }
 
 }  // namespace
@@ -147,7 +147,7 @@ int main(int argc, char** argv) {
   std::string loopcd_mode = "off";
   double loopcd_omega = 0.5, loopcd_plausibility = 0.0;
   int loopcd_ref_pass = 1;
-  ingine::serve::ArgParser ap("oblinfer-bench",
+  oblinfer::serve::ArgParser ap("oblinfer-bench",
                               "End-to-end oblinfer speed: prefill tokens/s and greedy decode tokens/s for one request.");
   ap.option("--model-dir", "", "", &model_dir);
   ap.option("--backend", "{fast}", "", &backend, {"fast"});
@@ -209,9 +209,9 @@ int main(int argc, char** argv) {
   }
   int remote_lo = -1, remote_hi = -1;
   if (!remote_layers.empty()) {
-    if (!ingine::serve::parse_layer_range(remote_layers, ingine::model::EXPERT_RESIDENCY_LAYERS, &remote_lo, &remote_hi)) {
+    if (!oblinfer::serve::parse_layer_range(remote_layers, oblinfer::model::EXPERT_RESIDENCY_LAYERS, &remote_lo, &remote_hi)) {
       std::fprintf(stderr, "oblinfer-bench: error: --remote-layers takes LO-HI inside 0-%d, e.g. 0-19\n",
-                   ingine::model::EXPERT_RESIDENCY_LAYERS - 1);
+                   oblinfer::model::EXPERT_RESIDENCY_LAYERS - 1);
       return 2;
     }
     if (second_gpu < 0) {
@@ -223,9 +223,9 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "oblinfer-bench: error: --kv-split needs --second-gpu (the device the 3 heads run on)\n");
     return 2;
   }
-  if (expert_split < 0 || expert_split >= ingine::model::LAYER_EXPERTS) {
+  if (expert_split < 0 || expert_split >= oblinfer::model::LAYER_EXPERTS) {
     std::fprintf(stderr, "oblinfer-bench: error: --expert-split must be in 1..%d (or 0/omitted)\n",
-                 ingine::model::LAYER_EXPERTS - 1);
+                 oblinfer::model::LAYER_EXPERTS - 1);
     return 2;
   }
   if (expert_split && second_gpu < 0) {
@@ -256,7 +256,7 @@ int main(int argc, char** argv) {
     size_t free0 = 0, total = 0;
     cudaMemGetInfo(&free0, &total);
     const auto t0 = Clock::now();
-    ingine::model::RuntimeOptions options;
+    oblinfer::model::RuntimeOptions options;
     options.model_dir = model_dir;
     options.ablation = ablation;
     options.max_ctx = max_ctx;
@@ -271,45 +271,45 @@ int main(int argc, char** argv) {
     if (expert_split) options.expert_residency.split.fill(std::int16_t(expert_split));
     options.kv_split = kv_split;
     if (loopcd_mode == "recommended") {
-      options.loopcd = ingine::model::LoopCdOptions::recommended();
+      options.loopcd = oblinfer::model::LoopCdOptions::recommended();
       options.loopcd.omega = float(loopcd_omega);
       options.loopcd.omega_max = float(loopcd_omega);
       options.loopcd.reference_pass = loopcd_ref_pass;
       options.loopcd.plausibility = float(loopcd_plausibility);
     } else if (loopcd_mode == "hidden" || loopcd_mode == "logits") {
-      options.loopcd.mode = loopcd_mode == "hidden" ? ingine::model::LoopCdMode::Hidden : ingine::model::LoopCdMode::Logits;
+      options.loopcd.mode = loopcd_mode == "hidden" ? oblinfer::model::LoopCdMode::Hidden : oblinfer::model::LoopCdMode::Logits;
       options.loopcd.omega = float(loopcd_omega);
       options.loopcd.omega_max = float(loopcd_omega);
       options.loopcd.reference_pass = loopcd_ref_pass;
       options.loopcd.plausibility = float(loopcd_plausibility);
     }
-    auto gen = ingine::model::make_generator(options);
+    auto gen = oblinfer::model::make_generator(options);
     const double load_s = std::chrono::duration<double>(Clock::now() - t0).count();
     size_t free1 = 0;
     cudaMemGetInfo(&free1, &total);
     std::printf("load+capture %.1fs, GPU %.2f GB\n", load_s, double(free0 > free1 ? free0 - free1 : 0) / 1e9);
     std::fflush(stdout);
     if (!forced.empty()) {
-      std::printf("%s\n", ingine::bench::run_forced(*gen, forced, temperature, forced_skip, forced_items, forced_trace, forced_free).c_str());
+      std::printf("%s\n", oblinfer::bench::run_forced(*gen, forced, temperature, forced_skip, forced_items, forced_trace, forced_free).c_str());
       return 0;
     }
 
-    const auto fmt = ingine::text::ChatFormat::load(model_dir);
+    const auto fmt = oblinfer::text::ChatFormat::load(model_dir);
     const auto& tok = fmt.tokenizer();
     const std::vector<int32_t> stop = {*tok.token_id("<|content_model_end_sampling|>")};
 
     std::string json = "{";
     for (const auto& [name, prompt] : kPrompts) {
       if (long_prompt) break;
-      ingine::text::ChatOptions chat;
+      oblinfer::text::ChatOptions chat;
       chat.reasoning_effort = effort;
       const nlohmann::ordered_json messages = nlohmann::ordered_json::array({{{"role", "user"}, {"content", prompt}}});
       const std::vector<int32_t> ids = fmt.render(messages, nlohmann::ordered_json(), chat).ids;
       std::vector<double> rates;
-      ingine::model::GenerateStats st;
+      oblinfer::model::GenerateStats st;
       for (int r = 0; r < runs; ++r) {
         std::vector<int32_t> out;
-        ingine::model::Sampling sampling;
+        oblinfer::model::Sampling sampling;
         sampling.temperature = float(temperature);
         sampling.seed = uint64_t(r);
         // every run stops at the end-of-turn token: tokens after it are not what a request generates (and
@@ -386,10 +386,10 @@ int main(int argc, char** argv) {
                      long_prompt, tokens, max_ctx);
         return 2;
       }
-      ingine::model::Sampling greedy;
+      oblinfer::model::Sampling greedy;
       greedy.temperature = 0.0f;
-      std::vector<int32_t> gen_ids;  // INGINE_BENCH_IDS=1: the greedy ids, for an exact A/B of a kernel change
-      const ingine::model::GenerateStats st =
+      std::vector<int32_t> gen_ids;  // OBLINFER_BENCH_IDS=1: the greedy ids, for an exact A/B of a kernel change
+      const oblinfer::model::GenerateStats st =
           gen->generate(ids, tokens, greedy, {}, [&](std::span<const int32_t> t) {
             gen_ids.insert(gen_ids.end(), t.begin(), t.end());
             return true;
@@ -410,12 +410,12 @@ int main(int argc, char** argv) {
         std::printf(", %.2f tokens/verify", double(st.spec_accepted + st.spec_rounds) / st.spec_rounds);
       }
       std::printf(")\n");
-      if (std::getenv("INGINE_BENCH_IDS")) {
+      if (std::getenv("OBLINFER_BENCH_IDS")) {
         std::printf("ids:");
         for (int32_t id : gen_ids) std::printf(" %d", id);
         std::printf("\n");
       }
-      if (const char* pp = std::getenv("INGINE_BENCH_PROMPT_IDS")) {  // one int32 per token, little-endian
+      if (const char* pp = std::getenv("OBLINFER_BENCH_PROMPT_IDS")) {  // one int32 per token, little-endian
         if (std::FILE* f = std::fopen(pp, "wb")) {
           std::fwrite(ids.data(), sizeof(std::int32_t), ids.size(), f);
           std::fclose(f);

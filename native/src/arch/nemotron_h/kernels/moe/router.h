@@ -6,7 +6,7 @@
 
 #include <cuda_runtime.h>
 
-namespace ingine::arch::nemotron_h::kernels {
+namespace oblinfer::arch::nemotron_h::kernels {
 
 using nemotron_h::MoeBlockConfig;
 
@@ -15,4 +15,4 @@ using nemotron_h::MoeBlockConfig;
 void route_moe(const void* gate, const void* bias, const void* x, int tokens, int hidden,
                const MoeBlockConfig& cfg, int* ids, float* weights, cudaStream_t stream);
 
-}  // namespace ingine::arch::nemotron_h::kernels
+}  // namespace oblinfer::arch::nemotron_h::kernels

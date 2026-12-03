@@ -37,11 +37,11 @@
 #include <string>
 #include <vector>
 
-using namespace ingine::test;
+using namespace oblinfer::test;
 
 namespace {
 
-namespace bk = ingine::arch::qwen38::kernels;
+namespace bk = oblinfer::arch::qwen38::kernels;
 
 constexpr int H = bk::ATTN_HEADS;      // 24 query heads in a cache, 12 per card
 constexpr int KV = bk::ATTN_KV_HEADS;  // 4
@@ -267,21 +267,21 @@ struct Fixture {
     for (auto& v : hq) v = float(rng.unit() * 2.0 - 1.0);
     for (auto& v : hk) v = float(rng.unit() * 2.0 - 1.0);
     for (auto& v : hv) v = float(rng.unit() * 2.0 - 1.0);
-    INGINE_TEST_CUDA(cudaMalloc(&dq, hq.size() * sizeof(float)));
-    INGINE_TEST_CUDA(cudaMalloc(&dk, hk.size() * sizeof(float)));
-    INGINE_TEST_CUDA(cudaMalloc(&dv, hv.size() * sizeof(float)));
-    INGINE_TEST_CUDA(cudaMalloc(&dout, hq.size() * sizeof(float)));
-    INGINE_TEST_CUDA(cudaMalloc(&dout_pair, hq.size() * sizeof(float)));
-    INGINE_TEST_CUDA(cudaMalloc(&dout_mma, hq.size() * sizeof(float)));
-    INGINE_TEST_CUDA(cudaMalloc(&kc, planes.k.size()));
-    INGINE_TEST_CUDA(cudaMalloc(&vc, planes.v.size()));
-    INGINE_TEST_CUDA(
+    OBLINFER_TEST_CUDA(cudaMalloc(&dq, hq.size() * sizeof(float)));
+    OBLINFER_TEST_CUDA(cudaMalloc(&dk, hk.size() * sizeof(float)));
+    OBLINFER_TEST_CUDA(cudaMalloc(&dv, hv.size() * sizeof(float)));
+    OBLINFER_TEST_CUDA(cudaMalloc(&dout, hq.size() * sizeof(float)));
+    OBLINFER_TEST_CUDA(cudaMalloc(&dout_pair, hq.size() * sizeof(float)));
+    OBLINFER_TEST_CUDA(cudaMalloc(&dout_mma, hq.size() * sizeof(float)));
+    OBLINFER_TEST_CUDA(cudaMalloc(&kc, planes.k.size()));
+    OBLINFER_TEST_CUDA(cudaMalloc(&vc, planes.v.size()));
+    OBLINFER_TEST_CUDA(
         cudaMalloc(&partial, sizeof(bk::BatchSplitState) * kHeadsPerCard * kSplitMax));
-    INGINE_TEST_CUDA(cudaMemcpy(dq, hq.data(), hq.size() * sizeof(float), cudaMemcpyHostToDevice));
-    INGINE_TEST_CUDA(cudaMemcpy(dk, hk.data(), hk.size() * sizeof(float), cudaMemcpyHostToDevice));
-    INGINE_TEST_CUDA(cudaMemcpy(dv, hv.data(), hv.size() * sizeof(float), cudaMemcpyHostToDevice));
-    INGINE_TEST_CUDA(cudaMemcpy(kc, planes.k.data(), planes.k.size(), cudaMemcpyHostToDevice));
-    INGINE_TEST_CUDA(cudaMemcpy(vc, planes.v.data(), planes.v.size(), cudaMemcpyHostToDevice));
+    OBLINFER_TEST_CUDA(cudaMemcpy(dq, hq.data(), hq.size() * sizeof(float), cudaMemcpyHostToDevice));
+    OBLINFER_TEST_CUDA(cudaMemcpy(dk, hk.data(), hk.size() * sizeof(float), cudaMemcpyHostToDevice));
+    OBLINFER_TEST_CUDA(cudaMemcpy(dv, hv.data(), hv.size() * sizeof(float), cudaMemcpyHostToDevice));
+    OBLINFER_TEST_CUDA(cudaMemcpy(kc, planes.k.data(), planes.k.size(), cudaMemcpyHostToDevice));
+    OBLINFER_TEST_CUDA(cudaMemcpy(vc, planes.v.data(), planes.v.size(), cudaMemcpyHostToDevice));
   }
 
   void release() {
@@ -327,22 +327,22 @@ struct Fixture {
   std::vector<float> run(int n, int pos0, int splits, int path) const {
     bk::BatchAttnArgs a = args(n, pos0, splits);
     a.out = path == 1 ? dout_pair : (path == 2 ? dout_mma : dout);
-    INGINE_TEST_CUDA(cudaMemset(a.out, 0, std::size_t(kBatch) * H * D * sizeof(float)));
+    OBLINFER_TEST_CUDA(cudaMemset(a.out, 0, std::size_t(kBatch) * H * D * sizeof(float)));
     const cudaError_t err = path == 1   ? bk::batch_attention_pair(a, nullptr)
                             : path == 2 ? bk::batch_attention_mma(a, nullptr)
                                         : bk::batch_attention(a, nullptr);
-    INGINE_CHECK(err == cudaSuccess);
-    INGINE_TEST_CUDA(cudaDeviceSynchronize());
+    OBLINFER_CHECK(err == cudaSuccess);
+    OBLINFER_TEST_CUDA(cudaDeviceSynchronize());
     std::vector<float> got(std::size_t(n) * H * D);
-    INGINE_TEST_CUDA(cudaMemcpy(got.data(), a.out, got.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    OBLINFER_TEST_CUDA(cudaMemcpy(got.data(), a.out, got.size() * sizeof(float), cudaMemcpyDeviceToHost));
     return got;
   }
 
   // The bytes the device holds after a store: the oracle's input.
   Planes read_back() const {
     Planes p = planes;
-    INGINE_TEST_CUDA(cudaMemcpy(p.k.data(), kc, p.k.size(), cudaMemcpyDeviceToHost));
-    INGINE_TEST_CUDA(cudaMemcpy(p.v.data(), vc, p.v.size(), cudaMemcpyDeviceToHost));
+    OBLINFER_TEST_CUDA(cudaMemcpy(p.k.data(), kc, p.k.size(), cudaMemcpyDeviceToHost));
+    OBLINFER_TEST_CUDA(cudaMemcpy(p.v.data(), vc, p.v.size(), cudaMemcpyDeviceToHost));
     return p;
   }
 };
@@ -638,7 +638,7 @@ void width_identity() {
 int main() {
   if (skip_without_gpu()) return kSkip;
   if (!have_sm120()) return kSkip;
-  INGINE_TEST_CUDA(cudaSetDevice(0));
+  OBLINFER_TEST_CUDA(cudaSetDevice(0));
 
   correctness_small();
   correctness_tail();

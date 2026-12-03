@@ -14,9 +14,9 @@
 #include <filesystem>
 #include <string>
 
-using namespace ingine;
-using namespace ingine::model;
-using ingine::test::bf16_to_float;
+using namespace oblinfer;
+using namespace oblinfer::model;
+using oblinfer::test::bf16_to_float;
 
 namespace {
 
@@ -39,13 +39,13 @@ std::vector<float> host_values(const SafetensorsModel& m, const std::string& nam
 template <class T>
 std::vector<T> download(const void* p, std::size_t n) {
   std::vector<T> h(n);
-  INGINE_TEST_CUDA(cudaMemcpy(h.data(), p, n * sizeof(T), cudaMemcpyDeviceToHost));
+  OBLINFER_TEST_CUDA(cudaMemcpy(h.data(), p, n * sizeof(T), cudaMemcpyDeviceToHost));
   return h;
 }
 
 bool check_layer(const SafetensorsModel& m, int l, cudaStream_t stream) {
   std::vector<DeviceBuffer> storage;
-  const Layer layer = load_layer(INGINE_MODEL_DIR, l, true, stream, storage);
+  const Layer layer = load_layer(OBLINFER_MODEL_DIR, l, true, stream, storage);
   const std::string p = "model.llm.layers." + std::to_string(l) + ".";
   bool ok = true;
   auto expect = [&](bool c, const std::string& what) {
@@ -65,7 +65,7 @@ bool check_layer(const SafetensorsModel& m, int l, cudaStream_t stream) {
   DeviceBuffer deq(std::size_t(R) * H * 2);
   kernels::dense::dequant_rows(layer.wproj.w.data, static_cast<const float*>(layer.wproj.scale.data), R, H,
                                static_cast<__nv_bfloat16*>(deq.p), stream);
-  INGINE_TEST_CUDA(cudaStreamSynchronize(stream));
+  OBLINFER_TEST_CUDA(cudaStreamSynchronize(stream));
   const auto got = download<__nv_bfloat16>(deq.p, std::size_t(R) * H);
   const auto scale = download<float>(layer.wproj.scale.data, R);
   const char* names[NUM_SEGS] = {"attn.wq_du.weight",        "attn.gate_attn.weight",     "attn.wr_du.weight",
@@ -150,22 +150,22 @@ bool check_layer(const SafetensorsModel& m, int l, cudaStream_t stream) {
 }  // namespace
 
 int main() {
-  if (ingine::test::skip_without_gpu()) return ingine::test::kSkip;
-  if (!std::filesystem::exists(std::filesystem::path(INGINE_MODEL_DIR) / "model.safetensors.index.json")) {
-    std::printf("skip: no model at %s\n", INGINE_MODEL_DIR);
-    return ingine::test::kSkip;
+  if (oblinfer::test::skip_without_gpu()) return oblinfer::test::kSkip;
+  if (!std::filesystem::exists(std::filesystem::path(OBLINFER_MODEL_DIR) / "model.safetensors.index.json")) {
+    std::printf("skip: no model at %s\n", OBLINFER_MODEL_DIR);
+    return oblinfer::test::kSkip;
   }
   std::size_t free = 0, total = 0;
-  INGINE_TEST_CUDA(cudaMemGetInfo(&free, &total));
+  OBLINFER_TEST_CUDA(cudaMemGetInfo(&free, &total));
   if (free < (std::size_t(3) << 29)) {
     std::printf("skip: %.2f GB of GPU memory free, need 1.5\n", double(free) / (1 << 30));
-    return ingine::test::kSkip;
+    return oblinfer::test::kSkip;
   }
   cudaStream_t stream;
-  INGINE_TEST_CUDA(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
-  const SafetensorsModel m(INGINE_MODEL_DIR);
+  OBLINFER_TEST_CUDA(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+  const SafetensorsModel m(OBLINFER_MODEL_DIR);
   bool ok = true;
   for (int l : {5, 6, 20}) ok &= check_layer(m, l, stream);
-  INGINE_TEST_CUDA(cudaStreamDestroy(stream));
+  OBLINFER_TEST_CUDA(cudaStreamDestroy(stream));
   return ok ? 0 : 1;
 }

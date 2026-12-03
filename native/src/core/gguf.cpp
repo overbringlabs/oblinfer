@@ -10,7 +10,7 @@
 #include <cstring>
 #include <stdexcept>
 
-namespace ingine {
+namespace oblinfer {
 namespace {
 
 constexpr std::uint64_t kAlignDefault = 32;
@@ -335,4 +335,4 @@ void GgufFile::read(const GgufTensor& t, void* dst) const {
     }
 }
 
-} // namespace ingine
+} // namespace oblinfer

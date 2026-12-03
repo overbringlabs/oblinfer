@@ -6,7 +6,7 @@
 
 #include <vector>
 
-namespace ingine::arch::nemotron_h::kernels {
+namespace oblinfer::arch::nemotron_h::kernels {
 namespace {
 
 __global__ void relu2_kernel(const float* __restrict__ x, float* __restrict__ y, int n) {
@@ -23,7 +23,7 @@ __global__ void axpy_kernel(float* __restrict__ out, const float* __restrict__ p
 }
 
 void gemv(const PackedWeights& p, int rows, int cols, const float* x, float* y, cudaStream_t stream) {
-  ingine::kernels::quant::Nvfp4GemvArgs a;
+  oblinfer::kernels::quant::Nvfp4GemvArgs a;
   a.w = static_cast<const std::uint8_t*>(p.w);
   a.scales = static_cast<const std::uint8_t*>(p.scales);
   a.scale = p.scale;
@@ -31,7 +31,7 @@ void gemv(const PackedWeights& p, int rows, int cols, const float* x, float* y, 
   a.y = y;
   a.rows = rows;
   a.cols = cols;
-  ingine::kernels::quant::nvfp4_gemv(a, stream);
+  oblinfer::kernels::quant::nvfp4_gemv(a, stream);
 }
 
 void relu2(const float* x, float* y, int n, cudaStream_t stream) {
@@ -95,4 +95,4 @@ void moe_step(const MoeStepArgs& args, cudaStream_t stream) {
   cudaFreeAsync(down, stream);
 }
 
-}  // namespace ingine::arch::nemotron_h::kernels
+}  // namespace oblinfer::arch::nemotron_h::kernels

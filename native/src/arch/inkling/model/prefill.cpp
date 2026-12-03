@@ -16,7 +16,7 @@
 #include "model/prefill.h"
 
 #include "core/device.h"
-#include "ingine/generator.h"
+#include "oblinfer/generator.h"
 #include "kernels/dense/dense.h"
 #include "kernels/prefill/prefill.h"
 #include "model/model_kernels.h"
@@ -27,7 +27,7 @@
 #include <string>
 #include <vector>
 
-namespace ingine::model {
+namespace oblinfer::model {
 namespace pk = kernels::prefill;
 namespace dense = kernels::dense;
 
@@ -81,7 +81,7 @@ struct BindDevice {
 // nsys 2026-12-03: 48×113 MB ran back-to-back, 1% overlap with GPU0 compute. Default 8; 1 = old path.
 int hop_parts(int T) {
   static const int forced = [] {
-    const char* e = std::getenv("INGINE_HOP_PARTS");
+    const char* e = std::getenv("OBLINFER_HOP_PARTS");
     const int v = e ? std::atoi(e) : 0;
     return v >= 1 && v <= 8 ? v : 0;
   }();
@@ -96,8 +96,8 @@ int hop_parts(int T) {
 enum class HopReturn { F16, F32, Exact };
 HopReturn hop_return_mode() {
   static const HopReturn mode = [] {
-    if (const char* c = std::getenv("INGINE_HOP_COMPACT"); c && c[0] == '0') return HopReturn::Exact;
-    if (const char* e = std::getenv("INGINE_HOP_RETURN")) {
+    if (const char* c = std::getenv("OBLINFER_HOP_COMPACT"); c && c[0] == '0') return HopReturn::Exact;
+    if (const char* e = std::getenv("OBLINFER_HOP_RETURN")) {
       const std::string s(e);
       if (s == "exact" || s == "0") return HopReturn::Exact;
       if (s == "f32") return HopReturn::F32;
@@ -110,10 +110,10 @@ HopReturn hop_return_mode() {
 
 // Native sm_120a FP8 E4M3 dense GEMM (wproj/wo) for prefill chunks (T >= 64, T % 16 == 0).
 // Quality-gated on Inkling-2-Mini (1024-tok multi-slice PPL -1.05%, mean KL 1.86e-2, 96.7% top-1, 100% top-5).
-// Default ON; set INGINE_PREFILL_FP8_DENSE=0 to force BF16 dequant+GEMM.
+// Default ON; set OBLINFER_PREFILL_FP8_DENSE=0 to force BF16 dequant+GEMM.
 bool fp8_dense_prefill() {
   static const bool on = [] {
-    const char* e = std::getenv("INGINE_PREFILL_FP8_DENSE");
+    const char* e = std::getenv("OBLINFER_PREFILL_FP8_DENSE");
     return !(e && e[0] == '0');
   }();
   return on;
@@ -122,10 +122,10 @@ bool fp8_dense_prefill() {
 // Native sm_120a NVFP4 mxf4nvf4 m16n8k64 MoE wgemm + pre-quantized 3.55x smaller xm hop (T >= 32).
 // Quality-gated on Inkling-2-Mini (1024-tok multi-slice PPL -1.28%, mean KL 2.31e-2, 96.2% top-1, 100% top-5;
 // combined with FP8 dense: PPL -1.01%, mean KL 3.21e-2, 96.7% top-1, 99.9% top-5, identical DSpark acceptance).
-// Default ON; set INGINE_PREFILL_NVFP4_MOE=0 to force BF16 dequant+MMA.
+// Default ON; set OBLINFER_PREFILL_NVFP4_MOE=0 to force BF16 dequant+MMA.
 bool nvfp4_moe_prefill() {
   static const bool on = [] {
-    const char* e = std::getenv("INGINE_PREFILL_NVFP4_MOE");
+    const char* e = std::getenv("OBLINFER_PREFILL_NVFP4_MOE");
     return !(e && e[0] == '0');
   }();
   return on;
@@ -133,7 +133,7 @@ bool nvfp4_moe_prefill() {
 
 bool hop_compact() {
   static const bool off = [] {
-    const char* e = std::getenv("INGINE_HOP_COMPACT");
+    const char* e = std::getenv("OBLINFER_HOP_COMPACT");
     return e && e[0] == '0';
   }();
   return !off;
@@ -967,7 +967,7 @@ void Prefiller::expert_split_hop(const Experts& ex, int T, cudaStream_t stream) 
   // 64/64 (ExpertResidency split 64): experts [0, split) run here and [split, 128) on the second device.
   // xm_ is already streaming on hop_copy_stream_ -> hop_stream_ (started before router+topk+route).
   // Work lists copy on hop_copy_stream_ so GPU0 launches wgemm immediately without any copy stall.
-  // Return path (INGINE_HOP_RETURN):
+  // Return path (OBLINFER_HOP_RETURN):
   //   f16 (default): GPU1 partial-combines its owned slots into FP16 [T, H] (14 MB @3072, 4x smaller than pairs),
   //                  GPU0 partial-combines its own into FP32 [T, H] while GPU1 copies back, then sums -> BF16.
   //   f32          : same with FP32 [T, H] (28 MB).
@@ -1089,7 +1089,7 @@ void Prefiller::expert_split_hop(const Experts& ex, int T, cudaStream_t stream) 
     return;
   }
 
-  // Exact slot-ordered path (INGINE_HOP_RETURN=exact or INGINE_HOP_COMPACT=0)
+  // Exact slot-ordered path (OBLINFER_HOP_RETURN=exact or OBLINFER_HOP_COMPACT=0)
   const bool compact = hop_compact();
   int rank_base = -1;
   if (compact) {
@@ -1271,4 +1271,4 @@ void Prefiller::full_attn_split(State& st, const Layer& layer, pk::AttnPrepParam
   CUDA_CHECK(cudaEventRecord(kv_consumed_, stream));
 }
 
-}  // namespace ingine::model
+}  // namespace oblinfer::model

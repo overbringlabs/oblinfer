@@ -1,6 +1,6 @@
-# ingine decode kernels: contracts
+# oblinfer decode kernels: contracts
 
-ingine runs Inkling-2-Mini on Blackwell (`sm_120a`): one RTX 5090 (32 GB, ~1.79 TB/s), or two 16 GB cards
+oblinfer runs Inkling-2-Mini on Blackwell (`sm_120a`): one RTX 5090 (32 GB, ~1.79 TB/s), or two 16 GB cards
 (2× RTX 5070 Ti or 2× RTX 5060 Ti) with expert-parallel and KV-head split across them — no NVLink or P2P, so
 cross-device work moves through pinned host memory. The contracts below hold on either layout. The decode step
 (one token, or up to 8 consecutive tokens for speculative verification) is a fixed sequence of custom kernels
@@ -9,7 +9,7 @@ expert split decodes eagerly instead — see `native/DESIGN.md`). This file is t
 kernels (`src/arch/inkling/{moe,attn,dense}`) and the host code. The prefill (`src/arch/inkling/prefill`) and the DSpark
 drafter (`src/arch/inkling/draft`) compute the same model math; their headers document their own precision.
 
-The kernels were written as PyTorch extensions, qualified against ingine's PyTorch model (FP32 activations, BF16
+The kernels were written as PyTorch extensions, qualified against oblinfer's PyTorch model (FP32 activations, BF16
 matrix inputs; itself checked against the transformers reference) and then ported unchanged to C++ launchers.
 That engine was removed once the C++ engine matched it; it is in the history up to commit 44bc891 (`engine/`).
 Weight layouts and the visit plan are in `src/arch/inkling/model_data.h` and `src/arch/inkling/weights.cpp`.
@@ -26,7 +26,7 @@ Weight layouts and the visit plan are in `src/arch/inkling/model_data.h` and `sr
 
 ## Conventions (all kernels)
 
-* One static library per area: `src/arch/inkling/<area>/` -> `ingine_kernels_<area>`, raw-pointer launchers declared
+* One static library per area: `src/arch/inkling/<area>/` -> `oblinfer_kernels_<area>`, raw-pointer launchers declared
   in `<area>.h`.
 * Every launcher takes preallocated outputs and workspaces and a stream, never allocates, never synchronises, and
   reads positions/lengths from device memory, so it can be captured in a CUDA graph and replayed with different

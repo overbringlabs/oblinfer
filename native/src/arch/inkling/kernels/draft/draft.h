@@ -1,4 +1,4 @@
-// DSpark drafter kernels (engine/ingine/dspark.py) and the speculative acceptance helpers of
+// DSpark drafter kernels (engine/oblinfer/dspark.py) and the speculative acceptance helpers of
 // engine.Engine._accept. Raw-pointer launchers on `stream`; they never allocate or synchronise and read
 // every per-call value (anchor, position, temperature, commit rows, RNG draw) from device memory, so all
 // of them are CUDA-graph capturable. Shapes are row-major (Python order). Rounding points follow dspark.py
@@ -16,7 +16,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace ingine::kernels::draft {
+namespace oblinfer::kernels::draft {
 
 inline constexpr int H = 2304;
 inline constexpr int HEADS = 24, KV_HEADS = 8, HEAD_DIM = 128;
@@ -227,4 +227,4 @@ void sampled_accept(const float* p, const float* draft_logits, int V, const std:
                     float temperature, const float* qstats, const float* u, float* ws, float* resid,
                     AcceptResult* out, cudaStream_t stream);
 
-}  // namespace ingine::kernels::draft
+}  // namespace oblinfer::kernels::draft

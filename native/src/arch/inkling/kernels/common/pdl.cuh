@@ -1,4 +1,4 @@
-// Adapted from fngine (github.com/satellitedown/fngine, Apache-2.0) for ingine.
+// Adapted from fngine (github.com/satellitedown/fngine, Apache-2.0) for oblinfer.
 #pragma once
 
 // Programmatic dependent launch (PDL) for the decode/verify kernel chain.
@@ -34,7 +34,7 @@
 
 #include <utility>
 
-namespace ingine::kernels {
+namespace oblinfer::kernels {
 
 __device__ __forceinline__ void pdl_trigger() { asm volatile("griddepcontrol.launch_dependents;"); }
 
@@ -72,4 +72,4 @@ cudaError_t pdl_launch(void (*kernel)(Params...), dim3 grid, dim3 block, std::si
     return cudaLaunchKernelEx(&cfg, kernel, std::forward<Args>(args)...);
 }
 
-} // namespace ingine::kernels
+} // namespace oblinfer::kernels

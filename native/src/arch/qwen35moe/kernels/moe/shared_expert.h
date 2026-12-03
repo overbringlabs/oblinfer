@@ -14,7 +14,7 @@
 
 #include "arch/qwen35moe/kernels/moe/moe_apply.h"
 
-namespace ingine::arch::qwen35moe::kernels {
+namespace oblinfer::arch::qwen35moe::kernels {
 
 struct SharedExpertArgs {
   quant::Nvfp4GemvArgs gate;         // [MOE_INTER, MOE_HIDDEN]
@@ -33,4 +33,4 @@ cudaError_t shared_expert(const SharedExpertArgs& args, cudaStream_t stream);
 cudaError_t scale_sigmoid_dot(float* y, const __nv_bfloat16* w, const float* x, int n, cudaStream_t stream);
 void scale_sigmoid_dot_cpu(float* y, const __nv_bfloat16* w, const float* x, int n);
 
-}  // namespace ingine::arch::qwen35moe::kernels
+}  // namespace oblinfer::arch::qwen35moe::kernels

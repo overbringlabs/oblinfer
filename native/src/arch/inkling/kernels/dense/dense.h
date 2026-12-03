@@ -12,7 +12,7 @@
 
 #include <cstdint>
 
-namespace ingine::kernels::dense {
+namespace oblinfer::kernels::dense {
 
 // A weight matrix [rows, K]: BF16 rows (scale == nullptr) or float8_e4m3fn rows with fp32 per-row scales.
 struct Matrix {
@@ -100,4 +100,4 @@ void message_gates(const float* h, bool h_shared, const float* msg, int G, int M
 void embed(const std::int64_t* token, int M, const __nv_bfloat16* table, const float* norm_w, float* out,
            bool pdl, cudaStream_t stream);
 
-}  // namespace ingine::kernels::dense
+}  // namespace oblinfer::kernels::dense

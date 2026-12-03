@@ -6,7 +6,7 @@
 #include <cstdint>
 #include <vector>
 
-namespace ingine::arch::nemotron_h {
+namespace oblinfer::arch::nemotron_h {
 
 struct DeviceSpan {
   int cuda_device = 0;
@@ -20,4 +20,4 @@ struct WeightBlock {
   PlacementPlan plan;
 };
 
-}  // namespace ingine::arch::nemotron_h
+}  // namespace oblinfer::arch::nemotron_h

@@ -1,7 +1,7 @@
 // One-request generator for the Nemotron-H pack. The prompt is prefilled in chunks, then the last token is
 // stepped for logits; spec rounds draft a DFlash block (or one MTP token) and verify greedily against the
 // trunk before emitting. No conversation reuse, image input or expert parallelism in this pack yet.
-#include "ingine/generator.h"
+#include "oblinfer/generator.h"
 
 #include "arch/nemotron_h/model/config.h"
 #include "arch/nemotron_h/model/decoder.h"
@@ -28,10 +28,10 @@
 #include <utility>
 #include <vector>
 
-namespace ingine::model {
+namespace oblinfer::model {
 namespace {
 
-using namespace ingine::arch::nemotron_h;
+using namespace oblinfer::arch::nemotron_h;
 using Clock = std::chrono::steady_clock;
 
 double elapsed(Clock::time_point from) {
@@ -54,7 +54,7 @@ class Sampler {
         rng_(sampling.seed ? *sampling.seed : std::random_device{}()) {}
 
   int32_t draw(const std::vector<float>& logits) {
-    if (greedy_) return ::ingine::kernels::dense::argmax_cpu(logits.data(), static_cast<int>(logits.size()));
+    if (greedy_) return ::oblinfer::kernels::dense::argmax_cpu(logits.data(), static_cast<int>(logits.size()));
     std::vector<int> ids(logits.size());
     std::iota(ids.begin(), ids.end(), 0);
     if (top_k_ > 0 && top_k_ < static_cast<int>(ids.size())) {
@@ -270,4 +270,4 @@ std::unique_ptr<Generator> make_generator(const RuntimeOptions& options) {
   return std::make_unique<NemotronGenerator>(options);
 }
 
-}  // namespace ingine::model
+}  // namespace oblinfer::model

@@ -13,7 +13,7 @@
 
 #include <cstdint>
 
-namespace ingine::arch::lfm3 {
+namespace oblinfer::arch::lfm3 {
 
 struct Q8GemvArgs {
   const std::int8_t* w = nullptr;     // [rows, cols]
@@ -53,4 +53,4 @@ struct Q8GemmArgs {
 cudaError_t q8_gemm(const Q8GemmArgs& args, cudaStream_t stream);
 void q8_gemm_cpu(const Q8GemmArgs& args);
 
-} // namespace ingine::arch::lfm3
+} // namespace oblinfer::arch::lfm3

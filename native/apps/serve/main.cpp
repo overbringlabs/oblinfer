@@ -1,8 +1,8 @@
-// oblinfer: the OpenAI-compatible chat completions server (flags and defaults of `python -m ingine.server`).
+// oblinfer: the OpenAI-compatible chat completions server (flags and defaults of `python -m oblinfer.server`).
 #include "engine/fake_generator.h"
 #include "engine/log.h"
 #include "image/image.h"
-#include "ingine/generator.h"
+#include "oblinfer/generator.h"
 #include "serve/chat_server.h"
 #include "serve/cli.h"
 #include "text/chat.h"
@@ -47,9 +47,9 @@ int tokenizer_max_length(const std::filesystem::path& model_dir) {
 }
 
 // Sampling of requests that omit temperature / top_p / top_k: generation_config.json's values where present,
-// else ingine's defaults (temperature 1, no top-p, no top-k).
-ingine::model::Sampling generation_defaults(const std::filesystem::path& model_dir) {
-  ingine::model::Sampling s;
+// else oblinfer's defaults (temperature 1, no top-p, no top-k).
+oblinfer::model::Sampling generation_defaults(const std::filesystem::path& model_dir) {
+  oblinfer::model::Sampling s;
   std::ifstream in(model_dir / "generation_config.json");
   if (!in) return s;
   try {
@@ -81,11 +81,11 @@ int main(int argc, char** argv) {
   double temperature = -1, top_p = -1;
   int top_k = -1;
 
-  ingine::serve::ArgParser ap("oblinfer", "OpenAI-compatible chat completions server for oblinfer.");
+  oblinfer::serve::ArgParser ap("oblinfer", "OpenAI-compatible chat completions server for oblinfer.");
   ap.option("--model-dir", "", "checkpoint dir (tokenizer + chat template)", &model_dir, {}, true);
   ap.option("--host", "", "", &host);
   ap.option("--port", "", "", &port);
-  ap.flag("--engine", "serve the model with ingine", &engine);
+  ap.flag("--engine", "serve the model with oblinfer", &engine);
   ap.flag("--fake", "serve canned outputs (FakeGenerator)", &fake);
   ap.exclusive({"--engine", "--fake"}, true);
   ap.option("--ablation", "", "ablation file (safetensors) applied at every visit", &ablation);
@@ -169,10 +169,10 @@ int main(int argc, char** argv) {
   }
   int remote_lo = -1, remote_hi = -1;
   if (!remote_layers.empty()) {
-    if (!ingine::serve::parse_layer_range(remote_layers, ingine::model::EXPERT_RESIDENCY_LAYERS, &remote_lo,
+    if (!oblinfer::serve::parse_layer_range(remote_layers, oblinfer::model::EXPERT_RESIDENCY_LAYERS, &remote_lo,
                                           &remote_hi)) {
       std::cerr << "oblinfer: error: --remote-layers takes LO-HI inside 0-"
-                << ingine::model::EXPERT_RESIDENCY_LAYERS - 1 << ", e.g. 0-19\n";
+                << oblinfer::model::EXPERT_RESIDENCY_LAYERS - 1 << ", e.g. 0-19\n";
       return 2;
     }
     if (second_gpu < 0) {
@@ -184,8 +184,8 @@ int main(int argc, char** argv) {
     std::cerr << "oblinfer: error: --kv-split needs --second-gpu (the device the 4 remote KV heads run on)\n";
     return 2;
   }
-  if (expert_split < 0 || expert_split >= ingine::model::LAYER_EXPERTS) {
-    std::cerr << "oblinfer: error: --expert-split must be in 1.." << (ingine::model::LAYER_EXPERTS - 1)
+  if (expert_split < 0 || expert_split >= oblinfer::model::LAYER_EXPERTS) {
+    std::cerr << "oblinfer: error: --expert-split must be in 1.." << (oblinfer::model::LAYER_EXPERTS - 1)
               << " (or 0/omitted)\n";
     return 2;
   }
@@ -214,23 +214,23 @@ int main(int argc, char** argv) {
     return 2;
   }
 
-  auto& log = ingine::engine::server_log();
-  if (!ingine::engine::set_log_level(log_level)) {
+  auto& log = oblinfer::engine::server_log();
+  if (!oblinfer::engine::set_log_level(log_level)) {
     std::cerr << "oblinfer: error: unknown level: '" << log_level << "'\n";
     return 2;
   }
   std::signal(SIGPIPE, SIG_IGN);
 
   try {
-    const ingine::text::ChatFormat fmt = ingine::text::ChatFormat::load(model_dir);
-    std::unique_ptr<ingine::model::Generator> generator;
+    const oblinfer::text::ChatFormat fmt = oblinfer::text::ChatFormat::load(model_dir);
+    std::unique_ptr<oblinfer::model::Generator> generator;
     if (fake) {
-      generator = std::make_unique<ingine::engine::FakeGenerator>(
-          fmt.tokenizer(), "Inkling-2-Mini-fake", tokenizer_max_length(model_dir), ingine::engine::FakeGenerator::Responder{},
+      generator = std::make_unique<oblinfer::engine::FakeGenerator>(
+          fmt.tokenizer(), "Inkling-2-Mini-fake", tokenizer_max_length(model_dir), oblinfer::engine::FakeGenerator::Responder{},
           fake_delay);
     } else {
-#ifdef INGINE_WITH_MODEL
-      ingine::model::RuntimeOptions options;
+#ifdef OBLINFER_WITH_MODEL
+      oblinfer::model::RuntimeOptions options;
       options.model_dir = model_dir;
       options.ablation = ablation;
       options.max_ctx = max_ctx;
@@ -248,31 +248,31 @@ int main(int argc, char** argv) {
       if (expert_split) options.expert_residency.split.fill(std::int16_t(expert_split));
       options.kv_split = kv_split;
       if (loopcd_mode == "recommended") {
-        options.loopcd = ingine::model::LoopCdOptions::recommended();
+        options.loopcd = oblinfer::model::LoopCdOptions::recommended();
         options.loopcd.omega = float(loopcd_omega);
         options.loopcd.omega_max = float(loopcd_omega);
         options.loopcd.reference_pass = loopcd_ref_pass;
         options.loopcd.plausibility = float(loopcd_plausibility);
       } else if (loopcd_mode == "hidden" || loopcd_mode == "logits") {
-        options.loopcd.mode = loopcd_mode == "hidden" ? ingine::model::LoopCdMode::Hidden : ingine::model::LoopCdMode::Logits;
+        options.loopcd.mode = loopcd_mode == "hidden" ? oblinfer::model::LoopCdMode::Hidden : oblinfer::model::LoopCdMode::Logits;
         options.loopcd.omega = float(loopcd_omega);
         options.loopcd.omega_max = float(loopcd_omega);
         options.loopcd.reference_pass = loopcd_ref_pass;
         options.loopcd.plausibility = float(loopcd_plausibility);
       }
-      generator = ingine::model::make_generator(options);
+      generator = oblinfer::model::make_generator(options);
       if (image_max_tokens > generator->image_spec().max_tokens_cap) {
         std::cerr << "oblinfer: error: this model takes at most " << generator->image_spec().max_tokens_cap
                   << " tokens per image (--image-max-tokens " << image_max_tokens << ")\n";
         return 1;
       }
 #else
-      log.critical("--engine: this oblinfer was built without ingine_model (src/model)");
+      log.critical("--engine: this oblinfer was built without oblinfer_model (src/model)");
       return 1;
 #endif
     }
 
-    ingine::serve::ServerOptions server_options;
+    oblinfer::serve::ServerOptions server_options;
     server_options.max_queue = max_queue;
     server_options.max_model_len = max_model_len;
     server_options.model_id = model_id;
@@ -286,7 +286,7 @@ int main(int argc, char** argv) {
     server_options.images.max_total_tokens = max_image_tokens;
     log.info("default sampling: temperature {} top_p {} top_k {}", server_options.sampling.temperature,
              server_options.sampling.top_p, server_options.sampling.top_k);
-    ingine::serve::ChatServer server(*generator, fmt, server_options);
+    oblinfer::serve::ChatServer server(*generator, fmt, server_options);
     if (!server.bind(host, port)) {
       log.critical("cannot bind {}:{}", host, port);
       return 1;

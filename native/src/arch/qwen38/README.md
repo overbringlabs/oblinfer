@@ -45,7 +45,7 @@ The derived widths therefore split in two:
 
 The shapes are selected at compile time, not at runtime. This is **not a safetensors swap**: one binary compiles
 for one `Qwen38Shape` and its kernels instantiate on that shape's constants. Serving a different size means a
-rebuild with another `INGINE_QWEN38_SHAPE`, not pointing the same binary at other weights. Kernels are written as
+rebuild with another `OBLINFER_QWEN38_SHAPE`, not pointing the same binary at other weights. Kernels are written as
 `template <class S>` and read `S::HIDDEN`, `S::LAYERS`, `S::Q_DIM`, `S::LAYER_KIND` and friends; one templated
 kernel set serves 9B and 4B (and 27B where the width is the only difference) without per-shape source forks.
 
@@ -108,19 +108,19 @@ header is always compiled, but it links `qwen38_data` into `oblinfer` only when 
 default shape is the 27B.
 
 ```bash
-# default: Inkling, oblinfer links ingine_model
+# default: Inkling, oblinfer links oblinfer_model
 cmake --preset release
 
 # the header-only pack, 27B shape (Shape27)
-cmake -S native -B native/build-qwen38 -DINGINE_ARCH_PACK=qwen38
+cmake -S native -B native/build-qwen38 -DOBLINFER_XARCH_PACK=qwen38
 
 # the same pack built for 9B (Shape9) or 4B (Shape4); pick one shape per build
-cmake -S native -B native/build-qwen38-9b -DINGINE_ARCH_PACK=qwen38 -DINGINE_QWEN38_SHAPE=9
-cmake -S native -B native/build-qwen38-4b -DINGINE_ARCH_PACK=qwen38 -DINGINE_QWEN38_SHAPE=4
+cmake -S native -B native/build-qwen38-9b -DOBLINFER_XARCH_PACK=qwen38 -DOBLINFER_XQWEN38_SHAPE=9
+cmake -S native -B native/build-qwen38-4b -DOBLINFER_XARCH_PACK=qwen38 -DOBLINFER_XQWEN38_SHAPE=4
 ```
 
-`INGINE_QWEN38_SHAPE` (27, 9 or 4) becomes the `INGINE_QWEN38_SHAPE` compile definition on `qwen38_data`;
-`Qwen38Shape` then names `Shape27`, `Shape9` or `Shape4`. A plain `-DINGINE_QWEN38_SHAPE=9` compile definition
+`OBLINFER_QWEN38_SHAPE` (27, 9 or 4) becomes the `OBLINFER_QWEN38_SHAPE` compile definition on `qwen38_data`;
+`Qwen38Shape` then names `Shape27`, `Shape9` or `Shape4`. A plain `-DOBLINFER_XQWEN38_SHAPE=9` compile definition
 also works. With the header-only pack, `oblinfer` builds `--fake` only, `oblinfer-bench` is skipped, and
 `oblinfer-validate` does not build (it includes the Inkling pack's model headers) until this pack has a model
 target.

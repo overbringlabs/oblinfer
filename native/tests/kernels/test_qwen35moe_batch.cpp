@@ -35,11 +35,11 @@
 #include <string>
 #include <vector>
 
-using namespace ingine;
-using namespace ingine::test;
-namespace bk = ingine::arch::qwen35moe::kernels;
-namespace quant = ingine::kernels::quant;
-namespace gdn = ingine::kernels::gdn;
+using namespace oblinfer;
+using namespace oblinfer::test;
+namespace bk = oblinfer::arch::qwen35moe::kernels;
+namespace quant = oblinfer::kernels::quant;
+namespace gdn = oblinfer::kernels::gdn;
 
 namespace {
 
@@ -93,12 +93,12 @@ void test_gemvs() {
     for (auto& v : hx) v = float(rng.normal());
     std::uint8_t* dw = nullptr;
     float *dx = nullptr, *dy = nullptr, *dy1 = nullptr;
-    INGINE_TEST_CUDA(cudaMalloc(&dw, hw.size()));
-    INGINE_TEST_CUDA(cudaMalloc(&dx, hx.size() * 4));
-    INGINE_TEST_CUDA(cudaMalloc(&dy, std::size_t(nmax) * rows * 4));
-    INGINE_TEST_CUDA(cudaMalloc(&dy1, std::size_t(rows) * 4));
-    INGINE_TEST_CUDA(cudaMemcpy(dw, hw.data(), hw.size(), cudaMemcpyHostToDevice));
-    INGINE_TEST_CUDA(cudaMemcpy(dx, hx.data(), hx.size() * 4, cudaMemcpyHostToDevice));
+    OBLINFER_TEST_CUDA(cudaMalloc(&dw, hw.size()));
+    OBLINFER_TEST_CUDA(cudaMalloc(&dx, hx.size() * 4));
+    OBLINFER_TEST_CUDA(cudaMalloc(&dy, std::size_t(nmax) * rows * 4));
+    OBLINFER_TEST_CUDA(cudaMalloc(&dy1, std::size_t(rows) * 4));
+    OBLINFER_TEST_CUDA(cudaMemcpy(dw, hw.data(), hw.size(), cudaMemcpyHostToDevice));
+    OBLINFER_TEST_CUDA(cudaMemcpy(dx, hx.data(), hx.size() * 4, cudaMemcpyHostToDevice));
 
     // n = 1 first, through the shipped single-token kernel, so the batch rows can be compared against it.
     quant::Fp8GemvArgs s;
@@ -109,9 +109,9 @@ void test_gemvs() {
     s.rows = rows;
     s.cols = cols;
     check(quant::fp8_gemv(s, nullptr) == cudaSuccess, "single-token fp8_gemv launch");
-    INGINE_TEST_CUDA(cudaDeviceSynchronize());
+    OBLINFER_TEST_CUDA(cudaDeviceSynchronize());
     std::vector<float> single(rows);
-    INGINE_TEST_CUDA(cudaMemcpy(single.data(), dy1, single.size() * 4, cudaMemcpyDeviceToHost));
+    OBLINFER_TEST_CUDA(cudaMemcpy(single.data(), dy1, single.size() * 4, cudaMemcpyDeviceToHost));
 
     for (int nn = 1; nn <= nmax; ++nn) {
       bk::Fp8GemvBatchArgs a;
@@ -123,9 +123,9 @@ void test_gemvs() {
       a.cols = cols;
       a.n = nn;
       check(bk::fp8_gemv_batch(a, nullptr) == cudaSuccess, "fp8_gemv_batch launch n=" + std::to_string(nn));
-      INGINE_TEST_CUDA(cudaDeviceSynchronize());
+      OBLINFER_TEST_CUDA(cudaDeviceSynchronize());
       std::vector<float> got(std::size_t(nn) * rows);
-      INGINE_TEST_CUDA(cudaMemcpy(got.data(), dy, got.size() * 4, cudaMemcpyDeviceToHost));
+      OBLINFER_TEST_CUDA(cudaMemcpy(got.data(), dy, got.size() * 4, cudaMemcpyDeviceToHost));
       std::vector<float> want(std::size_t(nn) * rows);
       bk::Fp8GemvBatchArgs r = a;
       r.w = hw.data();
@@ -167,13 +167,13 @@ void test_gemvs() {
     for (auto& v : hx) v = float(rng.normal());
     std::uint8_t *dw = nullptr, *ds = nullptr;
     float *dx = nullptr, *dy = nullptr;
-    INGINE_TEST_CUDA(cudaMalloc(&dw, hw.size()));
-    INGINE_TEST_CUDA(cudaMalloc(&ds, hs.size()));
-    INGINE_TEST_CUDA(cudaMalloc(&dx, hx.size() * 4));
-    INGINE_TEST_CUDA(cudaMalloc(&dy, std::size_t(nmax) * rows * 4));
-    INGINE_TEST_CUDA(cudaMemcpy(dw, hw.data(), hw.size(), cudaMemcpyHostToDevice));
-    INGINE_TEST_CUDA(cudaMemcpy(ds, hs.data(), hs.size(), cudaMemcpyHostToDevice));
-    INGINE_TEST_CUDA(cudaMemcpy(dx, hx.data(), hx.size() * 4, cudaMemcpyHostToDevice));
+    OBLINFER_TEST_CUDA(cudaMalloc(&dw, hw.size()));
+    OBLINFER_TEST_CUDA(cudaMalloc(&ds, hs.size()));
+    OBLINFER_TEST_CUDA(cudaMalloc(&dx, hx.size() * 4));
+    OBLINFER_TEST_CUDA(cudaMalloc(&dy, std::size_t(nmax) * rows * 4));
+    OBLINFER_TEST_CUDA(cudaMemcpy(dw, hw.data(), hw.size(), cudaMemcpyHostToDevice));
+    OBLINFER_TEST_CUDA(cudaMemcpy(ds, hs.data(), hs.size(), cudaMemcpyHostToDevice));
+    OBLINFER_TEST_CUDA(cudaMemcpy(dx, hx.data(), hx.size() * 4, cudaMemcpyHostToDevice));
     for (int nn = 1; nn <= nmax; ++nn) {
       bk::Nvfp4GemvBatchArgs a;
       a.w = dw;
@@ -185,9 +185,9 @@ void test_gemvs() {
       a.cols = cols;
       a.n = nn;
       check(bk::nvfp4_gemv_batch(a, nullptr) == cudaSuccess, "nvfp4_gemv_batch launch n=" + std::to_string(nn));
-      INGINE_TEST_CUDA(cudaDeviceSynchronize());
+      OBLINFER_TEST_CUDA(cudaDeviceSynchronize());
       std::vector<float> got(std::size_t(nn) * rows);
-      INGINE_TEST_CUDA(cudaMemcpy(got.data(), dy, got.size() * 4, cudaMemcpyDeviceToHost));
+      OBLINFER_TEST_CUDA(cudaMemcpy(got.data(), dy, got.size() * 4, cudaMemcpyDeviceToHost));
       std::vector<float> want(std::size_t(nn) * rows);
       bk::Nvfp4GemvBatchArgs r = a;
       r.w = hw.data();
@@ -215,11 +215,11 @@ void test_gemvs() {
     for (auto& v : hx) v = float(rng.normal());
     __nv_bfloat16* dw = nullptr;
     float *dx = nullptr, *dy = nullptr;
-    INGINE_TEST_CUDA(cudaMalloc(&dw, hw.size() * 2));
-    INGINE_TEST_CUDA(cudaMalloc(&dx, hx.size() * 4));
-    INGINE_TEST_CUDA(cudaMalloc(&dy, std::size_t(nmax) * rows * 4));
-    INGINE_TEST_CUDA(cudaMemcpy(dw, hw.data(), hw.size() * 2, cudaMemcpyHostToDevice));
-    INGINE_TEST_CUDA(cudaMemcpy(dx, hx.data(), hx.size() * 4, cudaMemcpyHostToDevice));
+    OBLINFER_TEST_CUDA(cudaMalloc(&dw, hw.size() * 2));
+    OBLINFER_TEST_CUDA(cudaMalloc(&dx, hx.size() * 4));
+    OBLINFER_TEST_CUDA(cudaMalloc(&dy, std::size_t(nmax) * rows * 4));
+    OBLINFER_TEST_CUDA(cudaMemcpy(dw, hw.data(), hw.size() * 2, cudaMemcpyHostToDevice));
+    OBLINFER_TEST_CUDA(cudaMemcpy(dx, hx.data(), hx.size() * 4, cudaMemcpyHostToDevice));
     for (int nn = 1; nn <= nmax; ++nn) {
       bk::Bf16GemvBatchArgs a;
       a.w = dw;
@@ -229,9 +229,9 @@ void test_gemvs() {
       a.cols = cols;
       a.n = nn;
       check(bk::bf16_gemv_batch(a, nullptr) == cudaSuccess, "bf16_gemv_batch launch n=" + std::to_string(nn));
-      INGINE_TEST_CUDA(cudaDeviceSynchronize());
+      OBLINFER_TEST_CUDA(cudaDeviceSynchronize());
       std::vector<float> got(std::size_t(nn) * rows);
-      INGINE_TEST_CUDA(cudaMemcpy(got.data(), dy, got.size() * 4, cudaMemcpyDeviceToHost));
+      OBLINFER_TEST_CUDA(cudaMemcpy(got.data(), dy, got.size() * 4, cudaMemcpyDeviceToHost));
       std::vector<float> want(std::size_t(nn) * rows);
       bk::Bf16GemvBatchArgs r = a;
       r.w = hw.data();
@@ -296,8 +296,8 @@ void test_batch_moe() {
   const int nmax = bk::BATCH_MAX;
 
   std::uint8_t* dbytes = nullptr;
-  INGINE_TEST_CUDA(cudaMalloc(&dbytes, eb.bytes.size()));
-  INGINE_TEST_CUDA(cudaMemcpy(dbytes, eb.bytes.data(), eb.bytes.size(), cudaMemcpyHostToDevice));
+  OBLINFER_TEST_CUDA(cudaMalloc(&dbytes, eb.bytes.size()));
+  OBLINFER_TEST_CUDA(cudaMemcpy(dbytes, eb.bytes.data(), eb.bytes.size(), cudaMemcpyHostToDevice));
 
   auto make_table = [&](const std::uint8_t* base, int remote) {
     std::vector<bk::BatchExpertBlock> t(kExperts);
@@ -325,14 +325,14 @@ void test_batch_moe() {
   int* dids = nullptr;
   float *dwts = nullptr, *dg = nullptr, *du = nullptr, *dd = nullptr;
   int* dplan = nullptr;
-  INGINE_TEST_CUDA(cudaMalloc(&dx, std::size_t(nmax) * bk::MOE_HIDDEN * 4));
-  INGINE_TEST_CUDA(cudaMalloc(&dy, std::size_t(nmax) * bk::MOE_HIDDEN * 4));
-  INGINE_TEST_CUDA(cudaMalloc(&dids, bk::BATCH_PAIRS * 4));
-  INGINE_TEST_CUDA(cudaMalloc(&dwts, bk::BATCH_PAIRS * 4));
-  INGINE_TEST_CUDA(cudaMalloc(&dplan, (3 * bk::BATCH_PAIRS + 1 + bk::BATCH_PAIRS * bk::BATCH_MAX) * 4));
-  INGINE_TEST_CUDA(cudaMalloc(&dg, std::size_t(bk::BATCH_PAIRS) * bk::MOE_INTER * 4));
-  INGINE_TEST_CUDA(cudaMalloc(&du, std::size_t(bk::BATCH_PAIRS) * bk::MOE_INTER * 4));
-  INGINE_TEST_CUDA(cudaMalloc(&dd, std::size_t(bk::BATCH_PAIRS) * bk::MOE_HIDDEN * 4));
+  OBLINFER_TEST_CUDA(cudaMalloc(&dx, std::size_t(nmax) * bk::MOE_HIDDEN * 4));
+  OBLINFER_TEST_CUDA(cudaMalloc(&dy, std::size_t(nmax) * bk::MOE_HIDDEN * 4));
+  OBLINFER_TEST_CUDA(cudaMalloc(&dids, bk::BATCH_PAIRS * 4));
+  OBLINFER_TEST_CUDA(cudaMalloc(&dwts, bk::BATCH_PAIRS * 4));
+  OBLINFER_TEST_CUDA(cudaMalloc(&dplan, (3 * bk::BATCH_PAIRS + 1 + bk::BATCH_PAIRS * bk::BATCH_MAX) * 4));
+  OBLINFER_TEST_CUDA(cudaMalloc(&dg, std::size_t(bk::BATCH_PAIRS) * bk::MOE_INTER * 4));
+  OBLINFER_TEST_CUDA(cudaMalloc(&du, std::size_t(bk::BATCH_PAIRS) * bk::MOE_INTER * 4));
+  OBLINFER_TEST_CUDA(cudaMalloc(&dd, std::size_t(bk::BATCH_PAIRS) * bk::MOE_HIDDEN * 4));
 
   bk::BatchMoePlan plan;
   plan.unique_ids = dplan;
@@ -343,7 +343,7 @@ void test_batch_moe() {
 
   std::vector<float> host_x(std::size_t(nmax) * bk::MOE_HIDDEN);
   for (auto& v : host_x) v = float(rng.normal());
-  INGINE_TEST_CUDA(cudaMemcpy(dx, host_x.data(), host_x.size() * 4, cudaMemcpyHostToDevice));
+  OBLINFER_TEST_CUDA(cudaMemcpy(dx, host_x.data(), host_x.size() * 4, cudaMemcpyHostToDevice));
 
   // Three routing patterns over BATCH_MAX * MOE_TOP_K pairs: every token picks the same eight experts (maximum
   // sharing), a rotation of the eight over the whole width (sharing by BATCH_MAX), and the same rotation with
@@ -361,8 +361,8 @@ void test_batch_moe() {
     auto host_table = make_table(eb.bytes.data(), remote);
     auto dev_table = make_table(dbytes, remote);
     bk::BatchExpertBlock* dtab = nullptr;
-    INGINE_TEST_CUDA(cudaMalloc(&dtab, sizeof(bk::BatchExpertBlock) * kExperts));
-    INGINE_TEST_CUDA(cudaMemcpy(dtab, dev_table.data(), sizeof(bk::BatchExpertBlock) * kExperts,
+    OBLINFER_TEST_CUDA(cudaMalloc(&dtab, sizeof(bk::BatchExpertBlock) * kExperts));
+    OBLINFER_TEST_CUDA(cudaMemcpy(dtab, dev_table.data(), sizeof(bk::BatchExpertBlock) * kExperts,
                                 cudaMemcpyHostToDevice));
 
     std::vector<int> ids(bk::BATCH_PAIRS);
@@ -372,8 +372,8 @@ void test_batch_moe() {
       ids[std::size_t(i)] = patterns[pt][std::size_t(i)];
       wts[std::size_t(i)] = float(wr.uniform(0.02, 0.3));
     }
-    INGINE_TEST_CUDA(cudaMemcpy(dids, ids.data(), ids.size() * 4, cudaMemcpyHostToDevice));
-    INGINE_TEST_CUDA(cudaMemcpy(dwts, wts.data(), wts.size() * 4, cudaMemcpyHostToDevice));
+    OBLINFER_TEST_CUDA(cudaMemcpy(dids, ids.data(), ids.size() * 4, cudaMemcpyHostToDevice));
+    OBLINFER_TEST_CUDA(cudaMemcpy(dwts, wts.data(), wts.size() * 4, cudaMemcpyHostToDevice));
 
     for (int nn = 1; nn <= nmax; ++nn) {
       bk::BatchMoeArgs a;
@@ -389,16 +389,16 @@ void test_batch_moe() {
       a.n = nn;
       check(bk::batch_moe_apply(a, nullptr) == cudaSuccess,
             "batch_moe_apply launch n=" + std::to_string(nn) + " pattern=" + std::to_string(pt));
-      INGINE_TEST_CUDA(cudaDeviceSynchronize());
+      OBLINFER_TEST_CUDA(cudaDeviceSynchronize());
 
       bk::BatchMoePlanHost hp;
       bk::batch_moe_plan_cpu(ids.data(), nn, &hp);
       int dev_count = -1;
       std::vector<int> got_u(bk::BATCH_PAIRS), got_pu(bk::BATCH_PAIRS), got_rows(bk::BATCH_PAIRS);
-      INGINE_TEST_CUDA(cudaMemcpy(&dev_count, plan.unique_count, 4, cudaMemcpyDeviceToHost));
-      INGINE_TEST_CUDA(cudaMemcpy(got_u.data(), plan.unique_ids, got_u.size() * 4, cudaMemcpyDeviceToHost));
-      INGINE_TEST_CUDA(cudaMemcpy(got_pu.data(), plan.pair_unique, got_pu.size() * 4, cudaMemcpyDeviceToHost));
-      INGINE_TEST_CUDA(cudaMemcpy(got_rows.data(), plan.rows, got_rows.size() * 4, cudaMemcpyDeviceToHost));
+      OBLINFER_TEST_CUDA(cudaMemcpy(&dev_count, plan.unique_count, 4, cudaMemcpyDeviceToHost));
+      OBLINFER_TEST_CUDA(cudaMemcpy(got_u.data(), plan.unique_ids, got_u.size() * 4, cudaMemcpyDeviceToHost));
+      OBLINFER_TEST_CUDA(cudaMemcpy(got_pu.data(), plan.pair_unique, got_pu.size() * 4, cudaMemcpyDeviceToHost));
+      OBLINFER_TEST_CUDA(cudaMemcpy(got_rows.data(), plan.rows, got_rows.size() * 4, cudaMemcpyDeviceToHost));
       bool plan_ok = dev_count == hp.unique_count;
       for (int u = 0; u < dev_count && u < hp.unique_count; ++u) {
         plan_ok = plan_ok && got_u[std::size_t(u)] == hp.unique_ids[std::size_t(u)];
@@ -409,7 +409,7 @@ void test_batch_moe() {
                          " unique device=" + std::to_string(dev_count) + " host=" + std::to_string(hp.unique_count));
 
       std::vector<float> got(std::size_t(nn) * bk::MOE_HIDDEN);
-      INGINE_TEST_CUDA(cudaMemcpy(got.data(), dy, got.size() * 4, cudaMemcpyDeviceToHost));
+      OBLINFER_TEST_CUDA(cudaMemcpy(got.data(), dy, got.size() * 4, cudaMemcpyDeviceToHost));
       std::vector<float> want(std::size_t(nn) * bk::MOE_HIDDEN, 0.0f);
       bk::BatchMoeArgs r = a;
       r.layers = host_table.data();
@@ -444,13 +444,13 @@ void test_batch_moe() {
         }
         bk::FusedExpertLayer* dft = nullptr;
         float *fy = nullptr, *fg = nullptr, *fu = nullptr, *fd = nullptr;
-        INGINE_TEST_CUDA(cudaMalloc(&dft, sizeof(bk::FusedExpertLayer) * kExperts));
-        INGINE_TEST_CUDA(cudaMemcpy(dft, ft.data(), sizeof(bk::FusedExpertLayer) * kExperts,
+        OBLINFER_TEST_CUDA(cudaMalloc(&dft, sizeof(bk::FusedExpertLayer) * kExperts));
+        OBLINFER_TEST_CUDA(cudaMemcpy(dft, ft.data(), sizeof(bk::FusedExpertLayer) * kExperts,
                                     cudaMemcpyHostToDevice));
-        INGINE_TEST_CUDA(cudaMalloc(&fy, std::size_t(bk::MOE_HIDDEN) * 4));
-        INGINE_TEST_CUDA(cudaMalloc(&fg, std::size_t(bk::MOE_TOP_K) * bk::MOE_INTER * 4));
-        INGINE_TEST_CUDA(cudaMalloc(&fu, std::size_t(bk::MOE_TOP_K) * bk::MOE_INTER * 4));
-        INGINE_TEST_CUDA(cudaMalloc(&fd, std::size_t(bk::MOE_TOP_K) * bk::MOE_HIDDEN * 4));
+        OBLINFER_TEST_CUDA(cudaMalloc(&fy, std::size_t(bk::MOE_HIDDEN) * 4));
+        OBLINFER_TEST_CUDA(cudaMalloc(&fg, std::size_t(bk::MOE_TOP_K) * bk::MOE_INTER * 4));
+        OBLINFER_TEST_CUDA(cudaMalloc(&fu, std::size_t(bk::MOE_TOP_K) * bk::MOE_INTER * 4));
+        OBLINFER_TEST_CUDA(cudaMalloc(&fd, std::size_t(bk::MOE_TOP_K) * bk::MOE_HIDDEN * 4));
         bk::FusedMoeArgs fa;
         fa.layers = dft;
         fa.x = dx;
@@ -461,9 +461,9 @@ void test_batch_moe() {
         fa.scratch_up = fu;
         fa.scratch_down = fd;
         check(bk::fused_moe_apply(fa, nullptr) == cudaSuccess, "fused_moe_apply launch (single-token ref)");
-        INGINE_TEST_CUDA(cudaDeviceSynchronize());
+        OBLINFER_TEST_CUDA(cudaDeviceSynchronize());
         std::vector<float> one(bk::MOE_HIDDEN);
-        INGINE_TEST_CUDA(cudaMemcpy(one.data(), fy, one.size() * 4, cudaMemcpyDeviceToHost));
+        OBLINFER_TEST_CUDA(cudaMemcpy(one.data(), fy, one.size() * 4, cudaMemcpyDeviceToHost));
         const double ratio1 = worst_ratio(got, one, one.size(), nullptr);
         check(ratio1 <= 1e-5, "batch_moe n=1 equals fused single-token path: ratio=" + std::to_string(ratio1));
         cudaFree(dft);
@@ -493,15 +493,15 @@ void fill_cache(void* base, bk::KvType type, int max_pos, Rng& rng, int kv_heads
   if (type == bk::KvType::Bf16) {
     std::vector<__nv_bfloat16> h(values);
     for (auto& v : h) v = float_to_bf16(float(rng.normal()) * 0.6f);
-    INGINE_TEST_CUDA(cudaMemcpy(base, h.data(), h.size() * 2, cudaMemcpyHostToDevice));
+    OBLINFER_TEST_CUDA(cudaMemcpy(base, h.data(), h.size() * 2, cudaMemcpyHostToDevice));
     return;
   }
   std::vector<std::int8_t> v(values);
   for (auto& b : v) b = std::int8_t((rng.next() % 250) - 125);
   std::vector<__half> scales(values / bk::KV_BLOCK);
   for (auto& s : scales) s = __float2half(float(rng.uniform(0.01, 0.4)));
-  INGINE_TEST_CUDA(cudaMemcpy(base, v.data(), v.size(), cudaMemcpyHostToDevice));
-  INGINE_TEST_CUDA(cudaMemcpy(static_cast<std::int8_t*>(base) + bk::kv_value_bytes(type, values), scales.data(),
+  OBLINFER_TEST_CUDA(cudaMemcpy(base, v.data(), v.size(), cudaMemcpyHostToDevice));
+  OBLINFER_TEST_CUDA(cudaMemcpy(static_cast<std::int8_t*>(base) + bk::kv_value_bytes(type, values), scales.data(),
                               scales.size() * 2, cudaMemcpyHostToDevice));
 }
 
@@ -517,23 +517,23 @@ void bench_batch_attn(int depth, int iters) {
   float *dq = nullptr, *dk = nullptr, *dv = nullptr, *dout = nullptr;
   void *kc = nullptr, *vc = nullptr;
   bk::BatchSplitState* partial = nullptr;
-  INGINE_TEST_CUDA(cudaMalloc(&dq, qn * 4));
-  INGINE_TEST_CUDA(cudaMalloc(&dk, kn * 4));
-  INGINE_TEST_CUDA(cudaMalloc(&dv, kn * 4));
-  INGINE_TEST_CUDA(cudaMalloc(&dout, qn * 4));
-  INGINE_TEST_CUDA(cudaMalloc(&kc, cb));
-  INGINE_TEST_CUDA(cudaMalloc(&vc, cb));
-  INGINE_TEST_CUDA(cudaMalloc(&partial, sizeof(bk::BatchSplitState) * bk::ATTN_HEADS * splits));
-  INGINE_TEST_CUDA(cudaMemset(kc, 0, cb));
-  INGINE_TEST_CUDA(cudaMemset(vc, 0, cb));
+  OBLINFER_TEST_CUDA(cudaMalloc(&dq, qn * 4));
+  OBLINFER_TEST_CUDA(cudaMalloc(&dk, kn * 4));
+  OBLINFER_TEST_CUDA(cudaMalloc(&dv, kn * 4));
+  OBLINFER_TEST_CUDA(cudaMalloc(&dout, qn * 4));
+  OBLINFER_TEST_CUDA(cudaMalloc(&kc, cb));
+  OBLINFER_TEST_CUDA(cudaMalloc(&vc, cb));
+  OBLINFER_TEST_CUDA(cudaMalloc(&partial, sizeof(bk::BatchSplitState) * bk::ATTN_HEADS * splits));
+  OBLINFER_TEST_CUDA(cudaMemset(kc, 0, cb));
+  OBLINFER_TEST_CUDA(cudaMemset(vc, 0, cb));
   Rng rng(4242);
   std::vector<float> hq(qn), hk(kn), hv(kn);
   for (auto& v : hq) v = float(rng.normal());
   for (auto& v : hk) v = float(rng.normal()) * 0.7f;
   for (auto& v : hv) v = float(rng.normal()) * 0.7f;
-  INGINE_TEST_CUDA(cudaMemcpy(dq, hq.data(), qn * 4, cudaMemcpyHostToDevice));
-  INGINE_TEST_CUDA(cudaMemcpy(dk, hk.data(), kn * 4, cudaMemcpyHostToDevice));
-  INGINE_TEST_CUDA(cudaMemcpy(dv, hv.data(), kn * 4, cudaMemcpyHostToDevice));
+  OBLINFER_TEST_CUDA(cudaMemcpy(dq, hq.data(), qn * 4, cudaMemcpyHostToDevice));
+  OBLINFER_TEST_CUDA(cudaMemcpy(dk, hk.data(), kn * 4, cudaMemcpyHostToDevice));
+  OBLINFER_TEST_CUDA(cudaMemcpy(dv, hv.data(), kn * 4, cudaMemcpyHostToDevice));
 
   cudaEvent_t t0, t1;
   cudaEventCreate(&t0);
@@ -607,19 +607,19 @@ void test_batch_attn() {
   const std::size_t qn = std::size_t(nmax) * bk::ATTN_HEADS * bk::ATTN_HEAD_DIM;
   const std::size_t kn = std::size_t(nmax) * bk::ATTN_KV_HEADS * bk::ATTN_HEAD_DIM;
   float *dq = nullptr, *dk = nullptr, *dv = nullptr, *dout = nullptr, *dref = nullptr, *dother = nullptr;
-  INGINE_TEST_CUDA(cudaMalloc(&dq, qn * 4));
-  INGINE_TEST_CUDA(cudaMalloc(&dk, kn * 4));
-  INGINE_TEST_CUDA(cudaMalloc(&dv, kn * 4));
-  INGINE_TEST_CUDA(cudaMalloc(&dout, qn * 4));
-  INGINE_TEST_CUDA(cudaMalloc(&dref, qn * 4));
-  INGINE_TEST_CUDA(cudaMalloc(&dother, qn * 4));
+  OBLINFER_TEST_CUDA(cudaMalloc(&dq, qn * 4));
+  OBLINFER_TEST_CUDA(cudaMalloc(&dk, kn * 4));
+  OBLINFER_TEST_CUDA(cudaMalloc(&dv, kn * 4));
+  OBLINFER_TEST_CUDA(cudaMalloc(&dout, qn * 4));
+  OBLINFER_TEST_CUDA(cudaMalloc(&dref, qn * 4));
+  OBLINFER_TEST_CUDA(cudaMalloc(&dother, qn * 4));
   std::vector<float> hq(qn), hk(kn), hv(kn);
   for (auto& v : hq) v = float(rng.normal());
   for (auto& v : hk) v = float(rng.normal()) * 0.7f;
   for (auto& v : hv) v = float(rng.normal()) * 0.7f;
-  INGINE_TEST_CUDA(cudaMemcpy(dq, hq.data(), qn * 4, cudaMemcpyHostToDevice));
-  INGINE_TEST_CUDA(cudaMemcpy(dk, hk.data(), kn * 4, cudaMemcpyHostToDevice));
-  INGINE_TEST_CUDA(cudaMemcpy(dv, hv.data(), kn * 4, cudaMemcpyHostToDevice));
+  OBLINFER_TEST_CUDA(cudaMemcpy(dq, hq.data(), qn * 4, cudaMemcpyHostToDevice));
+  OBLINFER_TEST_CUDA(cudaMemcpy(dk, hk.data(), kn * 4, cudaMemcpyHostToDevice));
+  OBLINFER_TEST_CUDA(cudaMemcpy(dv, hv.data(), kn * 4, cudaMemcpyHostToDevice));
 
   const int depths[] = {1, 9, 64, 133, 300};
   for (int dt = 0; dt < 5; ++dt) {
@@ -630,22 +630,22 @@ void test_batch_attn() {
       const bk::KvType type = ty == 0 ? bk::KvType::Q8_0 : bk::KvType::Bf16;
       void *kc = nullptr, *vc = nullptr, *k2 = nullptr, *v2 = nullptr;
       const std::size_t cb = bk::kv_cache_bytes(type, max_pos);
-      INGINE_TEST_CUDA(cudaMalloc(&kc, cb));
-      INGINE_TEST_CUDA(cudaMalloc(&vc, cb));
-      INGINE_TEST_CUDA(cudaMalloc(&k2, cb));
-      INGINE_TEST_CUDA(cudaMalloc(&v2, cb));
+      OBLINFER_TEST_CUDA(cudaMalloc(&kc, cb));
+      OBLINFER_TEST_CUDA(cudaMalloc(&vc, cb));
+      OBLINFER_TEST_CUDA(cudaMalloc(&k2, cb));
+      OBLINFER_TEST_CUDA(cudaMalloc(&v2, cb));
       fill_cache(kc, type, max_pos, rng);
       fill_cache(vc, type, max_pos, rng);
-      INGINE_TEST_CUDA(cudaMemcpy(k2, kc, cb, cudaMemcpyDeviceToDevice));
-      INGINE_TEST_CUDA(cudaMemcpy(v2, vc, cb, cudaMemcpyDeviceToDevice));
+      OBLINFER_TEST_CUDA(cudaMemcpy(k2, kc, cb, cudaMemcpyDeviceToDevice));
+      OBLINFER_TEST_CUDA(cudaMemcpy(v2, vc, cb, cudaMemcpyDeviceToDevice));
 
       bk::BatchSplitState* partial = nullptr;
-      INGINE_TEST_CUDA(cudaMalloc(&partial, sizeof(bk::BatchSplitState) * bk::ATTN_HEADS * splits));
+      OBLINFER_TEST_CUDA(cudaMalloc(&partial, sizeof(bk::BatchSplitState) * bk::ATTN_HEADS * splits));
       // Pristine host copies of the cache bytes: the FP64 reference runs entirely on host memory and writes
       // the same n rows the device store does, so both sides see identical bytes.
       std::vector<std::uint8_t> hc_host(cb), vc_host(cb);
-      INGINE_TEST_CUDA(cudaMemcpy(hc_host.data(), kc, cb, cudaMemcpyDeviceToHost));
-      INGINE_TEST_CUDA(cudaMemcpy(vc_host.data(), vc, cb, cudaMemcpyDeviceToHost));
+      OBLINFER_TEST_CUDA(cudaMemcpy(hc_host.data(), kc, cb, cudaMemcpyDeviceToHost));
+      OBLINFER_TEST_CUDA(cudaMemcpy(vc_host.data(), vc, cb, cudaMemcpyDeviceToHost));
       std::vector<float> ref_out(qn);
       std::vector<float> got(qn);
       std::vector<std::uint8_t> hkc, hvc;
@@ -667,8 +667,8 @@ void test_batch_attn() {
         a.n = nn;
         check(bk::batch_attention(a, nullptr) == cudaSuccess,
               "batch_attention launch n=" + std::to_string(nn) + " depth=" + std::to_string(pos0 + 1));
-        INGINE_TEST_CUDA(cudaDeviceSynchronize());
-        INGINE_TEST_CUDA(cudaMemcpy(got.data(), dout, qn * 4, cudaMemcpyDeviceToHost));
+        OBLINFER_TEST_CUDA(cudaDeviceSynchronize());
+        OBLINFER_TEST_CUDA(cudaMemcpy(got.data(), dout, qn * 4, cudaMemcpyDeviceToHost));
 
         hkc = hc_host;
         hvc = vc_host;
@@ -710,11 +710,11 @@ void test_batch_attn() {
         a.partial = partial;
         a.splits = splits;
         a.n = 1;
-        INGINE_TEST_CUDA(cudaDeviceSynchronize());
+        OBLINFER_TEST_CUDA(cudaDeviceSynchronize());
         bk::batch_attention(a, nullptr);
-        INGINE_TEST_CUDA(cudaDeviceSynchronize());
+        OBLINFER_TEST_CUDA(cudaDeviceSynchronize());
         std::vector<float> mine(std::size_t(bk::ATTN_HEADS) * bk::ATTN_HEAD_DIM);
-        INGINE_TEST_CUDA(cudaMemcpy(mine.data(), dout, mine.size() * 4, cudaMemcpyDeviceToHost));
+        OBLINFER_TEST_CUDA(cudaMemcpy(mine.data(), dout, mine.size() * 4, cudaMemcpyDeviceToHost));
 
         bk::DecodeAttnArgs d;
         d.q = dq;
@@ -730,9 +730,9 @@ void test_batch_attn() {
         d.splits = splits;
         d.partial = reinterpret_cast<bk::SplitState*>(partial);
         check(bk::decode_attention(d, nullptr) == cudaSuccess, "decode_attention launch (single-token ref)");
-        INGINE_TEST_CUDA(cudaDeviceSynchronize());
+        OBLINFER_TEST_CUDA(cudaDeviceSynchronize());
         std::vector<float> theirs(std::size_t(bk::ATTN_HEADS) * bk::ATTN_HEAD_DIM);
-        INGINE_TEST_CUDA(cudaMemcpy(theirs.data(), dother, theirs.size() * 4, cudaMemcpyDeviceToHost));
+        OBLINFER_TEST_CUDA(cudaMemcpy(theirs.data(), dother, theirs.size() * 4, cudaMemcpyDeviceToHost));
         double rms = 0.0;
         const double ratio = worst_ratio(mine, theirs, theirs.size(), &rms);
         check(ratio <= 1e-5, "batch_attention n=1 equals decode_attention: ratio=" + std::to_string(ratio) +
@@ -764,18 +764,18 @@ void test_batch_attn_head_layout() {
   const std::size_t qn = std::size_t(nmax) * bk::ATTN_HEADS * bk::ATTN_HEAD_DIM;
   const std::size_t kn = std::size_t(nmax) * bk::ATTN_KV_HEADS * bk::ATTN_HEAD_DIM;
   float *dq = nullptr, *dk = nullptr, *dv = nullptr, *dout = nullptr, *dother = nullptr;
-  INGINE_TEST_CUDA(cudaMalloc(&dq, qn * 4));
-  INGINE_TEST_CUDA(cudaMalloc(&dk, kn * 4));
-  INGINE_TEST_CUDA(cudaMalloc(&dv, kn * 4));
-  INGINE_TEST_CUDA(cudaMalloc(&dout, qn * 4));
-  INGINE_TEST_CUDA(cudaMalloc(&dother, qn * 4));
+  OBLINFER_TEST_CUDA(cudaMalloc(&dq, qn * 4));
+  OBLINFER_TEST_CUDA(cudaMalloc(&dk, kn * 4));
+  OBLINFER_TEST_CUDA(cudaMalloc(&dv, kn * 4));
+  OBLINFER_TEST_CUDA(cudaMalloc(&dout, qn * 4));
+  OBLINFER_TEST_CUDA(cudaMalloc(&dother, qn * 4));
   std::vector<float> hq(qn), hk(kn), hv(kn);
   for (auto& v : hq) v = float(rng.normal());
   for (auto& v : hk) v = float(rng.normal()) * 0.7f;
   for (auto& v : hv) v = float(rng.normal()) * 0.7f;
-  INGINE_TEST_CUDA(cudaMemcpy(dq, hq.data(), qn * 4, cudaMemcpyHostToDevice));
-  INGINE_TEST_CUDA(cudaMemcpy(dk, hk.data(), kn * 4, cudaMemcpyHostToDevice));
-  INGINE_TEST_CUDA(cudaMemcpy(dv, hv.data(), kn * 4, cudaMemcpyHostToDevice));
+  OBLINFER_TEST_CUDA(cudaMemcpy(dq, hq.data(), qn * 4, cudaMemcpyHostToDevice));
+  OBLINFER_TEST_CUDA(cudaMemcpy(dk, hk.data(), kn * 4, cudaMemcpyHostToDevice));
+  OBLINFER_TEST_CUDA(cudaMemcpy(dv, hv.data(), kn * 4, cudaMemcpyHostToDevice));
 
   const int depths[] = {1, 9, 64, 133, 300};
   const int max_pos = 384;
@@ -788,20 +788,20 @@ void test_batch_attn_head_layout() {
       for (int base = 0; base < bk::ATTN_KV_HEADS; ++base) {
         void *kc = nullptr, *vc = nullptr, *k2 = nullptr, *v2 = nullptr;
         const std::size_t cb = bk::kv_cache_bytes(type, max_pos, 1);
-        INGINE_TEST_CUDA(cudaMalloc(&kc, cb));
-        INGINE_TEST_CUDA(cudaMalloc(&vc, cb));
-        INGINE_TEST_CUDA(cudaMalloc(&k2, cb));
-        INGINE_TEST_CUDA(cudaMalloc(&v2, cb));
+        OBLINFER_TEST_CUDA(cudaMalloc(&kc, cb));
+        OBLINFER_TEST_CUDA(cudaMalloc(&vc, cb));
+        OBLINFER_TEST_CUDA(cudaMalloc(&k2, cb));
+        OBLINFER_TEST_CUDA(cudaMalloc(&v2, cb));
         fill_cache(kc, type, max_pos, rng, 1);
         fill_cache(vc, type, max_pos, rng, 1);
-        INGINE_TEST_CUDA(cudaMemcpy(k2, kc, cb, cudaMemcpyDeviceToDevice));
-        INGINE_TEST_CUDA(cudaMemcpy(v2, vc, cb, cudaMemcpyDeviceToDevice));
+        OBLINFER_TEST_CUDA(cudaMemcpy(k2, kc, cb, cudaMemcpyDeviceToDevice));
+        OBLINFER_TEST_CUDA(cudaMemcpy(v2, vc, cb, cudaMemcpyDeviceToDevice));
 
         bk::BatchSplitState* partial = nullptr;
-        INGINE_TEST_CUDA(cudaMalloc(&partial, sizeof(bk::BatchSplitState) * bk::ATTN_HEADS * splits));
+        OBLINFER_TEST_CUDA(cudaMalloc(&partial, sizeof(bk::BatchSplitState) * bk::ATTN_HEADS * splits));
         std::vector<std::uint8_t> hkc(cb), hvc(cb);
-        INGINE_TEST_CUDA(cudaMemcpy(hkc.data(), kc, cb, cudaMemcpyDeviceToHost));
-        INGINE_TEST_CUDA(cudaMemcpy(hvc.data(), vc, cb, cudaMemcpyDeviceToHost));
+        OBLINFER_TEST_CUDA(cudaMemcpy(hkc.data(), kc, cb, cudaMemcpyDeviceToHost));
+        OBLINFER_TEST_CUDA(cudaMemcpy(hvc.data(), vc, cb, cudaMemcpyDeviceToHost));
         std::vector<float> ref_out(qn), got(qn);
         std::vector<std::uint8_t> rkc, rvc;
 
@@ -826,12 +826,12 @@ void test_batch_attn_head_layout() {
           a.head_count = half;
           // Zeroed first, so a write outside the launch's head window shows up in the comparison below.
           std::fill(got.begin(), got.end(), 1.0f);
-          INGINE_TEST_CUDA(cudaMemset(dout, 0, qn * 4));
+          OBLINFER_TEST_CUDA(cudaMemset(dout, 0, qn * 4));
           check(bk::batch_attention(a, nullptr) == cudaSuccess,
                 "batch_attention one-head cache launch n=" + std::to_string(nn) + " depth=" +
                     std::to_string(pos0 + 1) + " base=" + std::to_string(base));
-          INGINE_TEST_CUDA(cudaDeviceSynchronize());
-          INGINE_TEST_CUDA(cudaMemcpy(got.data(), dout, qn * 4, cudaMemcpyDeviceToHost));
+          OBLINFER_TEST_CUDA(cudaDeviceSynchronize());
+          OBLINFER_TEST_CUDA(cudaMemcpy(got.data(), dout, qn * 4, cudaMemcpyDeviceToHost));
 
           rkc = hkc;
           rvc = hvc;
@@ -891,12 +891,12 @@ void test_batch_attn_head_layout() {
           a.kv_head_base = base;
           a.head_begin = base * half;
           a.head_count = half;
-          INGINE_TEST_CUDA(cudaMemset(dout, 0, qn * 4));
-          INGINE_TEST_CUDA(cudaMemset(dother, 0, qn * 4));
-          INGINE_TEST_CUDA(cudaDeviceSynchronize());
+          OBLINFER_TEST_CUDA(cudaMemset(dout, 0, qn * 4));
+          OBLINFER_TEST_CUDA(cudaMemset(dother, 0, qn * 4));
+          OBLINFER_TEST_CUDA(cudaDeviceSynchronize());
           check(bk::batch_attention(a, nullptr) == cudaSuccess,
                 "batch_attention one-head cache launch n=1 base=" + std::to_string(base));
-          INGINE_TEST_CUDA(cudaDeviceSynchronize());
+          OBLINFER_TEST_CUDA(cudaDeviceSynchronize());
 
           bk::DecodeAttnArgs d;
           d.q = dq;
@@ -917,12 +917,12 @@ void test_batch_attn_head_layout() {
           d.head_count = half;
           check(bk::decode_attention(d, nullptr) == cudaSuccess,
                 "decode_attention one-head cache launch (single-token ref) base=" + std::to_string(base));
-          INGINE_TEST_CUDA(cudaDeviceSynchronize());
+          OBLINFER_TEST_CUDA(cudaDeviceSynchronize());
 
           const std::size_t row = std::size_t(bk::ATTN_HEADS) * bk::ATTN_HEAD_DIM;
           std::vector<float> mine(row), theirs(row);
-          INGINE_TEST_CUDA(cudaMemcpy(mine.data(), dout, row * 4, cudaMemcpyDeviceToHost));
-          INGINE_TEST_CUDA(cudaMemcpy(theirs.data(), dother, row * 4, cudaMemcpyDeviceToHost));
+          OBLINFER_TEST_CUDA(cudaMemcpy(mine.data(), dout, row * 4, cudaMemcpyDeviceToHost));
+          OBLINFER_TEST_CUDA(cudaMemcpy(theirs.data(), dother, row * 4, cudaMemcpyDeviceToHost));
           double rms = 0.0;
           const double ratio = worst_ratio(mine, theirs, row, &rms);
           check(ratio <= 1e-5, "batch_attention one-head cache n=1 equals decode_attention: base=" +
@@ -987,21 +987,21 @@ void test_batch_gdn() {
   for (auto& v : hstate) v = float(rng.normal());
 
   float *dq = nullptr, *dk = nullptr, *dv = nullptr, *db = nullptr, *dg = nullptr, *dst = nullptr, *dout = nullptr;
-  INGINE_TEST_CUDA(cudaMalloc(&dq, qk * 4));
-  INGINE_TEST_CUDA(cudaMalloc(&dk, qk * 4));
-  INGINE_TEST_CUDA(cudaMalloc(&dv, vv * 4));
-  INGINE_TEST_CUDA(cudaMalloc(&db, hb.size() * 4));
-  INGINE_TEST_CUDA(cudaMalloc(&dg, hg.size() * 4));
-  INGINE_TEST_CUDA(cudaMalloc(&dst, st * 4));
-  INGINE_TEST_CUDA(cudaMalloc(&dout, vv * 4));
-  INGINE_TEST_CUDA(cudaMemcpy(dq, hq.data(), qk * 4, cudaMemcpyHostToDevice));
-  INGINE_TEST_CUDA(cudaMemcpy(dk, hk.data(), qk * 4, cudaMemcpyHostToDevice));
-  INGINE_TEST_CUDA(cudaMemcpy(dv, hv.data(), vv * 4, cudaMemcpyHostToDevice));
-  INGINE_TEST_CUDA(cudaMemcpy(db, hb.data(), hb.size() * 4, cudaMemcpyHostToDevice));
-  INGINE_TEST_CUDA(cudaMemcpy(dg, hg.data(), hg.size() * 4, cudaMemcpyHostToDevice));
+  OBLINFER_TEST_CUDA(cudaMalloc(&dq, qk * 4));
+  OBLINFER_TEST_CUDA(cudaMalloc(&dk, qk * 4));
+  OBLINFER_TEST_CUDA(cudaMalloc(&dv, vv * 4));
+  OBLINFER_TEST_CUDA(cudaMalloc(&db, hb.size() * 4));
+  OBLINFER_TEST_CUDA(cudaMalloc(&dg, hg.size() * 4));
+  OBLINFER_TEST_CUDA(cudaMalloc(&dst, st * 4));
+  OBLINFER_TEST_CUDA(cudaMalloc(&dout, vv * 4));
+  OBLINFER_TEST_CUDA(cudaMemcpy(dq, hq.data(), qk * 4, cudaMemcpyHostToDevice));
+  OBLINFER_TEST_CUDA(cudaMemcpy(dk, hk.data(), qk * 4, cudaMemcpyHostToDevice));
+  OBLINFER_TEST_CUDA(cudaMemcpy(dv, hv.data(), vv * 4, cudaMemcpyHostToDevice));
+  OBLINFER_TEST_CUDA(cudaMemcpy(db, hb.data(), hb.size() * 4, cudaMemcpyHostToDevice));
+  OBLINFER_TEST_CUDA(cudaMemcpy(dg, hg.data(), hg.size() * 4, cudaMemcpyHostToDevice));
 
   for (int nn = 1; nn <= nmax; ++nn) {
-    INGINE_TEST_CUDA(cudaMemcpy(dst, hstate.data(), st * 4, cudaMemcpyHostToDevice));
+    OBLINFER_TEST_CUDA(cudaMemcpy(dst, hstate.data(), st * 4, cudaMemcpyHostToDevice));
     bk::GdnStepsArgs a;
     a.q = dq;
     a.k = dk;
@@ -1014,10 +1014,10 @@ void test_batch_gdn() {
     a.n = nn;
     check(bk::gdn_recurrent_steps(a, nullptr) == cudaSuccess,
           "gdn_recurrent_steps launch n=" + std::to_string(nn));
-    INGINE_TEST_CUDA(cudaDeviceSynchronize());
+    OBLINFER_TEST_CUDA(cudaDeviceSynchronize());
     std::vector<float> got_state(st), got_out(std::size_t(nn) * heads * gdn::GDN_V_DIM);
-    INGINE_TEST_CUDA(cudaMemcpy(got_state.data(), dst, st * 4, cudaMemcpyDeviceToHost));
-    INGINE_TEST_CUDA(cudaMemcpy(got_out.data(), dout, got_out.size() * 4, cudaMemcpyDeviceToHost));
+    OBLINFER_TEST_CUDA(cudaMemcpy(got_state.data(), dst, st * 4, cudaMemcpyDeviceToHost));
+    OBLINFER_TEST_CUDA(cudaMemcpy(got_out.data(), dout, got_out.size() * 4, cudaMemcpyDeviceToHost));
 
     std::vector<double> ref_state(st), ref_out(got_out.size());
     for (std::size_t i = 0; i < st; ++i) ref_state[i] = double(hstate[i]);
@@ -1049,9 +1049,9 @@ void test_batch_gdn() {
   // n = 1 against the shipped single-step kernel, outputs and the updated state.
   {
     float* dst2 = nullptr;
-    INGINE_TEST_CUDA(cudaMalloc(&dst2, st * 4));
-    INGINE_TEST_CUDA(cudaMemcpy(dst, hstate.data(), st * 4, cudaMemcpyHostToDevice));
-    INGINE_TEST_CUDA(cudaMemcpy(dst2, hstate.data(), st * 4, cudaMemcpyHostToDevice));
+    OBLINFER_TEST_CUDA(cudaMalloc(&dst2, st * 4));
+    OBLINFER_TEST_CUDA(cudaMemcpy(dst, hstate.data(), st * 4, cudaMemcpyHostToDevice));
+    OBLINFER_TEST_CUDA(cudaMemcpy(dst2, hstate.data(), st * 4, cudaMemcpyHostToDevice));
     gdn::GdnStepArgs s;
     s.q = dq;
     s.k = dk;
@@ -1062,10 +1062,10 @@ void test_batch_gdn() {
     s.out = dout;
     s.v_heads = heads;
     check(gdn::gdn_recurrent_step(s, nullptr) == cudaSuccess, "gdn_recurrent_step launch (single-token ref)");
-    INGINE_TEST_CUDA(cudaDeviceSynchronize());
+    OBLINFER_TEST_CUDA(cudaDeviceSynchronize());
     std::vector<float> one(std::size_t(heads) * gdn::GDN_V_DIM), one_state(st);
-    INGINE_TEST_CUDA(cudaMemcpy(one.data(), dout, one.size() * 4, cudaMemcpyDeviceToHost));
-    INGINE_TEST_CUDA(cudaMemcpy(one_state.data(), dst, st * 4, cudaMemcpyDeviceToHost));
+    OBLINFER_TEST_CUDA(cudaMemcpy(one.data(), dout, one.size() * 4, cudaMemcpyDeviceToHost));
+    OBLINFER_TEST_CUDA(cudaMemcpy(one_state.data(), dst, st * 4, cudaMemcpyDeviceToHost));
 
     bk::GdnStepsArgs a;
     a.q = dq;
@@ -1078,10 +1078,10 @@ void test_batch_gdn() {
     a.v_heads = heads;
     a.n = 1;
     check(bk::gdn_recurrent_steps(a, nullptr) == cudaSuccess, "gdn_recurrent_steps launch n=1 (comparison)");
-    INGINE_TEST_CUDA(cudaDeviceSynchronize());
+    OBLINFER_TEST_CUDA(cudaDeviceSynchronize());
     std::vector<float> got(one.size()), got_state(st);
-    INGINE_TEST_CUDA(cudaMemcpy(got.data(), dout, got.size() * 4, cudaMemcpyDeviceToHost));
-    INGINE_TEST_CUDA(cudaMemcpy(got_state.data(), dst2, st * 4, cudaMemcpyDeviceToHost));
+    OBLINFER_TEST_CUDA(cudaMemcpy(got.data(), dout, got.size() * 4, cudaMemcpyDeviceToHost));
+    OBLINFER_TEST_CUDA(cudaMemcpy(got_state.data(), dst2, st * 4, cudaMemcpyDeviceToHost));
     double rms = 0.0;
     const double ratio = worst_ratio(got, one, one.size(), &rms);
     double srms = 0.0;
@@ -1119,23 +1119,23 @@ void test_gdn_chunk_ab() {
   for (auto& v : hstate) v = float(rng.normal());
 
   float *dq = nullptr, *dk = nullptr, *dv = nullptr, *db = nullptr, *dg = nullptr, *dst = nullptr, *dout = nullptr;
-  INGINE_TEST_CUDA(cudaMalloc(&dq, qk * 4));
-  INGINE_TEST_CUDA(cudaMalloc(&dk, qk * 4));
-  INGINE_TEST_CUDA(cudaMalloc(&dv, vv * 4));
-  INGINE_TEST_CUDA(cudaMalloc(&db, hb.size() * 4));
-  INGINE_TEST_CUDA(cudaMalloc(&dg, hg.size() * 4));
-  INGINE_TEST_CUDA(cudaMalloc(&dst, st * 4));
-  INGINE_TEST_CUDA(cudaMalloc(&dout, vv * 4));
-  INGINE_TEST_CUDA(cudaMemcpy(dq, hq.data(), qk * 4, cudaMemcpyHostToDevice));
-  INGINE_TEST_CUDA(cudaMemcpy(dk, hk.data(), qk * 4, cudaMemcpyHostToDevice));
-  INGINE_TEST_CUDA(cudaMemcpy(dv, hv.data(), vv * 4, cudaMemcpyHostToDevice));
-  INGINE_TEST_CUDA(cudaMemcpy(db, hb.data(), hb.size() * 4, cudaMemcpyHostToDevice));
-  INGINE_TEST_CUDA(cudaMemcpy(dg, hg.data(), hg.size() * 4, cudaMemcpyHostToDevice));
+  OBLINFER_TEST_CUDA(cudaMalloc(&dq, qk * 4));
+  OBLINFER_TEST_CUDA(cudaMalloc(&dk, qk * 4));
+  OBLINFER_TEST_CUDA(cudaMalloc(&dv, vv * 4));
+  OBLINFER_TEST_CUDA(cudaMalloc(&db, hb.size() * 4));
+  OBLINFER_TEST_CUDA(cudaMalloc(&dg, hg.size() * 4));
+  OBLINFER_TEST_CUDA(cudaMalloc(&dst, st * 4));
+  OBLINFER_TEST_CUDA(cudaMalloc(&dout, vv * 4));
+  OBLINFER_TEST_CUDA(cudaMemcpy(dq, hq.data(), qk * 4, cudaMemcpyHostToDevice));
+  OBLINFER_TEST_CUDA(cudaMemcpy(dk, hk.data(), qk * 4, cudaMemcpyHostToDevice));
+  OBLINFER_TEST_CUDA(cudaMemcpy(dv, hv.data(), vv * 4, cudaMemcpyHostToDevice));
+  OBLINFER_TEST_CUDA(cudaMemcpy(db, hb.data(), hb.size() * 4, cudaMemcpyHostToDevice));
+  OBLINFER_TEST_CUDA(cudaMemcpy(dg, hg.data(), hg.size() * 4, cudaMemcpyHostToDevice));
 
   // The reference: BATCH_MAX rows a launch, in position order, exactly what the decoder does when pinned off.
   auto run_steps = [&](int nn, std::vector<float>* state, std::vector<float>* out) {
-    INGINE_TEST_CUDA(cudaMemcpy(dst, hstate.data(), st * 4, cudaMemcpyHostToDevice));
-    INGINE_TEST_CUDA(cudaMemset(dout, 0, vv * 4));
+    OBLINFER_TEST_CUDA(cudaMemcpy(dst, hstate.data(), st * 4, cudaMemcpyHostToDevice));
+    OBLINFER_TEST_CUDA(cudaMemset(dout, 0, vv * 4));
     for (int t = 0; t < nn; t += bk::BATCH_MAX) {
       const int rows = std::min<int>(bk::BATCH_MAX, nn - t);
       bk::GdnStepsArgs a;
@@ -1148,13 +1148,13 @@ void test_gdn_chunk_ab() {
       a.out = dout + std::size_t(t) * heads * gdn::GDN_V_DIM;
       a.v_heads = heads;
       a.n = rows;
-      INGINE_TEST_CUDA(bk::gdn_recurrent_steps(a, nullptr));
+      OBLINFER_TEST_CUDA(bk::gdn_recurrent_steps(a, nullptr));
     }
-    INGINE_TEST_CUDA(cudaDeviceSynchronize());
+    OBLINFER_TEST_CUDA(cudaDeviceSynchronize());
     state->assign(st, 0.0f);
     out->assign(std::size_t(nn) * heads * gdn::GDN_V_DIM, 0.0f);
-    INGINE_TEST_CUDA(cudaMemcpy(state->data(), dst, st * 4, cudaMemcpyDeviceToHost));
-    INGINE_TEST_CUDA(cudaMemcpy(out->data(), dout, out->size() * 4, cudaMemcpyDeviceToHost));
+    OBLINFER_TEST_CUDA(cudaMemcpy(state->data(), dst, st * 4, cudaMemcpyDeviceToHost));
+    OBLINFER_TEST_CUDA(cudaMemcpy(out->data(), dout, out->size() * 4, cudaMemcpyDeviceToHost));
   };
 
   for (int nn : {1, 7, 8, 9, 63, 64, 128, 256, 512}) {
@@ -1162,8 +1162,8 @@ void test_gdn_chunk_ab() {
     run_steps(nn, &ref_state, &ref_out);
     for (int tile = 0; tile < 7; ++tile) {
       setenv("QWEN35MOE_GDN_TILE", std::to_string(tile).c_str(), 1);
-      INGINE_TEST_CUDA(cudaMemcpy(dst, hstate.data(), st * 4, cudaMemcpyHostToDevice));
-      INGINE_TEST_CUDA(cudaMemset(dout, 0, vv * 4));
+      OBLINFER_TEST_CUDA(cudaMemcpy(dst, hstate.data(), st * 4, cudaMemcpyHostToDevice));
+      OBLINFER_TEST_CUDA(cudaMemset(dout, 0, vv * 4));
       bk::GdnStepsArgs a;
       a.q = dq;
       a.k = dk;
@@ -1176,11 +1176,11 @@ void test_gdn_chunk_ab() {
       a.n = nn;
       check(bk::gdn_recurrent_chunk(a, nullptr) == cudaSuccess,
             "gdn_recurrent_chunk launch n=" + std::to_string(nn) + " tile " + std::to_string(tile));
-      INGINE_TEST_CUDA(cudaDeviceSynchronize());
+      OBLINFER_TEST_CUDA(cudaDeviceSynchronize());
       std::vector<float> got_state(st);
       std::vector<float> got_out(std::size_t(nn) * heads * gdn::GDN_V_DIM);
-      INGINE_TEST_CUDA(cudaMemcpy(got_state.data(), dst, st * 4, cudaMemcpyDeviceToHost));
-      INGINE_TEST_CUDA(cudaMemcpy(got_out.data(), dout, got_out.size() * 4, cudaMemcpyDeviceToHost));
+      OBLINFER_TEST_CUDA(cudaMemcpy(got_state.data(), dst, st * 4, cudaMemcpyDeviceToHost));
+      OBLINFER_TEST_CUDA(cudaMemcpy(got_out.data(), dout, got_out.size() * 4, cudaMemcpyDeviceToHost));
       const bool same_state = std::memcmp(got_state.data(), ref_state.data(), st * 4) == 0;
       const bool same_out = std::memcmp(got_out.data(), ref_out.data(), got_out.size() * 4) == 0;
       check(same_state && same_out, "gdn_recurrent_chunk bitwise vs gdn_recurrent_steps n=" + std::to_string(nn) +
@@ -1220,20 +1220,20 @@ void test_gdn_wy() {
     for (auto& v : hstate) v = float(rng.normal());
 
     float *dq = nullptr, *dk = nullptr, *dv = nullptr, *db = nullptr, *dg = nullptr, *dst = nullptr, *dout = nullptr;
-    INGINE_TEST_CUDA(cudaMalloc(&dq, qk * 4));
-    INGINE_TEST_CUDA(cudaMalloc(&dk, qk * 4));
-    INGINE_TEST_CUDA(cudaMalloc(&dv, vv * 4));
-    INGINE_TEST_CUDA(cudaMalloc(&db, hb.size() * 4));
-    INGINE_TEST_CUDA(cudaMalloc(&dg, hg.size() * 4));
-    INGINE_TEST_CUDA(cudaMalloc(&dst, st * 4));
-    INGINE_TEST_CUDA(cudaMalloc(&dout, vv * 4));
-    INGINE_TEST_CUDA(cudaMemcpy(dq, hq.data(), qk * 4, cudaMemcpyHostToDevice));
-    INGINE_TEST_CUDA(cudaMemcpy(dk, hk.data(), qk * 4, cudaMemcpyHostToDevice));
-    INGINE_TEST_CUDA(cudaMemcpy(dv, hv.data(), vv * 4, cudaMemcpyHostToDevice));
-    INGINE_TEST_CUDA(cudaMemcpy(db, hb.data(), hb.size() * 4, cudaMemcpyHostToDevice));
-    INGINE_TEST_CUDA(cudaMemcpy(dg, hg.data(), hg.size() * 4, cudaMemcpyHostToDevice));
-    INGINE_TEST_CUDA(cudaMemcpy(dst, hstate.data(), st * 4, cudaMemcpyHostToDevice));
-    INGINE_TEST_CUDA(cudaMemset(dout, 0, vv * 4));
+    OBLINFER_TEST_CUDA(cudaMalloc(&dq, qk * 4));
+    OBLINFER_TEST_CUDA(cudaMalloc(&dk, qk * 4));
+    OBLINFER_TEST_CUDA(cudaMalloc(&dv, vv * 4));
+    OBLINFER_TEST_CUDA(cudaMalloc(&db, hb.size() * 4));
+    OBLINFER_TEST_CUDA(cudaMalloc(&dg, hg.size() * 4));
+    OBLINFER_TEST_CUDA(cudaMalloc(&dst, st * 4));
+    OBLINFER_TEST_CUDA(cudaMalloc(&dout, vv * 4));
+    OBLINFER_TEST_CUDA(cudaMemcpy(dq, hq.data(), qk * 4, cudaMemcpyHostToDevice));
+    OBLINFER_TEST_CUDA(cudaMemcpy(dk, hk.data(), qk * 4, cudaMemcpyHostToDevice));
+    OBLINFER_TEST_CUDA(cudaMemcpy(dv, hv.data(), vv * 4, cudaMemcpyHostToDevice));
+    OBLINFER_TEST_CUDA(cudaMemcpy(db, hb.data(), hb.size() * 4, cudaMemcpyHostToDevice));
+    OBLINFER_TEST_CUDA(cudaMemcpy(dg, hg.data(), hg.size() * 4, cudaMemcpyHostToDevice));
+    OBLINFER_TEST_CUDA(cudaMemcpy(dst, hstate.data(), st * 4, cudaMemcpyHostToDevice));
+    OBLINFER_TEST_CUDA(cudaMemset(dout, 0, vv * 4));
 
     setenv("QWEN35MOE_GDN_WY", "1", 1);
     bk::GdnStepsArgs a;
@@ -1247,12 +1247,12 @@ void test_gdn_wy() {
     a.v_heads = heads;
     a.n = nn;
     check(bk::gdn_recurrent_chunk(a, nullptr) == cudaSuccess, "gdn WY launch n=" + std::to_string(nn));
-    INGINE_TEST_CUDA(cudaDeviceSynchronize());
+    OBLINFER_TEST_CUDA(cudaDeviceSynchronize());
     unsetenv("QWEN35MOE_GDN_WY");
 
     std::vector<float> got_state(st), got_out(vv);
-    INGINE_TEST_CUDA(cudaMemcpy(got_state.data(), dst, st * 4, cudaMemcpyDeviceToHost));
-    INGINE_TEST_CUDA(cudaMemcpy(got_out.data(), dout, vv * 4, cudaMemcpyDeviceToHost));
+    OBLINFER_TEST_CUDA(cudaMemcpy(got_state.data(), dst, st * 4, cudaMemcpyDeviceToHost));
+    OBLINFER_TEST_CUDA(cudaMemcpy(got_out.data(), dout, vv * 4, cudaMemcpyDeviceToHost));
 
     std::vector<double> ref_state(st), ref_out(vv);
     for (std::size_t i = 0; i < st; ++i) ref_state[i] = double(hstate[i]);
@@ -1305,18 +1305,18 @@ void bench_gdn_chunk(int rows, int iters) {
   for (auto& v : hk) v = float(rng.normal());
   for (auto& v : hv) v = float(rng.normal());
   float *dq = nullptr, *dk = nullptr, *dv = nullptr, *db = nullptr, *dg = nullptr, *dst = nullptr, *dout = nullptr;
-  INGINE_TEST_CUDA(cudaMalloc(&dq, qk * 4));
-  INGINE_TEST_CUDA(cudaMalloc(&dk, qk * 4));
-  INGINE_TEST_CUDA(cudaMalloc(&dv, vv * 4));
-  INGINE_TEST_CUDA(cudaMalloc(&db, hb.size() * 4));
-  INGINE_TEST_CUDA(cudaMalloc(&dg, hg.size() * 4));
-  INGINE_TEST_CUDA(cudaMalloc(&dst, st * 4));
-  INGINE_TEST_CUDA(cudaMalloc(&dout, vv * 4));
-  INGINE_TEST_CUDA(cudaMemcpy(dq, hq.data(), qk * 4, cudaMemcpyHostToDevice));
-  INGINE_TEST_CUDA(cudaMemcpy(dk, hk.data(), qk * 4, cudaMemcpyHostToDevice));
-  INGINE_TEST_CUDA(cudaMemcpy(dv, hv.data(), vv * 4, cudaMemcpyHostToDevice));
-  INGINE_TEST_CUDA(cudaMemcpy(db, hb.data(), hb.size() * 4, cudaMemcpyHostToDevice));
-  INGINE_TEST_CUDA(cudaMemcpy(dg, hg.data(), hg.size() * 4, cudaMemcpyHostToDevice));
+  OBLINFER_TEST_CUDA(cudaMalloc(&dq, qk * 4));
+  OBLINFER_TEST_CUDA(cudaMalloc(&dk, qk * 4));
+  OBLINFER_TEST_CUDA(cudaMalloc(&dv, vv * 4));
+  OBLINFER_TEST_CUDA(cudaMalloc(&db, hb.size() * 4));
+  OBLINFER_TEST_CUDA(cudaMalloc(&dg, hg.size() * 4));
+  OBLINFER_TEST_CUDA(cudaMalloc(&dst, st * 4));
+  OBLINFER_TEST_CUDA(cudaMalloc(&dout, vv * 4));
+  OBLINFER_TEST_CUDA(cudaMemcpy(dq, hq.data(), qk * 4, cudaMemcpyHostToDevice));
+  OBLINFER_TEST_CUDA(cudaMemcpy(dk, hk.data(), qk * 4, cudaMemcpyHostToDevice));
+  OBLINFER_TEST_CUDA(cudaMemcpy(dv, hv.data(), vv * 4, cudaMemcpyHostToDevice));
+  OBLINFER_TEST_CUDA(cudaMemcpy(db, hb.data(), hb.size() * 4, cudaMemcpyHostToDevice));
+  OBLINFER_TEST_CUDA(cudaMemcpy(dg, hg.data(), hg.size() * 4, cudaMemcpyHostToDevice));
 
   cudaEvent_t t0, t1;
   cudaEventCreate(&t0);
@@ -1335,7 +1335,7 @@ void bench_gdn_chunk(int rows, int iters) {
   const double flop = 2.0 * 2.0 * double(rows) * heads * gdn::GDN_K_DIM * gdn::GDN_V_DIM;
   const char* tile_name[7] = {"16x2", "32x4", "8x1", "16x4", "32x2", "64x4", "128x4"};
 
-  INGINE_TEST_CUDA(cudaMemcpy(dst, hstate.data(), st * 4, cudaMemcpyHostToDevice));
+  OBLINFER_TEST_CUDA(cudaMemcpy(dst, hstate.data(), st * 4, cudaMemcpyHostToDevice));
   const double steps_ms = time_it([&] {
     for (int t = 0; t < rows; t += bk::BATCH_MAX) {
       const int n = std::min<int>(bk::BATCH_MAX, rows - t);

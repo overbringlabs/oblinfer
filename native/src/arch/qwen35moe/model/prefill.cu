@@ -11,7 +11,7 @@
 #include "arch/qwen35moe/model/model_data.h"
 #include "arch/qwen35moe/model/mtp.h"
 
-namespace ingine::arch::qwen35moe {
+namespace oblinfer::arch::qwen35moe {
 
 namespace {
 
@@ -172,4 +172,4 @@ bool prefill_last(Decoder& decoder, const int* ids, int n, int pos, std::vector<
   return prefill(decoder, ids, n, pos, last, logits, error, drafter);
 }
 
-}  // namespace ingine::arch::qwen35moe
+}  // namespace oblinfer::arch::qwen35moe

@@ -8,7 +8,7 @@
 #include <cstdlib>
 #include <stdexcept>
 
-namespace ingine::kernels::prefill {
+namespace oblinfer::kernels::prefill {
 namespace {
 
 // Warp per token: sigmoid scores, 8 rounds of arg-max over s + bias (lowest expert on ties).
@@ -124,7 +124,7 @@ __global__ void __launch_bounds__(256) rows_merge_kernel(__nv_bfloat16* __restri
 
 int moe_tile_rows(int T) {
   static const int forced = [] {
-    const char* e = std::getenv("INGINE_MOE_TILE_ROWS");
+    const char* e = std::getenv("OBLINFER_MOE_TILE_ROWS");
     const int v = e ? std::atoi(e) : 0;
     return v == 32 || v == 64 || v == 128 ? v : 0;
   }();
@@ -242,4 +242,4 @@ void moe_combine_add_f32(const float* sum0, const float* sum1, int T, __nv_bfloa
                                                                      reinterpret_cast<uint2*>(out));
 }
 
-}  // namespace ingine::kernels::prefill
+}  // namespace oblinfer::kernels::prefill

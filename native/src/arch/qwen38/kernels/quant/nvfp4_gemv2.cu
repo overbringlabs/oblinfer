@@ -5,7 +5,7 @@
 #include <cstddef>
 #include <utility>
 
-namespace ingine::arch::qwen38::kernels {
+namespace oblinfer::arch::qwen38::kernels {
 namespace {
 
 constexpr int kThreads = 256;
@@ -169,4 +169,4 @@ cudaError_t nvfp4_gemv2_copy_luts(float* e2m1_out, float* e4m3_out) {
   return cudaMemcpyFromSymbol(e4m3_out, e4m3_lut, sizeof(e4m3_lut));
 }
 
-}  // namespace ingine::arch::qwen38::kernels
+}  // namespace oblinfer::arch::qwen38::kernels

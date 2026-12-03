@@ -14,7 +14,7 @@
 #include <cmath>
 #include <cstddef>
 
-namespace ingine::kernels::gdn {
+namespace oblinfer::kernels::gdn {
 namespace {
 
 constexpr int kBlock = GDN_V_DIM;  // one thread per value dim
@@ -241,4 +241,4 @@ void gdn_recurrent_step_cpu(const GdnStepArgs& args, double* state, double* out)
   }
 }
 
-}  // namespace ingine::kernels::gdn
+}  // namespace oblinfer::kernels::gdn

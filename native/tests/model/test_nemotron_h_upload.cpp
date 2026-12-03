@@ -20,11 +20,11 @@
 namespace {
 
 namespace fs = std::filesystem;
-using ingine::test::FixtureTensor;
-using ingine::test::TempDir;
-using ingine::test::pattern_bytes;
-using ingine::test::write_safetensors;
-using namespace ingine::arch::nemotron_h;
+using oblinfer::test::FixtureTensor;
+using oblinfer::test::TempDir;
+using oblinfer::test::pattern_bytes;
+using oblinfer::test::write_safetensors;
+using namespace oblinfer::arch::nemotron_h;
 
 bool ok = true;
 
@@ -98,7 +98,7 @@ void host_missing_scale() {
 
 void device(const fs::path& dir) {
   const ResolvedConfig cfg = resolve_config(dir);
-  const ingine::SafetensorsModel model(dir);
+  const oblinfer::SafetensorsModel model(dir);
   WeightBlock block{};
   std::string error;
   if (!upload_nemotron_model(dir, cfg, 1, &block, &error)) {

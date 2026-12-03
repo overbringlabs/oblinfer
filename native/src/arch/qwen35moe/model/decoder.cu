@@ -22,13 +22,13 @@
 #include "kernels/gdn/gdn.h"
 #include "kernels/quant/gemv.h"
 
-namespace ingine::arch::qwen35moe {
+namespace oblinfer::arch::qwen35moe {
 namespace {
 
-namespace attn = ingine::arch::qwen35moe::kernels;
-namespace gdn = ingine::kernels::gdn;
-namespace dense = ingine::kernels::dense;
-namespace quant = ingine::kernels::quant;
+namespace attn = oblinfer::arch::qwen35moe::kernels;
+namespace gdn = oblinfer::kernels::gdn;
+namespace dense = oblinfer::kernels::dense;
+namespace quant = oblinfer::kernels::quant;
 
 constexpr const char* kLayer = "model.language_model.layers.";
 std::string layer_name(int l, const char* suffix) {
@@ -67,7 +67,7 @@ std::string pdev(const void* p) {
 
 namespace {
 
-namespace bd = ingine::arch::qwen35moe::kernels::batch::detail;
+namespace bd = oblinfer::arch::qwen35moe::kernels::batch::detail;
 
 // Device-routed routed-expert passes over a tensor-parallel plane: one span's half of gate/up for the eight
 // selected experts, and its half of the down projection. The arithmetic is kernels/moe/fused_experts.cu's —
@@ -111,7 +111,7 @@ constexpr int kGateUpRowsPerBlock = kExpertWarps * kGateUpRowsPerWarp;
 constexpr int kDownRowsPerBlock = kExpertWarps;
 
 __global__ __launch_bounds__(kExpertThreads, 6) void split_gate_up_kernel(SplitExpertArgs a) {
-  INGINE_BATCH_E2M1_TABLE(s_lut, kExpertThreads);
+  OBLINFER_BATCH_E2M1_TABLE(s_lut, kExpertThreads);
   (void)lut;
   const int groups = (a.row_count + kGateUpRowsPerBlock - 1) / kGateUpRowsPerBlock;
   const int k = blockIdx.x / groups;
@@ -184,7 +184,7 @@ __global__ __launch_bounds__(kExpertThreads, 6) void split_gate_up_kernel(SplitE
 // The down projection folds all eight slots into one register total per output row, as the expert-parallel
 // kernel does, so the weighting and the reduction never leave the warp.
 __global__ __launch_bounds__(kExpertThreads) void split_down_kernel(SplitExpertArgs a) {
-  INGINE_BATCH_E2M1_TABLE(s_lut, kExpertThreads);
+  OBLINFER_BATCH_E2M1_TABLE(s_lut, kExpertThreads);
   (void)lut;
   const int row = blockIdx.x * kDownRowsPerBlock + (threadIdx.x >> 5);
   if (row >= a.down_count) return;
@@ -252,7 +252,7 @@ struct SplitRowsArgs {
 };
 
 __global__ __launch_bounds__(kExpertThreads, 6) void split_gate_up_rows_kernel(SplitRowsArgs a) {
-  INGINE_BATCH_E2M1_TABLE(s_lut, kExpertThreads);
+  OBLINFER_BATCH_E2M1_TABLE(s_lut, kExpertThreads);
   (void)lut;
   const int groups = (a.row_count + kGateUpRowsPerBlock - 1) / kGateUpRowsPerBlock;
   const int k = blockIdx.x / groups;
@@ -324,7 +324,7 @@ __global__ __launch_bounds__(kExpertThreads, 6) void split_gate_up_rows_kernel(S
 }
 
 __global__ __launch_bounds__(kExpertThreads) void split_down_rows_kernel(SplitRowsArgs a) {
-  INGINE_BATCH_E2M1_TABLE(s_lut, kExpertThreads);
+  OBLINFER_BATCH_E2M1_TABLE(s_lut, kExpertThreads);
   (void)lut;
   const int row = blockIdx.x * kDownRowsPerBlock + (threadIdx.x >> 5);
   if (row >= a.down_count) return;
@@ -407,7 +407,7 @@ __global__ __launch_bounds__(kExpertThreads) void tp_moe_plan_kernel(const TpMoe
 constexpr int kGateUpGroup = 2;
 
 __global__ __launch_bounds__(kExpertThreads, 8) void tp_batch_gate_up_kernel(SplitRowsArgs a, const TpMoePlan plan) {
-  INGINE_BATCH_E2M1_TABLE(s_lut, kExpertThreads);
+  OBLINFER_BATCH_E2M1_TABLE(s_lut, kExpertThreads);
   (void)lut;
   const int groups = (a.row_count + kGateUpRowsPerBlock - 1) / kGateUpRowsPerBlock;
   const int u = blockIdx.x / groups;
@@ -539,7 +539,7 @@ constexpr int kDownTileThreads = kDownTileWarps * 32;
 
 // The four-row form, one warp a row, reading the activation rows from global memory: the shipped down pass.
 __global__ __launch_bounds__(kExpertThreads, 8) void tp_batch_down_rows_kernel(SplitRowsArgs a, const TpMoePlan plan) {
-  INGINE_BATCH_E2M1_TABLE(s_lut, kExpertThreads);
+  OBLINFER_BATCH_E2M1_TABLE(s_lut, kExpertThreads);
   (void)lut;
   const int row = blockIdx.x * kDownRowsPerBlock + (threadIdx.x >> 5);
   if (row >= a.down_count) return;
@@ -595,7 +595,7 @@ __global__ __launch_bounds__(kExpertThreads, 8) void tp_batch_down_rows_kernel(S
 }
 
 __global__ __launch_bounds__(kDownTileThreads) void tp_batch_down_kernel(SplitRowsArgs a, const TpMoePlan plan) {
-  INGINE_BATCH_E2M1_TABLE(s_lut, kDownTileThreads);
+  OBLINFER_BATCH_E2M1_TABLE(s_lut, kDownTileThreads);
   (void)lut;
   extern __shared__ float s_h[];  // [n * TOP_K][cols]: this block's silu rows
   const int pairs = a.n * TOP_K;
@@ -1053,7 +1053,7 @@ __global__ __launch_bounds__(128) void meg_shared_gate_up_kernel(
     const std::uint8_t* __restrict__ uw, const std::uint8_t* __restrict__ us, float us2,
     const __nv_bfloat16* __restrict__ gate_w, const float* __restrict__ x, float* __restrict__ sh,
     float* __restrict__ gate_scalar_out) {
-  INGINE_BATCH_E2M1_TABLE(s_lut, 128);
+  OBLINFER_BATCH_E2M1_TABLE(s_lut, 128);
   (void)lut;
   const int lane = threadIdx.x & 31;
   if (blockIdx.x == 64) {
@@ -1106,7 +1106,7 @@ __global__ __launch_bounds__(128) void meg_shared_gate_up_kernel(
 __global__ __launch_bounds__(128) void meg_shared_down_add_kernel(
     const std::uint8_t* __restrict__ dw, const std::uint8_t* __restrict__ ds, float ds2,
     const float* __restrict__ sh, const float* __restrict__ gate_scalar, float* __restrict__ moe) {
-  INGINE_BATCH_E2M1_TABLE(s_lut, 128);
+  OBLINFER_BATCH_E2M1_TABLE(s_lut, 128);
   (void)lut;
   const int lane = threadIdx.x & 31;
   const int row = blockIdx.x * 4 + (threadIdx.x >> 5);
@@ -10068,4 +10068,4 @@ void Decoder::tp_collective_probe(int rounds) {
   check(cudaSetDevice(dev0_), "probe device 0");
 }
 
-}  // namespace ingine::arch::qwen35moe
+}  // namespace oblinfer::arch::qwen35moe

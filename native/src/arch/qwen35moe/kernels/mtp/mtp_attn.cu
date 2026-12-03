@@ -3,7 +3,7 @@
 #include <algorithm>
 #include <cmath>
 
-namespace ingine::arch::qwen35moe::kernels {
+namespace oblinfer::arch::qwen35moe::kernels {
 namespace {
 
 constexpr int kDim = ATTN_HEAD_DIM;  // 256 threads, one per output dim
@@ -264,4 +264,4 @@ cudaError_t mtp_decode_split_q4(const DecodeAttnArgs& args, int band_splits, cud
   return cudaGetLastError();
 }
 
-}  // namespace ingine::arch::qwen35moe::kernels
+}  // namespace oblinfer::arch::qwen35moe::kernels

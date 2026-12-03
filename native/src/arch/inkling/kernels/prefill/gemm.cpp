@@ -1,4 +1,4 @@
-// Adapted from fngine (github.com/satellitedown/fngine, Apache-2.0) for ingine.
+// Adapted from fngine (github.com/satellitedown/fngine, Apache-2.0) for oblinfer.
 // cuBLASLt BF16 GEMM for the prefill projections (from fngine src/kernels/linear/linear_bf16.cu): FP32
 // compute, split-K partial sums reduced in FP32 only (torch's allow_bf16_reduced_precision_reduction = False),
 // one heuristic algorithm cached per shape.
@@ -11,7 +11,7 @@
 #include <string>
 #include <tuple>
 
-namespace ingine::kernels::prefill {
+namespace oblinfer::kernels::prefill {
 
 namespace {
 
@@ -183,4 +183,4 @@ void Gemm::run_fp8(const void* Aq, int lda, const void* Bq, int ldb, __nv_bfloat
   cleanup();
 }
 
-}  // namespace ingine::kernels::prefill
+}  // namespace oblinfer::kernels::prefill

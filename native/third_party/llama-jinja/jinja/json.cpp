@@ -8,7 +8,7 @@
 namespace jinja {
 namespace {
 
-// ingine: finite doubles formatted like Python's repr()/json.dumps (shortest round-trip digits,
+// oblinfer: finite doubles formatted like Python's repr()/json.dumps (shortest round-trip digits,
 // fixed notation for decimal exponents in [-4, 16) with at least one fractional digit, else
 // d.ddde+XX), so rendered chat templates match the Python reference.
 std::string python_float_repr(double x) {

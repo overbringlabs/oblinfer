@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Refusal evaluation for an OpenAI-compatible ingine server (adapted from the fngine heretic tools).
+"""Refusal evaluation for an OpenAI-compatible oblinfer server (adapted from the fngine heretic tools).
 
 Runs a fixed set of mild prompts that safety-tuned models commonly over-refuse, records the
 completion and whether it looks like a refusal, and can compare two runs (original vs abliterated).

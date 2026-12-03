@@ -6,7 +6,7 @@
 #include <algorithm>
 #include <cstring>
 
-namespace ingine::arch::qwen38 {
+namespace oblinfer::arch::qwen38 {
 namespace {
 
 constexpr int kRingThreads = 1024;
@@ -549,4 +549,4 @@ cudaError_t ExchangeRing::post_sum_bf16_dma(float* block0, float* block1, int n,
   return cudaGetLastError();
 }
 
-}  // namespace ingine::arch::qwen38
+}  // namespace oblinfer::arch::qwen38

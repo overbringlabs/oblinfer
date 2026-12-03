@@ -11,7 +11,7 @@
 
 #include <cuda_runtime.h>
 
-namespace ingine::arch::qwen35moe::kernels {
+namespace oblinfer::arch::qwen35moe::kernels {
 
 inline constexpr int NORM_HEADS = 16;      // q heads
 inline constexpr int NORM_KV_HEADS = 2;    // k heads
@@ -55,4 +55,4 @@ struct OutputGateArgs {
 cudaError_t output_gate(OutputGateArgs args, cudaStream_t stream);
 void output_gate_cpu(OutputGateArgs args);
 
-}  // namespace ingine::arch::qwen35moe::kernels
+}  // namespace oblinfer::arch::qwen35moe::kernels

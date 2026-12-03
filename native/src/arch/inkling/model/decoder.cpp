@@ -12,7 +12,7 @@
 #include <algorithm>
 #include <stdexcept>
 
-namespace ingine::model {
+namespace oblinfer::model {
 namespace dense = kernels::dense;
 namespace moe = kernels::moe;
 namespace attn = kernels::attn;
@@ -619,10 +619,10 @@ void Decoder::expert_split_hop(const Experts& ex, Buffers& b, int m, int v, cons
   // Interior expert split ([0, split) here, [split, 128) on the second device): both GDDR buses stream the
   // routed experts concurrently. Default returns FP32 partial sum [m, H] (4x smaller PCIe wire than per-slot
   // rows: 73.7 KB vs 295 KB at m=8, 9.2 KB vs 36.9 KB at m=1), eliminates moe_rows_merge (48 fewer launches/step),
-  // and enables PDL for moe_down_partial on both devices. INGINE_DEC_HOP_EXACT=1 keeps the legacy per-slot merge.
+  // and enables PDL for moe_down_partial on both devices. OBLINFER_DEC_HOP_EXACT=1 keeps the legacy per-slot merge.
   if (second_ == nullptr) throw std::logic_error("expert_split_hop: this decoder has no second device");
   static const bool exact_rows = [] {
-    const char* e = std::getenv("INGINE_DEC_HOP_EXACT");
+    const char* e = std::getenv("OBLINFER_DEC_HOP_EXACT");
     return e && e[0] == '1';
   }();
   const int split = ex.split, there = EXPERTS - split;
@@ -864,4 +864,4 @@ void Decoder::full_attn_split(const Layer& layer, Buffers& b, int m, int v, attn
   if (capture_ == Capture::kNone) CUDA_CHECK(cudaEventRecord(kv_.consumed, stream));
 }
 
-}  // namespace ingine::model
+}  // namespace oblinfer::model

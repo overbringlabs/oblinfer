@@ -23,11 +23,11 @@
 #include <string>
 #include <vector>
 
-using namespace ingine::test;
+using namespace oblinfer::test;
 
 namespace {
 
-namespace attn = ingine::arch::qwen35moe::kernels;
+namespace attn = oblinfer::arch::qwen35moe::kernels;
 constexpr int H = attn::ATTN_HEADS;
 constexpr int KV = attn::ATTN_KV_HEADS;
 constexpr int D = attn::ATTN_HEAD_DIM;
@@ -234,7 +234,7 @@ bool run_split_case(const char* tag, int pos, int max_pos, int splits, attn::KvT
     std::printf("FAIL %s: launch\n", tag);
     return false;
   }
-  INGINE_TEST_CUDA(cudaStreamSynchronize(nullptr));
+  OBLINFER_TEST_CUDA(cudaStreamSynchronize(nullptr));
   const std::vector<float> got = dout.download();
 
   char name[160];
@@ -291,7 +291,7 @@ bool mma_case(const char* tag, int pos, int max_pos, int splits, attn::KvType tk
     std::printf("FAIL %s: ffma launch\n", tag);
     return false;
   }
-  INGINE_TEST_CUDA(cudaStreamSynchronize(nullptr));
+  OBLINFER_TEST_CUDA(cudaStreamSynchronize(nullptr));
   const std::vector<float> ffma = dout.download();
 
   a.impl = attn::kAttnMma;
@@ -299,7 +299,7 @@ bool mma_case(const char* tag, int pos, int max_pos, int splits, attn::KvType tk
     std::printf("FAIL %s: mma launch\n", tag);
     return false;
   }
-  INGINE_TEST_CUDA(cudaStreamSynchronize(nullptr));
+  OBLINFER_TEST_CUDA(cudaStreamSynchronize(nullptr));
   const std::vector<float> mma = dout.download();
 
   char name[192];
@@ -364,8 +364,8 @@ bool head_range_case(int pos, int splits, attn::KvType tk, attn::KvType tv,
   full.v_cache = dvc.get();
   full.partial = dpart.get();
   full.splits = splits;
-  INGINE_TEST_CUDA(attn::decode_attention(full, nullptr));
-  INGINE_TEST_CUDA(cudaStreamSynchronize(nullptr));
+  OBLINFER_TEST_CUDA(attn::decode_attention(full, nullptr));
+  OBLINFER_TEST_CUDA(cudaStreamSynchronize(nullptr));
   const std::vector<float> want = dfull.download();
 
   bool ok = true;
@@ -378,13 +378,13 @@ bool head_range_case(int pos, int splits, attn::KvType tk, attn::KvType tv,
     lo.head_begin = 0;
     lo.head_count = cut;
     ok &= attn::decode_attention(lo, nullptr) == cudaSuccess;
-    INGINE_TEST_CUDA(cudaStreamSynchronize(nullptr));
+    OBLINFER_TEST_CUDA(cudaStreamSynchronize(nullptr));
     const std::vector<float> partial = dgot.download();  // snapshot before the second range runs
     attn::DecodeAttnArgs hi = lo;
     hi.head_begin = cut;
     hi.head_count = H - cut;
     ok &= attn::decode_attention(hi, nullptr) == cudaSuccess;
-    INGINE_TEST_CUDA(cudaStreamSynchronize(nullptr));
+    OBLINFER_TEST_CUDA(cudaStreamSynchronize(nullptr));
     std::snprintf(name, sizeof name, "heads 0..%d + %d..%d, pos %d, %d splits", cut - 1, cut, H - 1, pos, splits);
     ok &= bitwise_equal(name, dgot.download(), want);
     bool untouched = true;
@@ -401,7 +401,7 @@ bool head_range_case(int pos, int splits, attn::KvType tk, attn::KvType tv,
   mid.head_begin = 3;
   mid.head_count = 2;
   ok &= attn::decode_attention(mid, nullptr) == cudaSuccess;
-  INGINE_TEST_CUDA(cudaStreamSynchronize(nullptr));
+  OBLINFER_TEST_CUDA(cudaStreamSynchronize(nullptr));
   const std::vector<float> got = dgot.download();
   bool exact = true;
   for (std::size_t i = 0; i < got.size(); ++i) {
@@ -437,7 +437,7 @@ bool empty_range_case(int impl = attn::kAttnFfma) {
     std::printf("FAIL empty ranges: launch\n");
     return false;
   }
-  INGINE_TEST_CUDA(cudaStreamSynchronize(nullptr));
+  OBLINFER_TEST_CUDA(cudaStreamSynchronize(nullptr));
   const std::vector<attn::SplitState> states = dpart.download();
   int inert = 0;
   bool ok = true;
@@ -508,15 +508,15 @@ int bench_mode(int depth, int splits, attn::KvType type, int heads, int impl = a
     std::printf("FAIL bench launch\n");
     return 1;
   }
-  INGINE_TEST_CUDA(cudaStreamSynchronize(nullptr));
+  OBLINFER_TEST_CUDA(cudaStreamSynchronize(nullptr));
   cudaEvent_t e0, e1;
   cudaEventCreate(&e0);
   cudaEventCreate(&e1);
   constexpr int kIters = 20;
   cudaEventRecord(e0);
-  for (int i = 0; i < kIters; ++i) INGINE_TEST_CUDA(attn::decode_attention(a, nullptr));
+  for (int i = 0; i < kIters; ++i) OBLINFER_TEST_CUDA(attn::decode_attention(a, nullptr));
   cudaEventRecord(e1);
-  INGINE_TEST_CUDA(cudaEventSynchronize(e1));
+  OBLINFER_TEST_CUDA(cudaEventSynchronize(e1));
   float ms = 0.0f;
   cudaEventElapsedTime(&ms, e0, e1);
   const double us = ms * 1000.0 / kIters;
@@ -570,7 +570,7 @@ int main(int argc, char** argv) {
       std::printf("FAIL memcheck: mma launch\n");
       return 1;
     }
-    INGINE_TEST_CUDA(cudaStreamSynchronize(nullptr));
+    OBLINFER_TEST_CUDA(cudaStreamSynchronize(nullptr));
     std::printf("memcheck decode: one mma launch at depth %d, %d splits\n", depth, splits);
     return 0;
   }

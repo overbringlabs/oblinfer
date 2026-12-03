@@ -50,7 +50,7 @@
 
 #include "arch/qwen35moe/kernels/attn/decode_attn.h"
 
-namespace ingine::arch::qwen35moe::kernels {
+namespace oblinfer::arch::qwen35moe::kernels {
 
 // Widest chunk the tile grid serves; the tile's query rows are a runtime choice between the two instantiations.
 inline constexpr int PREFILL_MAX_N = 512;
@@ -139,4 +139,4 @@ cudaError_t prefill_attention_combine(const PrefillAttnArgs& args, cudaStream_t 
 // every (query row, head) pair over positions up to and including its own. Writes `out` for the head window.
 void prefill_attention_cpu(const PrefillAttnArgs& args);
 
-}  // namespace ingine::arch::qwen35moe::kernels
+}  // namespace oblinfer::arch::qwen35moe::kernels

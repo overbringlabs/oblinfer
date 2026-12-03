@@ -15,7 +15,7 @@
 #include "model/model_kernels.h"
 #include "model/runtime.h"
 
-#include "ingine/generator.h"
+#include "oblinfer/generator.h"
 
 #include <cuda_runtime.h>
 
@@ -27,10 +27,10 @@
 #include <utility>
 #include <vector>
 
-using namespace ingine;
-using namespace ingine::model;
-using ingine::test::float_to_bf16;
-using ingine::test::Rng;
+using namespace oblinfer;
+using namespace oblinfer::model;
+using oblinfer::test::float_to_bf16;
+using oblinfer::test::Rng;
 
 namespace {
 
@@ -69,7 +69,7 @@ struct Gen {
     st.emplace_back(std::size_t(rows) * 4);
     float* s = static_cast<float*>(st.back().p);
     kernels::dense::fp8_rows(static_cast<const __nv_bfloat16*>(b.data), rows, cols, q, s, stream);
-    INGINE_TEST_CUDA(cudaStreamSynchronize(stream));
+    OBLINFER_TEST_CUDA(cudaStreamSynchronize(stream));
     return Dense{rm(q, DType::FP8_E4M3FN, {rows, cols}), rm(s, DType::FP32, {rows})};
   }
   Tensor bytes(std::initializer_list<std::int32_t> shape, DType dt, int lo, int hi) {
@@ -153,27 +153,27 @@ Weights synthetic_weights(cudaStream_t stream) {
   void* q = w.storage.back().p;
   w.storage.emplace_back(s_bytes);
   void* sc = w.storage.back().p;
-  INGINE_TEST_CUDA(cudaMemsetAsync(q, 0, q_bytes, stream));
-  INGINE_TEST_CUDA(cudaMemsetAsync(sc, 0, s_bytes, stream));
-  INGINE_TEST_CUDA(cudaMemcpyAsync(q, used.w.data, std::size_t(kVocab) * H, cudaMemcpyDeviceToDevice, stream));
-  INGINE_TEST_CUDA(cudaMemcpyAsync(sc, used.scale.data, std::size_t(kVocab) * 4, cudaMemcpyDeviceToDevice, stream));
-  INGINE_TEST_CUDA(cudaStreamSynchronize(stream));
+  OBLINFER_TEST_CUDA(cudaMemsetAsync(q, 0, q_bytes, stream));
+  OBLINFER_TEST_CUDA(cudaMemsetAsync(sc, 0, s_bytes, stream));
+  OBLINFER_TEST_CUDA(cudaMemcpyAsync(q, used.w.data, std::size_t(kVocab) * H, cudaMemcpyDeviceToDevice, stream));
+  OBLINFER_TEST_CUDA(cudaMemcpyAsync(sc, used.scale.data, std::size_t(kVocab) * 4, cudaMemcpyDeviceToDevice, stream));
+  OBLINFER_TEST_CUDA(cudaStreamSynchronize(stream));
   w.unembed = Dense{rm(q, DType::FP8_E4M3FN, {UNPADDED_VOCAB, H}), rm(sc, DType::FP32, {UNPADDED_VOCAB})};
   return w;
 }
 
 std::vector<float> host(const float* d, std::size_t n, cudaStream_t s) {
   std::vector<float> h(n);
-  INGINE_TEST_CUDA(cudaMemcpyAsync(h.data(), d, n * 4, cudaMemcpyDeviceToHost, s));
-  INGINE_TEST_CUDA(cudaStreamSynchronize(s));
+  OBLINFER_TEST_CUDA(cudaMemcpyAsync(h.data(), d, n * 4, cudaMemcpyDeviceToHost, s));
+  OBLINFER_TEST_CUDA(cudaStreamSynchronize(s));
   return h;
 }
 
 template <class T>
 std::vector<T> host_t(const Tensor& t, cudaStream_t s) {
   std::vector<T> h(std::size_t(t.numel()));
-  INGINE_TEST_CUDA(cudaMemcpyAsync(h.data(), t.data, h.size() * sizeof(T), cudaMemcpyDeviceToHost, s));
-  INGINE_TEST_CUDA(cudaStreamSynchronize(s));
+  OBLINFER_TEST_CUDA(cudaMemcpyAsync(h.data(), t.data, h.size() * sizeof(T), cudaMemcpyDeviceToHost, s));
+  OBLINFER_TEST_CUDA(cudaStreamSynchronize(s));
   return h;
 }
 
@@ -233,10 +233,10 @@ bool run(bool kv_fp8) {
   opt.spec = true;
   opt.kv_fp8 = kv_fp8;
   cudaStream_t s0;
-  INGINE_TEST_CUDA(cudaStreamCreate(&s0));
+  OBLINFER_TEST_CUDA(cudaStreamCreate(&s0));
   Weights w = synthetic_weights(s0);
   Runtime rt(opt, std::move(w), load_ablation({}));
-  INGINE_TEST_CUDA(cudaStreamDestroy(s0));
+  OBLINFER_TEST_CUDA(cudaStreamDestroy(s0));
   const cudaStream_t s = rt.stream();
   const std::int32_t toks[8] = {11, 523, 7, 4000, 19, 2048, 3, 77};
   bool ok = true;
@@ -279,7 +279,7 @@ bool run(bool kv_fp8) {
     const auto taps4 = host_t<__nv_bfloat16>(rt.buffers(4).taps, s);
     bool f = true;
     for (const auto* t : {&taps1, &taps4})
-      for (auto x : *t) f &= std::isfinite(ingine::test::bf16_to_float(x));
+      for (auto x : *t) f &= std::isfinite(oblinfer::test::bf16_to_float(x));
     ok &= report(f, "taps finite" + tag);
   }
 
@@ -328,7 +328,7 @@ bool run(bool kv_fp8) {
   // 5. pipelined width-1 steps (input token from device memory) equal explicitly set inputs bit for bit
   DeviceBuffer sampled(sizeof(std::int32_t));
   auto put_token = [&](std::int32_t t) {
-    INGINE_TEST_CUDA(cudaMemcpyAsync(sampled.p, &t, sizeof t, cudaMemcpyHostToDevice, s));
+    OBLINFER_TEST_CUDA(cudaMemcpyAsync(sampled.p, &t, sizeof t, cudaMemcpyHostToDevice, s));
   };
   {
     std::vector<std::vector<float>> explicit_steps, chained;
@@ -395,8 +395,8 @@ bool run(bool kv_fp8) {
 
       prologue();
       rt.set_inputs({toks, std::size_t(m)}, P);
-      INGINE_TEST_CUDA(cudaMemcpyAsync(width.p, &m, 4, cudaMemcpyHostToDevice, s));
-      INGINE_TEST_CUDA(cudaMemcpyAsync(accepted.p, &acc, 4, cudaMemcpyHostToDevice, s));
+      OBLINFER_TEST_CUDA(cudaMemcpyAsync(width.p, &m, 4, cudaMemcpyHostToDevice, s));
+      OBLINFER_TEST_CUDA(cudaMemcpyAsync(accepted.p, &acc, 4, cudaMemcpyHostToDevice, s));
       verify.launch(s);
       const auto device_logits = logits_rows(rt, m);
       ok &= report(device_logits == host_logits && copy_state(rt) == host_state,
@@ -412,19 +412,19 @@ bool run(bool kv_fp8) {
     const StateCopy saved_state = copy_state(rt);
     DeviceBuffer ck(rt.checkpoint_bytes());
     cudaEvent_t e0, e1, e2, e3;
-    for (cudaEvent_t* e : {&e0, &e1, &e2, &e3}) INGINE_TEST_CUDA(cudaEventCreate(e));
-    INGINE_TEST_CUDA(cudaEventRecord(e0, s));
+    for (cudaEvent_t* e : {&e0, &e1, &e2, &e3}) OBLINFER_TEST_CUDA(cudaEventCreate(e));
+    OBLINFER_TEST_CUDA(cudaEventRecord(e0, s));
     rt.save_checkpoint(ck.p);
-    INGINE_TEST_CUDA(cudaEventRecord(e1, s));
+    OBLINFER_TEST_CUDA(cudaEventRecord(e1, s));
     for (int i = 3; i < 1103; ++i) rt.decode_logits(toks[i % 8], i);
-    INGINE_TEST_CUDA(cudaEventRecord(e2, s));
+    OBLINFER_TEST_CUDA(cudaEventRecord(e2, s));
     rt.restore_checkpoint(ck.p);
-    INGINE_TEST_CUDA(cudaEventRecord(e3, s));
-    INGINE_TEST_CUDA(cudaEventSynchronize(e3));
+    OBLINFER_TEST_CUDA(cudaEventRecord(e3, s));
+    OBLINFER_TEST_CUDA(cudaEventSynchronize(e3));
     float save_ms = 0, restore_ms = 0;
-    INGINE_TEST_CUDA(cudaEventElapsedTime(&save_ms, e0, e1));
-    INGINE_TEST_CUDA(cudaEventElapsedTime(&restore_ms, e2, e3));
-    for (cudaEvent_t e : {e0, e1, e2, e3}) INGINE_TEST_CUDA(cudaEventDestroy(e));
+    OBLINFER_TEST_CUDA(cudaEventElapsedTime(&save_ms, e0, e1));
+    OBLINFER_TEST_CUDA(cudaEventElapsedTime(&restore_ms, e2, e3));
+    for (cudaEvent_t e : {e0, e1, e2, e3}) OBLINFER_TEST_CUDA(cudaEventDestroy(e));
     char buf[160];
     std::snprintf(buf, sizeof buf, "checkpoint round trip restores the state bit for bit (%.0f MB, save %.3f ms, restore %.3f ms)",
                   double(rt.checkpoint_bytes()) / 1e6, save_ms, restore_ms);
@@ -474,7 +474,7 @@ bool run(bool kv_fp8) {
     widths.n = int(vw.size());
     std::copy(vw.begin(), vw.end(), widths.w);
     DeviceBuffer conf(7 * 4), drafts(7 * 4), m_out(4), marker(4), m_in(4), acc(4), next(4);
-    auto mark = [&](cudaStream_t cs, int m) { INGINE_TEST_CUDA(cudaMemsetAsync(marker.p, m, 1, cs)); };
+    auto mark = [&](cudaStream_t cs, int m) { OBLINFER_TEST_CUDA(cudaMemsetAsync(marker.p, m, 1, cs)); };
     GraphExec select = rt.capture_switch(
         [&](cudaStream_t cs, cudaGraphConditionalHandle h) {
           verify_select(static_cast<const float*>(conf.p), static_cast<const std::int32_t*>(drafts.p), 0.8f, widths,
@@ -487,22 +487,22 @@ bool run(bool kv_fp8) {
         },
         mark);
     const std::int32_t d[7] = {101, 102, 103, 104, 105, 106, 107};
-    INGINE_TEST_CUDA(cudaMemcpy(drafts.p, d, sizeof d, cudaMemcpyHostToDevice));
+    OBLINFER_TEST_CUDA(cudaMemcpy(drafts.p, d, sizeof d, cudaMemcpyHostToDevice));
     bool sel_ok = true;
     for (auto [lead, want] : {std::pair{0, 2}, std::pair{1, 2}, std::pair{2, 4}, std::pair{4, 8}, std::pair{7, 8}}) {
       float c[7];
       for (int i = 0; i < 7; ++i) c[i] = i < lead ? 0.9f : (i == lead ? 0.8f : 0.95f);  // 0.8 is not > 0.8
-      INGINE_TEST_CUDA(cudaMemcpy(conf.p, c, sizeof c, cudaMemcpyHostToDevice));
-      INGINE_TEST_CUDA(cudaMemset(marker.p, 0, 4));
-      INGINE_TEST_CUDA(cudaMemset(rt.tokens(), 0, 8 * 8));
-      INGINE_TEST_CUDA(cudaDeviceSynchronize());  // the uploads above are not ordered with stream s
+      OBLINFER_TEST_CUDA(cudaMemcpy(conf.p, c, sizeof c, cudaMemcpyHostToDevice));
+      OBLINFER_TEST_CUDA(cudaMemset(marker.p, 0, 4));
+      OBLINFER_TEST_CUDA(cudaMemset(rt.tokens(), 0, 8 * 8));
+      OBLINFER_TEST_CUDA(cudaDeviceSynchronize());  // the uploads above are not ordered with stream s
       select.launch(s);
-      INGINE_TEST_CUDA(cudaStreamSynchronize(s));
+      OBLINFER_TEST_CUDA(cudaStreamSynchronize(s));
       std::int32_t m = 0, mk = 0;
       std::int64_t tk[8];
-      INGINE_TEST_CUDA(cudaMemcpy(&m, m_out.p, 4, cudaMemcpyDeviceToHost));
-      INGINE_TEST_CUDA(cudaMemcpy(&mk, marker.p, 4, cudaMemcpyDeviceToHost));
-      INGINE_TEST_CUDA(cudaMemcpy(tk, rt.tokens(), sizeof tk, cudaMemcpyDeviceToHost));
+      OBLINFER_TEST_CUDA(cudaMemcpy(&m, m_out.p, 4, cudaMemcpyDeviceToHost));
+      OBLINFER_TEST_CUDA(cudaMemcpy(&mk, marker.p, 4, cudaMemcpyDeviceToHost));
+      OBLINFER_TEST_CUDA(cudaMemcpy(tk, rt.tokens(), sizeof tk, cudaMemcpyDeviceToHost));
       bool tok_ok = tk[0] == 0;
       for (int i = 0; i < 7; ++i) tok_ok &= tk[1 + i] == d[i];
       sel_ok &= m == want && (mk & 0xff) == want && tok_ok;
@@ -510,32 +510,32 @@ bool run(bool kv_fp8) {
     ok &= report(sel_ok, "verify_select picks the width of leads 0/1/2/4/7 and copies the drafts" + tag);
     bool none_ok = true;
     for (auto [m, want] : {std::pair{4, 4}, std::pair{5, 0}}) {
-      INGINE_TEST_CUDA(cudaMemset(marker.p, 0, 4));
-      INGINE_TEST_CUDA(cudaMemcpy(m_in.p, &m, 4, cudaMemcpyHostToDevice));
-      INGINE_TEST_CUDA(cudaDeviceSynchronize());
+      OBLINFER_TEST_CUDA(cudaMemset(marker.p, 0, 4));
+      OBLINFER_TEST_CUDA(cudaMemcpy(m_in.p, &m, 4, cudaMemcpyHostToDevice));
+      OBLINFER_TEST_CUDA(cudaDeviceSynchronize());
       by_width.launch(s);
-      INGINE_TEST_CUDA(cudaStreamSynchronize(s));
+      OBLINFER_TEST_CUDA(cudaStreamSynchronize(s));
       std::int32_t mk = 0;
-      INGINE_TEST_CUDA(cudaMemcpy(&mk, marker.p, 4, cudaMemcpyDeviceToHost));
+      OBLINFER_TEST_CUDA(cudaMemcpy(&mk, marker.p, 4, cudaMemcpyDeviceToHost));
       none_ok &= (mk & 0xff) == want;
     }
     ok &= report(none_ok, "width_select runs the branch of a verify width and none for another width" + tag);
     MappedHostBuffer rec(sizeof(VerifyRecord));
     const std::int32_t m = 4, a = 2, nx = 777;
-    INGINE_TEST_CUDA(cudaMemcpy(m_in.p, &m, 4, cudaMemcpyHostToDevice));
-    INGINE_TEST_CUDA(cudaMemcpy(acc.p, &a, 4, cudaMemcpyHostToDevice));
-    INGINE_TEST_CUDA(cudaMemcpy(next.p, &nx, 4, cudaMemcpyHostToDevice));
-    INGINE_TEST_CUDA(cudaDeviceSynchronize());
+    OBLINFER_TEST_CUDA(cudaMemcpy(m_in.p, &m, 4, cudaMemcpyHostToDevice));
+    OBLINFER_TEST_CUDA(cudaMemcpy(acc.p, &a, 4, cudaMemcpyHostToDevice));
+    OBLINFER_TEST_CUDA(cudaMemcpy(next.p, &nx, 4, cudaMemcpyHostToDevice));
+    OBLINFER_TEST_CUDA(cudaDeviceSynchronize());
     auto* r = static_cast<VerifyRecord*>(rec.data());
     r->next = -5;
     verify_publish(static_cast<const std::int32_t*>(m_in.p), static_cast<const std::int32_t*>(acc.p), nullptr,
                    rt.tokens(), static_cast<VerifyRecord*>(rec.device_ptr()), s);
-    INGINE_TEST_CUDA(cudaStreamSynchronize(s));
+    OBLINFER_TEST_CUDA(cudaStreamSynchronize(s));
     bool pub_ok = r->m == 4 && r->accepted == 2 && r->next == -5;  // next untouched without a source
     for (int i = 0; i < 7; ++i) pub_ok &= r->drafts[i] == d[i];
     verify_publish(static_cast<const std::int32_t*>(m_in.p), static_cast<const std::int32_t*>(acc.p),
                    static_cast<const std::int32_t*>(next.p), rt.tokens(), static_cast<VerifyRecord*>(rec.device_ptr()), s);
-    INGINE_TEST_CUDA(cudaStreamSynchronize(s));
+    OBLINFER_TEST_CUDA(cudaStreamSynchronize(s));
     pub_ok &= r->next == 777;
     ok &= report(pub_ok, "verify_publish writes the width, accepted count, drafts and next token" + tag);
   }
@@ -549,9 +549,9 @@ bool run_generator() {
   opt.kv_fp8 = true;
   opt.prefill_chunk = 64;
   cudaStream_t s0;
-  INGINE_TEST_CUDA(cudaStreamCreate(&s0));
+  OBLINFER_TEST_CUDA(cudaStreamCreate(&s0));
   Weights w = synthetic_weights(s0);
-  INGINE_TEST_CUDA(cudaStreamDestroy(s0));
+  OBLINFER_TEST_CUDA(cudaStreamDestroy(s0));
   const auto gen = make_generator(opt, std::move(w), load_ablation({}));
 
   Rng rng(5);
@@ -683,8 +683,8 @@ bool run_generator() {
 
 // The ablation file layouts (weights.cpp load_ablation) through the whole model: greedy tokens after a prefill.
 bool run_ablation_layouts() {
-  using ingine::test::FixtureTensor;
-  const ingine::test::TempDir dir;
+  using oblinfer::test::FixtureTensor;
+  const oblinfer::test::TempDir dir;
   Rng rng(9);
   const std::size_t nd = std::size_t(NUM_VISITS) * H;
   std::vector<float> attn_dirs(nd), mlp_dirs(nd), attn_w(NUM_VISITS), mlp_w(NUM_VISITS);
@@ -721,7 +721,7 @@ bool run_ablation_layouts() {
       }
     }
     const std::filesystem::path p = dir.path / name;
-    ingine::test::write_safetensors(p, t);
+    oblinfer::test::write_safetensors(p, t);
     return p;
   };
   auto tokens = [&](const std::filesystem::path& ablation) {
@@ -730,9 +730,9 @@ bool run_ablation_layouts() {
     opt.kv_fp8 = true;
     opt.prefill_chunk = 64;
     cudaStream_t s0;
-    INGINE_TEST_CUDA(cudaStreamCreate(&s0));
+    OBLINFER_TEST_CUDA(cudaStreamCreate(&s0));
     Weights w = synthetic_weights(s0);
-    INGINE_TEST_CUDA(cudaStreamDestroy(s0));
+    OBLINFER_TEST_CUDA(cudaStreamDestroy(s0));
     const auto gen = make_generator(opt, std::move(w), load_ablation(ablation));
     Rng r(5);
     std::vector<std::int32_t> prompt(100);
@@ -767,12 +767,12 @@ bool run_ablation_layouts() {
 }  // namespace
 
 int main() {
-  if (ingine::test::skip_without_gpu()) return ingine::test::kSkip;
+  if (oblinfer::test::skip_without_gpu()) return oblinfer::test::kSkip;
   std::size_t free = 0, total = 0;
-  INGINE_TEST_CUDA(cudaMemGetInfo(&free, &total));
+  OBLINFER_TEST_CUDA(cudaMemGetInfo(&free, &total));
   if (free < (std::size_t(7) << 28)) {  // peak use ~1.6 GB (the full-size unembedding is 0.46 GB)
     std::printf("skip: %.2f GB of GPU memory free, need 1.75\n", double(free) / (1 << 30));
-    return ingine::test::kSkip;
+    return oblinfer::test::kSkip;
   }
   bool ok = run(false);
   ok &= run(true);

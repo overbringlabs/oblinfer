@@ -18,7 +18,7 @@
 
 #include "arch/qwen35moe/model/model_data.h"
 
-namespace ingine::arch::qwen35moe {
+namespace oblinfer::arch::qwen35moe {
 
 enum class Dialect : std::uint8_t { Unknown, Nvidia, Ornith };
 
@@ -64,4 +64,4 @@ std::optional<TensorName> parse_tensor_name(std::string_view name);
 // `input_scale` appears; Unknown otherwise. Cheap, O(names) with one pass.
 Dialect detect_dialect(std::span<const std::string> names);
 
-}  // namespace ingine::arch::qwen35moe
+}  // namespace oblinfer::arch::qwen35moe

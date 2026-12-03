@@ -11,7 +11,7 @@
 
 #include <cstdint>
 
-namespace ingine::arch::qwen38::kernels::batch {
+namespace oblinfer::arch::qwen38::kernels::batch {
 namespace detail {
 
 // Columns decoded by one lane in one step. A 16-column block scale therefore covers exactly two lanes.
@@ -75,7 +75,7 @@ __device__ __forceinline__ void deq4w(std::uint32_t word, const std::uint32_t*, 
       : "=r"(out[0]), "=r"(out[1]), "=r"(out[2]), "=r"(out[3])
       : "r"(word));
 }
-#define INGINE_BATCH_E2M1_TABLE(name, threads) const std::uint32_t* const lut = nullptr
+#define OBLINFER_BATCH_E2M1_TABLE(name, threads) const std::uint32_t* const lut = nullptr
 #else
 __device__ __forceinline__ void deq4w(std::uint32_t word, const std::uint32_t* lut, std::uint32_t* out) {
   out[0] = lut[word & 0xFFu];
@@ -96,12 +96,12 @@ __device__ __forceinline__ void init_e2m1_lut(std::uint32_t* lut, int threads) {
   }
 }
 
-#define INGINE_BATCH_E2M1_TABLE(name, threads)                                                             \
+#define OBLINFER_BATCH_E2M1_TABLE(name, threads)                                                             \
   __shared__ std::uint32_t name[256];                                                                      \
-  ::ingine::arch::qwen38::kernels::batch::detail::init_e2m1_lut(name, threads);                         \
+  ::oblinfer::arch::qwen38::kernels::batch::detail::init_e2m1_lut(name, threads);                         \
   __syncthreads();                                                                                         \
   const std::uint32_t* const lut = name
 #endif
 
 }  // namespace detail
-}  // namespace ingine::arch::qwen38::kernels::batch
+}  // namespace oblinfer::arch::qwen38::kernels::batch

@@ -1,5 +1,5 @@
 // End-to-end: run the pack's inventory checker over the REAL LFM3 GGUFs on this box through the
-// core reader. Needs the files (INGINE_LFM3_Q8_GGUF / INGINE_LFM3_NVFP4_GGUF, both present on
+// core reader. Needs the files (OBLINFER_LFM3_Q8_GGUF / OBLINFER_LFM3_NVFP4_GGUF, both present on
 // turbo at /home/tisaak/models since 2026-11-29/30); skips cleanly without them.
 
 #include "core/gguf.h"
@@ -21,7 +21,7 @@ int failures = 0;
         }                                                                                 \
     } while (0)
 
-using namespace ingine;
+using namespace oblinfer;
 
 void check_file(const char* env, const char* label, std::size_t expect_tensors) {
     const char* path = std::getenv(env);
@@ -51,8 +51,8 @@ void check_file(const char* env, const char* label, std::size_t expect_tensors) 
 } // namespace
 
 int main() {
-    check_file("INGINE_LFM3_Q8_GGUF", "lfm3-q8", 287);
-    check_file("INGINE_LFM3_NVFP4_GGUF", "lfm3-nvfp4", 431);
+    check_file("OBLINFER_LFM3_Q8_GGUF", "lfm3-q8", 287);
+    check_file("OBLINFER_LFM3_NVFP4_GGUF", "lfm3-nvfp4", 431);
     if (failures) {
         std::fprintf(stderr, "FAILED: %d checks\n", failures);
         return 1;

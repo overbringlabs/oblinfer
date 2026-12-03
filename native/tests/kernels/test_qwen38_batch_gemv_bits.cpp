@@ -26,8 +26,8 @@
 namespace {
 
 using ull = unsigned long long;
-namespace qwen38bk = ingine::arch::qwen38::kernels;
-using ingine::test::kSkip;
+namespace qwen38bk = oblinfer::arch::qwen38::kernels;
+using oblinfer::test::kSkip;
 
 struct Shape {
   int rows, cols;
@@ -78,7 +78,7 @@ void bf16_case(int rows, int cols, int n) {
   cudaMemcpy(dw, hw.data(), sizeof(__nv_bfloat16) * hw.size(), cudaMemcpyHostToDevice);
   cudaMemcpy(dx, hx.data(), sizeof(float) * hx.size(), cudaMemcpyHostToDevice);
   for (int t = 0; t < n; ++t)
-    ingine::kernels::dense::gemv_bf16(dw, dx + std::size_t(t) * cols, d1 + std::size_t(t) * rows, rows, cols,
+    oblinfer::kernels::dense::gemv_bf16(dw, dx + std::size_t(t) * cols, d1 + std::size_t(t) * rows, rows, cols,
                                       nullptr);
   qwen38bk::Bf16GemvBatchArgs a;
   a.w = dw;
@@ -129,14 +129,14 @@ void fp8_case(int rows, int cols, int n) {
   cudaMemcpy(dw, w.data(), w.size(), cudaMemcpyHostToDevice);
   cudaMemcpy(dx, x.data(), sizeof(float) * x.size(), cudaMemcpyHostToDevice);
   for (int t = 0; t < n; ++t) {
-    ingine::kernels::quant::Fp8GemvArgs g;
+    oblinfer::kernels::quant::Fp8GemvArgs g;
     g.w = dw;
     g.scale = 0.01f;
     g.x = dx + std::size_t(t) * cols;
     g.y = d1 + std::size_t(t) * rows;
     g.rows = rows;
     g.cols = cols;
-    ingine::kernels::quant::fp8_gemv(g, nullptr);
+    oblinfer::kernels::quant::fp8_gemv(g, nullptr);
   }
   qwen38bk::Fp8GemvBatchArgs a;
   a.w = dw;
@@ -226,7 +226,7 @@ void width_arms() {
                  // scalar twin row 0 (gemv_bf16 matches the decoder's single-token dense path)
                  float* dy = nullptr;
                  cudaMalloc(&dy, sizeof(float) * rows);
-                 ingine::kernels::dense::gemv_bf16(dw, dx, dy, rows, cols, nullptr);
+                 oblinfer::kernels::dense::gemv_bf16(dw, dx, dy, rows, cols, nullptr);
                  cudaDeviceSynchronize();
                  cudaMemcpy(out, dy, sizeof(float) * rows, cudaMemcpyDeviceToHost);
                  cudaFree(dy);
@@ -270,14 +270,14 @@ void width_arms() {
                [&](float* out) {
                  float* dy = nullptr;
                  cudaMalloc(&dy, sizeof(float) * rows);
-                 ingine::kernels::quant::Fp8GemvArgs g;
+                 oblinfer::kernels::quant::Fp8GemvArgs g;
                  g.w = dw;
                  g.scale = 0.01f;
                  g.x = dx;
                  g.y = dy;
                  g.rows = rows;
                  g.cols = cols;
-                 ingine::kernels::quant::fp8_gemv(g, nullptr);
+                 oblinfer::kernels::quant::fp8_gemv(g, nullptr);
                  cudaDeviceSynchronize();
                  cudaMemcpy(out, dy, sizeof(float) * rows, cudaMemcpyDeviceToHost);
                  cudaFree(dy);
@@ -326,7 +326,7 @@ void width_arms() {
                [&](float* out) {
                  float* dy = nullptr;
                  cudaMalloc(&dy, sizeof(float) * rows);
-                 ingine::kernels::quant::Nvfp4GemvArgs g;
+                 oblinfer::kernels::quant::Nvfp4GemvArgs g;
                  g.w = dw;
                  g.scales = dsc;
                  g.scale = 0.5f;
@@ -334,7 +334,7 @@ void width_arms() {
                  g.y = dy;
                  g.rows = rows;
                  g.cols = cols;
-                 ingine::kernels::quant::nvfp4_gemv(g, nullptr);
+                 oblinfer::kernels::quant::nvfp4_gemv(g, nullptr);
                  cudaDeviceSynchronize();
                  cudaMemcpy(out, dy, sizeof(float) * rows, cudaMemcpyDeviceToHost);
                  cudaFree(dy);

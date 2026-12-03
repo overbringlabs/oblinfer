@@ -1,8 +1,8 @@
-add_library(ingine_kernels_attn STATIC
+add_library(oblinfer_kernels_attn STATIC
   attn.cu
 )
-ingine_cuda_target(ingine_kernels_attn)
-ingine_internal_includes(ingine_kernels_attn)
-target_include_directories(ingine_kernels_attn PUBLIC
+oblinfer_cuda_target(oblinfer_kernels_attn)
+oblinfer_internal_includes(oblinfer_kernels_attn)
+target_include_directories(oblinfer_kernels_attn PUBLIC
   ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/src/arch/inkling)
-target_link_libraries(ingine_kernels_attn PUBLIC ingine_core ingine_kernels_common CUDA::cudart)
+target_link_libraries(oblinfer_kernels_attn PUBLIC oblinfer_core oblinfer_kernels_common CUDA::cudart)

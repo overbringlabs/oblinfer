@@ -23,7 +23,7 @@
 #include "kernels/dense/dense.cuh"
 #include "kernels/dense/dense.h"
 
-namespace ingine::kernels::dense {
+namespace oblinfer::kernels::dense {
 namespace {
 
 // The arithmetic is that of the reference kernel (576 threads, thread = one channel quad): every block sum
@@ -529,4 +529,4 @@ void embed(const std::int64_t* token, int M, const __nv_bfloat16* table, const f
   else launch_ex(embed_kernel<64>, dim3(M), 64, 0, 1, pdl, stream, token, table, norm_w, out);
 }
 
-}  // namespace ingine::kernels::dense
+}  // namespace oblinfer::kernels::dense

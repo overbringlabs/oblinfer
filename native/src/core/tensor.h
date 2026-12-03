@@ -1,4 +1,4 @@
-// Adapted from fngine (github.com/satellitedown/fngine, Apache-2.0) for ingine.
+// Adapted from fngine (github.com/satellitedown/fngine, Apache-2.0) for oblinfer.
 // Modified for fngine from cinference:src/core/tensor.h @ 383e5db. See NOTICE.
 #pragma once
 
@@ -8,7 +8,7 @@
 #include <cstdint>
 #include <initializer_list>
 
-namespace ingine {
+namespace oblinfer {
 
 struct Tensor {
     void* data         = nullptr;
@@ -29,4 +29,4 @@ struct Tensor {
     Tensor permute(std::initializer_list<int> order) const;
 };
 
-} // namespace ingine
+} // namespace oblinfer

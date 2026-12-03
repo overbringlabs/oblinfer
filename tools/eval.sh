@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Behaviour of the abliterated model against the original, both served by ingine: refusals (32 mild prompts,
+# Behaviour of the abliterated model against the original, both served by oblinfer: refusals (32 mild prompts,
 # temperature 0, without and with reasoning) and capability (math 20, code 12, knowledge 12). One server at
 # a time on port 8017. REASONING=1 adds reasoning stability (tools/reasoning_eval.py, GSM8K and AIME at
 # temperature 1, about half an hour per model) served with the default profile (FP8 KV cache, DSpark, 262K).
@@ -10,7 +10,7 @@ ROOT=$(cd -- "$HERE/.." && pwd)
 PY=$HERE/.venv/bin/python
 SERVER=${SERVER:-$ROOT/native/build-install/apps/serve/oblinfer}  # built by scripts/install.sh
 PORT=8017
-MODEL=${MODEL:-${INGINE_MODEL_DIR:-$ROOT/models/Inkling-2-Mini}}
+MODEL=${MODEL:-${OBLINFER_MODEL_DIR:-$ROOT/models/Inkling-2-Mini}}
 ABLATION=${ABLATION:?set ABLATION to the ablation file}
 OUT=${OUT:-$ROOT/results}
 mkdir -p "$OUT"

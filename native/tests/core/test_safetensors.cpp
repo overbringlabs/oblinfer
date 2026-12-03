@@ -30,12 +30,12 @@ bool throws(const std::function<void()>& fn) {
     return false;
 }
 
-using ingine::DType;
-using ingine::SafetensorsFile;
-using ingine::SafetensorsModel;
-using ingine::test::FixtureTensor;
-using ingine::test::pattern_bytes;
-using ingine::test::write_safetensors;
+using oblinfer::DType;
+using oblinfer::SafetensorsFile;
+using oblinfer::SafetensorsModel;
+using oblinfer::test::FixtureTensor;
+using oblinfer::test::pattern_bytes;
+using oblinfer::test::write_safetensors;
 
 std::vector<FixtureTensor> fixture_tensors() {
     return {
@@ -53,12 +53,12 @@ std::vector<FixtureTensor> fixture_tensors() {
 void test_file(const std::filesystem::path& dir) {
     const auto tensors = fixture_tensors();
     const auto path    = dir / "fixture.safetensors";
-    write_safetensors(path, tensors, {{"format", "pt"}, {"note", "ingine fixture"}});
+    write_safetensors(path, tensors, {{"format", "pt"}, {"note", "oblinfer fixture"}});
 
     SafetensorsFile f(path);
     CHECK(f.metadata().size() == 2);
     CHECK(f.metadata().at("format") == "pt");
-    CHECK(f.metadata().at("note") == "ingine fixture");
+    CHECK(f.metadata().at("note") == "oblinfer fixture");
     CHECK(f.tensors().size() == tensors.size());
     CHECK(f.data_offset() % 8 == 0);
     CHECK(f.file_size() == std::filesystem::file_size(path));
@@ -70,7 +70,7 @@ void test_file(const std::filesystem::path& dir) {
     CHECK(f.tensors().front().name == "model.layers.0.w_fp8");
 
     for (const FixtureTensor& t : tensors) {
-        const ingine::SafetensorsTensor* info = f.find(t.name);
+        const oblinfer::SafetensorsTensor* info = f.find(t.name);
         CHECK(info != nullptr);
         if (info == nullptr) { continue; }
         CHECK(info->dtype == t.dtype);
@@ -86,37 +86,37 @@ void test_file(const std::filesystem::path& dir) {
     CHECK(f.names().size() == tensors.size());
 
     // dtype mapping
-    CHECK(f.at("model.layers.0.w_fp8").ingine_dtype() == DType::FP8_E4M3FN);
-    CHECK(f.at("model.layers.0.w_bf16").ingine_dtype() == DType::BF16);
-    CHECK(f.at("model.layers.0.scales").ingine_dtype() == DType::U8);
-    CHECK(f.at("model.norm.scale").ingine_dtype() == DType::FP32);
-    CHECK(f.at("model.ids").ingine_dtype() == DType::I64);
-    CHECK(throws([&] { (void)f.at("model.e8m0").ingine_dtype(); }));
-    CHECK(ingine::safetensors_dtype_size("F8_E8M0") == 1);
-    CHECK(ingine::safetensors_dtype_size("BF16") == 2);
-    CHECK(throws([] { (void)ingine::safetensors_dtype_size("F4"); }));
-    CHECK(!ingine::safetensors_to_dtype("U32").has_value());
+    CHECK(f.at("model.layers.0.w_fp8").oblinfer_dtype() == DType::FP8_E4M3FN);
+    CHECK(f.at("model.layers.0.w_bf16").oblinfer_dtype() == DType::BF16);
+    CHECK(f.at("model.layers.0.scales").oblinfer_dtype() == DType::U8);
+    CHECK(f.at("model.norm.scale").oblinfer_dtype() == DType::FP32);
+    CHECK(f.at("model.ids").oblinfer_dtype() == DType::I64);
+    CHECK(throws([&] { (void)f.at("model.e8m0").oblinfer_dtype(); }));
+    CHECK(oblinfer::safetensors_dtype_size("F8_E8M0") == 1);
+    CHECK(oblinfer::safetensors_dtype_size("BF16") == 2);
+    CHECK(throws([] { (void)oblinfer::safetensors_dtype_size("F4"); }));
+    CHECK(!oblinfer::safetensors_to_dtype("U32").has_value());
 
     // numel and Tensor views (ne[0] innermost)
     CHECK(f.at("model.layers.0.w_bf16").numel() == 12);
     CHECK(f.at("model.norm.scale").numel() == 1);
     CHECK(f.at("model.empty").numel() == 0);
     int dummy = 0;
-    const ingine::Tensor v = f.at("model.layers.0.w_bf16").view(&dummy);
+    const oblinfer::Tensor v = f.at("model.layers.0.w_bf16").view(&dummy);
     CHECK(v.data == &dummy);
     CHECK(v.dtype == DType::BF16);
     CHECK(v.ne[0] == 4 && v.ne[1] == 3 && v.ne[2] == 1 && v.ne[3] == 1);
     CHECK(v.nb[0] == 2 && v.nb[1] == 8 && v.nb[2] == 24);
     CHECK(v.is_contiguous());
     CHECK(v.bytes() == 24);
-    const ingine::Tensor s = f.at("model.norm.scale").view(&dummy);
+    const oblinfer::Tensor s = f.at("model.norm.scale").view(&dummy);
     CHECK(s.ne[0] == 1 && s.numel() == 1 && s.dtype == DType::FP32);
-    const ingine::Tensor fp8 = f.at("model.layers.0.w_fp8").view(&dummy);
+    const oblinfer::Tensor fp8 = f.at("model.layers.0.w_fp8").view(&dummy);
     CHECK(fp8.ne[0] == 8 && fp8.ne[1] == 2 && fp8.nb[1] == 8);
     CHECK(throws([&] { (void)f.at("model.empty").view(&dummy); }));
 
     // raw range reads
-    const ingine::SafetensorsTensor& w = f.at("model.layers.0.w_bf16");
+    const oblinfer::SafetensorsTensor& w = f.at("model.layers.0.w_bf16");
     std::vector<std::uint8_t> part(10);
     f.read_range(w.offset + 3, part.size(), part.data());
     CHECK(std::memcmp(part.data(), tensors[1].data.data() + 3, part.size()) == 0);
@@ -154,7 +154,7 @@ void test_model(const std::filesystem::path& dir) {
     CHECK(!m.contains("not.indexed"));
     CHECK(!m.contains("mtp.w"));
     for (const FixtureTensor& t : tensors) {
-        const ingine::SafetensorsRef r = m.find(t.name);
+        const oblinfer::SafetensorsRef r = m.find(t.name);
         CHECK(static_cast<bool>(r));
         if (!r) { continue; }
         CHECK(r->dtype == t.dtype);
@@ -241,7 +241,7 @@ void test_malformed(const std::filesystem::path& dir) {
 } // namespace
 
 int main() {
-    ingine::test::TempDir tmp;
+    oblinfer::test::TempDir tmp;
     test_file(tmp.path);
     test_model(tmp.path);
     test_malformed(tmp.path);

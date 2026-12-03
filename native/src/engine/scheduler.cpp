@@ -13,7 +13,7 @@
 #include <typeinfo>
 #include <utility>
 
-namespace ingine::engine {
+namespace oblinfer::engine {
 namespace {
 
 // uuid.uuid4().hex: 32 random hex digits.
@@ -212,4 +212,4 @@ void Scheduler::run(Job& job) {
   }
 }
 
-}  // namespace ingine::engine
+}  // namespace oblinfer::engine

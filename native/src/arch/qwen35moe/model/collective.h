@@ -76,7 +76,7 @@
 
 #include <cuda_runtime.h>
 
-namespace ingine::arch::qwen35moe {
+namespace oblinfer::arch::qwen35moe {
 
 // --------------------------------------------------------------------------------------------- staged sum
 
@@ -366,4 +366,4 @@ class ExchangeRing {
   float* scratch_[2][kMaxSlots] = {};
 };
 
-}  // namespace ingine::arch::qwen35moe
+}  // namespace oblinfer::arch::qwen35moe

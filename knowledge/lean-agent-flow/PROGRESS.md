@@ -29,16 +29,25 @@ get here".
 
 ## Last completed
 
-- 2026-12-04: binaries renamed — `ingine-serve` is **`oblinfer`**, plus `oblinfer-bench`,
-  `oblinfer-validate`, `oblinfer-hop` (45 files; CMake targets, usage/error strings, install scripts,
-  NVIDIA app-profile procnames, wrapper pid check, live docs). The engine has diverged from the forked
-  single-GPU Inkling engine by ~560 commits and +370k lines (multi-GPU EP/KV-split, FP8/NVFP4 prefill
-  defaults, LoopCD, four further packs), so the name now matches the scope. Library targets, the
-  `ingine::` namespace, `INGINE_*` env vars and the `scripts/ingine` command intentionally keep the old
-  brand. vision-impl's claimed paths were clean at edit time — re-read
-  `native/apps/serve/main.cpp`, `native/CMakeLists.txt`, `native/tests/**` fresh.
-  Verified: oblinfer/oblinfer-bench/oblinfer-validate/oblinfer-hop build; both --help smokes print the new
-  names; repo-wide sweep: zero old binary refs outside `knowledge/` journals (kept as history).
+- 2026-12-04: **full rebrand `ingine` → `oblinfer`** (follows the binary rename: `ingine-serve` became
+  `oblinfer`, plus `oblinfer-bench`/`-validate`/`-hop` in 34da8d9). This sweep renames the rest: `ingine::`
+  namespaces → `oblinfer::`, all library/CMake targets (`ingine_core`… → `oblinfer_core`…) including the
+  vendored build glue (`oblinfer_jinja`/`_utf8proc`/`_webp`/`_stb`/`_httplib`/`_nlohmann_json`/
+  `_third_party_spdlog`), every `INGINE_*` env var and `-D` cache var → `OBLINFER_*` (`OBLINFER_ARCH_PACK`,
+  `OBLINFER_MODEL_DIR`, `OBLINFER_TEST_CUDA`, …), `include/ingine/` → `include/oblinfer/`, the wrapper
+  `scripts/ingine` → `scripts/oblinfer` (command `ingine` → `oblinfer`, config `~/.config/oblinfer`,
+  pid/log files, systemd unit `inkling-oblinfer`, NVIDIA app profile `~/.nv/.../50-oblinfer`), fngine
+  attribution headers, and all live docs. Deliberately untouched: upstream repo URLs
+  (`…-abliterated-ingine`), frozen test goldens (byte-paired text+ids — kept as recorded, so the text
+  suite passes), `knowledge/` journals and dated plan files (history). BREAKING for deployed configs:
+  old `INGINE_*` env names and `~/.config/ingine` are not read — `mv` them once per box; existing
+  `native/build-*` caches need a reconfigure (stale `INGINE_*` cache entries are dropped on the first
+  `cmake -B`).
+  Verified: full `build-inkling` build green (all targets, RC=0); `oblinfer --help`, `oblinfer-bench
+  --help`, `scripts/oblinfer help` print new names; `ctest -R '^text_'` 6/6 pass; brand audit — zero
+  `ingine` tokens outside journals/URLs/frozen goldens. vision-impl + llama-log-parity: claimed paths were
+  clean/committed at edit time; re-read `native/**` fresh (namespaces and target names changed under you;
+  your `scheduler.cpp` bytes moved to `namespace oblinfer::engine` intact).
 
 - 2026-12-03: `qwen38` **wave 3: wide-chunk `fill_cache_batch` + WY GDN steps 4&5 MMA LANDED** (agent qwen38-ludicrous-w3,
   plan `plans/20261203_qwen38-ludicrous.md`):

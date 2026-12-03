@@ -19,7 +19,7 @@
 
 #include <cuda_runtime.h>
 
-namespace ingine::arch::qwen38::kernels {
+namespace oblinfer::arch::qwen38::kernels {
 
 struct Nvfp4GemvArgs2 {
   const std::uint8_t* w = nullptr;      // [rows, cols / 2], two e2m1 codes per byte, even column low
@@ -44,4 +44,4 @@ cudaError_t nvfp4_gemv_default(const Nvfp4GemvArgs2& args, cudaStream_t stream);
 // test can pin them against the shared scalar decoders.
 cudaError_t nvfp4_gemv2_copy_luts(float* e2m1_out, float* e4m3_out);
 
-}  // namespace ingine::arch::qwen38::kernels
+}  // namespace oblinfer::arch::qwen38::kernels

@@ -11,11 +11,11 @@
 #include <cstdio>
 #include <vector>
 
-using namespace ingine::test;
+using namespace oblinfer::test;
 
 namespace {
 
-namespace quant = ingine::kernels::quant;
+namespace quant = oblinfer::kernels::quant;
 
 bool close(const char* tag, const std::vector<float>& got, const std::vector<float>& ref, double tol) {
   double worst = 0.0, rms = 0.0;
@@ -97,7 +97,7 @@ bool fp8_case(bool cuda) {
     std::printf("FAIL fp8 launch\n");
     return false;
   }
-  INGINE_TEST_CUDA(cudaStreamSynchronize(nullptr));
+  OBLINFER_TEST_CUDA(cudaStreamSynchronize(nullptr));
   got = dy.download();
   return close("cuda fp8 gemv", got, ref, 1e-3);
 }
@@ -138,7 +138,7 @@ bool nvfp4_case(bool cuda) {
     std::printf("FAIL nvfp4 launch\n");
     return false;
   }
-  INGINE_TEST_CUDA(cudaStreamSynchronize(nullptr));
+  OBLINFER_TEST_CUDA(cudaStreamSynchronize(nullptr));
   got = dy.download();
   return close("cuda nvfp4 gemv", got, ref, 1e-3);
 }

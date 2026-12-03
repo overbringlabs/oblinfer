@@ -1,4 +1,4 @@
-// Adapted from fngine (github.com/satellitedown/fngine, Apache-2.0) for ingine.
+// Adapted from fngine (github.com/satellitedown/fngine, Apache-2.0) for oblinfer.
 #include "serve/http_transport.h"
 
 #if defined(__linux__)
@@ -8,7 +8,7 @@
 
 #include <stdexcept>
 
-namespace ingine::serve {
+namespace oblinfer::serve {
 namespace {
 
 #if defined(__linux__)
@@ -67,4 +67,4 @@ void configure_http_server_socket(socket_t socket) noexcept {
 #endif
 }
 
-}  // namespace ingine::serve
+}  // namespace oblinfer::serve

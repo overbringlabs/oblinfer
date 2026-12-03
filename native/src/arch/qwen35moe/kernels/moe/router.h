@@ -10,7 +10,7 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
-namespace ingine::arch::qwen35moe::kernels {
+namespace oblinfer::arch::qwen35moe::kernels {
 
 inline constexpr int ROUTER_EXPERTS = 256;
 inline constexpr int ROUTER_TOP_K = 8;
@@ -27,4 +27,4 @@ struct RouterArgs {
 cudaError_t route(RouterArgs args, cudaStream_t stream);
 void route_cpu(RouterArgs args);
 
-}  // namespace ingine::arch::qwen35moe::kernels
+}  // namespace oblinfer::arch::qwen35moe::kernels

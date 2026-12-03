@@ -15,7 +15,7 @@
 #include <array>
 #include <cstdint>
 
-namespace ingine::arch::nemotron_h {
+namespace oblinfer::arch::nemotron_h {
 
 // ------------------------------------------------------------------------------------ shared text_config
 
@@ -292,4 +292,4 @@ inline constexpr std::array<int, LAYERS> MAMBA_INDEX = Defaults::MAMBA_INDEX;
 inline constexpr std::array<int, LAYERS> MOE_INDEX = Defaults::MOE_INDEX;
 inline constexpr std::array<int, LAYERS> ATTENTION_INDEX = Defaults::ATTENTION_INDEX;
 
-}  // namespace ingine::arch::nemotron_h
+}  // namespace oblinfer::arch::nemotron_h

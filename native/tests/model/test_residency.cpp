@@ -3,7 +3,7 @@
 // today's one-device load untouched. Per moved layer: the second device holds the checkpoint's bytes, the
 // primary holds none of them, each device's free memory moved by its share, and a plain one-device
 // load_layer of the same layer holds the same bytes. No decode: step 2 is load plumbing.
-// Two GPUs and INGINE_RESIDENCY_TEST=1 (it loads the whole model, ~16.5 GB across both cards); skips (77).
+// Two GPUs and OBLINFER_RESIDENCY_TEST=1 (it loads the whole model, ~16.5 GB across both cards); skips (77).
 #include "common/test_util.h"
 
 #include "core/device.h"
@@ -19,8 +19,8 @@
 #include <string>
 #include <vector>
 
-using namespace ingine;
-using namespace ingine::model;
+using namespace oblinfer;
+using namespace oblinfer::model;
 
 namespace {
 
@@ -28,67 +28,67 @@ constexpr int kFirstShardLayer = 19;  // 19 is NVFP4 (its factors move too), 20-
 
 std::size_t free_bytes(int device) {
   int saved = 0;
-  INGINE_TEST_CUDA(cudaGetDevice(&saved));
-  INGINE_TEST_CUDA(cudaSetDevice(device));
+  OBLINFER_TEST_CUDA(cudaGetDevice(&saved));
+  OBLINFER_TEST_CUDA(cudaSetDevice(device));
   std::size_t free = 0, total = 0;
-  INGINE_TEST_CUDA(cudaMemGetInfo(&free, &total));
-  INGINE_TEST_CUDA(cudaSetDevice(saved));
+  OBLINFER_TEST_CUDA(cudaMemGetInfo(&free, &total));
+  OBLINFER_TEST_CUDA(cudaSetDevice(saved));
   return free;
 }
 
 // Allocates and frees before a measurement, so lazy context growth is not charged to the load.
 void warm_up(int device) {
   int saved = 0;
-  INGINE_TEST_CUDA(cudaGetDevice(&saved));
-  INGINE_TEST_CUDA(cudaSetDevice(device));
+  OBLINFER_TEST_CUDA(cudaGetDevice(&saved));
+  OBLINFER_TEST_CUDA(cudaSetDevice(device));
   void* p = nullptr;
-  INGINE_TEST_CUDA(cudaMalloc(&p, std::size_t(256) << 20));
-  INGINE_TEST_CUDA(cudaFree(p));
-  INGINE_TEST_CUDA(cudaSetDevice(saved));
+  OBLINFER_TEST_CUDA(cudaMalloc(&p, std::size_t(256) << 20));
+  OBLINFER_TEST_CUDA(cudaFree(p));
+  OBLINFER_TEST_CUDA(cudaSetDevice(saved));
 }
 
 int device_of(const void* p) {
   cudaPointerAttributes attr{};
-  INGINE_TEST_CUDA(cudaPointerGetAttributes(&attr, p));
+  OBLINFER_TEST_CUDA(cudaPointerGetAttributes(&attr, p));
   return attr.device;
 }
 
 std::vector<std::byte> download(const Tensor& t) {
   int saved = 0;
-  INGINE_TEST_CUDA(cudaGetDevice(&saved));
-  INGINE_TEST_CUDA(cudaSetDevice(device_of(t.data)));
+  OBLINFER_TEST_CUDA(cudaGetDevice(&saved));
+  OBLINFER_TEST_CUDA(cudaSetDevice(device_of(t.data)));
   std::vector<std::byte> host(t.bytes());
-  INGINE_TEST_CUDA(cudaMemcpy(host.data(), t.data, t.bytes(), cudaMemcpyDeviceToHost));
-  INGINE_TEST_CUDA(cudaSetDevice(saved));
+  OBLINFER_TEST_CUDA(cudaMemcpy(host.data(), t.data, t.bytes(), cudaMemcpyDeviceToHost));
+  OBLINFER_TEST_CUDA(cudaSetDevice(saved));
   return host;
 }
 
 }  // namespace
 
 int main() {
-  if (ingine::test::skip_without_gpu()) return ingine::test::kSkip;
+  if (oblinfer::test::skip_without_gpu()) return oblinfer::test::kSkip;
   int devices = 0;
-  INGINE_TEST_CUDA(cudaGetDeviceCount(&devices));
+  OBLINFER_TEST_CUDA(cudaGetDeviceCount(&devices));
   if (devices < 2) {
     std::printf("skip: needs two CUDA devices, found %d\n", devices);
-    return ingine::test::kSkip;
+    return oblinfer::test::kSkip;
   }
-  if (std::getenv("INGINE_RESIDENCY_TEST") == nullptr) {
-    std::printf("skip: set INGINE_RESIDENCY_TEST=1 (loads the whole model, ~16.5 GB across both cards)\n");
-    return ingine::test::kSkip;
+  if (std::getenv("OBLINFER_RESIDENCY_TEST") == nullptr) {
+    std::printf("skip: set OBLINFER_RESIDENCY_TEST=1 (loads the whole model, ~16.5 GB across both cards)\n");
+    return oblinfer::test::kSkip;
   }
-  const std::filesystem::path dir = INGINE_MODEL_DIR;
+  const std::filesystem::path dir = OBLINFER_MODEL_DIR;
   if (!std::filesystem::exists(dir / "model.safetensors.index.json")) {
-    std::printf("skip: no model at %s\n", INGINE_MODEL_DIR);
-    return ingine::test::kSkip;
+    std::printf("skip: no model at %s\n", OBLINFER_MODEL_DIR);
+    return oblinfer::test::kSkip;
   }
 
   const int primary = 0, peer = 1;
-  INGINE_TEST_CUDA(cudaSetDevice(primary));
+  OBLINFER_TEST_CUDA(cudaSetDevice(primary));
   cudaStream_t stream = nullptr;
-  INGINE_TEST_CUDA(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+  OBLINFER_TEST_CUDA(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
   DeviceContext second(peer);
-  INGINE_TEST_CUDA(cudaSetDevice(primary));  // a DeviceContext leaves its own device current
+  OBLINFER_TEST_CUDA(cudaSetDevice(primary));  // a DeviceContext leaves its own device current
 
   warm_up(primary);
   warm_up(peer);
@@ -96,7 +96,7 @@ int main() {
   if (free0 < (std::size_t(13) << 30) || free1 < (std::size_t(6) << 30)) {
     std::printf("skip: %.1f / %.1f GB free on the two devices, need 13 / 6\n", double(free0) / (1 << 30),
                 double(free1) / (1 << 30));
-    return ingine::test::kSkip;
+    return oblinfer::test::kSkip;
   }
 
   ExpertResidency table;
@@ -171,8 +171,8 @@ int main() {
     expect(here == there, "the shard equals a plain load_layer's w13");
   }
 
-  INGINE_TEST_CUDA(cudaSetDevice(primary));
-  INGINE_TEST_CUDA(cudaStreamDestroy(stream));
+  OBLINFER_TEST_CUDA(cudaSetDevice(primary));
+  OBLINFER_TEST_CUDA(cudaStreamDestroy(stream));
   std::printf("%s expert residency across two devices\n", ok ? "PASS" : "FAIL");
   return ok ? 0 : 1;
 }

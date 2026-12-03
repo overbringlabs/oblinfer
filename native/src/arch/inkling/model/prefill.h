@@ -17,11 +17,11 @@
 #include <span>
 #include <vector>
 
-namespace ingine::kernels::prefill {
+namespace oblinfer::kernels::prefill {
 class Gemm;
 }
 
-namespace ingine::model {
+namespace oblinfer::model {
 
 // Processes prompt tokens [T] (device int32) at positions pos0..pos0+T-1 on top of `state` (exactly
 // model.Model.prefill for one chunk): writes caches/conv state, sets state.length = pos0 + T, returns the last
@@ -152,4 +152,4 @@ class Prefiller {
   std::array<KvLayer, LAYERS> kv_layer_{};
 };
 
-}  // namespace ingine::model
+}  // namespace oblinfer::model

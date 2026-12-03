@@ -1,7 +1,7 @@
-# ingine (C++): design
+# oblinfer (C++): design
 
-ingine is a single C++20/CUDA program: `oblinfer` loads Inkling-2-Mini (+ the ablation file) and serves the
-OpenAI-compatible API with no Python or PyTorch at run time. It replaced ingine's first engine, written in Python
+oblinfer is a single C++20/CUDA program: `oblinfer` loads Inkling-2-Mini (+ the ablation file) and serves the
+OpenAI-compatible API with no Python or PyTorch at run time. It replaced oblinfer's first engine, written in Python
 on PyTorch with custom CUDA extensions (`engine/`, in the history up to commit 44bc891), and reproduces its model
 math, decode kernels, CLI flags and HTTP behaviour. Hardware: Blackwell `sm_120a`, CUDA 13.4 — either one 32 GB
 card (RTX 5090 class) or two 16 GB cards (2× RTX 5070 Ti, 2× RTX 5060 Ti) with the expert-parallel 64/64 and
@@ -25,16 +25,16 @@ memory).
 The serving profile comes from `runtime-manifest.json`: 262,144 tokens on two 16 GB cards
 (`--second-gpu 1 --expert-split 64 --kv-split --dense-fp8 --kv-fp8 --spec --spec-threshold 0.8 --no-vision
 --park-mb 0`, 127.0.0.1:8003). Prefill uses native `sm_120a` FP8 E4M3 dense GEMMs and NVFP4 (`mxf4nvf4`) expert
-GEMMs, both default ON after the real-model quality gate (`INGINE_PREFILL_FP8_DENSE=0` /
-`INGINE_PREFILL_NVFP4_MOE=0` restore the BF16 paths).
+GEMMs, both default ON after the real-model quality gate (`OBLINFER_PREFILL_FP8_DENSE=0` /
+`OBLINFER_PREFILL_NVFP4_MOE=0` restore the BF16 paths).
 
 ## Base: fngine
 
 Infrastructure comes from fngine (github.com/satellitedown/fngine, Apache-2.0, itself derived from Cinference):
 build skeleton, vendored third-party libraries, core utilities, HTTP/OpenAI serving and the tokenizer/Jinja text
-stack, with the namespace renamed `fngine` -> `ingine`. Every copied or adapted file carries the header
+stack, with the namespace renamed `fngine` -> `oblinfer`. Every copied or adapted file carries the header
 
-    // Adapted from fngine (github.com/satellitedown/fngine, Apache-2.0) for ingine.
+    // Adapted from fngine (github.com/satellitedown/fngine, Apache-2.0) for oblinfer.
 
 No Qwen-specific code (GDN/QSA/PLE/MTP kernels, CPU expert tier, n-gram store, pack format) was taken. See
 `NOTICE`.
@@ -47,21 +47,21 @@ native/
                                                      vendored deps, one target per component)
   third_party/                                       nlohmann json, cpp-httplib, spdlog(+fmt), utf8proc, llama-jinja,
                                                      stb_image, libwebp (decoder)
-  include/ingine/                                    public API used by apps (generator.h)
-  src/core/        -> ingine_core                    device, arena, host memory, Tensor/DType, decode graphs, PDL,
+  include/oblinfer/                                    public API used by apps (generator.h)
+  src/core/        -> oblinfer_core                    device, arena, host memory, Tensor/DType, decode graphs, PDL,
                                                      logging glue, safetensors reader (mmap)
-  src/text/        -> ingine_text                    tokenizer, Jinja adapter, ChatFormat, StreamParser (CUDA-free)
-  src/image/       -> ingine_image                   image decoding (stb_image, libwebp), the reference
+  src/text/        -> oblinfer_text                    tokenizer, Jinja adapter, ChatFormat, StreamParser (CUDA-free)
+  src/image/       -> oblinfer_image                   image decoding (stb_image, libwebp), the reference
                                                      processor's pixels, reduction, content hash and prompt ids
                                                      (CUDA-free)
-  src/arch/inkling/<a>/ -> ingine_kernels_<a>             dense, moe, attn, head (ported decode kernels + sampling),
+  src/arch/inkling/<a>/ -> oblinfer_kernels_<a>             dense, moe, attn, head (ported decode kernels + sampling),
                                                      prefill (new), draft (new), vision (new); aggregated by
-                                                     ingine_kernels
-  src/arch/inkling/       -> ingine_model                   weights, state, decode step + graphs, prefill driver,
+                                                     oblinfer_kernels
+  src/arch/inkling/       -> oblinfer_model                   weights, state, decode step + graphs, prefill driver,
                                                      drafter, speculative loop, vision tower, Generator
                                                      implementation
-  src/engine/      -> ingine_engine                  request scheduler (1 active + bounded FIFO), cancellation
-  src/serve/       -> ingine_serve                   HTTP server, OpenAI chat request/response, SSE
+  src/engine/      -> oblinfer_engine                  request scheduler (1 active + bounded FIFO), cancellation
+  src/serve/       -> oblinfer_serve                   HTTP server, OpenAI chat request/response, SSE
   apps/serve/      -> oblinfer                   the server binary
   apps/bench/      -> oblinfer-bench                   decode/prefill/spec benchmarks
   apps/validate/   -> oblinfer-validate                parity against the golden data
@@ -74,7 +74,7 @@ Without a preset, nvcc 13.4 comes from `../.cuda-toolkit` or `/opt/cuda`; GCC 12
 
 ## Interfaces
 
-### Text (`src/text`, namespace `ingine::text`), mirror of `chat.py`
+### Text (`src/text`, namespace `oblinfer::text`), mirror of `chat.py`
 
 ```cpp
 class Tokenizer {               // tokenizer.json: byte-level BPE, o200k-style split regex (see below), no
@@ -118,7 +118,7 @@ The split regex (tokenizer.json `pre_tokenizer`) is
 `[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+`;
 implement it as a hand-written matcher with utf8proc categories (fngine's `qwen_word_end` approach).
 
-### Generator (`src/arch/inkling`, namespace `ingine::model`), mirror of `engine.Engine.generate`
+### Generator (`src/arch/inkling`, namespace `oblinfer::model`), mirror of `engine.Engine.generate`
 
 ```cpp
 struct Sampling { float temperature = 1.0f; float top_p = 1.0f; int top_k = 0; std::optional<uint64_t> seed; };
@@ -151,13 +151,13 @@ std::unique_ptr<Generator> make_generator(const RuntimeOptions& options);   // t
 
 ### Model data (`src/arch/inkling/model_data.h`)
 
-C++ mirrors of `weights.Weights`/`Layer`/`Experts`, `model.State` and `fast.Buffers`, using `ingine::Tensor`
+C++ mirrors of `weights.Weights`/`Layer`/`Experts`, `model.State` and `fast.Buffers`, using `oblinfer::Tensor`
 (fngine's non-owning view: data, DType incl. FP8_E4M3FN, ne/nb) over device memory. Field names follow the
 Python names (`t["wq"]` -> `layer.wq`, `state.k_ring`, `buffers.taps`, ...), shapes and dtypes identical, plus
 the visit plan and constants of `weights.py`. The decode step, the prefill and the drafter share this header.
 
 Expert residency across two devices (EP) is a load-time table. `ExpertResidency` in
-`include/ingine/generator.h` (CUDA-free, like the rest of `RuntimeOptions`) holds, per layer, how many of that
+`include/oblinfer/generator.h` (CUDA-free, like the rest of `RuntimeOptions`) holds, per layer, how many of that
 layer's 128 experts stay on the primary device; `load_weights(dir, dense_fp8, stream, second, residency)`
 places a layer's four expert tensors and their factors on the device(s) the table names (`Experts::split`, the
 `_hi` views, `Weights::storage_hi`, freed with their own device current), one granule of 546.75 MiB NVFP4 /
@@ -247,12 +247,12 @@ The language model sees an image as one token per 40x40-pixel tile, `ceil(H/40) 
 embeddings are those rows; positions stay ordinary sequence positions. `KERNELS.md` has the arithmetic.
 
 ```cpp
-namespace ingine::image {                    // CPU: a request thread decodes
+namespace oblinfer::image {                    // CPU: a request thread decodes
 struct Image { int width, height; std::vector<uint8_t> rgb; uint64_t hash; int tokens() const; };
 Image decode_data_uri(std::string_view uri, const Limits& limits);   // PNG, JPEG, GIF, BMP (stb_image), WebP (libwebp)
 int32_t token_id(uint64_t hash, int k);      // prompt id of image token k: negative, from content and k
 }
-namespace ingine::model {
+namespace oblinfer::model {
 struct PromptImage { int pos, height, width; std::shared_ptr<const std::vector<uint8_t>> rgb; };
 struct Prompt { std::span<const int32_t> ids; std::span<const PromptImage> images; };
 class VisionEncoder {                        // GPU: resident weights, working memory per call
@@ -330,8 +330,8 @@ its full-attention rows [0, n) are copied aside on the device (about 18 KB per t
 restored when a later prompt starts with its prompt. Otherwise the state is reset. The server logs the path
 per request (`<id>: reuse=extend|checkpoint|parked|none reused=N prefilled=M prefill=<seconds>`).
 
-Third-party CMake targets: `nlohmann_json::nlohmann_json`, `httplib::httplib`, `spdlog::spdlog`, `ingine_utf8proc`,
-`ingine_jinja`, `ingine_stb`, `ingine_webp`, `CUDA::cudart`, `CUDA::cublasLt`.
+Third-party CMake targets: `nlohmann_json::nlohmann_json`, `httplib::httplib`, `spdlog::spdlog`, `oblinfer_utf8proc`,
+`oblinfer_jinja`, `oblinfer_stb`, `oblinfer_webp`, `CUDA::cudart`, `CUDA::cublasLt`.
 
 ## Conventions
 

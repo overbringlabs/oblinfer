@@ -9,7 +9,7 @@
 #include <string>
 #include <string_view>
 
-namespace ingine::text::py {
+namespace oblinfer::text::py {
 
 using Json = nlohmann::ordered_json;
 
@@ -34,4 +34,4 @@ std::optional<double> parse_float(std::string_view text);
 // Python truthiness of a JSON value.
 bool truthy(const Json& value);
 
-}  // namespace ingine::text::py
+}  // namespace oblinfer::text::py

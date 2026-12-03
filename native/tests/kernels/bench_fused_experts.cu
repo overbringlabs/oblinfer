@@ -22,8 +22,8 @@
 #include <cstdlib>
 #include <vector>
 
-namespace moe = ingine::arch::qwen35moe::kernels;
-namespace quant = ingine::kernels::quant;
+namespace moe = oblinfer::arch::qwen35moe::kernels;
+namespace quant = oblinfer::kernels::quant;
 
 namespace {
 
@@ -466,7 +466,7 @@ int main(int argc, char** argv) {
   }
 
   {  // Shared expert: one routed-expert-sized NVFP4 block, read once per layer.
-    namespace quant = ingine::kernels::quant;
+    namespace quant = oblinfer::kernels::quant;
     std::vector<std::uint8_t> gw(std::size_t(INTER) * HID / 2), gs(std::size_t(INTER) * HID / 16);
     std::vector<std::uint8_t> uw(gw.size()), us(gs.size()), dwv(std::size_t(HID) * INTER / 2), dsv(gs.size());
     std::uint64_t s4 = 55;

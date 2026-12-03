@@ -40,7 +40,7 @@
 
 #include "arch/qwen35moe/kernels/attn/decode_attn.h"
 
-namespace ingine::arch::qwen35moe {
+namespace oblinfer::arch::qwen35moe {
 
 // Bandwidth ratio card 0 : card 1 of the target box (RTX 5070 Ti 896 GB/s, RTX 5060 Ti 448 GB/s). It only
 // places the band boundary; QWEN35MOE_KV_BAND_RATIO overrides it at init, because the ratio worth using is a
@@ -178,4 +178,4 @@ bool decode_attention_bands(const kernels::DecodeAttnArgs& args, const KvBands& 
                             kernels::SplitState* partial, int splits, cudaStream_t s0, cudaStream_t s1,
                             std::string* error, KvBandExchange* exch = nullptr);
 
-}  // namespace ingine::arch::qwen35moe
+}  // namespace oblinfer::arch::qwen35moe

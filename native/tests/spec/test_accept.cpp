@@ -10,8 +10,8 @@
 #include <cstdio>
 #include <vector>
 
-using namespace ingine::test;
-namespace kd = ingine::kernels::draft;
+using namespace oblinfer::test;
+namespace kd = oblinfer::kernels::draft;
 
 namespace {
 
@@ -116,7 +116,7 @@ void run_statistics(const Toy& toy, int trials, const char* name) {
   for (int t = 0; t < trials; ++t)
     kd::sampled_accept(d_p.get(), d_dl.get(), V, d_drafts.get() + size_t(t) * n, n, toy.T, d_q.get(),
                        d_u.get() + size_t(t) * n, d_ws.get(), d_resid.get() + size_t(t) * V, d_out.get() + t, nullptr);
-  INGINE_TEST_CUDA(cudaDeviceSynchronize());
+  OBLINFER_TEST_CUDA(cudaDeviceSynchronize());
   const auto out = d_out.download();
   const auto resid = d_resid.download();
   std::vector<std::vector<long>> counts(n + 1, std::vector<long>(V, 0));
@@ -162,7 +162,7 @@ void edge_cases() {
     DeviceArray<kd::AcceptResult> d_out(1);
     kd::sampled_accept(d_p.get(), d_dl.get(), V, d_drafts.get(), 1, 1.f, d_q.get(), d_u.get(), d_ws.get(), d_resid.get(),
                        d_out.get(), nullptr);
-    INGINE_TEST_CUDA(cudaDeviceSynchronize());
+    OBLINFER_TEST_CUDA(cudaDeviceSynchronize());
     const auto resid = d_resid.download();
     expect(d_out.download()[0].accepted == 0 && std::equal(resid.begin(), resid.end(), p.begin()),
            "zero residual falls back to p_a");
@@ -180,7 +180,7 @@ void edge_cases() {
     DeviceArray<kd::AcceptResult> d_out(1);
     kd::sampled_accept(d_p.get(), d_dl.get(), V, d_drafts.get(), n, 0.6f, d_q.get(), d_u.get(), d_ws.get(), d_resid.get(),
                        d_out.get(), nullptr);
-    INGINE_TEST_CUDA(cudaDeviceSynchronize());
+    OBLINFER_TEST_CUDA(cudaDeviceSynchronize());
     const auto resid = d_resid.download();
     expect(d_out.download()[0].accepted == n && std::equal(resid.begin(), resid.end(), p.begin() + n * V),
            "all accepted: bonus from p_n");
@@ -209,7 +209,7 @@ void edge_cases() {
       DeviceArray<kd::AcceptResult> d_out(1);
       kd::sampled_accept(d_p.get(), d_dl.get(), V, d_drafts.get(), n, T, d_q.get(), d_u.get(), d_ws.get(), d_resid.get(),
                          d_out.get(), nullptr);
-      INGINE_TEST_CUDA(cudaDeviceSynchronize());
+      OBLINFER_TEST_CUDA(cudaDeviceSynchronize());
       int acc = 0;
       std::vector<std::vector<double>> q;
       for (int row = 0; row < n; ++row)

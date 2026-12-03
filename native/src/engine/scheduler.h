@@ -1,11 +1,11 @@
-// Request scheduler (mirror of engine/ingine/server.py Scheduler/Job): one worker thread runs jobs strictly one at
+// Request scheduler (mirror of engine/oblinfer/server.py Scheduler/Job): one worker thread runs jobs strictly one at
 // a time in FIFO order from a bounded waiting list. The worker only pulls token ids from Generator::generate and
 // pushes them to the job's output; detokenisation, parsing and HTTP writes happen on the request thread, so the
 // decode loop never waits on the client. Cancellation (client gone, stop string, shutdown) is checked between
 // the tokens the generator emits.
 #pragma once
 
-#include "ingine/generator.h"
+#include "oblinfer/generator.h"
 
 #include <atomic>
 #include <chrono>
@@ -20,7 +20,7 @@
 #include <unordered_set>
 #include <vector>
 
-namespace ingine::engine {
+namespace oblinfer::engine {
 
 using Clock = std::chrono::steady_clock;
 
@@ -107,4 +107,4 @@ class Scheduler {
   std::thread thread_;
 };
 
-}  // namespace ingine::engine
+}  // namespace oblinfer::engine

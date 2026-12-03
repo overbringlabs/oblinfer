@@ -24,11 +24,11 @@
 #include <string>
 #include <vector>
 
-using namespace ingine;
-using namespace ingine::arch::nemotron_h;
-using ingine::test::TempDir;
+using namespace oblinfer;
+using namespace oblinfer::arch::nemotron_h;
+using oblinfer::test::TempDir;
 namespace fs = std::filesystem;
-namespace quant = ingine::kernels::quant;
+namespace quant = oblinfer::kernels::quant;
 using json = nlohmann::json;
 
 namespace {

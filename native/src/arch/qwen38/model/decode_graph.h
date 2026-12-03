@@ -39,7 +39,7 @@
 #include <string>
 #include <vector>
 
-namespace ingine::arch::qwen38 {
+namespace oblinfer::arch::qwen38 {
 
 class Decoder;
 
@@ -111,4 +111,4 @@ bool qwen_graph_patch_positions(CardGraph* g, int pos, std::string* error);
 
 void qwen_graph_free(CardGraph* g);
 
-}  // namespace ingine::arch::qwen38
+}  // namespace oblinfer::arch::qwen38

@@ -10,7 +10,7 @@
 #include <limits>
 #include <vector>
 
-namespace ingine::text::py {
+namespace oblinfer::text::py {
 namespace {
 
 namespace uni = unicode;
@@ -570,4 +570,4 @@ bool truthy(const Json& value) {
   }
 }
 
-}  // namespace ingine::text::py
+}  // namespace oblinfer::text::py

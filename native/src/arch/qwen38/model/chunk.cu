@@ -18,7 +18,7 @@
 #include <stdexcept>
 #include <string>
 
-namespace ingine::arch::qwen38 {
+namespace oblinfer::arch::qwen38 {
 
 using S = Qwen38Shape;
 namespace attn = kernels;
@@ -691,4 +691,4 @@ bool Decoder::step_chunk(const int* ids, int n, int pos, int* next, std::string*
   }
 }
 
-}  // namespace ingine::arch::qwen38
+}  // namespace oblinfer::arch::qwen38

@@ -139,13 +139,13 @@ The default pack stays `inkling`. `native/CMakeLists.txt` adds this directory un
 header is always compiled, but it links `nemotron_h_data` into `oblinfer` only when the pack is selected:
 
 ```bash
-# default: Inkling, oblinfer links ingine_model
+# default: Inkling, oblinfer links oblinfer_model
 cmake --preset release
 
 # the header-only pack: oblinfer builds --fake only, oblinfer-bench is skipped, and oblinfer-validate does not
 # build (it includes the Inkling pack's model headers) until this pack has a model target
-cmake -S native -B native/build-nemotron-h -DINGINE_ARCH_PACK=nemotron_h
+cmake -S native -B native/build-nemotron-h -DOBLINFER_XARCH_PACK=nemotron_h
 ```
 
 There is no shape selector yet: the binary is `Shape30`. A `Shape74` needs its own block table, an
-`INGINE_NEMOTRON_H_SHAPE` selector and the Bolt wrapper's sizes before it becomes a build option.
+`OBLINFER_NEMOTRON_H_SHAPE` selector and the Bolt wrapper's sizes before it becomes a build option.

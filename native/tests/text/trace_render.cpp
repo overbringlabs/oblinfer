@@ -16,7 +16,7 @@
 #include <cstring>
 #include <map>
 
-using namespace ingine::text;
+using namespace oblinfer::text;
 using Json = nlohmann::ordered_json;
 namespace fs = std::filesystem;
 

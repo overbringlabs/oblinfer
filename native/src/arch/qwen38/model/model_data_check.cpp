@@ -7,7 +7,7 @@
 
 namespace {
 
-using namespace ingine::arch::qwen38;
+using namespace oblinfer::arch::qwen38;
 
 // Walks a shape's three tables against is_full_layer and checks that the slot counters are dense and exclusive.
 template <class S>
@@ -52,14 +52,14 @@ static_assert(HIDDEN == Shape27::HIDDEN && LAYERS == Shape27::LAYERS && INTERMED
                   LIN_VALUE_HEADS == Shape27::LIN_VALUE_HEADS && LIN_CONV_DIM == Shape27::LIN_CONV_DIM,
               "default-shape aliases match Shape27");
 
-#if INGINE_QWEN38_SHAPE == 27
-static_assert(std::is_same_v<Qwen38Shape, Shape27>, "INGINE_QWEN38_SHAPE=27 selects Shape27");
-#elif INGINE_QWEN38_SHAPE == 9
-static_assert(std::is_same_v<Qwen38Shape, Shape9>, "INGINE_QWEN38_SHAPE=9 selects Shape9");
-#elif INGINE_QWEN38_SHAPE == 4
-static_assert(std::is_same_v<Qwen38Shape, Shape4>, "INGINE_QWEN38_SHAPE=4 selects Shape4");
+#if OBLINFER_QWEN38_SHAPE == 27
+static_assert(std::is_same_v<Qwen38Shape, Shape27>, "OBLINFER_QWEN38_SHAPE=27 selects Shape27");
+#elif OBLINFER_QWEN38_SHAPE == 9
+static_assert(std::is_same_v<Qwen38Shape, Shape9>, "OBLINFER_QWEN38_SHAPE=9 selects Shape9");
+#elif OBLINFER_QWEN38_SHAPE == 4
+static_assert(std::is_same_v<Qwen38Shape, Shape4>, "OBLINFER_QWEN38_SHAPE=4 selects Shape4");
 #else
-#error "INGINE_QWEN38_SHAPE must be 27, 9, or 4"
+#error "OBLINFER_QWEN38_SHAPE must be 27, 9, or 4"
 #endif
 
 }  // namespace

@@ -13,7 +13,7 @@
 #include <cstdint>
 #include <stdexcept>
 
-namespace ingine::kernels::draft {
+namespace oblinfer::kernels::draft {
 namespace {
 
 // Row kernels: one CTA per row of H values, a thread owns 8 consecutive elements (one 16-byte BF16 load).
@@ -440,4 +440,4 @@ void fill(float* x, std::size_t n, float value, cudaStream_t stream) {
   check_launch();
 }
 
-}  // namespace ingine::kernels::draft
+}  // namespace oblinfer::kernels::draft

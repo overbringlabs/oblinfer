@@ -10,7 +10,7 @@
 #include <set>
 #include <string>
 
-namespace ingine::arch::lfm3 {
+namespace oblinfer::arch::lfm3 {
 namespace {
 
 bool parse_int(std::string_view s, int& out) {
@@ -326,4 +326,4 @@ std::vector<InventoryIssue> check_inventory(std::span<const RawTensor> tensors) 
   return issues;
 }
 
-} // namespace ingine::arch::lfm3
+} // namespace oblinfer::arch::lfm3

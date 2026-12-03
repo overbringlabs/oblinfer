@@ -3,7 +3,7 @@
 #include <cmath>
 #include <cstddef>
 
-namespace ingine::arch::qwen35moe::kernels {
+namespace oblinfer::arch::qwen35moe::kernels {
 namespace {
 
 constexpr int kThreads = NORM_HEAD_DIM;
@@ -139,4 +139,4 @@ void output_gate_cpu(OutputGateArgs args) {
   }
 }
 
-}  // namespace ingine::arch::qwen35moe::kernels
+}  // namespace oblinfer::arch::qwen35moe::kernels

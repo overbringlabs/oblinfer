@@ -21,7 +21,7 @@
 #include <cstring>
 #include <stdexcept>
 
-namespace ingine::arch::lfm3 {
+namespace oblinfer::arch::lfm3 {
 namespace {
 
 std::size_t align256(std::size_t v) { return (v + 255) & ~std::size_t(255); }
@@ -565,4 +565,4 @@ std::int32_t Lfm3Decoder::step_graph(const std::int32_t token) {
   return next;
 }
 
-} // namespace ingine::arch::lfm3
+} // namespace oblinfer::arch::lfm3

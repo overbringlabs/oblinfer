@@ -7,7 +7,7 @@
 #include <cstdio>
 #include <cstring>
 
-namespace ingine::arch::qwen35moe {
+namespace oblinfer::arch::qwen35moe {
 namespace {
 
 // acc += other over the block. One launch covers rows * cols floats, so a verify block of n rows pays one copy
@@ -920,4 +920,4 @@ cudaError_t ExchangeRing::post_gather_sum_rows(int card, int slot, const float* 
   return cudaGetLastError();
 }
 
-}  // namespace ingine::arch::qwen35moe
+}  // namespace oblinfer::arch::qwen35moe

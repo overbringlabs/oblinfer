@@ -7,7 +7,7 @@
 
 #include "arch/qwen35moe/kernels/attn/attn_mma.cuh"
 
-namespace ingine::arch::qwen35moe::kernels {
+namespace oblinfer::arch::qwen35moe::kernels {
 namespace {
 
 constexpr int kDim = ATTN_HEAD_DIM;  // 256 threads, one per output dim
@@ -678,16 +678,16 @@ int head_pairing(const BatchAttnArgs& args) {
   return (args.head_begin % 2 == 0 && args.head_count % 2 == 0) ? 2 : 1;
 }
 
-#define INGINE_BATCH_VERIFY(PAIR, TK, TV) \
+#define OBLINFER_BATCH_VERIFY(PAIR, TK, TV) \
   batch_verify_kernel<TK, TV, PAIR><<<grid, kDim, 0, stream>>>(args)
 
-#define INGINE_BATCH_VERIFY_PAIR(TK, TV)                                     \
+#define OBLINFER_BATCH_VERIFY_PAIR(TK, TV)                                     \
   do {                                                                       \
-    if (pairing == 2) INGINE_BATCH_VERIFY(2, TK, TV);                        \
-    else INGINE_BATCH_VERIFY(1, TK, TV);                                     \
+    if (pairing == 2) OBLINFER_BATCH_VERIFY(2, TK, TV);                        \
+    else OBLINFER_BATCH_VERIFY(1, TK, TV);                                     \
   } while (0)
 
-#define INGINE_BATCH_STORE(TYPE, SIDE)                                                                   \
+#define OBLINFER_BATCH_STORE(TYPE, SIDE)                                                                   \
   do {                                                                                                   \
     batch_kv_store_kernel<TYPE><<<args.n * args.kv_heads, kDim, 0, stream>>>(args, SIDE);                 \
   } while (0)
@@ -944,14 +944,14 @@ namespace {
 // The store plus the verify kernel: what one card does for the columns it owns.
 cudaError_t split_and_store(const BatchAttnArgs& args, cudaStream_t stream) {
   switch (args.kv_type_k) {
-    case KvType::Bf16: INGINE_BATCH_STORE(KvType::Bf16, 0); break;
-    case KvType::Q8_0: INGINE_BATCH_STORE(KvType::Q8_0, 0); break;
-    default: INGINE_BATCH_STORE(KvType::Q4_0, 0); break;
+    case KvType::Bf16: OBLINFER_BATCH_STORE(KvType::Bf16, 0); break;
+    case KvType::Q8_0: OBLINFER_BATCH_STORE(KvType::Q8_0, 0); break;
+    default: OBLINFER_BATCH_STORE(KvType::Q4_0, 0); break;
   }
   switch (args.kv_type_v) {
-    case KvType::Bf16: INGINE_BATCH_STORE(KvType::Bf16, 1); break;
-    case KvType::Q8_0: INGINE_BATCH_STORE(KvType::Q8_0, 1); break;
-    default: INGINE_BATCH_STORE(KvType::Q4_0, 1); break;
+    case KvType::Bf16: OBLINFER_BATCH_STORE(KvType::Bf16, 1); break;
+    case KvType::Q8_0: OBLINFER_BATCH_STORE(KvType::Q8_0, 1); break;
+    default: OBLINFER_BATCH_STORE(KvType::Q4_0, 1); break;
   }
   cudaError_t err = cudaGetLastError();
   if (err != cudaSuccess) return err;
@@ -981,17 +981,17 @@ cudaError_t split_and_store(const BatchAttnArgs& args, cudaStream_t stream) {
   // whether a column is streamed once per pair or once per block group.
   const dim3 grid((args.head_count / pairing) * pairs, args.splits, 1);
   if (tk == KvType::Bf16) {
-    if (tv == KvType::Bf16) INGINE_BATCH_VERIFY_PAIR(KvType::Bf16, KvType::Bf16);
-    else if (tv == KvType::Q8_0) INGINE_BATCH_VERIFY_PAIR(KvType::Bf16, KvType::Q8_0);
-    else INGINE_BATCH_VERIFY_PAIR(KvType::Bf16, KvType::Q4_0);
+    if (tv == KvType::Bf16) OBLINFER_BATCH_VERIFY_PAIR(KvType::Bf16, KvType::Bf16);
+    else if (tv == KvType::Q8_0) OBLINFER_BATCH_VERIFY_PAIR(KvType::Bf16, KvType::Q8_0);
+    else OBLINFER_BATCH_VERIFY_PAIR(KvType::Bf16, KvType::Q4_0);
   } else if (tk == KvType::Q8_0) {
-    if (tv == KvType::Bf16) INGINE_BATCH_VERIFY_PAIR(KvType::Q8_0, KvType::Bf16);
-    else if (tv == KvType::Q8_0) INGINE_BATCH_VERIFY_PAIR(KvType::Q8_0, KvType::Q8_0);
-    else INGINE_BATCH_VERIFY_PAIR(KvType::Q8_0, KvType::Q4_0);
+    if (tv == KvType::Bf16) OBLINFER_BATCH_VERIFY_PAIR(KvType::Q8_0, KvType::Bf16);
+    else if (tv == KvType::Q8_0) OBLINFER_BATCH_VERIFY_PAIR(KvType::Q8_0, KvType::Q8_0);
+    else OBLINFER_BATCH_VERIFY_PAIR(KvType::Q8_0, KvType::Q4_0);
   } else {
-    if (tv == KvType::Bf16) INGINE_BATCH_VERIFY_PAIR(KvType::Q4_0, KvType::Bf16);
-    else if (tv == KvType::Q8_0) INGINE_BATCH_VERIFY_PAIR(KvType::Q4_0, KvType::Q8_0);
-    else INGINE_BATCH_VERIFY_PAIR(KvType::Q4_0, KvType::Q4_0);
+    if (tv == KvType::Bf16) OBLINFER_BATCH_VERIFY_PAIR(KvType::Q4_0, KvType::Bf16);
+    else if (tv == KvType::Q8_0) OBLINFER_BATCH_VERIFY_PAIR(KvType::Q4_0, KvType::Q8_0);
+    else OBLINFER_BATCH_VERIFY_PAIR(KvType::Q4_0, KvType::Q4_0);
   }
   return cudaGetLastError();
 }
@@ -1139,4 +1139,4 @@ void batch_attention_cpu(const BatchAttnArgs& in) {
   }
 }
 
-}  // namespace ingine::arch::qwen35moe::kernels
+}  // namespace oblinfer::arch::qwen35moe::kernels

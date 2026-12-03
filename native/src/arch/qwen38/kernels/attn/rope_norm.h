@@ -13,7 +13,7 @@
 
 #include "arch/qwen38/model/model_data.h"
 
-namespace ingine::arch::qwen38::kernels {
+namespace oblinfer::arch::qwen38::kernels {
 
 inline constexpr int NORM_HEADS = Qwen38Shape::HEADS;      // q heads
 inline constexpr int NORM_KV_HEADS = Qwen38Shape::KV_HEADS;  // k heads
@@ -72,4 +72,4 @@ cudaError_t output_gate_rows(float* x, const float* gate, int n, int count, int 
 cudaError_t silu_mul_rows(float* out, const float* gateup, int n, int half_inter, int out_stride, int out_col_off,
                           int gu_stride, cudaStream_t stream);
 
-}  // namespace ingine::arch::qwen38::kernels
+}  // namespace oblinfer::arch::qwen38::kernels

@@ -4,7 +4,7 @@
 
 #include <stdexcept>
 
-namespace ingine::kernels::draft {
+namespace oblinfer::kernels::draft {
 namespace {
 
 __global__ void greedy_accept_kernel(const std::int32_t* __restrict__ target, const std::int32_t* __restrict__ drafts,
@@ -106,4 +106,4 @@ void sampled_accept(const float* p, const float* draft_logits, int V, const std:
              static_cast<const AcceptResult*>(out));
 }
 
-}  // namespace ingine::kernels::draft
+}  // namespace oblinfer::kernels::draft

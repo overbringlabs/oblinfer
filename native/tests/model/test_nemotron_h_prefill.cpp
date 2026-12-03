@@ -16,8 +16,8 @@
 #include <string>
 #include <vector>
 
-using namespace ingine;
-using namespace ingine::arch::nemotron_h;
+using namespace oblinfer;
+using namespace oblinfer::arch::nemotron_h;
 
 namespace {
 

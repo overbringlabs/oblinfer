@@ -1,4 +1,4 @@
-// DSpark drafter for Inkling-2-Mini (mtp.safetensors): C++ port of engine/ingine/dspark.py Drafter. Any draft
+// DSpark drafter for Inkling-2-Mini (mtp.safetensors): C++ port of engine/oblinfer/dspark.py Drafter. Any draft
 // distribution is valid for the speculative loop (greedy drafts are checked by equality, sampled ones accepted
 // against the q they were drawn from), so the drafter's own weights and arithmetic are approximated where it
 // buys time; only acceptance and draft time matter.
@@ -38,7 +38,7 @@
 #include <span>
 #include <vector>
 
-namespace ingine::model {
+namespace oblinfer::model {
 
 class Drafter {
  public:
@@ -216,4 +216,4 @@ class Drafter {
   std::map<int, cudaGraphExec_t> advance_graphs_;  // bucket -> round transition graph
 };
 
-}  // namespace ingine::model
+}  // namespace oblinfer::model

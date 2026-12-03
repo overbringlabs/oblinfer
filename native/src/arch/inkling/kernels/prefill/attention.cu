@@ -23,7 +23,7 @@
 
 #include <cmath>
 #include <stdexcept>
-namespace ingine::kernels::prefill {
+namespace oblinfer::kernels::prefill {
 namespace {
 
 constexpr int D = kHeadDim;   // 128
@@ -459,4 +459,4 @@ void key_tile_bounds(const int* kpos, int L, int4* bounds, cudaStream_t stream) 
   bounds_kernel<<<(L + BK - 1) / BK, 32, 0, stream>>>(kpos, L, bounds);
 }
 
-}  // namespace ingine::kernels::prefill
+}  // namespace oblinfer::kernels::prefill

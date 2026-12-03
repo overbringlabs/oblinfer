@@ -1,4 +1,4 @@
-// Adapted from fngine (github.com/satellitedown/fngine, Apache-2.0) for ingine.
+// Adapted from fngine (github.com/satellitedown/fngine, Apache-2.0) for oblinfer.
 // UTF-8 helpers the Jinja runtime needs (from fngine src/text/unicode.{h,cpp}), kept here so the
 // vendored runtime builds without the text component.
 #pragma once

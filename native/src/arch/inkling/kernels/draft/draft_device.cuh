@@ -13,7 +13,7 @@
 #include <cstdint>
 #include <utility>
 
-namespace ingine::kernels::draft {
+namespace oblinfer::kernels::draft {
 
 __device__ __forceinline__ float bf_round(float x) { return __bfloat162float(__float2bfloat16_rn(x)); }
 __device__ __forceinline__ float bf(const __nv_bfloat16& x) { return __bfloat162float(x); }
@@ -113,4 +113,4 @@ void launch_pdl(void (*kernel)(Params...), dim3 grid, dim3 block, cudaStream_t s
   CUDA_CHECK(pdl_launch(kernel, grid, block, 0, stream, std::forward<Args>(args)...));
 }
 
-}  // namespace ingine::kernels::draft
+}  // namespace oblinfer::kernels::draft

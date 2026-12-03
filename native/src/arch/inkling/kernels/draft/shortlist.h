@@ -5,8 +5,8 @@
 #include <cstdint>
 #include <span>
 
-namespace ingine::kernels::draft {
+namespace oblinfer::kernels::draft {
 
 std::span<const std::uint32_t> draft_shortlist_ranks();
 
-}  // namespace ingine::kernels::draft
+}  // namespace oblinfer::kernels::draft

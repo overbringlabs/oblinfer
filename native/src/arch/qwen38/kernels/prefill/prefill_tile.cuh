@@ -46,7 +46,7 @@
 
 #include "arch/qwen38/kernels/batch/batch_dequant.cuh"
 
-namespace ingine::arch::qwen38::kernels::prefill {
+namespace oblinfer::arch::qwen38::kernels::prefill {
 
 namespace bd = batch::detail;
 
@@ -418,14 +418,14 @@ __device__ __forceinline__ void x16_f16(const float* src, std::uint32_t* dst) {
      defined(__CUDA_ARCH_FEAT_SM103_ALL) || defined(__CUDA_ARCH_FEAT_SM110_ALL) ||                        \
      defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL) ||                        \
      (defined(__CUDA_ARCH_FAMILY_SPECIFIC__) && __CUDA_ARCH_FAMILY_SPECIFIC__ >= 1000))
-#define INGINE_PREFILL_FP4 1
+#define OBLINFER_PREFILL_FP4 1
 #else
-#define INGINE_PREFILL_FP4 0
+#define OBLINFER_PREFILL_FP4 0
 #endif
 
 // One packed e2m1 byte: column 2i in the low nibble, column 2i+1 in the high nibble.
 __device__ __forceinline__ std::uint32_t e2m1x2_byte(float lo, float hi) {
-#if INGINE_PREFILL_FP4
+#if OBLINFER_PREFILL_FP4
   std::uint16_t r;
   asm("{ .reg .b8 t;\ncvt.rn.satfinite.e2m1x2.f32 t, %1, %2;\nmov.b16 %0, {t, 0}; }"
       : "=h"(r)
@@ -499,7 +499,7 @@ __device__ __forceinline__ void x16_fp4(const float* src, float inv_input, std::
 // words. The selector pair is {0, 0} for both operands: scale_vec::4X fixes byte-id at 0 and thread-id at 0.
 __device__ __forceinline__ void mma_fp4(float* d, const std::uint32_t* a, const std::uint32_t* b, std::uint32_t sa,
                                         std::uint32_t sb) {
-#if INGINE_PREFILL_FP4
+#if OBLINFER_PREFILL_FP4
   asm volatile(
       "mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue4m3 "
       "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3}, %10, {0, 0}, %11, {0, 0};"
@@ -1224,4 +1224,4 @@ __device__ __forceinline__ void tile_gemm(char* smem, const std::uint8_t* w, con
   }
 }
 
-}  // namespace ingine::arch::qwen38::kernels::prefill
+}  // namespace oblinfer::arch::qwen38::kernels::prefill

@@ -4,7 +4,7 @@
 
 #include "arch/qwen35moe/kernels/prefill/prefill_tile.cuh"
 
-namespace ingine::arch::qwen35moe::kernels {
+namespace oblinfer::arch::qwen35moe::kernels {
 namespace {
 
 namespace pf = prefill;
@@ -36,7 +36,7 @@ __global__ __launch_bounds__(pf::kThreads) void dense_kernel(const std::uint8_t*
                                                             float* __restrict__ y, int x_stride, int y_stride,
                                                             int m, float act_scale, int partial_stride,
                                                             int k_per_split) {
-  INGINE_BATCH_E2M1_TABLE(s_lut, pf::kThreads);
+  OBLINFER_BATCH_E2M1_TABLE(s_lut, pf::kThreads);
   __shared__ __align__(16) char smem[pf::smem_bytes<WT, MT, MMA, pf::kKT, NT, FP4, CP, FP8>()];
   const int n0 = blockIdx.y * NT;
   const int kc = int(blockIdx.z) * k_per_split;  // first column of this split
@@ -79,16 +79,16 @@ cudaError_t launch_type(const PrefillGemmArgs& args, const dim3& grid, int n_row
     // runs the same instruction through the synchronous staging instead of faulting, so the mode never depends
     // on the layout cure to be safe. `prefill_gemm` rejects the mode on any other weight type.
     if (args.mode == PrefillGemm::Fp8Mma) {
-#define INGINE_DENSE_FP8(CPD)                                                                      \
+#define OBLINFER_DENSE_FP8(CPD)                                                                      \
   dense_kernel<WT, MT, true, NT, false, CPD, true><<<grid, pf::kThreads, 0, stream>>>(               \
       w, nullptr, args.scale, n_rows, k, args.x, args.y, x_stride, y_stride, args.m, 1.0f,             \
       partial_stride, k_per)
       if ((reinterpret_cast<std::uintptr_t>(w) & 15u) == 0) {
-        INGINE_DENSE_FP8(pf::kCpStages);
+        OBLINFER_DENSE_FP8(pf::kCpStages);
       } else {
-        INGINE_DENSE_FP8(0);
+        OBLINFER_DENSE_FP8(0);
       }
-#undef INGINE_DENSE_FP8
+#undef OBLINFER_DENSE_FP8
       return cudaGetLastError();
     }
   }
@@ -203,4 +203,4 @@ cudaError_t prefill_gemm(const PrefillGemmArgs& args, cudaStream_t stream) {
               : launch_mt<64, 64>(args, x_stride, y_stride, split, stream);
 }
 
-}  // namespace ingine::arch::qwen35moe::kernels
+}  // namespace oblinfer::arch::qwen35moe::kernels

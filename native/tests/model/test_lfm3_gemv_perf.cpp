@@ -16,12 +16,12 @@
 
 namespace {
 
-using ingine::arch::lfm3::Q8GemmArgs;
-using ingine::arch::lfm3::Q8GemvArgs;
-using ingine::arch::lfm3::q8_gemm;
-using ingine::arch::lfm3::q8_gemm_cpu;
-using ingine::arch::lfm3::q8_gemv;
-using ingine::arch::lfm3::q8_gemv_cpu;
+using oblinfer::arch::lfm3::Q8GemmArgs;
+using oblinfer::arch::lfm3::Q8GemvArgs;
+using oblinfer::arch::lfm3::q8_gemm;
+using oblinfer::arch::lfm3::q8_gemm_cpu;
+using oblinfer::arch::lfm3::q8_gemv;
+using oblinfer::arch::lfm3::q8_gemv_cpu;
 
 int failures = 0;
 #define CHECK(cond)                                                                       \

@@ -30,7 +30,7 @@ int failures = 0;
         }                                                                                 \
     } while (0)
 
-using namespace ingine::arch::lfm3;
+using namespace oblinfer::arch::lfm3;
 
 std::vector<float> conv_step_fp64(const std::vector<float>& z, const std::vector<float>& w,
                                   std::vector<double>& st, std::vector<float>& y_out) {
@@ -118,9 +118,9 @@ void test_synthetic() {
 }
 
 void test_real_chain() {
-    const char* path = std::getenv("INGINE_LFM3_Q8_GGUF");
+    const char* path = std::getenv("OBLINFER_LFM3_Q8_GGUF");
     if (!path) {
-        std::fprintf(stderr, "SKIP shortconv real chain: set INGINE_LFM3_Q8_GGUF\n");
+        std::fprintf(stderr, "SKIP shortconv real chain: set OBLINFER_LFM3_Q8_GGUF\n");
         return;
     }
     Lfm3Weights W(path);

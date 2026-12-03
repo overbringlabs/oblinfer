@@ -1,4 +1,4 @@
-// Adapted from fngine (github.com/satellitedown/fngine, Apache-2.0) for ingine.
+// Adapted from fngine (github.com/satellitedown/fngine, Apache-2.0) for oblinfer.
 // UTF-8 and Unicode-property helpers of the text stack (utf8proc-backed).
 #pragma once
 
@@ -8,7 +8,7 @@
 #include <string_view>
 #include <vector>
 
-namespace ingine::text::unicode {
+namespace oblinfer::text::unicode {
 
 struct CodepointSpan {
   std::int32_t value = 0;
@@ -50,4 +50,4 @@ std::string_view py_rstrip(std::string_view text);
 // Python str.lower().
 std::string py_lower(std::string_view text);
 
-}  // namespace ingine::text::unicode
+}  // namespace oblinfer::text::unicode

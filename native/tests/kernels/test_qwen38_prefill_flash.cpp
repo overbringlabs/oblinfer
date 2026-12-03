@@ -35,11 +35,11 @@
 #include <string>
 #include <vector>
 
-using namespace ingine::test;
+using namespace oblinfer::test;
 
 namespace {
 
-namespace attn = ingine::arch::qwen38::kernels;
+namespace attn = oblinfer::arch::qwen38::kernels;
 constexpr int H = attn::ATTN_HEADS;
 constexpr int KV = attn::ATTN_KV_HEADS;
 constexpr int D = attn::ATTN_HEAD_DIM;
@@ -307,7 +307,7 @@ bool parity_case(const char* tag, int pos0, int n, int max_pos, int tile_q, int 
     std::printf("FAIL %s: launch\n", tag);
     return false;
   }
-  INGINE_TEST_CUDA(cudaStreamSynchronize(nullptr));
+  OBLINFER_TEST_CUDA(cudaStreamSynchronize(nullptr));
 
   char name[192];
   std::snprintf(name, sizeof name, "%s n %d pos0 %d tile %d splits %d (%s cache)%s", tag, n, pos0, tile_q, splits,
@@ -400,7 +400,7 @@ bool shipped_decode_case(const char* tag, int pos0, int n, attn::KvType type, un
     std::printf("FAIL %s: chunk launch\n", tag);
     return false;
   }
-  INGINE_TEST_CUDA(cudaStreamSynchronize(nullptr));
+  OBLINFER_TEST_CUDA(cudaStreamSynchronize(nullptr));
   const std::vector<float> chunk = cout.download();
 
   // The shipped path: a fresh copy of the same inputs, then one decode call per row at its own position.
@@ -423,7 +423,7 @@ bool shipped_decode_case(const char* tag, int pos0, int n, attn::KvType type, un
       return false;
     }
   }
-  INGINE_TEST_CUDA(cudaStreamSynchronize(nullptr));
+  OBLINFER_TEST_CUDA(cudaStreamSynchronize(nullptr));
 
   char name[160];
   std::snprintf(name, sizeof name, "%s: chunk n %d at pos0 %d vs %d single-token calls (%s)%s", tag, n, pos0, n,
@@ -451,7 +451,7 @@ bool run_chunk(const Case& in, std::vector<float>& out) {
     a.v_f16 = dvf16->get();
   }
   if (attn::prefill_attention(a, nullptr) != cudaSuccess) return false;
-  INGINE_TEST_CUDA(cudaStreamSynchronize(nullptr));
+  OBLINFER_TEST_CUDA(cudaStreamSynchronize(nullptr));
   out = dout.download();
   return true;
 }
@@ -509,7 +509,7 @@ bool causal_case(int pos0, int n, attn::KvType type, int impl = attn::kAttnFfma)
 // result. (Ported: the sibling pack splits one KV head per card; the band width comes from KV here.)
 bool head_split_case(int pos0, int n, attn::KvType type, unsigned seed, int impl = attn::kAttnFfma) {
   int devices = 0;
-  INGINE_TEST_CUDA(cudaGetDeviceCount(&devices));
+  OBLINFER_TEST_CUDA(cudaGetDeviceCount(&devices));
   const bool two = devices >= 2;
   if (!two) std::printf("note head split: one device, the two halves run in sequence\n");
   constexpr int KVC = KV / 2;  // KV heads one card's cache row holds
@@ -542,7 +542,7 @@ bool head_split_case(int pos0, int n, attn::KvType type, unsigned seed, int impl
 
   bool ok = true;
   for (int card = 0; card < 2; ++card) {
-    if (two) INGINE_TEST_CUDA(cudaSetDevice(card));
+    if (two) OBLINFER_TEST_CUDA(cudaSetDevice(card));
     DeviceArray<float> dq(c.q), dk(c.k_new), dv(c.v_new), dout(std::size_t(n) * H * D);
     DeviceArray<std::uint8_t> dkc(kc[card]), dvc(vc[card]);
     std::unique_ptr<DeviceArray<std::uint8_t>> dkf16, dvf16;
@@ -569,7 +569,7 @@ bool head_split_case(int pos0, int n, attn::KvType type, unsigned seed, int impl
       ok = false;
       continue;
     }
-    INGINE_TEST_CUDA(cudaStreamSynchronize(nullptr));
+    OBLINFER_TEST_CUDA(cudaStreamSynchronize(nullptr));
     const std::vector<float> got = dout.download();
     // Only this card's heads are its result: the other half is another card's output slice.
     std::vector<float> mine(std::size_t(n) * (H / 2) * D, 0.0f), want(mine.size(), 0.0f);
@@ -588,7 +588,7 @@ bool head_split_case(int pos0, int n, attn::KvType type, unsigned seed, int impl
                   card * (H / 2), card * (H / 2) + H / 2 - 1, kv_label(type), impl_suffix(impl), int(two));
     ok = (is_mma_impl(impl) ? close_mma(tag, mine, want) : close(tag, mine, want)) && ok;
   }
-  if (two) INGINE_TEST_CUDA(cudaSetDevice(0));
+  if (two) OBLINFER_TEST_CUDA(cudaSetDevice(0));
   return ok;
 }
 
@@ -691,17 +691,17 @@ std::vector<std::uint8_t> bench_cache(int max_pos, int kv_heads, attn::KvType ty
 struct Timer {
   cudaEvent_t e0 = nullptr, e1 = nullptr;
   Timer() {
-    INGINE_TEST_CUDA(cudaEventCreate(&e0));
-    INGINE_TEST_CUDA(cudaEventCreate(&e1));
+    OBLINFER_TEST_CUDA(cudaEventCreate(&e0));
+    OBLINFER_TEST_CUDA(cudaEventCreate(&e1));
   }
   ~Timer() {
     cudaEventDestroy(e0);
     cudaEventDestroy(e1);
   }
-  void start() { INGINE_TEST_CUDA(cudaEventRecord(e0)); }
+  void start() { OBLINFER_TEST_CUDA(cudaEventRecord(e0)); }
   double stop_us(int iters) {
-    INGINE_TEST_CUDA(cudaEventRecord(e1));
-    INGINE_TEST_CUDA(cudaEventSynchronize(e1));
+    OBLINFER_TEST_CUDA(cudaEventRecord(e1));
+    OBLINFER_TEST_CUDA(cudaEventSynchronize(e1));
     float ms = 0.0f;
     cudaEventElapsedTime(&ms, e0, e1);
     return double(ms) * 1000.0 / double(iters);
@@ -749,11 +749,11 @@ double time_prefill(const BenchCtx& b, int pos0, int n, int row_off, int tile_q,
   // Every block streams its column once: one KV head's bytes per head, per tile, per row of the column.
   const int tiles = (n + tile_q - 1) / tile_q;
   *demanded = double(H) * double(tiles) * double(pos0 + n) * row_bytes(b.type);
-  INGINE_TEST_CUDA(attn::prefill_attention(a, nullptr));  // warm the caches and the store
-  INGINE_TEST_CUDA(cudaStreamSynchronize(nullptr));
+  OBLINFER_TEST_CUDA(attn::prefill_attention(a, nullptr));  // warm the caches and the store
+  OBLINFER_TEST_CUDA(cudaStreamSynchronize(nullptr));
   Timer t;
   t.start();
-  for (int i = 0; i < iters; ++i) INGINE_TEST_CUDA(attn::prefill_attention(a, nullptr));
+  for (int i = 0; i < iters; ++i) OBLINFER_TEST_CUDA(attn::prefill_attention(a, nullptr));
   return t.stop_us(iters);
 }
 
@@ -781,13 +781,13 @@ double time_shipped(const BenchCtx& b, int pos0, int n, int row_off, int splits,
       a.max_pos = b.depth;
       a.partial = partial.get();
       a.splits = splits;
-      INGINE_TEST_CUDA(attn::batch_attention(a, nullptr));
+      OBLINFER_TEST_CUDA(attn::batch_attention(a, nullptr));
       // A head pair per block, two query streams each, one pass over the column per query pair.
       rows += double(H) * 2.0 * double(pos0 + base + here);
     }
   };
   launch();
-  INGINE_TEST_CUDA(cudaStreamSynchronize(nullptr));
+  OBLINFER_TEST_CUDA(cudaStreamSynchronize(nullptr));
   rows = 0.0;
   Timer t;
   t.start();
@@ -885,7 +885,7 @@ int bench_mode(int impl = attn::kAttnFfma) {
   {
     const int depth = 98304, n = 512, pos0 = depth - n;
     int devices = 0;
-    INGINE_TEST_CUDA(cudaGetDeviceCount(&devices));
+    OBLINFER_TEST_CUDA(cudaGetDeviceCount(&devices));
     if (devices < 2) {
       std::printf("bench: two-card case skipped, %d device\n", devices);
       return 0;
@@ -901,7 +901,7 @@ int bench_mode(int impl = attn::kAttnFfma) {
     const double demanded =
         double(H / 2) * double((n + WIDE - 1) / WIDE) * double(pos0 + n) * row_bytes(type);
     for (int c2 = 0; c2 < 2; ++c2) {
-      INGINE_TEST_CUDA(cudaSetDevice(c2));
+      OBLINFER_TEST_CUDA(cudaSetDevice(c2));
       // This card's cache holds one KV head over the whole range.
       card[c2].kc.reset(new DeviceArray<std::uint8_t>(bench_cache(depth, 1, type, 7u + c2)));
       card[c2].vc.reset(new DeviceArray<std::uint8_t>(bench_cache(depth, 1, type, 9u + c2)));
@@ -914,10 +914,10 @@ int bench_mode(int impl = attn::kAttnFfma) {
       card[c2].kn.reset(new DeviceArray<float>(kn));
       card[c2].vn.reset(new DeviceArray<float>(vn));
       card[c2].out.reset(new DeviceArray<float>(std::size_t(n) * H * D));
-      INGINE_TEST_CUDA(cudaStreamCreate(&card[c2].stream));
+      OBLINFER_TEST_CUDA(cudaStreamCreate(&card[c2].stream));
     }
     auto launch = [&](int c2) {
-      INGINE_TEST_CUDA(cudaSetDevice(c2));
+      OBLINFER_TEST_CUDA(cudaSetDevice(c2));
       attn::PrefillAttnArgs a;
       a.q = card[c2].q->get();
       a.k_new = card[c2].kn->get();
@@ -936,20 +936,20 @@ int bench_mode(int impl = attn::kAttnFfma) {
       a.head_count = H / 2;
       a.tile_q = NARROW;
       a.splits = 1;
-      INGINE_TEST_CUDA(attn::prefill_attention(a, card[c2].stream));
+      OBLINFER_TEST_CUDA(attn::prefill_attention(a, card[c2].stream));
     };
     auto run_pair = [&] {
       launch(0);
       launch(1);
-      INGINE_TEST_CUDA(cudaSetDevice(0));
-      INGINE_TEST_CUDA(cudaStreamSynchronize(card[0].stream));
-      INGINE_TEST_CUDA(cudaSetDevice(1));
-      INGINE_TEST_CUDA(cudaStreamSynchronize(card[1].stream));
-      INGINE_TEST_CUDA(cudaSetDevice(0));  // the wall timer's events belong to device 0
+      OBLINFER_TEST_CUDA(cudaSetDevice(0));
+      OBLINFER_TEST_CUDA(cudaStreamSynchronize(card[0].stream));
+      OBLINFER_TEST_CUDA(cudaSetDevice(1));
+      OBLINFER_TEST_CUDA(cudaStreamSynchronize(card[1].stream));
+      OBLINFER_TEST_CUDA(cudaSetDevice(0));  // the wall timer's events belong to device 0
     };
     run_pair();  // warm up
     const int iters = 3;
-    INGINE_TEST_CUDA(cudaSetDevice(0));
+    OBLINFER_TEST_CUDA(cudaSetDevice(0));
     Timer wall;
     wall.start();
     for (int i = 0; i < iters; ++i) run_pair();
@@ -958,8 +958,8 @@ int bench_mode(int impl = attn::kAttnFfma) {
       std::printf("%-6d %9.1f %10.1f\n", c2, us, demanded / (us * 1e-6) / 1e9);
     }
     for (int c2 = 0; c2 < 2; ++c2) {
-      INGINE_TEST_CUDA(cudaSetDevice(c2));
-      INGINE_TEST_CUDA(cudaStreamDestroy(card[c2].stream));
+      OBLINFER_TEST_CUDA(cudaSetDevice(c2));
+      OBLINFER_TEST_CUDA(cudaStreamDestroy(card[c2].stream));
       card[c2].kc.reset();
       card[c2].vc.reset();
       card[c2].q.reset();
@@ -967,7 +967,7 @@ int bench_mode(int impl = attn::kAttnFfma) {
       card[c2].vn.reset();
       card[c2].out.reset();
     }
-    INGINE_TEST_CUDA(cudaSetDevice(0));
+    OBLINFER_TEST_CUDA(cudaSetDevice(0));
   }
   return 0;
 }

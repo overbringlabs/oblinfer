@@ -20,8 +20,8 @@
 #include <filesystem>
 #include <string>
 
-using namespace ingine;
-namespace qwen = ingine::arch::qwen38;
+using namespace oblinfer;
+namespace qwen = oblinfer::arch::qwen38;
 
 namespace {
 

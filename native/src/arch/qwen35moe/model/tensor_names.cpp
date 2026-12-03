@@ -2,7 +2,7 @@
 
 #include <array>
 
-namespace ingine::arch::qwen35moe {
+namespace oblinfer::arch::qwen35moe {
 namespace {
 
 constexpr std::string_view kModelPrefix = "model.language_model.";
@@ -234,4 +234,4 @@ Dialect detect_dialect(std::span<const std::string> names) {
   return Dialect::Unknown;
 }
 
-}  // namespace ingine::arch::qwen35moe
+}  // namespace oblinfer::arch::qwen35moe

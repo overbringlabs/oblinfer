@@ -6,7 +6,7 @@
 
 #include "arch/qwen38/model/model_data.h"
 
-namespace ingine::arch::qwen38::kernels {
+namespace oblinfer::arch::qwen38::kernels {
 namespace {
 
 constexpr int kDim = ATTN_HEAD_DIM;  // 256 threads, one per output dim
@@ -904,4 +904,4 @@ void decode_attention_cpu(const DecodeAttnArgs& args) {
   }
 }
 
-}  // namespace ingine::arch::qwen38::kernels
+}  // namespace oblinfer::arch::qwen38::kernels

@@ -19,9 +19,9 @@
 #include <cstdlib>
 #include <vector>
 
-namespace qwen = ingine::arch::qwen38;
-namespace gdnk = ingine::kernels::gdn;
-namespace batch = ingine::arch::qwen38::kernels;
+namespace qwen = oblinfer::arch::qwen38;
+namespace gdnk = oblinfer::kernels::gdn;
+namespace batch = oblinfer::arch::qwen38::kernels;
 using S = qwen::Qwen38Shape;
 
 namespace {

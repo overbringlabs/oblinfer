@@ -2,7 +2,7 @@
 
 #include <utility>
 
-namespace ingine::arch::qwen38 {
+namespace oblinfer::arch::qwen38 {
 namespace {
 
 constexpr std::string_view kTrunk = "model.language_model.layers.";
@@ -206,4 +206,4 @@ MtpVariant detect_mtp_variant(std::span<const std::string> names) {
   return has_fc ? MtpVariant::Native : MtpVariant::Grafted;
 }
 
-}  // namespace ingine::arch::qwen38
+}  // namespace oblinfer::arch::qwen38

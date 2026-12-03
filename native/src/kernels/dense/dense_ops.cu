@@ -3,7 +3,7 @@
 #include <cmath>
 #include <cstddef>
 
-namespace ingine::kernels::dense {
+namespace oblinfer::kernels::dense {
 namespace {
 
 constexpr int kThreads = 256;
@@ -149,4 +149,4 @@ int argmax_cpu(const float* x, int n) {
   return best;
 }
 
-}  // namespace ingine::kernels::dense
+}  // namespace oblinfer::kernels::dense

@@ -6,11 +6,11 @@
 #include "arch/qwen38/kernels/batch/batch_dequant.cuh"
 #include "kernels/quant/gemv.h"
 
-namespace ingine::arch::qwen38::kernels {
+namespace oblinfer::arch::qwen38::kernels {
 namespace {
 
 namespace bd = batch::detail;
-namespace quant = ingine::kernels::quant;
+namespace quant = oblinfer::kernels::quant;
 
 constexpr int kThreads = 128;
 constexpr int kWarps = kThreads / 32;
@@ -87,7 +87,7 @@ __global__ __launch_bounds__(kThreads) void fp8_gemv_batch_kernel(const Fp8GemvB
 
 template <int N, bool ALIGNED>
 __global__ __launch_bounds__(kThreads) void nvfp4_gemv_batch_kernel(const Nvfp4GemvBatchArgs args) {
-  INGINE_BATCH_E2M1_TABLE(s_lut, kThreads);
+  OBLINFER_BATCH_E2M1_TABLE(s_lut, kThreads);
   const int row0 = blockIdx.x * kRowsPerBlock + (threadIdx.x >> 5) * kRowsPerWarp;
   const int lane = threadIdx.x & 31;
   const int c0 = lane * bd::kColsPerLane;
@@ -219,7 +219,7 @@ __global__ __launch_bounds__(kThreads) void bf16_gemv_batch_kernel(const Bf16Gem
 // 4 warps/block, RPW rows/warp (4 at n=1, 2 at n=2..8).
 template <int N, int RPW>
 __global__ __launch_bounds__(kThreads) void nvfp4_gemv_vec16_kernel(const Nvfp4GemvBatchArgs args) {
-  INGINE_BATCH_E2M1_TABLE(s_lut, kThreads);
+  OBLINFER_BATCH_E2M1_TABLE(s_lut, kThreads);
   const int row0 = blockIdx.x * (kWarps * RPW) + (threadIdx.x >> 5) * RPW;
   const int lane = threadIdx.x & 31;
   const int c0 = lane * 16;
@@ -340,7 +340,7 @@ __global__ __launch_bounds__(kThreads) void fp8_gemv_vec16_kernel(const Fp8GemvB
 // Fused NVFP4 gate + up + SiLU(gate)*up: 16 cols/lane, 4 warps/block, 1 row/warp (both gate & up per warp).
 template <int N>
 __global__ __launch_bounds__(kThreads) void nvfp4_gate_up_silu_kernel(const Nvfp4GateUpSiluBatchArgs args) {
-  INGINE_BATCH_E2M1_TABLE(s_lut, kThreads);
+  OBLINFER_BATCH_E2M1_TABLE(s_lut, kThreads);
   const int row = blockIdx.x * kWarps + (threadIdx.x >> 5);
   if (row >= args.rows) return;
   const int lane = threadIdx.x & 31;
@@ -476,7 +476,7 @@ __global__ __launch_bounds__(kThreads) void argmax_rows_kernel(const float* x, i
   }
 }
 
-#define INGINE_BATCH_DISPATCH(kernel, n, aligned)                                       \
+#define OBLINFER_BATCH_DISPATCH(kernel, n, aligned)                                       \
   if (aligned) {                                                                        \
     switch (n) {                                                                        \
       case 1: kernel<1, true><<<blocks, kThreads, 0, stream>>>(args); break;             \
@@ -529,7 +529,7 @@ cudaError_t fp8_gemv_batch(const Fp8GemvBatchArgs& args, cudaStream_t stream) {
     return cudaGetLastError();
   }
   const int blocks = args.rows / kRowsPerBlock;
-  INGINE_BATCH_DISPATCH(fp8_gemv_batch_kernel, args.n, (reinterpret_cast<std::uintptr_t>(args.w) & 7u) == 0)
+  OBLINFER_BATCH_DISPATCH(fp8_gemv_batch_kernel, args.n, (reinterpret_cast<std::uintptr_t>(args.w) & 7u) == 0)
   return cudaGetLastError();
 }
 
@@ -559,7 +559,7 @@ cudaError_t nvfp4_gemv_batch(const Nvfp4GemvBatchArgs& args, cudaStream_t stream
     return cudaGetLastError();
   }
   const int blocks = args.rows / kRowsPerBlock;
-  INGINE_BATCH_DISPATCH(nvfp4_gemv_batch_kernel, args.n, (reinterpret_cast<std::uintptr_t>(args.w) & 3u) == 0)
+  OBLINFER_BATCH_DISPATCH(nvfp4_gemv_batch_kernel, args.n, (reinterpret_cast<std::uintptr_t>(args.w) & 3u) == 0)
   return cudaGetLastError();
 }
 
@@ -585,7 +585,7 @@ cudaError_t bf16_gemv_batch(const Bf16GemvBatchArgs& args, cudaStream_t stream) 
   if (args.rows <= 0 || args.n < 1 || args.n > BATCH_MAX) return cudaErrorInvalidValue;
   if (args.rows % kRowsPerBlock || args.cols % bd::kWarpCols) return cudaErrorInvalidValue;
   const int blocks = args.rows / kRowsPerBlock;
-  INGINE_BATCH_DISPATCH(bf16_gemv_batch_kernel, args.n,
+  OBLINFER_BATCH_DISPATCH(bf16_gemv_batch_kernel, args.n,
                         (reinterpret_cast<std::uintptr_t>(args.w) & 15u) == 0)
   return cudaGetLastError();
 }
@@ -664,4 +664,4 @@ void bf16_gemv_batch_cpu(const Bf16GemvBatchArgs& args) {
   }
 }
 
-}  // namespace ingine::arch::qwen38::kernels
+}  // namespace oblinfer::arch::qwen38::kernels

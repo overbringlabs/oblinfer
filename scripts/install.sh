@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Install the build tools and the private CUDA toolkit, build ingine's C++ server, then download the model.
+# Install the build tools and the private CUDA toolkit, build oblinfer's C++ server, then download the model.
 set -euo pipefail
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
 
@@ -14,7 +14,7 @@ Usage: bash scripts/install.sh [--download-only | --update-from COMMIT]
 
 Without options: check the system, install uv (into .tools/ when missing), the installer's
 Python environment in .tools/venv/ (CMake, Ninja and huggingface_hub), the CUDA 13.4 toolkit
-with cuBLAS in .cuda-toolkit/, build ingine's C++ server into native/build-install/, then
+with cuBLAS in .cuda-toolkit/, build oblinfer's C++ server into native/build-install/, then
 download and verify the pinned model (Inkling-2-Mini weights and the ablation, about 20.2 GB)
 into models/Inkling-2-Mini. The server runs without Python or PyTorch.
 
@@ -25,11 +25,11 @@ into models/Inkling-2-Mini. The server runs without Python or PyTorch.
                    revision differs from the one at installer commit REV (or the files are
                    incomplete).
 
-INGINE_MODEL_DIR (environment or ~/.config/ingine/env) selects an existing download; a complete
-one is reused as is. When it comes from the environment it is saved to ~/.config/ingine/env so
-the ingine command serves from it.
-INGINE_GPU_PROFILE=0 skips (and removes) the NVIDIA application profile the installer writes to
-~/.nv/nvidia-application-profiles-rc.d/50-ingine, which lets oblinfer run at the GPU's P0
+OBLINFER_MODEL_DIR (environment or ~/.config/oblinfer/env) selects an existing download; a complete
+one is reused as is. When it comes from the environment it is saved to ~/.config/oblinfer/env so
+the oblinfer command serves from it.
+OBLINFER_GPU_PROFILE=0 skips (and removes) the NVIDIA application profile the installer writes to
+~/.nv/nvidia-application-profiles-rc.d/50-oblinfer, which lets oblinfer run at the GPU's P0
 performance state (driver 595 or newer; about 0.8% more tokens per second).
 CUDAHOSTCXX selects the host compiler nvcc uses; by default CXX when set, else the first of c++,
 g++, g++-16, g++-15, g++-14, g++-13 and g++-12 that the pinned nvcc accepts. CXX (default: that
@@ -62,7 +62,7 @@ PROFILE="$BUILD/profile.env"
 MIN_DRIVER=580
 MIN_GPU_MIB=15000
 MIN_GPUS=2
-CONFIG="$HOME/.config/ingine/env"
+CONFIG="$HOME/.config/oblinfer/env"
 
 confirm() {
   local answer
@@ -86,7 +86,7 @@ existing_parent() {
 
 # ---- checks before any change ----------------------------------------------------------------------
 
-[[ "$(uname -s)" == Linux && "$(uname -m)" == x86_64 ]] || fail 'ingine requires Linux x86_64 with two NVIDIA Blackwell GPUs (16 GB each).'
+[[ "$(uname -s)" == Linux && "$(uname -m)" == x86_64 ]] || fail 'oblinfer requires Linux x86_64 with two NVIDIA Blackwell GPUs (16 GB each).'
 for command in git curl; do
   command -v "$command" >/dev/null || fail "Missing $command. Install it, or run bash setup.sh and choose 1."
 done
@@ -103,20 +103,20 @@ if [[ "$MODE" != download ]]; then
   driver="$(head -n 1 <<< "$gpus" | awk -F', ' '{print $5}')"
   driver_major="${driver%%.*}"
   [[ "$driver_major" =~ ^[0-9]+$ ]] || fail "Cannot read the NVIDIA driver version from nvidia-smi ($driver)."
-  (( driver_major >= MIN_DRIVER )) || fail "NVIDIA driver $driver is too old: ingine is built with CUDA 13, which needs driver $MIN_DRIVER or newer. Update the driver, then rerun."
+  (( driver_major >= MIN_DRIVER )) || fail "NVIDIA driver $driver is too old: oblinfer is built with CUDA 13, which needs driver $MIN_DRIVER or newer. Update the driver, then rerun."
   n_ok="$(awk -F', ' -v min="$MIN_GPU_MIB" '$3 == "12.0" && $4 + 0 >= min {n++} END {print n+0}' <<< "$gpus")"
   if (( n_ok < MIN_GPUS )); then
-    confirm "ingine serves on two Blackwell GPUs (compute 12.0, at least ${MIN_GPU_MIB} MiB each). One 16 GB card cannot hold the 20 GB checkpoint. Detected ${n_ok} matching GPU(s)."
+    confirm "oblinfer serves on two Blackwell GPUs (compute 12.0, at least ${MIN_GPU_MIB} MiB each). One 16 GB card cannot hold the 20 GB checkpoint. Detected ${n_ok} matching GPU(s)."
   fi
 fi
 
-# INGINE_MODEL_DIR: environment, then ~/.config/ingine/env, then models/<directory>; relative to this
-# folder, as in scripts/ingine.
-env_model_dir="${INGINE_MODEL_DIR:-}"
+# OBLINFER_MODEL_DIR: environment, then ~/.config/oblinfer/env, then models/<directory>; relative to this
+# folder, as in scripts/oblinfer.
+env_model_dir="${OBLINFER_MODEL_DIR:-}"
 config_model_dir=""
 if [[ -r "$CONFIG" ]]; then
   # shellcheck source=/dev/null
-  config_model_dir="$(unset INGINE_MODEL_DIR; set +eu; source "$CONFIG" >/dev/null 2>&1; printf '%s' "${INGINE_MODEL_DIR:-}")" || config_model_dir=""
+  config_model_dir="$(unset OBLINFER_MODEL_DIR; set +eu; source "$CONFIG" >/dev/null 2>&1; printf '%s' "${OBLINFER_MODEL_DIR:-}")" || config_model_dir=""
 fi
 model_setting="${env_model_dir:-$config_model_dir}"
 
@@ -199,7 +199,7 @@ PY
 }
 
 # The model step runs download_model.py, which resumes, verifies against the pinned revision and moves
-# mismatching files aside (never deletes). A complete INGINE_MODEL_DIR, or an unchanged model during an
+# mismatching files aside (never deletes). A complete OBLINFER_MODEL_DIR, or an unchanged model during an
 # update, is kept without rehashing.
 missing_bytes="$(model_missing_bytes)"
 download=1
@@ -255,7 +255,7 @@ else
   [[ ! -L "$ROOT/.cuda-toolkit" ]] || fail 'Refusing to modify a symlinked .cuda-toolkit directory.'
   "$UV" pip install --python "$PYTHON" --target "$ROOT/.cuda-toolkit" --no-deps "${CUDA_PACKAGES[@]}"
   # The previous (Python) engine's build settings; nothing reads them any more.
-  rm -f -- "$ROOT/.cuda-toolkit/ingine.env"
+  rm -f -- "$ROOT/.cuda-toolkit/oblinfer.env"
 
   # NVIDIA's wheels omit the layout aliases CMake's CUDA detection and linking need. Keep existing
   # correct aliases, and refuse to overwrite unrelated files or symlinks.
@@ -326,7 +326,7 @@ else
     || fail 'Building the C++ engine failed; see the error above. Rerun to retry; finished parts are kept.'
   "$SERVER" --help >/dev/null || fail "The built server does not run ($SERVER); see the error above."
 
-  # scripts/ingine reads the serving profile from here, so serving needs no JSON parser.
+  # scripts/oblinfer reads the serving profile from here, so serving needs no JSON parser.
   "$PYTHON" - "$ROOT/runtime-manifest.json" > "$PROFILE.tmp" <<'PY'
 import json
 import shlex
@@ -344,10 +344,10 @@ if serving.get("expert_split") is not None:
     flags += ["--expert-split", str(serving["expert_split"])]
 if "park_mb" in serving:
     flags += ["--park-mb", str(serving["park_mb"])]
-# Files the server reads; the ablation file is checked on its own because INGINE_ABLATION may replace it.
+# Files the server reads; the ablation file is checked on its own because OBLINFER_ABLATION may replace it.
 skip = {"README.md", "LICENSE", "NOTICE", "SHA256SUMS", ".gitattributes", manifest["ablation"]}
 required = [name for name in dict.fromkeys(["config.json", *model["files"]]) if name not in skip]
-print("# Written by scripts/install.sh from runtime-manifest.json; sourced by scripts/ingine.")
+print("# Written by scripts/install.sh from runtime-manifest.json; sourced by scripts/oblinfer.")
 for name, value in (("host", serving["host"]), ("port", serving["port"]), ("max_ctx", serving["max_ctx"]),
                     ("model_id", serving["model_id"]), ("ablation", manifest["ablation"]),
                     ("directory", model["directory"])):
@@ -359,8 +359,8 @@ PY
   echo 'The C++ engine is built.'
 
   # Optional: let oblinfer use the GPU's P0 performance state (driver 595+).
-  NV_PROFILE="$HOME/.nv/nvidia-application-profiles-rc.d/50-ingine"
-  if [[ "${INGINE_GPU_PROFILE:-1}" == 0 ]]; then
+  NV_PROFILE="$HOME/.nv/nvidia-application-profiles-rc.d/50-oblinfer"
+  if [[ "${OBLINFER_GPU_PROFILE:-1}" == 0 ]]; then
     rm -f -- "$NV_PROFILE"
   elif (( driver_major >= 595 )); then
     mkdir -p -- "$(dirname -- "$NV_PROFILE")"
@@ -372,7 +372,7 @@ PY
     ]
 }
 JSON
-    printf 'GPU performance state P0 for ingine: %s (INGINE_GPU_PROFILE=0 removes it).\n' "$NV_PROFILE"
+    printf 'GPU performance state P0 for oblinfer: %s (OBLINFER_GPU_PROFILE=0 removes it).\n' "$NV_PROFILE"
   fi
 fi
 
@@ -389,14 +389,14 @@ else
   printf 'Check its hashes with: %q %q --model-dir %q --verify-only\n' "$PYTHON" "$ROOT/scripts/download_model.py" "$MODEL_DIR"
 fi
 
-# A model folder given only in the environment is remembered for the ingine command.
+# A model folder given only in the environment is remembered for the oblinfer command.
 if [[ -n "$env_model_dir" && "$env_model_dir" != "$config_model_dir" ]]; then
   if [[ -n "$config_model_dir" ]]; then
-    printf 'Note: %s sets INGINE_MODEL_DIR=%s; the ingine command serves from that folder unless INGINE_MODEL_DIR is set.\n' "$CONFIG" "$config_model_dir"
-  elif [[ ! -e "$CONFIG" ]] || ! grep -q 'INGINE_MODEL_DIR' "$CONFIG"; then
+    printf 'Note: %s sets OBLINFER_MODEL_DIR=%s; the oblinfer command serves from that folder unless OBLINFER_MODEL_DIR is set.\n' "$CONFIG" "$config_model_dir"
+  elif [[ ! -e "$CONFIG" ]] || ! grep -q 'OBLINFER_MODEL_DIR' "$CONFIG"; then
     mkdir -p -- "$(dirname -- "$CONFIG")"
-    printf 'INGINE_MODEL_DIR=%q\n' "$MODEL_DIR" >> "$CONFIG"
-    printf 'Saved INGINE_MODEL_DIR=%s to %s for the ingine command.\n' "$MODEL_DIR" "$CONFIG"
+    printf 'OBLINFER_MODEL_DIR=%q\n' "$MODEL_DIR" >> "$CONFIG"
+    printf 'Saved OBLINFER_MODEL_DIR=%s to %s for the oblinfer command.\n' "$MODEL_DIR" "$CONFIG"
   fi
 fi
 
@@ -413,6 +413,6 @@ else
     printf '\nThe previous Python engine is no longer used; delete its files to free %s: cd %q && rm -rf %s\n' \
       "$(cd "$ROOT" && du -sch -- "${previous[@]}" 2>/dev/null | awk 'END {print $1}')" "$ROOT" "${previous[*]}"
   fi
-  printf '\nReady. Start the server with bash setup.sh, option 3 (foreground), or with ingine start\n'
-  printf '(background; option 5 installs the ingine command). API: http://%s:%s/v1, model %s\n' "${pin[3]}" "${pin[4]}" "${pin[5]}"
+  printf '\nReady. Start the server with bash setup.sh, option 3 (foreground), or with oblinfer start\n'
+  printf '(background; option 5 installs the oblinfer command). API: http://%s:%s/v1, model %s\n' "${pin[3]}" "${pin[4]}" "${pin[5]}"
 fi

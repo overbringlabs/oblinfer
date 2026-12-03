@@ -8,7 +8,7 @@
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 
-namespace ingine::kernels::draft {
+namespace oblinfer::kernels::draft {
 namespace {
 
 constexpr int FOLD_ROWS = 32;  // unembedding rows per CTA
@@ -83,4 +83,4 @@ void fold_head(const void* u, const float* u_scale, int rows, const __nv_bfloat1
   CUDA_CHECK(cudaGetLastError());
 }
 
-}  // namespace ingine::kernels::draft
+}  // namespace oblinfer::kernels::draft

@@ -216,8 +216,8 @@ def publish(stage: Path, repo_id: str, private: bool, sums: dict[str, str]) -> N
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--model-dir', type=Path,
-                    default=Path(os.environ.get('INGINE_MODEL_DIR') or PROJECT / 'models' / 'Inkling-2-Mini'),
-                    help='Inkling-2-Mini model dir (default: $INGINE_MODEL_DIR or <repo>/models/Inkling-2-Mini)')
+                    default=Path(os.environ.get('OBLINFER_MODEL_DIR') or PROJECT / 'models' / 'Inkling-2-Mini'),
+                    help='Inkling-2-Mini model dir (default: $OBLINFER_MODEL_DIR or <repo>/models/Inkling-2-Mini)')
     ap.add_argument('--stage', type=Path, default=PROJECT / 'work' / 'hf-release',
                     help='staging dir; put it on the model\'s filesystem so the weights are reflinked, not copied '
                          '(default: %(default)s)')

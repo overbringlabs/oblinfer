@@ -27,7 +27,7 @@
 #include "arch/qwen38/model/decode_graph.h"
 #include "arch/qwen38/model/uploader.h"
 
-namespace ingine::arch::qwen38 {
+namespace oblinfer::arch::qwen38 {
 
 class MtpDrafter;  // model/mtp.h — the pack's Phase-4 module; prefill's optional drafter argument
 
@@ -452,4 +452,4 @@ class Decoder {
   float* argmax_val_host_ = nullptr;            // pinned [2]
 };
 
-}  // namespace ingine::arch::qwen38
+}  // namespace oblinfer::arch::qwen38

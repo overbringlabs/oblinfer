@@ -1,6 +1,6 @@
-// Adapted from fngine (github.com/satellitedown/fngine, Apache-2.0) for ingine.
+// Adapted from fngine (github.com/satellitedown/fngine, Apache-2.0) for oblinfer.
 // Modified for fngine from cinference:src/core/nvtx.h @ 383e5db. See NOTICE.
-// ingine: categories and range names for the Inkling-2-Mini engine.
+// oblinfer: categories and range names for the Inkling-2-Mini engine.
 #pragma once
 
 #include <nvtx3/nvToolsExt.h>
@@ -9,7 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace ingine::nvtx {
+namespace oblinfer::nvtx {
 
 enum class Category : std::uint32_t {
     Runtime = 1,
@@ -80,7 +80,7 @@ enum class Name : std::size_t {
 
 [[nodiscard]] inline nvtxDomainHandle_t domain() noexcept {
     static nvtxDomainHandle_t handle = [] {
-        nvtxDomainHandle_t out = nvtxDomainCreateA("ingine");
+        nvtxDomainHandle_t out = nvtxDomainCreateA("oblinfer");
         nvtxDomainNameCategoryA(out, static_cast<std::uint32_t>(Category::Runtime), "runtime");
         nvtxDomainNameCategoryA(out, static_cast<std::uint32_t>(Category::Prefill), "prefill");
         nvtxDomainNameCategoryA(out, static_cast<std::uint32_t>(Category::Decode), "decode");
@@ -188,4 +188,4 @@ private:
     nvtxRangeId_t id_{};
 };
 
-} // namespace ingine::nvtx
+} // namespace oblinfer::nvtx

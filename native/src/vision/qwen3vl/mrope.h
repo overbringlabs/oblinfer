@@ -19,7 +19,7 @@
 #include <cuda_runtime.h>
 #endif
 
-namespace ingine::vision::qwen3vl {
+namespace oblinfer::vision::qwen3vl {
 
 // One image of a prompt, by position and merged tile grid (see model::PromptImage).
 struct MRoPEImage {
@@ -81,4 +81,4 @@ struct VisionChunkSlice {
   const __nv_bfloat16* src_host = nullptr;  // pinned host rows [count, hidden]
 };
 
-}  // namespace ingine::vision::qwen3vl
+}  // namespace oblinfer::vision::qwen3vl

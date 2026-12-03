@@ -49,7 +49,7 @@
 #include <string>
 #include <vector>
 
-namespace ingine::arch::qwen35moe {
+namespace oblinfer::arch::qwen35moe {
 
 class Decoder;
 
@@ -173,4 +173,4 @@ bool decode_graph_run_batch(DecodeGraph* g, const int* ids, int n, int pos, int*
 
 void decode_graph_free(DecodeGraph* g);
 
-}  // namespace ingine::arch::qwen35moe
+}  // namespace oblinfer::arch::qwen35moe

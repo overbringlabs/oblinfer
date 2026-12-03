@@ -9,7 +9,7 @@
 #include <string>
 #include <vector>
 
-namespace ingine::arch::nemotron_h {
+namespace oblinfer::arch::nemotron_h {
 namespace {
 
 constexpr std::uint64_t kSpanBudget = 13ull << 30;  // 15 GiB leaves no room for the GUI on device 0
@@ -101,4 +101,4 @@ void free_weight_block(WeightBlock* block) {
   block->plan = PlacementPlan{};
 }
 
-}  // namespace ingine::arch::nemotron_h
+}  // namespace oblinfer::arch::nemotron_h

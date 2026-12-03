@@ -11,7 +11,7 @@
 #include <cstring>
 #include <memory>
 
-namespace ingine::image {
+namespace oblinfer::image {
 
 namespace {
 
@@ -252,4 +252,4 @@ Image decode_data_uri(std::string_view uri, const Limits& limits, const ResizeSp
                 spec);
 }
 
-}  // namespace ingine::image
+}  // namespace oblinfer::image

@@ -3,7 +3,7 @@
 #include <cmath>
 #include <cstddef>
 
-namespace ingine::kernels::gdn {
+namespace oblinfer::kernels::gdn {
 namespace {
 
 constexpr int kConvThreads = 256;
@@ -167,4 +167,4 @@ void gated_norm_cpu(GatedNormArgs args) {
   }
 }
 
-}  // namespace ingine::kernels::gdn
+}  // namespace oblinfer::kernels::gdn

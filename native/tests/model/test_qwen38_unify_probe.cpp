@@ -25,11 +25,11 @@
 #include <string>
 #include <vector>
 
-using namespace ingine::test;
+using namespace oblinfer::test;
 
 namespace {
 
-namespace qwen = ingine::arch::qwen38;
+namespace qwen = oblinfer::arch::qwen38;
 using S = qwen::Qwen38Shape;
 
 std::vector<int> load_ids(std::string* error) {

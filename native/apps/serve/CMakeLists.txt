@@ -1,10 +1,10 @@
-# oblinfer: the server binary. --fake needs only ingine_serve; --engine needs the model (ingine_model).
+# oblinfer: the server binary. --fake needs only oblinfer_serve; --engine needs the model (oblinfer_model).
 add_executable(oblinfer main.cpp)
-ingine_internal_includes(oblinfer)
-target_link_libraries(oblinfer PRIVATE ingine_serve)
-if(TARGET ingine_model)
-  target_link_libraries(oblinfer PRIVATE ingine_model)
-  target_compile_definitions(oblinfer PRIVATE INGINE_WITH_MODEL=1)
+oblinfer_internal_includes(oblinfer)
+target_link_libraries(oblinfer PRIVATE oblinfer_serve)
+if(TARGET oblinfer_model)
+  target_link_libraries(oblinfer PRIVATE oblinfer_model)
+  target_compile_definitions(oblinfer PRIVATE OBLINFER_WITH_MODEL=1)
 else()
-  message(STATUS "oblinfer: ingine_model not in this tree; building --fake only")
+  message(STATUS "oblinfer: oblinfer_model not in this tree; building --fake only")
 endif()

@@ -20,7 +20,7 @@
 #include <utility>
 #include <vector>
 
-namespace ingine::image {
+namespace oblinfer::image {
 
 inline constexpr int TILE = 40;                 // pixels per side of one image token
 inline constexpr int MAX_TOKENS = 10609;        // 103 x 103 tiles: 4096 x 4096 pixels, the model's range
@@ -97,4 +97,4 @@ struct Image {
 // images apart and never match the middle of one image against another. In [-2^31, -1].
 [[nodiscard]] std::int32_t token_id(std::uint64_t hash, int k);
 
-}  // namespace ingine::image
+}  // namespace oblinfer::image

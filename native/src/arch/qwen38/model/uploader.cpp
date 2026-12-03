@@ -15,7 +15,7 @@
 #include "arch/qwen38/model/tensor_names.h"
 #include "core/safetensors.h"
 
-namespace ingine::arch::qwen38 {
+namespace oblinfer::arch::qwen38 {
 namespace {
 
 // One gather run of a column plane: the file read, both pitched copies and the syncs stay under this
@@ -355,4 +355,4 @@ void free_text_arena(TextArena* arena) {
   arena->spans.clear();
 }
 
-}  // namespace ingine::arch::qwen38
+}  // namespace oblinfer::arch::qwen38

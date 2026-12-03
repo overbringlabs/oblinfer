@@ -24,7 +24,7 @@
 #include "model/drafter.h"
 #include "model/runtime.h"
 
-#include "ingine/generator.h"
+#include "oblinfer/generator.h"
 
 #include <cuda_runtime.h>
 
@@ -33,7 +33,7 @@
 #include <span>
 #include <vector>
 
-namespace ingine::model {
+namespace oblinfer::model {
 
 class SpecLoop {
  public:
@@ -79,4 +79,4 @@ class SpecLoop {
   cudaEvent_t done_ = nullptr;
 };
 
-}  // namespace ingine::model
+}  // namespace oblinfer::model

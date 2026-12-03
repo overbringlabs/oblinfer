@@ -11,7 +11,7 @@
 
 #include <cuda_runtime.h>
 
-namespace ingine::arch::nemotron_h {
+namespace oblinfer::arch::nemotron_h {
 
 class NemotronDflash {
  public:
@@ -35,4 +35,4 @@ class NemotronDflash {
   std::unique_ptr<Impl> impl_;
 };
 
-}  // namespace ingine::arch::nemotron_h
+}  // namespace oblinfer::arch::nemotron_h

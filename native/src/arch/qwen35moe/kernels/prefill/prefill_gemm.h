@@ -46,7 +46,7 @@
 
 #include <cuda_runtime.h>
 
-namespace ingine::arch::qwen35moe::kernels {
+namespace oblinfer::arch::qwen35moe::kernels {
 
 // Largest chunk the batched GEMM is instantiated for. Eight token tiles of 64 at this width.
 inline constexpr int PREFILL_MAX_M = 512;
@@ -90,4 +90,4 @@ inline constexpr int PREFILL_N_TILE = 128;
 inline constexpr int PREFILL_K_TILE = 64;
 inline constexpr int PREFILL_M_TILE = 64;  // 32 for a chunk of at most 32 rows
 
-}  // namespace ingine::arch::qwen35moe::kernels
+}  // namespace oblinfer::arch::qwen35moe::kernels

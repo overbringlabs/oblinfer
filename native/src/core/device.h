@@ -1,4 +1,4 @@
-// Adapted from fngine (github.com/satellitedown/fngine, Apache-2.0) for ingine.
+// Adapted from fngine (github.com/satellitedown/fngine, Apache-2.0) for oblinfer.
 // Modified for fngine from cinference:src/core/device.h @ 383e5db. See NOTICE.
 // Modified by satellitedown for Cinference: a concurrent compute stream with fork/join events.
 // See NOTICE and upstream-provenance.json for upstream attribution.
@@ -11,11 +11,11 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace ingine {
+namespace oblinfer {
 
 void cuda_check(cudaError_t err, const char* expr, const char* file, int line);
 
-#define CUDA_CHECK(expr) ::ingine::cuda_check((expr), #expr, __FILE__, __LINE__)
+#define CUDA_CHECK(expr) ::oblinfer::cuda_check((expr), #expr, __FILE__, __LINE__)
 
 // Non-owning execution facts passed to Ops whose launch policy depends on physical device
 // capacity. DeviceContext remains the owner and authoritative source of both values.
@@ -101,4 +101,4 @@ private:
     cudaEvent_t event_ = nullptr;
 };
 
-} // namespace ingine
+} // namespace oblinfer

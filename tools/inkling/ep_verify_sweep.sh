@@ -7,7 +7,7 @@
 #
 # Rows:
 #   1. switch  — new default (capture_switch + kStep hop children)
-#   2. readback — INGINE_EP_VERIFY_READBACK=1 (old extra host sync)
+#   2. readback — OBLINFER_EP_VERIFY_READBACK=1 (old extra host sync)
 #   3. ep_spec  — model_ep_spec token-match vs plain decode
 #   4. depth    — manifest profile at 250k, switch path only (regression vs 311.5 tok/s)
 #
@@ -19,7 +19,7 @@ GPU_RUN=${GPU_RUN:-}
 if [[ -z $GPU_RUN && -x /tmp/gpu-run.sh ]]; then GPU_RUN=/tmp/gpu-run.sh; fi
 BENCH=${BENCH:-$ROOT/native/build/apps/bench/oblinfer-bench}
 EP_SPEC=${EP_SPEC:-$ROOT/native/build/tests/model/model_ep_spec}
-MODEL_DIR=${INGINE_MODEL_DIR:-$ROOT/models/Inkling-2-Mini}
+MODEL_DIR=${OBLINFER_MODEL_DIR:-$ROOT/models/Inkling-2-Mini}
 OUT=${OUT:-/tmp/inkling-ep-verify}
 mkdir -p "$OUT"
 
@@ -51,10 +51,10 @@ FLAGS=(--model-dir "$MODEL_DIR" --second-gpu 1 --expert-split 64 --kv-split --de
 
 # Short A/B: host-sync tax is per round, not depth. 4k fill + 64 decode is enough.
 run switch -- "$BENCH" "${FLAGS[@]}" --max-ctx 8192 --long-prompt 4096 --tokens 64 --runs 3
-run readback INGINE_EP_VERIFY_READBACK=1 -- "$BENCH" "${FLAGS[@]}" --max-ctx 8192 --long-prompt 4096 --tokens 64 --runs 3
+run readback OBLINFER_EP_VERIFY_READBACK=1 -- "$BENCH" "${FLAGS[@]}" --max-ctx 8192 --long-prompt 4096 --tokens 64 --runs 3
 
 if [[ -x $EP_SPEC ]]; then
-  run ep_spec INGINE_RESIDENCY_TEST=1 INGINE_MODEL_DIR="$MODEL_DIR" -- "$EP_SPEC"
+  run ep_spec OBLINFER_RESIDENCY_TEST=1 OBLINFER_MODEL_DIR="$MODEL_DIR" -- "$EP_SPEC"
 fi
 
 # Depth confirmation of the switch path vs the banked 311.5 @250k (bar 100-120).

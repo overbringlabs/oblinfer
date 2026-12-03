@@ -8,7 +8,7 @@
 #include <memory>
 #include <string>
 
-namespace ingine::engine {
+namespace oblinfer::engine {
 namespace {
 
 // %(levelname)s: Python's level names.
@@ -30,7 +30,7 @@ class LevelName final : public spdlog::custom_flag_formatter {
 };
 
 std::shared_ptr<spdlog::logger> make_logger() {
-  auto logger = std::make_shared<spdlog::logger>("ingine.server", std::make_shared<spdlog::sinks::stderr_sink_mt>());
+  auto logger = std::make_shared<spdlog::logger>("oblinfer.server", std::make_shared<spdlog::sinks::stderr_sink_mt>());
   auto formatter = std::make_unique<spdlog::pattern_formatter>();
   formatter->add_flag<LevelName>('*').set_pattern("%Y-%m-%d %H:%M:%S,%e %* %n: %v");
   logger->set_formatter(std::move(formatter));
@@ -61,4 +61,4 @@ bool set_log_level(std::string_view name) {
   return true;
 }
 
-}  // namespace ingine::engine
+}  // namespace oblinfer::engine

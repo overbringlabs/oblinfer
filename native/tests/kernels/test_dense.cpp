@@ -13,15 +13,15 @@
 #include <limits>
 #include <numeric>
 
-using namespace ingine::test;
-namespace dense = ingine::kernels::dense;
+using namespace oblinfer::test;
+namespace dense = oblinfer::kernels::dense;
 
 namespace {
 
 constexpr int H = 2304;
 cudaStream_t g_stream = nullptr;
 
-void sync() { INGINE_TEST_CUDA(cudaStreamSynchronize(g_stream)); }
+void sync() { OBLINFER_TEST_CUDA(cudaStreamSynchronize(g_stream)); }
 
 // A random weight matrix [rows, K] as the kernels take it: BF16 values, or FP8 codes + row scales.
 struct Weights {
@@ -652,7 +652,7 @@ bool test_bit_lock() {
 
 int main() {
   if (skip_without_gpu()) return kSkip;
-  INGINE_TEST_CUDA(cudaStreamCreateWithFlags(&g_stream, cudaStreamNonBlocking));
+  OBLINFER_TEST_CUDA(cudaStreamCreateWithFlags(&g_stream, cudaStreamNonBlocking));
   Rng rng(20261120);
   bool ok = true;
   for (int M : {1, 3, 8}) {
@@ -704,7 +704,7 @@ int main() {
   for (int M : {1, 3, 8}) ok &= test_embed(rng, M);
   ok &= test_fp8_rows(rng);
   ok &= test_bit_lock();
-  INGINE_TEST_CUDA(cudaStreamDestroy(g_stream));
+  OBLINFER_TEST_CUDA(cudaStreamDestroy(g_stream));
   std::printf("%s\n", ok ? "ALL PASS" : "SOME FAILED");
   return ok ? 0 : 1;
 }

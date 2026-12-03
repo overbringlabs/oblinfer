@@ -17,12 +17,12 @@
 #include <functional>
 #include <vector>
 
-using namespace ingine::test;
+using namespace oblinfer::test;
 
 namespace {
 
-namespace quant = ingine::kernels::quant;
-namespace q38 = ingine::arch::qwen38::kernels;
+namespace quant = oblinfer::kernels::quant;
+namespace q38 = oblinfer::arch::qwen38::kernels;
 
 using Launch = std::function<cudaError_t()>;
 
@@ -36,26 +36,26 @@ struct Bench {
 // Rounds interleave every kernel, so all of them meet the same clock state; each keeps its best round.
 std::vector<double> time_kernels(std::vector<Bench>& benches, int reps, int rounds = 5) {
   for (int i = 0; i < 10; ++i) {
-    for (const Bench& b : benches) INGINE_TEST_CUDA(b.launch());
+    for (const Bench& b : benches) OBLINFER_TEST_CUDA(b.launch());
   }
-  INGINE_TEST_CUDA(cudaStreamSynchronize(nullptr));
+  OBLINFER_TEST_CUDA(cudaStreamSynchronize(nullptr));
   std::vector<double> best(benches.size(), 1e30);
   cudaEvent_t begin, end;
-  INGINE_TEST_CUDA(cudaEventCreate(&begin));
-  INGINE_TEST_CUDA(cudaEventCreate(&end));
+  OBLINFER_TEST_CUDA(cudaEventCreate(&begin));
+  OBLINFER_TEST_CUDA(cudaEventCreate(&end));
   for (int r = 0; r < rounds; ++r) {
     for (std::size_t k = 0; k < benches.size(); ++k) {
-      INGINE_TEST_CUDA(cudaEventRecord(begin));
-      for (int i = 0; i < reps; ++i) INGINE_TEST_CUDA(benches[k].launch());
-      INGINE_TEST_CUDA(cudaEventRecord(end));
-      INGINE_TEST_CUDA(cudaEventSynchronize(end));
+      OBLINFER_TEST_CUDA(cudaEventRecord(begin));
+      for (int i = 0; i < reps; ++i) OBLINFER_TEST_CUDA(benches[k].launch());
+      OBLINFER_TEST_CUDA(cudaEventRecord(end));
+      OBLINFER_TEST_CUDA(cudaEventSynchronize(end));
       float ms = 0.0f;
-      INGINE_TEST_CUDA(cudaEventElapsedTime(&ms, begin, end));
+      OBLINFER_TEST_CUDA(cudaEventElapsedTime(&ms, begin, end));
       best[k] = std::min(best[k], double(ms) / double(reps));
     }
   }
-  INGINE_TEST_CUDA(cudaEventDestroy(begin));
-  INGINE_TEST_CUDA(cudaEventDestroy(end));
+  OBLINFER_TEST_CUDA(cudaEventDestroy(begin));
+  OBLINFER_TEST_CUDA(cudaEventDestroy(end));
   return best;
 }
 
@@ -205,12 +205,12 @@ void run_case(int rows, int cols, bool* bitwise_ok) {
   fp8_cols_args.y = dy_fp8_cols.get();
   fp8_cols_args.cols = cols;
 
-  INGINE_TEST_CUDA(quant::nvfp4_gemv(shared, nullptr));
-  INGINE_TEST_CUDA(q38::nvfp4_gemv_v2(v2, nullptr));
-  INGINE_TEST_CUDA(q38::nvfp4_gemv_default(sel, nullptr));
-  INGINE_TEST_CUDA(q38::nvfp4_gemv_v3(v3, nullptr));
-  INGINE_TEST_CUDA(q38::nvfp4_gemv_v4(v4, nullptr));
-  INGINE_TEST_CUDA(cudaStreamSynchronize(nullptr));
+  OBLINFER_TEST_CUDA(quant::nvfp4_gemv(shared, nullptr));
+  OBLINFER_TEST_CUDA(q38::nvfp4_gemv_v2(v2, nullptr));
+  OBLINFER_TEST_CUDA(q38::nvfp4_gemv_default(sel, nullptr));
+  OBLINFER_TEST_CUDA(q38::nvfp4_gemv_v3(v3, nullptr));
+  OBLINFER_TEST_CUDA(q38::nvfp4_gemv_v4(v4, nullptr));
+  OBLINFER_TEST_CUDA(cudaStreamSynchronize(nullptr));
 
   const std::vector<float> y_shared = dy_shared.download();
   const std::vector<float> y_default = dy_default.download();
@@ -257,7 +257,7 @@ void run_case(int rows, int cols, bool* bitwise_ok) {
 int main() {
   if (skip_without_gpu()) return kSkip;
   cudaDeviceProp prop{};
-  INGINE_TEST_CUDA(cudaGetDeviceProperties(&prop, 0));
+  OBLINFER_TEST_CUDA(cudaGetDeviceProperties(&prop, 0));
   if (prop.major != 12 || prop.minor != 0) {
     std::printf("skip: %s is sm_%d%d, the kernels build for sm_120a\n", prop.name, prop.major,
                 prop.minor);

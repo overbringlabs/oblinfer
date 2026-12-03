@@ -10,7 +10,7 @@
 
 #include <cstdint>
 
-namespace ingine::kernels::moe {
+namespace oblinfer::kernels::moe {
 
 enum class Format : int { NVFP4 = 0, MXFP8 = 1 };
 
@@ -77,4 +77,4 @@ void moe_sum_add(const float* sum0, const float* sum1, int M, const float* conv_
 void dequant_experts(const void* codes, const void* scales, const float* factor, const std::int32_t* experts, int n,
                      int rows, int cols, Format fmt, __nv_bfloat16* out, cudaStream_t stream);
 
-}  // namespace ingine::kernels::moe
+}  // namespace oblinfer::kernels::moe

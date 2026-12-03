@@ -2,7 +2,7 @@
 
 #include "arch/nemotron_h/kernels/attn/kv_fp8.cuh"
 
-namespace ingine::arch::nemotron_h::kernels {
+namespace oblinfer::arch::nemotron_h::kernels {
 namespace {
 
 using detail::decode_fp8;
@@ -94,4 +94,4 @@ bool prefill_attn(const AttnPrefillArgs& args, cudaStream_t stream) {
   return true;
 }
 
-}  // namespace ingine::arch::nemotron_h::kernels
+}  // namespace oblinfer::arch::nemotron_h::kernels

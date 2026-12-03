@@ -46,7 +46,7 @@
 #include "arch/qwen35moe/model/decoder.h"
 #include "arch/qwen35moe/model/model_data.h"
 
-namespace ingine::arch::qwen35moe {
+namespace oblinfer::arch::qwen35moe {
 
 // The cache element format of the drafter's layer; see kernels/mtp/mtp_attn.h for the Q4_0 layout.
 using MtpKvType = kernels::MtpKvType;
@@ -666,4 +666,4 @@ inline bool spec_generate(Decoder* decoder, MtpDrafter* drafter, const SpecOptio
   return true;
 }
 
-}  // namespace ingine::arch::qwen35moe
+}  // namespace oblinfer::arch::qwen35moe

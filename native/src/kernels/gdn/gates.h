@@ -6,7 +6,7 @@
 
 #include <cuda_runtime.h>
 
-namespace ingine::kernels::gdn {
+namespace oblinfer::kernels::gdn {
 
 struct GdnGateArgs {
   const float* a = nullptr;        // [heads]
@@ -21,4 +21,4 @@ struct GdnGateArgs {
 cudaError_t gdn_gates(const GdnGateArgs& args, cudaStream_t stream);
 void gdn_gates_cpu(const GdnGateArgs& args);
 
-}  // namespace ingine::kernels::gdn
+}  // namespace oblinfer::kernels::gdn

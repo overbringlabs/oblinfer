@@ -3,7 +3,7 @@
 #include <cmath>
 #include <cstddef>
 
-namespace ingine::arch::qwen35moe::kernels {
+namespace oblinfer::arch::qwen35moe::kernels {
 namespace {
 
 constexpr int kStoreThreads = 256;
@@ -153,4 +153,4 @@ cudaError_t dflash_block_attention(const DFlashAttnArgs& args, cudaStream_t stre
   return cudaGetLastError();
 }
 
-}  // namespace ingine::arch::qwen35moe::kernels
+}  // namespace oblinfer::arch::qwen35moe::kernels

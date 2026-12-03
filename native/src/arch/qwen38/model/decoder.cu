@@ -21,11 +21,11 @@
 #include "kernels/gdn/gdn.h"
 #include "kernels/quant/gemv.h"
 
-namespace ingine::arch::qwen38 {
+namespace oblinfer::arch::qwen38 {
 namespace attn = kernels;                     // the pack's attention/rope/elementwise kernels
-namespace gdn = ::ingine::kernels::gdn;       // shared GDN step, conv, gates
-namespace dense = ::ingine::kernels::dense;   // shared bf16 GEMV, RMSNorm, embedding, argmax
-namespace quant = ::ingine::kernels::quant;   // shared FP8 / NVFP4 GEMV
+namespace gdn = ::oblinfer::kernels::gdn;       // shared GDN step, conv, gates
+namespace dense = ::oblinfer::kernels::dense;   // shared bf16 GEMV, RMSNorm, embedding, argmax
+namespace quant = ::oblinfer::kernels::quant;   // shared FP8 / NVFP4 GEMV
 
 namespace {
 
@@ -1929,4 +1929,4 @@ bool Decoder::step(int token, int pos, int* next_token, std::string* error) {
   }
 }
 
-}  // namespace ingine::arch::qwen38
+}  // namespace oblinfer::arch::qwen38

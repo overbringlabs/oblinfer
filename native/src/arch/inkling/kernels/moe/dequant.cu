@@ -15,7 +15,7 @@
 
 #include <stdexcept>
 
-namespace ingine::kernels::moe {
+namespace oblinfer::kernels::moe {
 namespace {
 
 __constant__ float kE2M1[16] = {0.f, .5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f, -0.f, -.5f, -1.f, -1.5f, -2.f, -3.f, -4.f, -6.f};
@@ -92,4 +92,4 @@ void dequant_experts(const void* codes, const void* scales, const float* factor,
     CUDA_CHECK(cudaGetLastError());
 }
 
-}  // namespace ingine::kernels::moe
+}  // namespace oblinfer::kernels::moe

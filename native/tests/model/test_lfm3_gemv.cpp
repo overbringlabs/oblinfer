@@ -31,8 +31,8 @@ int failures = 0;
         }                                                                                 \
     } while (0)
 
-using namespace ingine;
-using namespace ingine::arch::lfm3;
+using namespace oblinfer;
+using namespace oblinfer::arch::lfm3;
 
 // independent format decoders (from the format specs, not the kernel code)
 float f16f(std::uint16_t h) {
@@ -263,8 +263,8 @@ int main() {
         return 0;
     }
     test_q8_synthetic();
-    test_real("INGINE_LFM3_Q8_GGUF", false);
-    test_real("INGINE_LFM3_NVFP4_GGUF", true);
+    test_real("OBLINFER_LFM3_Q8_GGUF", false);
+    test_real("OBLINFER_LFM3_NVFP4_GGUF", true);
     if (failures) {
         std::fprintf(stderr, "FAILED: %d checks\n", failures);
         return 1;

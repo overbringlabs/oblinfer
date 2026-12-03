@@ -26,7 +26,7 @@
 
 #include <cuda_runtime.h>
 
-namespace ingine::arch::qwen38 {
+namespace oblinfer::arch::qwen38 {
 
 class Decoder;
 
@@ -125,4 +125,4 @@ class MtpDrafter {
   float* vals_pinned_ = nullptr;
 };
 
-}  // namespace ingine::arch::qwen38
+}  // namespace oblinfer::arch::qwen38

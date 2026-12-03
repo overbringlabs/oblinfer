@@ -21,10 +21,10 @@
 #include <string>
 #include <vector>
 
-using namespace ingine::test;
-using namespace ingine::kernels;
+using namespace oblinfer::test;
+using namespace oblinfer::kernels;
 
-namespace q38 = ingine::arch::qwen38::kernels;
+namespace q38 = oblinfer::arch::qwen38::kernels;
 using ull = unsigned long long;
 
 namespace {

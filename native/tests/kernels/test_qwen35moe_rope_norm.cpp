@@ -11,11 +11,11 @@
 #include <cstdio>
 #include <vector>
 
-using namespace ingine::test;
+using namespace oblinfer::test;
 
 namespace {
 
-namespace attn = ingine::arch::qwen35moe::kernels;
+namespace attn = oblinfer::arch::qwen35moe::kernels;
 constexpr int H = attn::NORM_HEADS;
 constexpr int KV = attn::NORM_KV_HEADS;
 constexpr int D = attn::NORM_HEAD_DIM;
@@ -147,7 +147,7 @@ bool cuda_case() {
     std::printf("FAIL norm/rope launch\n");
     return false;
   }
-  INGINE_TEST_CUDA(cudaStreamSynchronize(nullptr));
+  OBLINFER_TEST_CUDA(cudaStreamSynchronize(nullptr));
   bool ok = compare("cuda q", dq.download(), want_q, 1e-5);
   ok &= compare("cuda k", dk.download(), want_k, 1e-5);
 
@@ -164,7 +164,7 @@ bool cuda_case() {
     std::printf("FAIL gate launch\n");
     return false;
   }
-  INGINE_TEST_CUDA(cudaStreamSynchronize(nullptr));
+  OBLINFER_TEST_CUDA(cudaStreamSynchronize(nullptr));
   ok &= compare("cuda output gate", dx.download(), ref_gate, 1e-5);
   return ok;
 }

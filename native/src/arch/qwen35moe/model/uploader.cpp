@@ -14,7 +14,7 @@
 #include "arch/qwen35moe/kernels/attn/kv_bands.h"
 #include "core/safetensors.h"
 
-namespace ingine::arch::qwen35moe {
+namespace oblinfer::arch::qwen35moe {
 namespace {
 
 // End of the numeric expert id in ".experts.<id>.", or npos for a packed name.
@@ -741,4 +741,4 @@ void free_text_arena(TextArena* arena) {
   arena->spans.clear();
 }
 
-}  // namespace ingine::arch::qwen35moe
+}  // namespace oblinfer::arch::qwen35moe

@@ -5,7 +5,7 @@
 
 #include <cuda_runtime.h>
 
-namespace ingine::arch::nemotron_h::kernels {
+namespace oblinfer::arch::nemotron_h::kernels {
 
 using nemotron_h::MoeBlockConfig;
 
@@ -31,4 +31,4 @@ struct MoeStepArgs {
 
 void moe_step(const MoeStepArgs& args, cudaStream_t stream);
 
-}  // namespace ingine::arch::nemotron_h::kernels
+}  // namespace oblinfer::arch::nemotron_h::kernels

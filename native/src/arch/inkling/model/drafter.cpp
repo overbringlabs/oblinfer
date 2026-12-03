@@ -10,7 +10,7 @@
 #include <stdexcept>
 #include <string>
 
-namespace ingine::model {
+namespace oblinfer::model {
 
 namespace kd = kernels::draft;
 namespace kdense = kernels::dense;
@@ -594,4 +594,4 @@ void Drafter::capture() {
   CUDA_CHECK(cudaStreamSynchronize(stream_));
 }
 
-}  // namespace ingine::model
+}  // namespace oblinfer::model

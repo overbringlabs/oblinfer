@@ -6,7 +6,7 @@
 #include <filesystem>
 #include <string>
 
-namespace ingine::arch::nemotron_h {
+namespace oblinfer::arch::nemotron_h {
 
 // Allocates one device arena per span and copies every planned tensor into its offset. Returns false and fills
 // `error` instead of throwing on a bad directory, unknown tensor, missing scale, allocation failure or a missing
@@ -16,4 +16,4 @@ bool upload_nemotron_model(const std::filesystem::path& dir, const ResolvedConfi
 
 void free_weight_block(WeightBlock* block);
 
-}  // namespace ingine::arch::nemotron_h
+}  // namespace oblinfer::arch::nemotron_h

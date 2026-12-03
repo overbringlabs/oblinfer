@@ -15,8 +15,8 @@
 
 #include "kernels/quant/gemv.h"
 
-using namespace ingine::arch::nemotron_h::kernels;
-using ingine::arch::nemotron_h::MoeBlockConfig;
+using namespace oblinfer::arch::nemotron_h::kernels;
+using oblinfer::arch::nemotron_h::MoeBlockConfig;
 
 namespace {
 
@@ -101,8 +101,8 @@ std::vector<double> gemv_ref(const std::uint8_t* w, const std::uint8_t* s, int r
     for (int col = 0; col < cols; ++col) {
       const std::uint8_t byte = wr[col / 2];
       const std::uint8_t code = (col & 1) ? byte >> 4 : byte & 0xF;
-      acc += double(ingine::kernels::quant::e2m1_to_float(code)) *
-             double(ingine::kernels::quant::fp8_e4m3_to_float(sr[col / 16])) * x[col];
+      acc += double(oblinfer::kernels::quant::e2m1_to_float(code)) *
+             double(oblinfer::kernels::quant::fp8_e4m3_to_float(sr[col / 16])) * x[col];
     }
     y[row] = acc * scale;
   }

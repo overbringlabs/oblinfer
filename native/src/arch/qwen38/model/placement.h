@@ -45,7 +45,7 @@
 #include "arch/qwen38/model/model_data.h"
 #include "arch/qwen38/model/tensor_names.h"
 
-namespace ingine::arch::qwen38 {
+namespace oblinfer::arch::qwen38 {
 
 struct TensorSize {
   std::string name;
@@ -108,4 +108,4 @@ std::optional<PlacementPlan> plan_placement(std::span<const TensorSize> tensors,
 std::optional<std::vector<TensorSize>> derived_tensor_sizes(std::span<const std::string> names,
                                                             std::string* error);
 
-}  // namespace ingine::arch::qwen38
+}  // namespace oblinfer::arch::qwen38

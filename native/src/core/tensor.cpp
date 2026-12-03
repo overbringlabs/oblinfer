@@ -1,4 +1,4 @@
-// Adapted from fngine (github.com/satellitedown/fngine, Apache-2.0) for ingine.
+// Adapted from fngine (github.com/satellitedown/fngine, Apache-2.0) for oblinfer.
 // Modified for fngine from cinference:src/core/tensor.cpp @ 383e5db. See NOTICE.
 #include "core/tensor.h"
 
@@ -6,7 +6,7 @@
 #include <limits>
 #include <stdexcept>
 
-namespace ingine {
+namespace oblinfer {
 namespace {
 
 std::int64_t checked_mul_i64(std::int64_t a, std::int64_t b) {
@@ -148,4 +148,4 @@ Tensor Tensor::permute(std::initializer_list<int> order) const {
     return out;
 }
 
-} // namespace ingine
+} // namespace oblinfer

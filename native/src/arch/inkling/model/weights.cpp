@@ -28,7 +28,7 @@
 #include <string>
 #include <utility>
 
-namespace ingine::model {
+namespace oblinfer::model {
 namespace {
 
 namespace fs = std::filesystem;
@@ -590,4 +590,4 @@ Ablation load_ablation(const fs::path& path) {
   return a;
 }
 
-}  // namespace ingine::model
+}  // namespace oblinfer::model

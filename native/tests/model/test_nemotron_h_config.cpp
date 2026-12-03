@@ -17,7 +17,7 @@ namespace {
 
 namespace fs = std::filesystem;
 using json = nlohmann::json;
-using namespace ingine::arch::nemotron_h;
+using namespace oblinfer::arch::nemotron_h;
 
 void write_config(const fs::path& dir, const json& j) {
   fs::create_directories(dir);

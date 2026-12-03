@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Reasoning stability, original vs abliterated, through an ingine server: does the reasoning end, stay free of
+"""Reasoning stability, original vs abliterated, through an oblinfer server: does the reasoning end, stay free of
 loops and reach the right answer, at several efforts and seeds, and is the engine deterministic?
 
   * gsm8k: grade-school word problems (openai/gsm8k test, a fixed random subset), efforts low and high

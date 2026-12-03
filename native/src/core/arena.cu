@@ -1,4 +1,4 @@
-// Adapted from fngine (github.com/satellitedown/fngine, Apache-2.0) for ingine.
+// Adapted from fngine (github.com/satellitedown/fngine, Apache-2.0) for oblinfer.
 // Modified for fngine from cinference:src/core/arena.cu @ 383e5db. See NOTICE.
 #include "core/arena.h"
 
@@ -14,7 +14,7 @@
 #include <string>
 #include <vector>
 
-namespace ingine {
+namespace oblinfer {
 namespace {
 
 std::string cuda_error_message(const char* prefix, cudaError_t err) {
@@ -337,4 +337,4 @@ void* PinnedHostBuffer::data() const noexcept { return data_; }
 
 std::size_t PinnedHostBuffer::size() const noexcept { return size_; }
 
-} // namespace ingine
+} // namespace oblinfer

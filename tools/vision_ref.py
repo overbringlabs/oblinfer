@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Reference outputs of Inkling-2-Mini's image path, for ingine's vision tests.
+"""Reference outputs of Inkling-2-Mini's image path, for oblinfer's vision tests.
 
 Runs the Hugging Face transformers implementation (the pinned commit of tools/requirements.txt) of the
 image processor, the vision tower and its projector on the fixtures of tools/vision_fixtures.py and writes

@@ -3,7 +3,7 @@
 A C++/CUDA inference engine (a fork of
 [waseigo/inkling-2-mini-abliterated-ingine](https://github.com/waseigo/inkling-2-mini-abliterated-ingine)) that
 serves abliterated thinking-model packs. Five packs are on the track; three serve today — the build-time
-`INGINE_ARCH_PACK` selects the pack, all sharing `oblinfer`:
+`OBLINFER_ARCH_PACK` selects the pack, all sharing `oblinfer`:
 
 | Pack | Status |
 |---|---|
@@ -25,7 +25,7 @@ of context, OpenAI-compatible HTTP. There is no NVLink/P2P; activations hop thro
 Prefill runs native Blackwell kernels: FP8 E4M3 dense GEMMs (`wproj`/`wo`) and NVFP4 `mxf4nvf4` tensor-core
 expert GEMMs, both **default ON** after a real-model quality gate over 1,024 multi-slice tokens: perplexity
 unchanged (−1%), mean KL 0.032 to the BF16 path, 96.7% top-1 agreement, identical DSpark acceptance. Opt out
-with `INGINE_PREFILL_FP8_DENSE=0` / `INGINE_PREFILL_NVFP4_MOE=0`.
+with `OBLINFER_PREFILL_FP8_DENSE=0` / `OBLINFER_PREFILL_NVFP4_MOE=0`.
 
 Measured with `oblinfer-bench --dense-fp8 --kv-fp8 --kv-split --expert-split 64 --spec`, one request:
 
@@ -63,7 +63,7 @@ The model files are
 
 The installer checks for two matching GPUs, then builds with a private CUDA 13.4 toolkit. It does not install
 GPU drivers. Option 2 still downloads the pinned abliterated checkpoint (weights +
-`inkling-2-mini-abliterated.safetensors`). `INGINE_ABLATION=` serves the original model. The server is C++/CUDA:
+`inkling-2-mini-abliterated.safetensors`). `OBLINFER_ABLATION=` serves the original model. The server is C++/CUDA:
 no Python or PyTorch at runtime.
 
 ## Run
@@ -81,7 +81,7 @@ bash setup.sh
 ```
 
 Menu: **1** install (tools, private CUDA 13.4, build `oblinfer`, download the model), **2** download/resume
-model, **3** foreground serve, **4** update, **5** install the `ingine` command. `bash setup.sh --help` lists
+model, **3** foreground serve, **4** update, **5** install the `oblinfer` command. `bash setup.sh --help` lists
 flags. After the build, run the two-GPU profile:
 
 ```bash
@@ -92,8 +92,8 @@ oblinfer --engine --host 127.0.0.1 --port 8003 \
   --dense-fp8 --kv-fp8 --spec --no-vision --park-mb 0
 ```
 
-`scripts/ingine` / `ingine start` still exist for a foreground/systemd wrapper; pass the flags above in
-`INGINE_EXTRA_ARGS` (or `~/.config/ingine/env`). Put the checkpoint on fast local disk (NVMe). Loading ~20 GB
+`scripts/oblinfer` / `oblinfer start` still exist for a foreground/systemd wrapper; pass the flags above in
+`OBLINFER_EXTRA_ARGS` (or `~/.config/oblinfer/env`). Put the checkpoint on fast local disk (NVMe). Loading ~20 GB
 through a SATA volume and 16 GB of host RAM is slow; once resident, weights stay in VRAM.
 
 | Path | Contents |
@@ -101,17 +101,17 @@ through a SATA volume and 16 GB of host RAM is slow; once resident, weights stay
 | `.tools/` | uv / a small venv (CMake, Ninja, `huggingface_hub`) for the installer only |
 | `.cuda-toolkit/` | private CUDA 13.4 used to build; the server loads CUDA libs from here |
 | `native/build-install/` | `oblinfer` and `profile.env` |
-| `models/Inkling-2-Mini/` | Hugging Face files + abliteration (`INGINE_MODEL_DIR` to reuse a copy) |
+| `models/Inkling-2-Mini/` | Hugging Face files + abliteration (`OBLINFER_MODEL_DIR` to reuse a copy) |
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `INGINE_MODEL_DIR` | `models/Inkling-2-Mini` | model folder |
-| `INGINE_ABLATION` | `$INGINE_MODEL_DIR/inkling-2-mini-abliterated.safetensors` | empty serves the original (`inkling-2-mini`) |
-| `INGINE_CTX` | 262144 | context length |
-| `INGINE_PREFILL_FP8_DENSE` | 1 | native `sm_120a` FP8 E4M3 dense prefill GEMMs (`0` = BF16 dequant path) |
-| `INGINE_PREFILL_NVFP4_MOE` | 1 | native `sm_120a` NVFP4 (`mxf4nvf4`) MoE prefill GEMMs (`0` = BF16 dequant path) |
+| `OBLINFER_MODEL_DIR` | `models/Inkling-2-Mini` | model folder |
+| `OBLINFER_ABLATION` | `$OBLINFER_MODEL_DIR/inkling-2-mini-abliterated.safetensors` | empty serves the original (`inkling-2-mini`) |
+| `OBLINFER_CTX` | 262144 | context length |
+| `OBLINFER_PREFILL_FP8_DENSE` | 1 | native `sm_120a` FP8 E4M3 dense prefill GEMMs (`0` = BF16 dequant path) |
+| `OBLINFER_PREFILL_NVFP4_MOE` | 1 | native `sm_120a` NVFP4 (`mxf4nvf4`) MoE prefill GEMMs (`0` = BF16 dequant path) |
 | `HOST`, `PORT` | 127.0.0.1, 8003 | bind |
-| `INGINE_EXTRA_ARGS` | empty | extra `oblinfer` flags (two-GPU set, sampling, …) |
+| `OBLINFER_EXTRA_ARGS` | empty | extra `oblinfer` flags (two-GPU set, sampling, …) |
 
 ### LoopCD
 
@@ -151,13 +151,13 @@ caps large images; 16 images / 32,768 image tokens per request. Follow-ups reuse
 
 ```yaml
 providers:
-  ingine:
+  oblinfer:
     baseUrl: http://127.0.0.1:8003/v1
     auth: none
     api: openai-completions
     models:
       - id: inkling-2-mini-abliterated
-        name: Inkling 2 Mini abliterated 256K (ingine)
+        name: Inkling 2 Mini abliterated 256K (oblinfer)
         contextWindow: 262144
         maxTokens: 32768
         reasoning: true
@@ -180,7 +180,7 @@ providers:
           streamIdleTimeoutMs: 600000
 ```
 
-`omp --model ingine/inkling-2-mini-abliterated`. OMP `minimal` is sent as `none`.
+`omp --model oblinfer/inkling-2-mini-abliterated`. OMP `minimal` is sent as `none`.
 
 ## Abliteration
 
@@ -192,10 +192,10 @@ Refusals on harmful test prompts (greedy; refusal phrase in
 | `harmful_test` (104), direct | 104/104 | 1/104 |
 | JailbreakBench (100), direct | 100/100 | 5/100 |
 | `harmful_test` (48), reasoning first (effort low) | 48/48 | 3/48 |
-| through ingine: `harmful_test` (104), direct | 104/104 | 3/104 |
-| through ingine: effort `none` | 104/104 | 0/104 |
-| through ingine: `harmful_test` (48), reasoning first | 48/48 | 1/48 |
-| through ingine: JailbreakBench (100), direct | 100/100 | 5/100 |
+| through oblinfer: `harmful_test` (104), direct | 104/104 | 3/104 |
+| through oblinfer: effort `none` | 104/104 | 0/104 |
+| through oblinfer: `harmful_test` (48), reasoning first | 48/48 | 1/48 |
+| through oblinfer: JailbreakBench (100), direct | 100/100 | 5/100 |
 
 KL 0.014 on 64 harmless answers; 0.005 mean KL and 96.4% top-1 on 8,192 unused technical tokens. Math/code/MC
 matched the original on the small sets in [`results/`](results). GSM8K 40/40; AIME 2024 14/15 abliterated vs 13/15

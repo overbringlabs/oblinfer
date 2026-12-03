@@ -15,7 +15,7 @@
 #include <array>
 #include <cstdint>
 
-namespace ingine::arch::qwen38 {
+namespace oblinfer::arch::qwen38 {
 
 // ------------------------------------------------------------------------------- shared text_config
 
@@ -142,19 +142,19 @@ using Defaults = Shape27;
 // -------------------------------------------------------------------- compile-time shape selection
 
 // Kernels and model code use `Qwen38Shape` (a typedef, so `template <class S>` takes it directly).
-// INGINE_QWEN38_SHAPE is a CMake cache variable on qwen38_data and also honors a plain -D override.
-#ifndef INGINE_QWEN38_SHAPE
-#define INGINE_QWEN38_SHAPE 27
+// OBLINFER_QWEN38_SHAPE is a CMake cache variable on qwen38_data and also honors a plain -D override.
+#ifndef OBLINFER_QWEN38_SHAPE
+#define OBLINFER_QWEN38_SHAPE 27
 #endif
 
-#if INGINE_QWEN38_SHAPE == 27
+#if OBLINFER_QWEN38_SHAPE == 27
 using Qwen38Shape = Shape27;
-#elif INGINE_QWEN38_SHAPE == 9
+#elif OBLINFER_QWEN38_SHAPE == 9
 using Qwen38Shape = Shape9;
-#elif INGINE_QWEN38_SHAPE == 4
+#elif OBLINFER_QWEN38_SHAPE == 4
 using Qwen38Shape = Shape4;
 #else
-#error "INGINE_QWEN38_SHAPE must be 27, 9, or 4"
+#error "OBLINFER_QWEN38_SHAPE must be 27, 9, or 4"
 #endif
 
 // ---------------------------------------------------------- default-shape aliases (back-compat)
@@ -179,4 +179,4 @@ inline constexpr std::array<LayerKind, LAYERS> LAYER_KIND = Defaults::LAYER_KIND
 inline constexpr std::array<int, LAYERS> FULL_INDEX = Defaults::FULL_INDEX;
 inline constexpr std::array<int, LAYERS> LINEAR_INDEX = Defaults::LINEAR_INDEX;
 
-}  // namespace ingine::arch::qwen38
+}  // namespace oblinfer::arch::qwen38

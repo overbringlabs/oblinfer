@@ -1,4 +1,4 @@
-// Adapted from fngine (github.com/satellitedown/fngine, Apache-2.0) for ingine.
+// Adapted from fngine (github.com/satellitedown/fngine, Apache-2.0) for oblinfer.
 // Modified for fngine from cinference:src/core/arena.h @ 383e5db. See NOTICE.
 #pragma once
 
@@ -10,7 +10,7 @@
 #include <functional>
 #include <initializer_list>
 
-namespace ingine {
+namespace oblinfer {
 
 struct DeviceSpan {
     void* data        = nullptr;
@@ -123,4 +123,4 @@ private:
 
 using WorkspaceArena = DeviceArena;
 
-} // namespace ingine
+} // namespace oblinfer

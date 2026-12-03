@@ -6,7 +6,7 @@
 #include <cstring>
 #include <utility>
 
-namespace ingine::arch::lfm3 {
+namespace oblinfer::arch::lfm3 {
 namespace {
 
 constexpr int kThreads = 256;
@@ -591,4 +591,4 @@ void q8_gemm_cpu(const Q8GemmArgs& args) {
   }
 }
 
-}  // namespace ingine::arch::lfm3
+}  // namespace oblinfer::arch::lfm3

@@ -45,7 +45,7 @@
 #include "arch/qwen35moe/kernels/dflash/dflash_attn.h"
 #include "arch/qwen35moe/model/model_data.h"
 
-namespace ingine::arch::qwen35moe {
+namespace oblinfer::arch::qwen35moe {
 
 // The draft model's shape, as the checkpoint's config.json publishes it. The defaults are the Ornith DFlash
 // drafter; a test overrides them to run the same code path on small weights.
@@ -248,4 +248,4 @@ class DFlashDrafter {
   std::vector<cudaEvent_t> timing_events_;
 };
 
-}  // namespace ingine::arch::qwen35moe
+}  // namespace oblinfer::arch::qwen35moe

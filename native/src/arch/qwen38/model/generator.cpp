@@ -1,5 +1,5 @@
 // qwen38 serving generator (Isaak GO 2026-12-03: "make_generator port first"). The
-// ingine::model::Generator the HTTP layer drives, over the two-span qwen38 engine. v1 scope, stated
+// oblinfer::model::Generator the HTTP layer drives, over the two-span qwen38 engine. v1 scope, stated
 // honestly:
 //  - GREEDY only (temperature/top_k/top_p beyond greedy -> std::invalid_argument: every ids-exact
 //    row this family ships was measured greedy; a sampler is a separate, ruled ticket);
@@ -13,7 +13,7 @@
 //    re-ingesting beats bookkeeping tricks.
 // Dual-card-mandatory: weights exceed one card (C-20261128-01); a single-device boot fails at the
 // upload, which this file surfaces as a clear error.
-#include "ingine/generator.h"
+#include "oblinfer/generator.h"
 
 #include "arch/qwen38/model/decoder.h"
 #include "arch/qwen38/model/mtp.h"
@@ -28,8 +28,8 @@
 #include <utility>
 #include <vector>
 
-namespace ingine::model {
-namespace qwen = ingine::arch::qwen38;
+namespace oblinfer::model {
+namespace qwen = oblinfer::arch::qwen38;
 using S = qwen::Qwen38Shape;
 
 namespace {
@@ -53,7 +53,7 @@ class Qwen38Generator final : public Generator {
     if (options.spec) {
       dr_ = std::make_unique<qwen::MtpDrafter>();
       if (!dr_->init(*dec_, max_ctx_, &error)) {
-        std::fprintf(stderr, "ingine: qwen38 drafter init failed (%s) - serving plain\n", error.c_str());
+        std::fprintf(stderr, "oblinfer: qwen38 drafter init failed (%s) - serving plain\n", error.c_str());
         dr_.reset();
       }
     }
@@ -92,7 +92,7 @@ class Qwen38Generator final : public Generator {
     int budget = std::min(max_new_tokens, max_ctx_ - int(prompt.size()) - 2);
     if (!sampling.forced.empty() && int(sampling.forced.size()) < budget) budget = int(sampling.forced.size());
 
-    // --- reuse decision (states of the contract live in ingine/generator.h) ---
+    // --- reuse decision (states of the contract live in oblinfer/generator.h) ---
     const size_t cp = common_prefix(prompt);
     int prefill_from = 0;
     if (!live_) {
@@ -299,4 +299,4 @@ std::unique_ptr<Generator> make_generator(const RuntimeOptions& options) {
   return std::make_unique<Qwen38Generator>(options);
 }
 
-}  // namespace ingine::model
+}  // namespace oblinfer::model

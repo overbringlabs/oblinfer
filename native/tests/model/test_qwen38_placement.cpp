@@ -13,7 +13,7 @@
 #include <string>
 #include <vector>
 
-namespace qwen = ingine::arch::qwen38;
+namespace qwen = oblinfer::arch::qwen38;
 
 #define CHECK(cond)                                                                  \
   do {                                                                               \

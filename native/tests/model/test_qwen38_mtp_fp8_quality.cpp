@@ -24,7 +24,7 @@
 #include <string>
 #include <vector>
 
-namespace qwen = ingine::arch::qwen38;
+namespace qwen = oblinfer::arch::qwen38;
 using S = qwen::Qwen38Shape;
 
 #define CHECK(cond)                                                                          \

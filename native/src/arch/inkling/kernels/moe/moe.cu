@@ -54,7 +54,7 @@
 #include <stdexcept>
 #include <string>
 
-namespace ingine::kernels::moe {
+namespace oblinfer::kernels::moe {
 namespace {
 
 constexpr int H = 2304;
@@ -737,4 +737,4 @@ void moe_sum_add(const float* sum0, const float* sum1, int M, const float* conv_
            conv_hist, M);
 }
 
-}  // namespace ingine::kernels::moe
+}  // namespace oblinfer::kernels::moe

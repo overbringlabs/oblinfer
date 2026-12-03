@@ -21,7 +21,7 @@
 #include <cstdlib>
 #include <stdexcept>
 
-namespace ingine::kernels::prefill {
+namespace oblinfer::kernels::prefill {
 namespace {
 
 enum class Mode { Up, Down };
@@ -625,4 +625,4 @@ void moe_down(const MoeExperts& e, const __nv_bfloat16* act, int T, const MoeWor
   else launch_rows<FMT_MXFP8, Mode::Down, kInter>(g, moe_tile_rows(T), kHidden / TN, moe_max_tiles(T), stream);
 }
 
-}  // namespace ingine::kernels::prefill
+}  // namespace oblinfer::kernels::prefill

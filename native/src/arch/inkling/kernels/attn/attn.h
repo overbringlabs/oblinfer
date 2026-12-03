@@ -11,7 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace ingine::kernels::attn {
+namespace oblinfer::kernels::attn {
 
 struct DecodeArgs {
   const float* proj = nullptr;  // fp32 [M, R]: R = 8600 (sliding) or 8664 (full), SEG order
@@ -54,4 +54,4 @@ int max_active_clusters(int M, int window);
 
 void attn_decode(const DecodeArgs& a, cudaStream_t stream);
 
-}  // namespace ingine::kernels::attn
+}  // namespace oblinfer::kernels::attn

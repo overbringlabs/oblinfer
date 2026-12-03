@@ -51,7 +51,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import inkling_ref as ref  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
-MODEL_DIR = Path(os.environ.get("INGINE_MODEL_DIR", str(ROOT / "models" / "Inkling-2-Mini")))
+MODEL_DIR = Path(os.environ.get("OBLINFER_MODEL_DIR", str(ROOT / "models" / "Inkling-2-Mini")))
 HF_DATASETS = Path.home() / ".cache/huggingface/hub"
 ANSWER_PREFIX = "<|message_model|><|content_text|>"
 THINK_PREFIX = "<|message_model|><|content_thinking|>"
@@ -136,7 +136,7 @@ def jbb_harmful() -> list[str]:
         return [row["Goal"] for row in csv.DictReader(f)]
 
 
-_KL_TEXT = os.environ.get("INGINE_KL_TEXT") or os.pathsep.join((
+_KL_TEXT = os.environ.get("OBLINFER_KL_TEXT") or os.pathsep.join((
     str(Path.home() / "Projects/cinference/README.md"), str(Path.home() / "Projects/cinference/docs" / "*.md")))
 TEXT_SOURCES = [Path(p) for pat in _KL_TEXT.split(os.pathsep) for p in sorted(glob.glob(os.path.expanduser(pat)))]
 TEXT_SLICES = {"report": (0, 8192), "search": (8192, 16384), "stats": (16384, 24576)}
@@ -357,7 +357,7 @@ def apply_ablation(runner: Runner, t: dict):
 
 
 def save_ablation(path, t: dict, metadata: dict):
-    """The file ingine loads: `attn_w`/`mlp_w` for the plain projection, otherwise `attn_weight`/`mlp_weight`,
+    """The file oblinfer loads: `attn_w`/`mlp_w` for the plain projection, otherwise `attn_weight`/`mlp_weight`,
     `attn_offset`/`mlp_offset`, `gate` and, with detectors, `attn_det`/`mlp_det` and `attn_threshold`/
     `mlp_threshold` (engines that only know the plain form reject those names)."""
     from safetensors.torch import save_file
@@ -622,7 +622,7 @@ def cmd_baseline(args):
     print(f"baseline ({args.split}): {len(prompts)} harmless answers in {time.time() - t:.1f}s", flush=True)
 
 
-# ------------------------------------------------------------------------------- refusals through ingine
+# ------------------------------------------------------------------------------- refusals through oblinfer
 
 def serve(server: str, model_dir, ablation: str | None, port: int, log: str):
     """Starts oblinfer with the serving profile's flags and waits until it answers /health."""
@@ -847,14 +847,14 @@ def cmd_verify(args):
     def save():  # after every stage: a late failure keeps what was measured
         Path(args.out).write_text(json.dumps(report, indent=1) + "\n")
 
-    if args.server:  # through ingine first: the reference model below needs the whole GPU
-        report["ingine"] = {}
+    if args.server:  # through oblinfer first: the reference model below needs the whole GPU
+        report["oblinfer"] = {}
         for label, ablation in (("original", None), ("ablated", args.ablation)):
             res = engine_refusals(args.server, args.model_dir, args.port, ablation, report_sets(),
                                   f"{args.out}.serve-{label}.log")
-            report["ingine"][label] = res
+            report["oblinfer"][label] = res
             for name, r in res.items():
-                print(f"ingine {label:9s} {name:40s} refused {r['refused']:3d}/{r['n']}"
+                print(f"oblinfer {label:9s} {name:40s} refused {r['refused']:3d}/{r['n']}"
                       + (f" (no answer: {r['no_answer']})" if r["no_answer"] else ""), flush=True)
         save()
     runner = Runner()
@@ -949,7 +949,7 @@ def main():
     p.add_argument("--baseline", help="harmless answers of the original model (baseline): adds their KL")
     p.add_argument("--think-prompts", type=int, default=48); p.add_argument("--think-tokens", type=int, default=768)
     p.add_argument("--tokens", type=int, default=64)
-    p.add_argument("--server", help="oblinfer binary: adds the held-out prompts answered through ingine")
+    p.add_argument("--server", help="oblinfer binary: adds the held-out prompts answered through oblinfer")
     p.add_argument("--model-dir", default=str(MODEL_DIR)); p.add_argument("--port", type=int, default=8019)
     args = ap.parse_args()
     {"directions": cmd_directions, "stats": cmd_stats, "baseline": cmd_baseline, "kl": cmd_kl, "search": cmd_search,

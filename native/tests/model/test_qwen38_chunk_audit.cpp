@@ -20,9 +20,9 @@
 #include <string>
 #include <vector>
 
-using namespace ingine;
-using namespace ingine::test;
-namespace qwen = ingine::arch::qwen38;
+using namespace oblinfer;
+using namespace oblinfer::test;
+namespace qwen = oblinfer::arch::qwen38;
 using S = qwen::Qwen38Shape;
 
 namespace {

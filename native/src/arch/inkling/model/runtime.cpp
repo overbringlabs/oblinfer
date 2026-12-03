@@ -11,7 +11,7 @@
 #include <stdexcept>
 #include <string>
 
-namespace ingine::model {
+namespace oblinfer::model {
 namespace {
 
 constexpr int kMaxWidth = 8;
@@ -185,7 +185,7 @@ void Runtime::init() {
     try {
       capture(m, history);
     } catch (const std::exception& e) {
-      std::fprintf(stderr, "ingine: width %d: decode capture failed (%s): stepping eagerly\n", m, e.what());
+      std::fprintf(stderr, "oblinfer: width %d: decode capture failed (%s): stepping eagerly\n", m, e.what());
       graphs_.erase(m);
     }
   }
@@ -556,4 +556,4 @@ GraphExec Runtime::capture_switch(const std::function<void(cudaStream_t, cudaGra
   return result;
 }
 
-}  // namespace ingine::model
+}  // namespace oblinfer::model

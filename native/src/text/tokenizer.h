@@ -1,4 +1,4 @@
-// Adapted from fngine (github.com/satellitedown/fngine, Apache-2.0) for ingine.
+// Adapted from fngine (github.com/satellitedown/fngine, Apache-2.0) for oblinfer.
 // Byte-level BPE with ignore_merges, the o200k-style split regex as a hand-written matcher, no normalizer,
 // added tokens recognised as literal spans (leftmost-longest). Two published split spellings are accepted:
 // Inkling-2 (contraction suffixes, digit runs up to 3) and Nemotron-H (neither).
@@ -15,7 +15,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace ingine::text {
+namespace oblinfer::text {
 
 struct AddedToken {
   int32_t id = -1;
@@ -117,4 +117,4 @@ class Tokenizer {
   bool normalizer_nfc_ = false;  // normalizer NFC: applied per ordinary segment (see tokenizer.cpp)
 };
 
-}  // namespace ingine::text
+}  // namespace oblinfer::text

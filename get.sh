@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # One-line install:
 #   curl -fsSL https://raw.githubusercontent.com/overbringlabs/oblinfer/main/get.sh | bash
-# Clones this installer to ~/oblinfer (or $INGINE_DIR) and opens its menu: choose 1
+# Clones this installer to ~/oblinfer (or $OBLINFER_DIR) and opens its menu: choose 1
 # to install, then 3 to start the server. Running it again reopens the menu of the existing clone.
 # Everything happens inside main, which runs only once this whole file has been downloaded.
 set -euo pipefail
 
 main() {
   local repo=https://github.com/overbringlabs/oblinfer.git
-  local dir="${INGINE_DIR:-$HOME/oblinfer}"
+  local dir="${OBLINFER_DIR:-$HOME/oblinfer}"
 
   if [[ "$(uname -s)" != Linux || "$(uname -m)" != x86_64 ]]; then
     echo "This installer needs Linux x86_64 with two NVIDIA Blackwell GPUs (16 GB each)." >&2
@@ -21,7 +21,7 @@ main() {
 
   if [[ -e "$dir" ]]; then
     if [[ "$(git -C "$dir" remote get-url origin 2>/dev/null)" != *overbringlabs/oblinfer* ]]; then
-      echo "$dir exists and is not this installer. Choose another folder: curl ... | INGINE_DIR=/path/to/folder bash" >&2
+      echo "$dir exists and is not this installer. Choose another folder: curl ... | OBLINFER_DIR=/path/to/folder bash" >&2
       exit 1
     fi
     echo "Using the installer already in $dir (menu option 4 updates it)."

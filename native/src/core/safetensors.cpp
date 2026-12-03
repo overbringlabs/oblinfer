@@ -18,7 +18,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-namespace ingine {
+namespace oblinfer {
 namespace {
 
 constexpr std::uint64_t kMaxHeaderBytes = 100ull << 20; // the safetensors reference limit
@@ -77,26 +77,26 @@ std::int64_t SafetensorsTensor::numel() const noexcept {
     return n;
 }
 
-DType SafetensorsTensor::ingine_dtype() const {
+DType SafetensorsTensor::oblinfer_dtype() const {
     const std::optional<DType> d = safetensors_to_dtype(dtype);
-    if (!d) { throw std::invalid_argument("tensor " + name + ": no ingine DType for " + dtype); }
+    if (!d) { throw std::invalid_argument("tensor " + name + ": no oblinfer DType for " + dtype); }
     return *d;
 }
 
 Tensor SafetensorsTensor::view(void* data) const {
     if (shape.size() > 4) {
         throw std::invalid_argument("tensor " + name + ": rank " + std::to_string(shape.size()) +
-                                    " exceeds ingine::Tensor rank 4");
+                                    " exceeds oblinfer::Tensor rank 4");
     }
     Tensor t;
     t.data  = data;
-    t.dtype = ingine_dtype();
+    t.dtype = oblinfer_dtype();
     const std::size_t rank = shape.size();
     for (std::size_t i = 0; i < rank; ++i) {
         const std::int64_t d = shape[rank - 1 - i];
         if (d <= 0 || d > std::numeric_limits<std::int32_t>::max()) {
             throw std::invalid_argument("tensor " + name + ": dimension " + std::to_string(d) +
-                                        " not representable in ingine::Tensor");
+                                        " not representable in oblinfer::Tensor");
         }
         t.ne[i] = static_cast<std::int32_t>(d);
     }
@@ -569,4 +569,4 @@ void DeviceUploader::release_slot(int slot) {
     slot_cv_.notify_one();
 }
 
-} // namespace ingine
+} // namespace oblinfer

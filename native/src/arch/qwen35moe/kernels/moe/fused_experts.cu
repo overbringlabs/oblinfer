@@ -5,7 +5,7 @@
 #include <cmath>
 #include <cstddef>
 
-namespace ingine::arch::qwen35moe::kernels {
+namespace oblinfer::arch::qwen35moe::kernels {
 namespace {
 
 // 128-thread blocks keep the gate/up grid at 512 blocks (2 rows per warp) and the down grid at 512
@@ -74,7 +74,7 @@ __device__ __forceinline__ void deq4w(std::uint32_t word, const std::uint32_t*, 
       : "r"(word));
 }
 // Declares the table pointer the decode helpers take; unused where the hardware instruction exists.
-#define INGINE_E2M1_TABLE(name) const std::uint32_t* const lut = nullptr
+#define OBLINFER_E2M1_TABLE(name) const std::uint32_t* const lut = nullptr
 #else
 __device__ __forceinline__ void deq4w(std::uint32_t word, const std::uint32_t* lut, std::uint32_t* out) {
   out[0] = lut[word & 0xFFu];
@@ -96,7 +96,7 @@ __device__ __forceinline__ void init_e2m1_lut(std::uint32_t* lut) {
 }
 
 // Declares and fills the table on archs without the decode instruction.
-#define INGINE_E2M1_TABLE(name)                                                                                \
+#define OBLINFER_E2M1_TABLE(name)                                                                                \
   __shared__ std::uint32_t name[256];                                                                          \
   init_e2m1_lut(name);                                                                                         \
   __syncthreads();                                                                                             \
@@ -138,7 +138,7 @@ struct DownSlot {
 };
 
 __global__ __launch_bounds__(kThreads, 6) void fused_gate_up_kernel(const FusedMoeArgs args) {
-  INGINE_E2M1_TABLE(s_lut);
+  OBLINFER_E2M1_TABLE(s_lut);
   const int k = blockIdx.x / kGateUpGroups;
   const int row0 = (blockIdx.x % kGateUpGroups) * kGateUpRowsPerBlock;
 
@@ -205,7 +205,7 @@ __global__ __launch_bounds__(kThreads, 6) void fused_gate_up_kernel(const FusedM
 }
 
 __global__ __launch_bounds__(kThreads) void fused_down_kernel(const FusedMoeArgs args) {
-  INGINE_E2M1_TABLE(s_lut);
+  OBLINFER_E2M1_TABLE(s_lut);
   __shared__ int s_ids[MOE_TOP_K];
   __shared__ DownSlot s_slot[MOE_TOP_K];
   if (threadIdx.x < MOE_TOP_K) s_ids[threadIdx.x] = args.ids[threadIdx.x];
@@ -329,4 +329,4 @@ void fused_moe_apply_cpu(const FusedMoeArgs& args) {
   }
 }
 
-}  // namespace ingine::arch::qwen35moe::kernels
+}  // namespace oblinfer::arch::qwen35moe::kernels

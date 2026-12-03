@@ -35,11 +35,11 @@
 #include <string>
 #include <vector>
 
-using namespace ingine::test;
+using namespace oblinfer::test;
 
-namespace qwen = ingine::arch::qwen35moe;
-namespace attn = ingine::arch::qwen35moe::kernels;
-namespace quant = ingine::kernels::quant;
+namespace qwen = oblinfer::arch::qwen35moe;
+namespace attn = oblinfer::arch::qwen35moe::kernels;
+namespace quant = oblinfer::kernels::quant;
 
 namespace {
 
@@ -81,9 +81,9 @@ std::vector<float> synthetic_hidden(std::uint64_t seed) {
 class Rows {
  public:
   // `row_bytes` is the stored bytes of one row, so a tensor's row count times this must be its byte size.
-  Rows(const ingine::SafetensorsModel& model, const char* name, int rows, int row_bytes)
+  Rows(const oblinfer::SafetensorsModel& model, const char* name, int rows, int row_bytes)
       : rows_(rows), row_bytes_(std::size_t(row_bytes)) {
-    const ingine::SafetensorsRef ref = model.at(name);
+    const oblinfer::SafetensorsRef ref = model.at(name);
     file_ = ref.file;
     base_ = ref->offset;
     if (std::uint64_t(ref->bytes) != std::uint64_t(rows) * row_bytes_) {
@@ -103,7 +103,7 @@ class Rows {
   int rows() const { return rows_; }
 
  private:
-  const ingine::SafetensorsFile* file_ = nullptr;
+  const oblinfer::SafetensorsFile* file_ = nullptr;
   std::uint64_t base_ = 0;
   int rows_ = 0;
   std::size_t row_bytes_ = 0;
@@ -112,7 +112,7 @@ class Rows {
   mutable int chunk_count_ = 0;
 };
 
-std::vector<double> read_bf16_vector(const ingine::SafetensorsModel& model, const char* name, int n) {
+std::vector<double> read_bf16_vector(const oblinfer::SafetensorsModel& model, const char* name, int n) {
   const std::vector<std::byte> bytes = model.read(name);
   std::vector<__nv_bfloat16> bf(static_cast<std::size_t>(n), __nv_bfloat16(0));
   std::memcpy(bf.data(), bytes.data(), bytes.size());
@@ -377,7 +377,7 @@ class Reference {
   }
 
   float scalar(const char* name) const {
-    const ingine::SafetensorsRef ref = model_.at(name);
+    const oblinfer::SafetensorsRef ref = model_.at(name);
     std::vector<std::byte> four(4);
     ref.file->read_range(ref->offset, 4, four.data());
     float v = 1.0f;
@@ -385,7 +385,7 @@ class Reference {
     return v;
   }
 
-  ingine::SafetensorsModel model_;
+  oblinfer::SafetensorsModel model_;
   Rows fc_, q_, k_, v_, o_, router_, gate_up_, down_, sh_gate_, sh_up_, sh_down_, sh_scalar_, head_w_, head_s_,
       embed_;
   std::vector<double> n_embed_, n_hidden_, n_input_, n_post_, n_q_, n_k_, n_final_;
@@ -406,7 +406,7 @@ struct Trunk {
 
 bool upload_trunk(const std::filesystem::path& snapshot, Trunk* trunk) {
   try {
-    ingine::SafetensorsModel model(snapshot);
+    oblinfer::SafetensorsModel model(snapshot);
     struct Item {
       const char* name;
       void** dst;
@@ -414,15 +414,15 @@ bool upload_trunk(const std::filesystem::path& snapshot, Trunk* trunk) {
     const Item items[] = {{"model.language_model.embed_tokens.weight", &trunk->embed},
                           {"lm_head.weight", &trunk->head_w},
                           {"lm_head.weight_scale", &trunk->head_s}};
-    std::vector<ingine::UploadRequest> requests;
+    std::vector<oblinfer::UploadRequest> requests;
     for (const Item& item : items) {
-      const ingine::SafetensorsRef ref = model.at(item.name);
-      INGINE_TEST_CUDA(cudaMalloc(item.dst, std::size_t(ref->bytes)));
-      requests.push_back(ingine::upload_request(ref, *item.dst));
+      const oblinfer::SafetensorsRef ref = model.at(item.name);
+      OBLINFER_TEST_CUDA(cudaMalloc(item.dst, std::size_t(ref->bytes)));
+      requests.push_back(oblinfer::upload_request(ref, *item.dst));
     }
-    ingine::DeviceUploader uploader({}, 0);
+    oblinfer::DeviceUploader uploader({}, 0);
     uploader.upload(requests, nullptr);
-    const ingine::SafetensorsRef scale = model.at("lm_head.weight_scale_2");
+    const oblinfer::SafetensorsRef scale = model.at("lm_head.weight_scale_2");
     std::vector<std::byte> four(4);
     scale.file->read_range(scale->offset, 4, four.data());
     float s = 1.0f;
@@ -440,13 +440,13 @@ bool upload_trunk(const std::filesystem::path& snapshot, Trunk* trunk) {
 
 // ------------------------------------------------------------------------------------------ 1. the load check
 
-bool check_tensors(const qwen::MtpDrafter& drafter, const ingine::SafetensorsModel& model) {
+bool check_tensors(const qwen::MtpDrafter& drafter, const oblinfer::SafetensorsModel& model) {
   bool ok = true;
   std::uint64_t bytes = 0;
   std::vector<std::byte> file_bytes(64), dev_bytes(64);
   const auto* base = static_cast<const std::byte*>(drafter.weights());
   for (const qwen::MtpTensors& t : drafter.tensors()) {
-    const ingine::SafetensorsRef ref = model.find(t.name);
+    const oblinfer::SafetensorsRef ref = model.find(t.name);
     if (!ref) {
       fail(t.name + ": not in the checkpoint");
       ok = false;
@@ -464,7 +464,7 @@ bool check_tensors(const qwen::MtpDrafter& drafter, const ingine::SafetensorsMod
                                      (ref->bytes - 64) & ~std::uint64_t(63)};
     for (std::uint64_t s : samples) {
       ref.file->read_range(ref->offset + s, 64, file_bytes.data());
-      INGINE_TEST_CUDA(cudaMemcpy(dev_bytes.data(), base + t.offset + s, 64, cudaMemcpyDeviceToHost));
+      OBLINFER_TEST_CUDA(cudaMemcpy(dev_bytes.data(), base + t.offset + s, 64, cudaMemcpyDeviceToHost));
       if (std::memcmp(file_bytes.data(), dev_bytes.data(), 64) != 0) {
         std::printf("FAIL %s: the 64 bytes at %llu differ from the file\n", t.name.c_str(),
                     static_cast<unsigned long long>(s));
@@ -554,7 +554,7 @@ bool q4_store_case(int pos) {
     fail("q4 store launch");
     return false;
   }
-  INGINE_TEST_CUDA(cudaStreamSynchronize(nullptr));
+  OBLINFER_TEST_CUDA(cudaStreamSynchronize(nullptr));
 
   bool ok = true;
   const std::uint64_t values = c.values;
@@ -617,7 +617,7 @@ bool q4_attention_case(int pos, int splits) {
     fail("q4 attention launches");
     return false;
   }
-  INGINE_TEST_CUDA(cudaStreamSynchronize(nullptr));
+  OBLINFER_TEST_CUDA(cudaStreamSynchronize(nullptr));
   const std::vector<float> got = out.download();
   const std::vector<std::uint8_t> kc_host = kc.download(), vc_host = vc.download();
 
@@ -726,7 +726,7 @@ bool cache_quality_case() {
     fail("q4 attention");
     return false;
   }
-  INGINE_TEST_CUDA(cudaStreamSynchronize(nullptr));
+  OBLINFER_TEST_CUDA(cudaStreamSynchronize(nullptr));
   const std::vector<float> bf = out_bf.download(), q4 = out_q4.download();
   double worst = 0.0, rms = 0.0;
   for (std::size_t i = 0; i < bf.size(); ++i) {
@@ -772,7 +772,7 @@ int main() {
   auto upload_hidden = [&](int i) {
     std::vector<__nv_bfloat16> bf(hidden[std::size_t(i)].size());
     for (std::size_t k = 0; k < bf.size(); ++k) bf[k] = __float2bfloat16(hidden[std::size_t(i)][k]);
-    INGINE_TEST_CUDA(cudaMemcpy(d_hidden.get(), bf.data(), bf.size() * sizeof(__nv_bfloat16),
+    OBLINFER_TEST_CUDA(cudaMemcpy(d_hidden.get(), bf.data(), bf.size() * sizeof(__nv_bfloat16),
                                 cudaMemcpyHostToDevice));
   };
 
@@ -784,7 +784,7 @@ int main() {
       fail("init: " + error);
       return 1;
     }
-    ingine::SafetensorsModel model(dir);
+    oblinfer::SafetensorsModel model(dir);
     ok &= check_tensors(drafter, model);
 
     // No fallback: a checkpoint without the head must be refused, not run on something else.
@@ -822,9 +822,9 @@ int main() {
       }
       reference.step(tokens[i], hidden[std::size_t(i)], pos, &ref_h, &ref_logits);
       std::vector<float> got_h(HIDDEN), got_logits(VOCAB);
-      INGINE_TEST_CUDA(cudaMemcpy(got_h.data(), drafter.last_hidden(), HIDDEN * sizeof(float),
+      OBLINFER_TEST_CUDA(cudaMemcpy(got_h.data(), drafter.last_hidden(), HIDDEN * sizeof(float),
                                   cudaMemcpyDeviceToHost));
-      INGINE_TEST_CUDA(cudaMemcpy(got_logits.data(), drafter.logits(), VOCAB * sizeof(float),
+      OBLINFER_TEST_CUDA(cudaMemcpy(got_logits.data(), drafter.logits(), VOCAB * sizeof(float),
                                   cudaMemcpyDeviceToHost));
       char tag[96];
       std::snprintf(tag, sizeof tag, "h' pos %d", pos);
@@ -848,7 +848,7 @@ int main() {
       ok &= same;
 
       std::vector<int> ids(TOPK);
-      INGINE_TEST_CUDA(cudaMemcpy(ids.data(), drafter.router_ids(), TOPK * sizeof(int), cudaMemcpyDeviceToHost));
+      OBLINFER_TEST_CUDA(cudaMemcpy(ids.data(), drafter.router_ids(), TOPK * sizeof(int), cudaMemcpyDeviceToHost));
       const bool routed = ids == reference.ids();
       std::printf("%s router top-8 pos %d (8th/9th logit gap %.3e)\n", routed ? "PASS" : "FAIL", pos,
                   reference.id_gap());
@@ -887,7 +887,7 @@ int main() {
         break;
       }
       std::vector<float> got_h(HIDDEN);
-      INGINE_TEST_CUDA(cudaMemcpy(got_h.data(), drafter.last_hidden(), HIDDEN * sizeof(float),
+      OBLINFER_TEST_CUDA(cudaMemcpy(got_h.data(), drafter.last_hidden(), HIDDEN * sizeof(float),
                                   cudaMemcpyDeviceToHost));
       double worst = 0.0, got_rms = 0.0, ref_rms = 0.0;
       for (int d = 0; d < HIDDEN; ++d) {
@@ -914,13 +914,13 @@ int main() {
     std::string error;
     cudaSetDevice(0);
     std::size_t free_before = 0, total_mem = 0;
-    INGINE_TEST_CUDA(cudaMemGetInfo(&free_before, &total_mem));
+    OBLINFER_TEST_CUDA(cudaMemGetInfo(&free_before, &total_mem));
     if (!drafter.init(dir, trunk.view, qwen::MAX_POS, qwen::kMtpKvDefault, 0, &error)) {
       fail("init at 262144: " + error);
       return 1;
     }
     std::size_t free_after = 0, total_after = 0;
-    INGINE_TEST_CUDA(cudaMemGetInfo(&free_after, &total_after));
+    OBLINFER_TEST_CUDA(cudaMemGetInfo(&free_after, &total_after));
     std::printf("     footprint at 262144 (%s cache): weights %.4f GB, cache %.4f GB (both sides), scratch "
                 "%.4f GB, total %.4f GB; cudaMemGetInfo says %.4f GB more is gone\n",
                 attn::mtp_kv_type_name(drafter.kv_type()), double(drafter.weight_bytes()) / 1e9,
@@ -1022,18 +1022,18 @@ int main() {
       for (int i = 0; i < k; ++i) {
         if (i > 0) {
           for (int d = 0; d < HIDDEN; ++d) bf_row[std::size_t(d)] = float_to_bf16(h[std::size_t(d)]);
-          INGINE_TEST_CUDA(cudaMemcpy(d_hidden.get(), bf_row.data(), bf_row.size() * sizeof(__nv_bfloat16),
+          OBLINFER_TEST_CUDA(cudaMemcpy(d_hidden.get(), bf_row.data(), bf_row.size() * sizeof(__nv_bfloat16),
                                       cudaMemcpyHostToDevice));
         }
         int next = -1;
         if (!drafter.draft(chain_tokens[i], d_hidden.get(), base + i, &next, &error)) return false;
         (*tokens_out)[std::size_t(i)] = next;
-        INGINE_TEST_CUDA(cudaMemcpy(h.data(), drafter.last_hidden(), HIDDEN * sizeof(float),
+        OBLINFER_TEST_CUDA(cudaMemcpy(h.data(), drafter.last_hidden(), HIDDEN * sizeof(float),
                                     cudaMemcpyDeviceToHost));
         if (h_out) {
           (*h_out)[std::size_t(i)] = h;
           (*logits_out)[std::size_t(i)].resize(VOCAB);
-          INGINE_TEST_CUDA(cudaMemcpy((*logits_out)[std::size_t(i)].data(), drafter.logits(),
+          OBLINFER_TEST_CUDA(cudaMemcpy((*logits_out)[std::size_t(i)].data(), drafter.logits(),
                                       VOCAB * sizeof(float), cudaMemcpyDeviceToHost));
         }
       }
@@ -1058,12 +1058,12 @@ int main() {
         continue;
       }
       std::vector<float> got_h(std::size_t(k) * HIDDEN), got_logits(std::size_t(k) * VOCAB);
-      INGINE_TEST_CUDA(cudaMemcpy(got_h.data(), drafter.chain_hidden(), got_h.size() * sizeof(float),
+      OBLINFER_TEST_CUDA(cudaMemcpy(got_h.data(), drafter.chain_hidden(), got_h.size() * sizeof(float),
                                   cudaMemcpyDeviceToHost));
-      INGINE_TEST_CUDA(cudaMemcpy(got_logits.data(), drafter.chain_logits(), got_logits.size() * sizeof(float),
+      OBLINFER_TEST_CUDA(cudaMemcpy(got_logits.data(), drafter.chain_logits(), got_logits.size() * sizeof(float),
                                   cudaMemcpyDeviceToHost));
       std::vector<int> ids(k);
-      INGINE_TEST_CUDA(cudaMemcpy(ids.data(), drafter.chain_ids(), std::size_t(k) * sizeof(int),
+      OBLINFER_TEST_CUDA(cudaMemcpy(ids.data(), drafter.chain_ids(), std::size_t(k) * sizeof(int),
                                   cudaMemcpyDeviceToHost));
 
       bool same_tokens = true;

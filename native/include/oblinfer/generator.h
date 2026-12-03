@@ -1,5 +1,5 @@
 // The token generator interface the server drives (mirror of engine.Engine.generate). CUDA-free so the
-// scheduler, the HTTP layer and their tests build without the model; ingine_model implements make_generator.
+// scheduler, the HTTP layer and their tests build without the model; oblinfer_model implements make_generator.
 #pragma once
 
 #include <array>
@@ -13,7 +13,7 @@
 #include <string>
 #include <vector>
 
-namespace ingine::model {
+namespace oblinfer::model {
 
 // Expert residency across two devices (EP, load-time placement): split[l] is the number of layer l's
 // LAYER_EXPERTS experts kept on the primary device, the rest live on the second one. 0 (the whole layer's
@@ -205,6 +205,6 @@ class Generator {
   virtual ImageSpec image_spec() const { return {}; }
 };
 
-std::unique_ptr<Generator> make_generator(const RuntimeOptions& options);  // the model (ingine_model)
+std::unique_ptr<Generator> make_generator(const RuntimeOptions& options);  // the model (oblinfer_model)
 
-}  // namespace ingine::model
+}  // namespace oblinfer::model

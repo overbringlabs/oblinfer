@@ -10,9 +10,9 @@
 #include <cstdio>
 #include <vector>
 
-using namespace ingine::test;
-using namespace ingine::test::prefill;
-namespace pk = ingine::kernels::prefill;
+using namespace oblinfer::test;
+using namespace oblinfer::test::prefill;
+namespace pk = oblinfer::kernels::prefill;
 
 namespace {
 
@@ -48,7 +48,7 @@ bool test_attn_prep(Rng& rng, bool full, bool fp8, int T, int pos0) {
   p.q = reinterpret_cast<__nv_bfloat16*>(q.get()), p.rel = reinterpret_cast<__nv_bfloat16*>(rel.get());
   p.k_out = kout.get(), p.v_out = vout.get(), p.out_fp8 = fp8;
   pk::attn_prep(p, nullptr);
-  INGINE_TEST_CUDA(cudaDeviceSynchronize());
+  OBLINFER_TEST_CUDA(cudaDeviceSynchronize());
   const auto gq = q.download(), grel = rel.download();
   const auto gk = kout.download(), gv = vout.download();
   auto P = [&](int t, int c) { return double(bf16_val(proj[size_t(t) * ld + c])); };
@@ -133,7 +133,7 @@ bool test_rel_logits(Rng& rng, int T) {
   DeviceArray<float> d_proj(proj);
   pk::rel_logits(reinterpret_cast<const __nv_bfloat16*>(d_rel.get()), d_proj.get(), T,
                  reinterpret_cast<__nv_bfloat16*>(out.get()), nullptr);
-  INGINE_TEST_CUDA(cudaDeviceSynchronize());
+  OBLINFER_TEST_CUDA(cudaDeviceSynchronize());
   const auto g = out.download();
   std::vector<float> got;
   std::vector<double> ref;
@@ -156,7 +156,7 @@ bool test_conv(Rng& rng, int T) {
   pk::static_conv(reinterpret_cast<const __nv_bfloat16*>(d_x.get()), ld, T, C, d_w.get(), d_state.get(), out.get(),
                   nullptr);
   pk::conv_state_update(d_state.get(), reinterpret_cast<const __nv_bfloat16*>(d_x.get()), ld, T, C, nullptr);
-  INGINE_TEST_CUDA(cudaDeviceSynchronize());
+  OBLINFER_TEST_CUDA(cudaDeviceSynchronize());
   auto in = [&](int s, int c) { return s >= 0 ? double(bf16_val(x[size_t(s) * ld + c])) : double(state[(3 + s) * C + c]); };
   const auto g = out.download();
   std::vector<float> got(g.begin(), g.end());
@@ -198,7 +198,7 @@ bool test_gates(Rng& rng, int T) {
   DeviceArray<uint16_t> out(size_t(T) * H);
   pk::gate_apply(dh[1].get(), dm[1].get(), df.get(), dg.get(), dnw.get(), T, reinterpret_cast<__nv_bfloat16*>(out.get()),
                  nullptr);
-  INGINE_TEST_CUDA(cudaDeviceSynchronize());
+  OBLINFER_TEST_CUDA(cudaDeviceSynchronize());
   const auto gi = gin.download(), go = out.download();
   std::vector<float> got_i, got_o;
   std::vector<double> ref_i, ref_o;
@@ -236,7 +236,7 @@ bool test_gates(Rng& rng, int T) {
                        reinterpret_cast<const __nv_bfloat16*>(dfg16.get()),
                        reinterpret_cast<const __nv_bfloat16*>(dgn16.get()), dnw.get(), T,
                        reinterpret_cast<__nv_bfloat16*>(out_fused.get()), nullptr);
-  INGINE_TEST_CUDA(cudaDeviceSynchronize());
+  OBLINFER_TEST_CUDA(cudaDeviceSynchronize());
   const auto gof = out_fused.download();
   std::vector<float> got_of;
   std::vector<double> ref_of;
@@ -287,7 +287,7 @@ bool test_head(Rng& rng, bool fp8) {
   DeviceArray<float> ds(fp8 ? scale : std::vector<float>(1)), out(V);
   pk::head_logits(reinterpret_cast<const __nv_bfloat16*>(dx.get()), fp8 ? (const void*)dw8.get() : (const void*)dwb.get(),
                   fp8 ? ds.get() : nullptr, V, out.get(), nullptr);
-  INGINE_TEST_CUDA(cudaDeviceSynchronize());
+  OBLINFER_TEST_CUDA(cudaDeviceSynchronize());
   const auto g = out.download();
   std::vector<float> got(g.begin(), g.end());
   std::vector<double> ref;
@@ -309,7 +309,7 @@ bool test_gemm(Rng& rng) {
            dC.get(), ldc, false, M, N, K, nullptr);
   gemm.run(reinterpret_cast<const __nv_bfloat16*>(dA.get()), lda, reinterpret_cast<const __nv_bfloat16*>(dB.get()), K,
            dF.get(), N, true, M, N, K, nullptr);
-  INGINE_TEST_CUDA(cudaDeviceSynchronize());
+  OBLINFER_TEST_CUDA(cudaDeviceSynchronize());
   const auto gc = dC.download();
   const auto gf = dF.download();
   std::vector<float> got_b, got_f;
@@ -343,7 +343,7 @@ bool test_gemm(Rng& rng) {
   pk::quant_fp8_rows(reinterpret_cast<const __nv_bfloat16*>(dFA.get()), FM, FK, dFAq.get(), dFAs.get(), nullptr);
   gemm.run_fp8(dFAq.get(), FK, dFBq.get(), FK, reinterpret_cast<__nv_bfloat16*>(dFC.get()), FN, FM, FN, FK, nullptr);
   pk::scale_bf16_rows_cols(reinterpret_cast<__nv_bfloat16*>(dFC.get()), FN, dFAs.get(), dFBs.get(), FM, FN, nullptr);
-  INGINE_TEST_CUDA(cudaDeviceSynchronize());
+  OBLINFER_TEST_CUDA(cudaDeviceSynchronize());
   const auto gfc = dFC.download();
   const auto gfaq = dFAq.download();
   const auto gfas = dFAs.download();
@@ -380,7 +380,7 @@ bool test_taps(Rng& rng) {
   DeviceArray<float> dx(x);
   DeviceArray<uint16_t> taps(size_t(T) * 4 * H);
   pk::store_tap(dx.get(), T, reinterpret_cast<__nv_bfloat16*>(taps.get()) + 2 * H, 4 * H, nullptr);
-  INGINE_TEST_CUDA(cudaDeviceSynchronize());
+  OBLINFER_TEST_CUDA(cudaDeviceSynchronize());
   const auto g = taps.download();
   std::vector<float> got;
   std::vector<double> ref;
@@ -402,7 +402,7 @@ bool test_image_rows(Rng& rng) {
   dst.upload(std::vector<float>(dst.count, 9.f));
   pk::put_rows(reinterpret_cast<const __nv_bfloat16*>(d_src.get()), rows, dst.get() + H, nullptr);
   pk::put_rows(reinterpret_cast<const __nv_bfloat16*>(d_src.get()), 0, dst.get(), nullptr);  // no rows: no launch
-  INGINE_TEST_CUDA(cudaDeviceSynchronize());
+  OBLINFER_TEST_CUDA(cudaDeviceSynchronize());
   bool ok = wide.download() == std::vector<int64_t>{5, 200054, 200053, 200054, 0, 200054};
   const auto got = dst.download();
   for (size_t i = 0; i < got.size(); ++i) {

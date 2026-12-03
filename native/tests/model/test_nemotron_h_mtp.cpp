@@ -21,12 +21,12 @@
 #include <string>
 #include <vector>
 
-using namespace ingine;
-using namespace ingine::arch::nemotron_h;
-using ingine::test::TempDir;
-using ingine::test::write_safetensors;
+using namespace oblinfer;
+using namespace oblinfer::arch::nemotron_h;
+using oblinfer::test::TempDir;
+using oblinfer::test::write_safetensors;
 namespace fs = std::filesystem;
-namespace quant = ingine::kernels::quant;
+namespace quant = oblinfer::kernels::quant;
 
 namespace {
 

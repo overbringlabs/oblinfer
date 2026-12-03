@@ -21,12 +21,12 @@
 #include <utility>
 #include <vector>
 
-namespace ingine::arch::nemotron_h {
+namespace oblinfer::arch::nemotron_h {
 namespace {
 
 using namespace kernels;
-namespace dense = ingine::kernels::dense;
-namespace quant = ingine::kernels::quant;
+namespace dense = oblinfer::kernels::dense;
+namespace quant = oblinfer::kernels::quant;
 
 constexpr int kHidden = Shape30::HIDDEN;
 constexpr int kQDIM = Shape30::Q_DIM;
@@ -414,4 +414,4 @@ void NemotronMtp::draft(const void* hidden, const void* const aux[12], int32_t t
   check(cudaMemcpy(out, m.argmax, sizeof(int32_t), cudaMemcpyDeviceToHost), "mtp token readback");
 }
 
-}  // namespace ingine::arch::nemotron_h
+}  // namespace oblinfer::arch::nemotron_h

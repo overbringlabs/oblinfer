@@ -11,7 +11,7 @@
 #include <cstdint>
 #include <string>
 
-namespace ingine::arch::qwen35moe {
+namespace oblinfer::arch::qwen35moe {
 
 // Mirrors CacheType (kernels/attn/decode_attn.h) by value so this header stays free of CUDA headers: the
 // ladder is arithmetic, and the decoder translates at the boundary.
@@ -56,4 +56,4 @@ struct CapacityDecision {
 // llama-server's names for the formats, as the decoder parses them.
 [[nodiscard]] const char* capacity_kv_name(CacheType type) noexcept;
 
-}  // namespace ingine::arch::qwen35moe
+}  // namespace oblinfer::arch::qwen35moe

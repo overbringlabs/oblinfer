@@ -6,7 +6,7 @@
 #include <string_view>
 #include <utility>
 
-namespace ingine::arch::nemotron_h {
+namespace oblinfer::arch::nemotron_h {
 namespace {
 
 constexpr std::string_view kLanguage = "language_model.";
@@ -141,4 +141,4 @@ TensorInfo classify_tensor(std::string_view name) {
   unknown(body);
 }
 
-}  // namespace ingine::arch::nemotron_h
+}  // namespace oblinfer::arch::nemotron_h

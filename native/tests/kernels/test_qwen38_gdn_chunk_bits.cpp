@@ -20,13 +20,13 @@
 #include <cstdlib>
 #include <cstring>
 #include <vector>
-using namespace ingine::test;
+using namespace oblinfer::test;
 
 namespace {
 
-namespace batch = ingine::arch::qwen38::kernels;
-namespace gdnk = ingine::kernels::gdn;
-using S = ingine::arch::qwen38::Qwen38Shape;
+namespace batch = oblinfer::arch::qwen38::kernels;
+namespace gdnk = oblinfer::kernels::gdn;
+using S = oblinfer::arch::qwen38::Qwen38Shape;
 
 bool ok_all = true;
 void check(bool cond, const char* what) {

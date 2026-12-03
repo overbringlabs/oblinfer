@@ -26,7 +26,7 @@
 
 #include "arch/qwen35moe/model/tensor_names.h"
 
-namespace ingine::arch::qwen35moe {
+namespace oblinfer::arch::qwen35moe {
 
 struct TensorSize {
   std::string name;
@@ -200,4 +200,4 @@ struct ExpertSplit {
 // a span's room cannot hold that share the clamp wins, and the caller is told which end bound it.
 ExpertSplit plan_expert_split(const ExpertFit& fit);
 
-}  // namespace ingine::arch::qwen35moe
+}  // namespace oblinfer::arch::qwen35moe

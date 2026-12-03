@@ -1,7 +1,7 @@
-// Adapted from fngine (github.com/satellitedown/fngine, Apache-2.0) for ingine.
+// Adapted from fngine (github.com/satellitedown/fngine, Apache-2.0) for oblinfer.
 #pragma once
 
-// Shared helpers for ingine tests: skip codes, deterministic data, BF16/FP8 conversion,
+// Shared helpers for oblinfer tests: skip codes, deterministic data, BF16/FP8 conversion,
 // and tolerance comparison against FP64 oracles.
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -14,11 +14,11 @@
 #include <string>
 #include <vector>
 
-namespace ingine::test {
+namespace oblinfer::test {
 
 inline constexpr int kSkip = 77;
 
-#define INGINE_TEST_CUDA(expr)                                                            \
+#define OBLINFER_TEST_CUDA(expr)                                                            \
   do {                                                                                    \
     cudaError_t e_ = (expr);                                                              \
     if (e_ != cudaSuccess) {                                                              \
@@ -28,7 +28,7 @@ inline constexpr int kSkip = 77;
     }                                                                                     \
   } while (0)
 
-#define INGINE_CHECK(cond)                                                                \
+#define OBLINFER_CHECK(cond)                                                                \
   do {                                                                                    \
     if (!(cond)) {                                                                        \
       std::fprintf(stderr, "%s:%d: check failed: %s\n", __FILE__, __LINE__, #cond);       \
@@ -150,9 +150,9 @@ struct DeviceArray {
   size_t count = 0;
   DeviceArray() = default;
   explicit DeviceArray(size_t n) : count(n) {
-    INGINE_TEST_CUDA(cudaMalloc(&ptr, n * sizeof(T) + 16));
-    INGINE_TEST_CUDA(cudaMemset(ptr, 0, n * sizeof(T) + 16));
-    INGINE_TEST_CUDA(cudaStreamSynchronize(nullptr));
+    OBLINFER_TEST_CUDA(cudaMalloc(&ptr, n * sizeof(T) + 16));
+    OBLINFER_TEST_CUDA(cudaMemset(ptr, 0, n * sizeof(T) + 16));
+    OBLINFER_TEST_CUDA(cudaStreamSynchronize(nullptr));
   }
   explicit DeviceArray(const std::vector<T>& h) : DeviceArray(h.size()) { upload(h); }
   ~DeviceArray() {
@@ -162,15 +162,15 @@ struct DeviceArray {
   DeviceArray& operator=(const DeviceArray&) = delete;
   DeviceArray(DeviceArray&& o) noexcept : ptr(o.ptr), count(o.count) { o.ptr = nullptr; }
   void upload(const std::vector<T>& h) {
-    INGINE_TEST_CUDA(cudaMemcpy(ptr, h.data(), h.size() * sizeof(T), cudaMemcpyHostToDevice));
-    INGINE_TEST_CUDA(cudaStreamSynchronize(nullptr));
+    OBLINFER_TEST_CUDA(cudaMemcpy(ptr, h.data(), h.size() * sizeof(T), cudaMemcpyHostToDevice));
+    OBLINFER_TEST_CUDA(cudaStreamSynchronize(nullptr));
   }
   std::vector<T> download() const {
     std::vector<T> h(count);
-    INGINE_TEST_CUDA(cudaMemcpy(h.data(), ptr, count * sizeof(T), cudaMemcpyDeviceToHost));
+    OBLINFER_TEST_CUDA(cudaMemcpy(h.data(), ptr, count * sizeof(T), cudaMemcpyDeviceToHost));
     return h;
   }
   T* get() const { return ptr; }
 };
 
-}  // namespace ingine::test
+}  // namespace oblinfer::test

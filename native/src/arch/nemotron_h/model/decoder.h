@@ -18,7 +18,7 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
-namespace ingine::arch::nemotron_h {
+namespace oblinfer::arch::nemotron_h {
 
 class NemotronDecoder {
  public:
@@ -122,4 +122,4 @@ class NemotronDecoder {
   void build_buffers();
 };
 
-}  // namespace ingine::arch::nemotron_h
+}  // namespace oblinfer::arch::nemotron_h

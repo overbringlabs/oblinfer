@@ -2,7 +2,7 @@
 
 #include <cstddef>
 
-namespace ingine::arch::qwen35moe::kernels {
+namespace oblinfer::arch::qwen35moe::kernels {
 namespace {
 
 constexpr int kGateThreads = 128;
@@ -113,4 +113,4 @@ cudaError_t bf16_moe_apply(const Bf16MoeArgs& args, cudaStream_t stream) {
   return cudaGetLastError();
 }
 
-}  // namespace ingine::arch::qwen35moe::kernels
+}  // namespace oblinfer::arch::qwen35moe::kernels

@@ -50,7 +50,7 @@
 
 #include "arch/qwen38/kernels/attn/decode_attn.h"
 
-namespace ingine::arch::qwen38::kernels {
+namespace oblinfer::arch::qwen38::kernels {
 
 // Widest chunk the tile grid serves; the tile's query rows are a runtime choice between the two instantiations.
 // The FFMA vs tensor-core selector; the sibling pack keeps it in its decode header, qwen38 defines it here.
@@ -145,4 +145,4 @@ cudaError_t prefill_attention_combine(const PrefillAttnArgs& args, cudaStream_t 
 // every (query row, head) pair over positions up to and including its own. Writes `out` for the head window.
 void prefill_attention_cpu(const PrefillAttnArgs& args);
 
-}  // namespace ingine::arch::qwen38::kernels
+}  // namespace oblinfer::arch::qwen38::kernels

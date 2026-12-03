@@ -9,7 +9,7 @@
 #include <array>
 #include <cstdint>
 
-namespace ingine::arch::qwen35moe {
+namespace oblinfer::arch::qwen35moe {
 
 // ----------------------------------------------------------------------------------------------- text_config
 
@@ -106,4 +106,4 @@ static_assert(LAYER_KIND[0] == LayerKind::Linear && LAYER_KIND[1] == LayerKind::
 static_assert(LAYER_KIND[LAYERS - 1] == LayerKind::Full, "text_config.layer_types ends on a full-attention layer");
 static_assert(FULL_INDEX[LAYERS - 1] == NUM_FULL_LAYERS - 1 && LINEAR_INDEX[LAYERS - 1] == -1);
 
-}  // namespace ingine::arch::qwen35moe
+}  // namespace oblinfer::arch::qwen35moe

@@ -18,7 +18,7 @@
 
 #include "arch/qwen35moe/kernels/moe/moe_apply.h"
 
-namespace ingine::arch::qwen35moe::kernels {
+namespace oblinfer::arch::qwen35moe::kernels {
 
 // One expert's artifacts inside a packed block. Offsets are relative to the start of that expert's stride
 // and must be 4-byte aligned: the kernels read the weights as uint32/uint2 (e2m1 byte groups) and the
@@ -52,4 +52,4 @@ cudaError_t fused_moe_apply(const FusedMoeArgs& args, cudaStream_t stream);
 // Same math in FP64 over the same bytes. Reads args.ids and args.weights as host arrays; `y` is overwritten.
 void fused_moe_apply_cpu(const FusedMoeArgs& args);
 
-}  // namespace ingine::arch::qwen35moe::kernels
+}  // namespace oblinfer::arch::qwen35moe::kernels

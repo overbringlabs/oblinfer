@@ -8,7 +8,7 @@
 #include <cmath>
 #include <cstdint>
 
-namespace ingine::kernels::draft {
+namespace oblinfer::kernels::draft {
 
 struct Philox {
   static __host__ __device__ __forceinline__ void round(std::uint32_t (&c)[4], const std::uint32_t (&k)[2]) {
@@ -60,4 +60,4 @@ __host__ __device__ __forceinline__ float gumbel(std::uint64_t seed, std::uint64
   return gumbel_from_bits((static_cast<std::uint64_t>(c[0]) << 32) | c[1]);
 }
 
-}  // namespace ingine::kernels::draft
+}  // namespace oblinfer::kernels::draft

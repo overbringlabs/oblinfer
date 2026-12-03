@@ -19,11 +19,11 @@
 #include <utility>
 #include <vector>
 
-namespace ingine::arch::nemotron_h {
+namespace oblinfer::arch::nemotron_h {
 namespace {
 
-using ingine::kernels::dense::gemv_bf16;
-using ingine::kernels::dense::rms_norm;
+using oblinfer::kernels::dense::gemv_bf16;
+using oblinfer::kernels::dense::rms_norm;
 
 void check(cudaError_t err, const char* what) {
   if (err != cudaSuccess) throw std::runtime_error(std::string("nemotron_h decode: ") + what + ": " + cudaGetErrorString(err));
@@ -292,7 +292,7 @@ void NemotronDecoder::step(int32_t token, int64_t pos, std::vector<float>* logit
                              std::to_string(cfg_.max_pos) + ")");
 
   check(cudaSetDevice(dev_[0]), "cudaSetDevice");
-  check(ingine::kernels::dense::embedding_row(embed_, token, acts_[0].x, hidden_, stream_[0]), "embedding");
+  check(oblinfer::kernels::dense::embedding_row(embed_, token, acts_[0].x, hidden_, stream_[0]), "embedding");
 
   int span = 0;
   for (int l = 0; l < cfg_.layers; ++l) {
@@ -391,7 +391,7 @@ void NemotronDecoder::step(int32_t token, int64_t pos, std::vector<float>* logit
   Acts& a = acts_[0];
   check(cudaSetDevice(dev_[0]), "cudaSetDevice");
   check(rms_norm(a.x, final_norm_, a.h, hidden_, EPS, stream_[0]), "final norm");
-  ingine::kernels::quant::Nvfp4GemvArgs args;
+  oblinfer::kernels::quant::Nvfp4GemvArgs args;
   args.w = static_cast<const std::uint8_t*>(head_.w);
   args.scales = static_cast<const std::uint8_t*>(head_.scales);
   args.scale = head_.scale;
@@ -399,7 +399,7 @@ void NemotronDecoder::step(int32_t token, int64_t pos, std::vector<float>* logit
   args.y = a.logits;
   args.rows = VOCAB;
   args.cols = hidden_;
-  check(ingine::kernels::quant::nvfp4_gemv(args, stream_[0]), "lm_head gemv");
+  check(oblinfer::kernels::quant::nvfp4_gemv(args, stream_[0]), "lm_head gemv");
 
   logits->resize(static_cast<std::size_t>(VOCAB));
   check(cudaMemcpyAsync(logits->data(), a.logits, static_cast<std::size_t>(VOCAB) * sizeof(float),
@@ -461,7 +461,7 @@ void NemotronDecoder::prefill_chunk(const int32_t* ids, int64_t pos0, int n, cud
   };
   auto t0 = mark();
   for (int t = 0; t < n; ++t)
-    check(ingine::kernels::dense::embedding_row(embed_, ids[t], b[0].x + static_cast<std::size_t>(t) * hidden_,
+    check(oblinfer::kernels::dense::embedding_row(embed_, ids[t], b[0].x + static_cast<std::size_t>(t) * hidden_,
                                                 hidden_, stream_[0]),
           "embedding");
   lap(stage.embed, t0, stream_[0]);
@@ -601,4 +601,4 @@ void NemotronDecoder::prefill_chunk(const int32_t* ids, int64_t pos0, int n, cud
   }
 }
 
-}  // namespace ingine::arch::nemotron_h
+}  // namespace oblinfer::arch::nemotron_h

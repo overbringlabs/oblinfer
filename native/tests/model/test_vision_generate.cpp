@@ -5,7 +5,7 @@
 // An image longer than a prefill chunk gives the same continuation as in one chunk, with and without
 // speculative decoding. Needs the model (~22 GB of GPU memory).
 #include "common/test_util.h"
-#include "ingine/generator.h"
+#include "oblinfer/generator.h"
 #include "serve/openai.h"
 #include "text/chat.h"
 
@@ -19,7 +19,7 @@
 #include <string>
 #include <vector>
 
-using namespace ingine::model;
+using namespace oblinfer::model;
 using Json = nlohmann::ordered_json;
 namespace fs = std::filesystem;
 
@@ -34,7 +34,7 @@ void expect(bool ok, const std::string& what) {
 }
 
 std::string data_uri(const std::string& fixture) {
-  const fs::path path = fs::path(INGINE_GOLDEN_DIR) / "vision" / "fixtures" / fixture;
+  const fs::path path = fs::path(OBLINFER_GOLDEN_DIR) / "vision" / "fixtures" / fixture;
   std::ifstream in(path, std::ios::binary);
   const std::string bytes{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
   return "data:image/png;base64," + httplib::detail::base64_encode(bytes);
@@ -53,18 +53,18 @@ struct Out {
   std::vector<std::int32_t> tokens;
   std::string text;  // lower case
   GenerateStats stats;
-  ingine::serve::ChatRequest request;
+  oblinfer::serve::ChatRequest request;
 };
 
 struct Session {
-  const ingine::text::ChatFormat& fmt;
+  const oblinfer::text::ChatFormat& fmt;
   Generator& gen;
   int max_ctx;
 
   Out run(const Json& messages, int max_new = 48) const {
     Out o;
     const Json body{{"messages", messages}, {"enable_thinking", false}, {"temperature", 0}, {"max_tokens", max_new}};
-    o.request = ingine::serve::parse_request(body, fmt, max_ctx);
+    o.request = oblinfer::serve::parse_request(body, fmt, max_ctx);
     Sampling greedy;
     greedy.temperature = 0.f;
     o.stats = gen.generate(Prompt{o.request.prompt_ids, o.request.images}, o.request.max_new_tokens, greedy,
@@ -89,7 +89,7 @@ const char* kColour = "What colour is this image? Answer with one word.";
 
 std::vector<std::int32_t> long_image_tokens;  // the continuation after the 1849-token image, 512-token chunks
 
-void with_spec_and_small_chunks(const ingine::text::ChatFormat& fmt, const fs::path& dir) {
+void with_spec_and_small_chunks(const oblinfer::text::ChatFormat& fmt, const fs::path& dir) {
   RuntimeOptions opt;
   opt.model_dir = dir;
   opt.max_ctx = 16384;
@@ -164,7 +164,7 @@ void with_spec_and_small_chunks(const ingine::text::ChatFormat& fmt, const fs::p
              to_string(m2.stats.reuse) + ", " + std::to_string(m2.stats.reused_tokens) + " tokens reused)");
 }
 
-void plain_with_large_chunks(const ingine::text::ChatFormat& fmt, const fs::path& dir) {
+void plain_with_large_chunks(const oblinfer::text::ChatFormat& fmt, const fs::path& dir) {
   RuntimeOptions opt;
   opt.model_dir = dir;
   opt.max_ctx = 16384;
@@ -198,19 +198,19 @@ void plain_with_large_chunks(const ingine::text::ChatFormat& fmt, const fs::path
 }  // namespace
 
 int main() {
-  if (ingine::test::skip_without_gpu()) return ingine::test::kSkip;
-  const fs::path dir = INGINE_MODEL_DIR;
+  if (oblinfer::test::skip_without_gpu()) return oblinfer::test::kSkip;
+  const fs::path dir = OBLINFER_MODEL_DIR;
   if (!fs::exists(dir / "mtp.safetensors") || !fs::exists(dir / "chat_template.jinja")) {
     std::printf("skip: no model at %s\n", dir.c_str());
-    return ingine::test::kSkip;
+    return oblinfer::test::kSkip;
   }
   std::size_t free_bytes = 0, total = 0;
-  INGINE_TEST_CUDA(cudaMemGetInfo(&free_bytes, &total));
+  OBLINFER_TEST_CUDA(cudaMemGetInfo(&free_bytes, &total));
   if (free_bytes < (std::size_t(24) << 30)) {
     std::printf("skip: %zu MiB of GPU memory free, 24576 needed (is a server running?)\n", free_bytes >> 20);
-    return ingine::test::kSkip;
+    return oblinfer::test::kSkip;
   }
-  const ingine::text::ChatFormat fmt = ingine::text::ChatFormat::load(dir);
+  const oblinfer::text::ChatFormat fmt = oblinfer::text::ChatFormat::load(dir);
   with_spec_and_small_chunks(fmt, dir);
   plain_with_large_chunks(fmt, dir);
   if (failures) {

@@ -6,7 +6,7 @@
 
 #include "arch/qwen38/model/decoder.h"
 
-namespace ingine::arch::qwen38 {
+namespace oblinfer::arch::qwen38 {
 namespace {
 
 constexpr int kEmbedThreads = 256;  // dense_ops.cu's kThreads: same blocking, same result
@@ -226,4 +226,4 @@ bool qwen_graph_run(CardGraph* g, Decoder& dec, int card, int token, int pos, st
   return true;
 }
 
-}  // namespace ingine::arch::qwen38
+}  // namespace oblinfer::arch::qwen38

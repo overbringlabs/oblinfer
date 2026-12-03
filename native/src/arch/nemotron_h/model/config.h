@@ -6,7 +6,7 @@
 #include <filesystem>
 #include <vector>
 
-namespace ingine::arch::nemotron_h {
+namespace oblinfer::arch::nemotron_h {
 
 enum class ShapeId { Lightning30, Bolt74 };
 
@@ -23,4 +23,4 @@ struct ResolvedConfig {
 ResolvedConfig resolve_config(const std::filesystem::path& model_dir,
                               const std::filesystem::path& draft_dir = {});
 
-}  // namespace ingine::arch::nemotron_h
+}  // namespace oblinfer::arch::nemotron_h

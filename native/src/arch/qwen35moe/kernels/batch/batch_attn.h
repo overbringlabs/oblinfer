@@ -34,7 +34,7 @@
 #include "arch/qwen35moe/kernels/attn/rope_norm.h"
 #include "arch/qwen35moe/kernels/batch/batch_gemv.h"
 
-namespace ingine::arch::qwen35moe::kernels {
+namespace oblinfer::arch::qwen35moe::kernels {
 
 // One split's state for a whole verify block: n online softmax states over one position split.
 struct BatchSplitState {
@@ -113,4 +113,4 @@ struct QkNormRopeRowsArgs {
 };
 cudaError_t qk_norm_rope_rows(const QkNormRopeRowsArgs& args, cudaStream_t stream);
 
-}  // namespace ingine::arch::qwen35moe::kernels
+}  // namespace oblinfer::arch::qwen35moe::kernels

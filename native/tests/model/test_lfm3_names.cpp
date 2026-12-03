@@ -22,7 +22,7 @@ int failures = 0;
         }                                                                                 \
     } while (0)
 
-using namespace ingine::arch::lfm3;
+using namespace oblinfer::arch::lfm3;
 
 RawTensor make(std::string name, std::uint32_t type, std::initializer_list<std::int64_t> ne) {
     RawTensor t;

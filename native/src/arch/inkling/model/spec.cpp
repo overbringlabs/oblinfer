@@ -12,7 +12,7 @@
 #include <stdexcept>
 #include <unordered_map>
 
-namespace ingine::model {
+namespace oblinfer::model {
 
 namespace kd = kernels::draft;
 namespace kh = kernels::head;
@@ -159,8 +159,8 @@ void SpecLoop::generate(std::int32_t token, int max_new_tokens, const Sampling& 
   // and equality acceptance as DSpark's, so a wrong proposal costs the round, never correctness. When no
   // suffix matches, DSpark's drafts stand.
   // Off by default: measured +21% tok/s at 250k on repeat-heavy code and -20% at 8k (it displaces DSpark's
-  // better drafts). INGINE_LOOKUP=1 opts in.
-  const char* lookup_env = std::getenv("INGINE_LOOKUP");
+  // better drafts). OBLINFER_LOOKUP=1 opts in.
+  const char* lookup_env = std::getenv("OBLINFER_LOOKUP");
   const bool lookup_on = greedy && !forced && lookup_env && lookup_env[0] == '1';
   struct Occ {
     int last = -1, prev = -1;  // positions after the 3-gram: latest, then the one before it
@@ -286,7 +286,7 @@ void SpecLoop::generate(std::int32_t token, int max_new_tokens, const Sampling& 
       stats.spec_trace.push_back({r.m, acc, all, 0.f, 0.f});
     }
 
-    if (std::getenv("INGINE_SPEC_TRACE"))
+    if (std::getenv("OBLINFER_SPEC_TRACE"))
       std::fprintf(stderr, "round %d P=%d anchor=%d m=%d acc=%d next=%d\n", rounds, P, anchor, r.m, acc, r.next);
     drafter_.advanced(commit);
     if (lookup_on)  // the processed rows join the lookup context (the anchor is already in)
@@ -316,4 +316,4 @@ void SpecLoop::generate(std::int32_t token, int max_new_tokens, const Sampling& 
   stats.spec_accepted = accepted;
 }
 
-}  // namespace ingine::model
+}  // namespace oblinfer::model

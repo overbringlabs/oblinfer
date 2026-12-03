@@ -15,7 +15,7 @@
 #include <string>
 #include <vector>
 
-namespace ingine::test {
+namespace oblinfer::test {
 
 struct FixtureTensor {
     std::string name;
@@ -58,7 +58,7 @@ inline void write_safetensors(const std::filesystem::path& path,
 struct TempDir {
     std::filesystem::path path;
     TempDir() {
-        std::string templ = (std::filesystem::temp_directory_path() / "ingine-test-XXXXXX").string();
+        std::string templ = (std::filesystem::temp_directory_path() / "oblinfer-test-XXXXXX").string();
         if (::mkdtemp(templ.data()) == nullptr) { throw std::runtime_error("mkdtemp failed"); }
         path = templ;
     }
@@ -82,4 +82,4 @@ inline std::vector<std::uint8_t> pattern_bytes(std::size_t n, std::uint64_t seed
     return out;
 }
 
-} // namespace ingine::test
+} // namespace oblinfer::test

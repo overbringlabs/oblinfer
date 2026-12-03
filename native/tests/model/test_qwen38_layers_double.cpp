@@ -29,10 +29,10 @@
 #include <string>
 #include <vector>
 
-using namespace ingine;
-using namespace ingine::test;
-namespace qwen = ingine::arch::qwen38;
-namespace quant = ingine::kernels::quant;
+using namespace oblinfer;
+using namespace oblinfer::test;
+namespace qwen = oblinfer::arch::qwen38;
+namespace quant = oblinfer::kernels::quant;
 using S = qwen::Qwen38Shape;
 
 namespace {

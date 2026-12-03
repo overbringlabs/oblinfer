@@ -14,7 +14,7 @@
 #include <cstring>
 #include <stdexcept>
 
-namespace ingine::arch::lfm3 {
+namespace oblinfer::arch::lfm3 {
 namespace {
 
 std::size_t align256(std::size_t v) { return (v + 255) & ~std::size_t(255); }
@@ -274,4 +274,4 @@ const Entry& Lfm3Weights::at(Role role, int layer) const {
 
 bool Lfm3Weights::has(Role role, int layer) const { return t_.count(key(role, layer)) != 0; }
 
-} // namespace ingine::arch::lfm3
+} // namespace oblinfer::arch::lfm3

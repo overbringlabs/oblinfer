@@ -1,5 +1,5 @@
 // GGUF reader: header parsing, metadata kinds, tensor table, alignment, reads, error rejection.
-// Optional real-file cross-check: INGINE_LFM3_Q8_GGUF / INGINE_LFM3_NVFP4_GGUF. CPU only.
+// Optional real-file cross-check: OBLINFER_LFM3_Q8_GGUF / OBLINFER_LFM3_NVFP4_GGUF. CPU only.
 
 #include "core/gguf.h"
 #include "core/fixture.h"
@@ -30,11 +30,11 @@ bool throws(const std::function<void()>& fn) {
     return false;
 }
 
-using ingine::GgmlType;
-using ingine::GgufFile;
-using ingine::GgufValue;
-using ingine::GgufValueType;
-using ingine::test::TempDir;
+using oblinfer::GgmlType;
+using oblinfer::GgufFile;
+using oblinfer::GgufValue;
+using oblinfer::GgufValueType;
+using oblinfer::test::TempDir;
 
 // ---- writer ----
 
@@ -84,7 +84,7 @@ struct SynthTensor {
 std::uint64_t tensor_bytes(const SynthTensor& t) {
     std::int64_t numel = 1;
     for (const auto d : t.shape) numel *= d;
-    return static_cast<std::uint64_t>(numel) / ingine::ggml_blck_size(t.type) * ingine::ggml_type_size(t.type);
+    return static_cast<std::uint64_t>(numel) / oblinfer::ggml_blck_size(t.type) * oblinfer::ggml_type_size(t.type);
 }
 
 void write_file(const std::filesystem::path& p, const std::vector<std::uint8_t>& bytes) {
@@ -333,9 +333,9 @@ void test_alignment_default() {
 // counts, metadata count, and named tensors' types/shapes. A wire-enum regression fails HERE even
 // when the self-consistent synthetic fixture passes (it caught STRING=4 vs 8 the day this landed).
 void test_real_q8() {
-    const char* path = std::getenv("INGINE_LFM3_Q8_GGUF");
+    const char* path = std::getenv("OBLINFER_LFM3_Q8_GGUF");
     if (!path) {
-        std::fprintf(stderr, "SKIP lfm3-q8: set INGINE_LFM3_Q8_GGUF\n");
+        std::fprintf(stderr, "SKIP lfm3-q8: set OBLINFER_LFM3_Q8_GGUF\n");
         return;
     }
     GgufFile f(path);
@@ -371,9 +371,9 @@ void test_real_q8() {
 }
 
 void test_real_nvfp4() {
-    const char* path = std::getenv("INGINE_LFM3_NVFP4_GGUF");
+    const char* path = std::getenv("OBLINFER_LFM3_NVFP4_GGUF");
     if (!path) {
-        std::fprintf(stderr, "SKIP lfm3-nvfp4: set INGINE_LFM3_NVFP4_GGUF\n");
+        std::fprintf(stderr, "SKIP lfm3-nvfp4: set OBLINFER_LFM3_NVFP4_GGUF\n");
         return;
     }
     GgufFile f(path);

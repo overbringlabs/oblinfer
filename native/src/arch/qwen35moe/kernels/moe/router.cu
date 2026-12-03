@@ -3,7 +3,7 @@
 #include <cmath>
 #include <cstddef>
 
-namespace ingine::arch::qwen35moe::kernels {
+namespace oblinfer::arch::qwen35moe::kernels {
 namespace {
 
 // Phase 1: one warp per expert, each lane covering 64 of the 2048 columns, warp-reduced. The previous
@@ -125,4 +125,4 @@ void route_cpu(RouterArgs args) {
   }
 }
 
-}  // namespace ingine::arch::qwen35moe::kernels
+}  // namespace oblinfer::arch::qwen35moe::kernels

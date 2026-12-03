@@ -2,7 +2,7 @@
 
 #include <cuda_bf16.h>
 
-namespace ingine::arch::nemotron_h::kernels {
+namespace oblinfer::arch::nemotron_h::kernels {
 namespace {
 
 __device__ __forceinline__ float decode_fp8(std::uint8_t code) {
@@ -164,4 +164,4 @@ void mamba_prefill(const MambaPrefillArgs& args, cudaStream_t stream) {
   cudaFreeAsync(normed, stream);
 }
 
-}  // namespace ingine::arch::nemotron_h::kernels
+}  // namespace oblinfer::arch::nemotron_h::kernels

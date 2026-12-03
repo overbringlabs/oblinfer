@@ -3,7 +3,7 @@
 #include <cmath>
 #include <cstddef>
 
-namespace ingine::arch::qwen38::kernels {
+namespace oblinfer::arch::qwen38::kernels {
 namespace {
 
 constexpr int kThreads = NORM_HEAD_DIM;
@@ -234,4 +234,4 @@ cudaError_t silu_mul_rows(float* out, const float* gateup, int n, int half_inter
   return cudaGetLastError();
 }
 
-}  // namespace ingine::arch::qwen38::kernels
+}  // namespace oblinfer::arch::qwen38::kernels

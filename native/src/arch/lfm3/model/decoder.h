@@ -19,7 +19,7 @@
 #include <filesystem>
 #include <vector>
 
-namespace ingine::arch::lfm3 {
+namespace oblinfer::arch::lfm3 {
 
 class Lfm3Decoder {
  public:
@@ -96,4 +96,4 @@ class Lfm3Decoder {
   float* pqdx_ = nullptr;
 };
 
-} // namespace ingine::arch::lfm3
+} // namespace oblinfer::arch::lfm3

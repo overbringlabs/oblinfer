@@ -11,8 +11,8 @@
 #include <string>
 #include <vector>
 
-using namespace ingine::text;
-using ingine::text::test::Checker;
+using namespace oblinfer::text;
+using oblinfer::text::test::Checker;
 
 namespace {
 struct Case {
@@ -32,7 +32,7 @@ int main() {
   else if (const char* d = std::getenv("QWEN38_SNAPSHOT")) file = std::filesystem::path(d) / "tokenizer.json";
   if (file.empty() || !std::filesystem::exists(file)) {
     std::printf("skip: QWEN38_TOKENIZER_JSON/QWEN38_SNAPSHOT missing\n");
-    return ingine::text::test::kSkip;
+    return oblinfer::text::test::kSkip;
   }
   const Tokenizer tok = Tokenizer::from_json(read_all(file));
 

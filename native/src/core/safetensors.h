@@ -29,12 +29,12 @@
 #include <unordered_map>
 #include <vector>
 
-namespace ingine {
+namespace oblinfer {
 
 // Element size in bytes of a safetensors dtype string ("BF16", "F8_E4M3", "U8", ...); throws for
 // dtypes without a whole-byte element size or unknown names.
 std::size_t safetensors_dtype_size(std::string_view dtype);
-// The ingine DType for a safetensors dtype string, if ingine has one (F8_E4M3 -> FP8_E4M3FN).
+// The oblinfer DType for a safetensors dtype string, if oblinfer has one (F8_E4M3 -> FP8_E4M3FN).
 std::optional<DType> safetensors_to_dtype(std::string_view dtype);
 
 struct SafetensorsTensor {
@@ -45,9 +45,9 @@ struct SafetensorsTensor {
     std::uint64_t bytes  = 0;
 
     [[nodiscard]] std::int64_t numel() const noexcept;
-    // ingine DType; throws when the stored dtype has no ingine equivalent.
-    [[nodiscard]] DType ingine_dtype() const;
-    // Non-owning ingine::Tensor over `data` (device or host) with this tensor's dtype and shape:
+    // oblinfer DType; throws when the stored dtype has no oblinfer equivalent.
+    [[nodiscard]] DType oblinfer_dtype() const;
+    // Non-owning oblinfer::Tensor over `data` (device or host) with this tensor's dtype and shape:
     // ne[0] is the innermost (last stored) dimension. Throws for rank > 4 or dims beyond int32.
     [[nodiscard]] Tensor view(void* data) const;
 };
@@ -223,4 +223,4 @@ private:
     std::exception_ptr error_;
 };
 
-} // namespace ingine
+} // namespace oblinfer

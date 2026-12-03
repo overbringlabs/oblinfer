@@ -39,11 +39,11 @@
 #include <string>
 #include <vector>
 
-using namespace ingine::test;
+using namespace oblinfer::test;
 
-namespace qwen = ingine::arch::qwen35moe;
-namespace dfl = ingine::arch::qwen35moe::kernels;
-namespace quant = ingine::kernels::quant;
+namespace qwen = oblinfer::arch::qwen35moe;
+namespace dfl = oblinfer::arch::qwen35moe::kernels;
+namespace quant = oblinfer::kernels::quant;
 namespace fs = std::filesystem;
 
 namespace {
@@ -66,7 +66,7 @@ class TempDir {
  public:
   explicit TempDir() {
     const char* root = std::getenv("TMPDIR");
-    std::string base = root && *root ? std::string(root) + "/ingine-dflash-XXXXXX" : "/tmp/ingine-dflash-XXXXXX";
+    std::string base = root && *root ? std::string(root) + "/oblinfer-dflash-XXXXXX" : "/tmp/oblinfer-dflash-XXXXXX";
     std::vector<char> buf(base.begin(), base.end());
     buf.push_back('\0');
     const char* made = ::mkdtemp(buf.data());
@@ -191,7 +191,7 @@ void write_checkpoint(const fs::path& dir, const qwen::DFlashShape& s, std::uint
   if (!file) throw std::runtime_error("writing the synthetic checkpoint failed");
 }
 
-std::vector<double> read_doubles(const ingine::SafetensorsModel& model, const std::string& name,
+std::vector<double> read_doubles(const oblinfer::SafetensorsModel& model, const std::string& name,
                                  std::uint64_t count) {
   const std::vector<std::byte> bytes = model.read(name);
   std::vector<__nv_bfloat16> bf(static_cast<std::size_t>(count));
@@ -462,7 +462,7 @@ class Reference {
   }
 
   qwen::DFlashShape shape_;
-  ingine::SafetensorsModel model_;
+  oblinfer::SafetensorsModel model_;
   const __nv_bfloat16* embed_ = nullptr;
   std::vector<std::uint8_t> head_w_, head_scales_;
   double head_scale_ = 1.0;
@@ -493,13 +493,13 @@ Trunk make_trunk(const qwen::DFlashShape& s, std::uint64_t seed) {
   for (std::uint8_t& b : t.head_w) b = std::uint8_t(rng.next() & 0xFF);
   t.head_scales.resize(std::size_t(s.vocab) * (s.hidden / 16));
   for (std::uint8_t& b : t.head_scales) b = std::uint8_t(0x28 + (rng.next() & 0x07));
-  INGINE_TEST_CUDA(cudaMalloc(&t.d_embed, t.embed.size() * sizeof(__nv_bfloat16)));
-  INGINE_TEST_CUDA(cudaMemcpy(t.d_embed, t.embed.data(), t.embed.size() * sizeof(__nv_bfloat16),
+  OBLINFER_TEST_CUDA(cudaMalloc(&t.d_embed, t.embed.size() * sizeof(__nv_bfloat16)));
+  OBLINFER_TEST_CUDA(cudaMemcpy(t.d_embed, t.embed.data(), t.embed.size() * sizeof(__nv_bfloat16),
                               cudaMemcpyHostToDevice));
-  INGINE_TEST_CUDA(cudaMalloc(&t.d_head_w, t.head_w.size()));
-  INGINE_TEST_CUDA(cudaMemcpy(t.d_head_w, t.head_w.data(), t.head_w.size(), cudaMemcpyHostToDevice));
-  INGINE_TEST_CUDA(cudaMalloc(&t.d_head_scales, t.head_scales.size()));
-  INGINE_TEST_CUDA(cudaMemcpy(t.d_head_scales, t.head_scales.data(), t.head_scales.size(),
+  OBLINFER_TEST_CUDA(cudaMalloc(&t.d_head_w, t.head_w.size()));
+  OBLINFER_TEST_CUDA(cudaMemcpy(t.d_head_w, t.head_w.data(), t.head_w.size(), cudaMemcpyHostToDevice));
+  OBLINFER_TEST_CUDA(cudaMalloc(&t.d_head_scales, t.head_scales.size()));
+  OBLINFER_TEST_CUDA(cudaMemcpy(t.d_head_scales, t.head_scales.data(), t.head_scales.size(),
                               cudaMemcpyHostToDevice));
   t.view.embed_tokens = static_cast<const __nv_bfloat16*>(t.d_embed);
   t.view.head_w = static_cast<const std::uint8_t*>(t.d_head_w);
@@ -581,7 +581,7 @@ bool attention_hand_case() {
     args.cache_rows = cache_rows;
     args.window = window;
     if (dfl::dflash_block_attention(args, nullptr) != cudaSuccess) return fail("hand attention launch");
-    INGINE_TEST_CUDA(cudaStreamSynchronize(nullptr));
+    OBLINFER_TEST_CUDA(cudaStreamSynchronize(nullptr));
     const std::vector<float> got = out.download();
 
     // window 0: every key visible. Weights are e^.5/(2e^.5+2), 1/(2e^.5+2), e^.5/(2e^.5+2), 1/(2e^.5+2) for
@@ -658,8 +658,8 @@ bool run_case(qwen::DFlashDrafter& drafter, Reference& reference, const qwen::DF
   for (std::size_t i = 0; i < taps.size(); ++i) bf[i] = float_to_bf16(taps[i]);
   void* d_taps = nullptr;
   if (!bf.empty()) {
-    INGINE_TEST_CUDA(cudaMalloc(&d_taps, bf.size() * sizeof(__nv_bfloat16)));
-    INGINE_TEST_CUDA(cudaMemcpy(d_taps, bf.data(), bf.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+    OBLINFER_TEST_CUDA(cudaMalloc(&d_taps, bf.size() * sizeof(__nv_bfloat16)));
+    OBLINFER_TEST_CUDA(cudaMemcpy(d_taps, bf.data(), bf.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
   }
 
   std::vector<int> got_ids(static_cast<std::size_t>(c.block_len));
@@ -675,9 +675,9 @@ bool run_case(qwen::DFlashDrafter& drafter, Reference& reference, const qwen::DF
 
   std::vector<float> got_hidden(static_cast<std::size_t>(c.block_len) * hidden);
   std::vector<float> got_logits(static_cast<std::size_t>(c.block_len) * s.vocab);
-  INGINE_TEST_CUDA(cudaMemcpy(got_hidden.data(), drafter.block_hidden(), got_hidden.size() * sizeof(float),
+  OBLINFER_TEST_CUDA(cudaMemcpy(got_hidden.data(), drafter.block_hidden(), got_hidden.size() * sizeof(float),
                               cudaMemcpyDeviceToHost));
-  INGINE_TEST_CUDA(cudaMemcpy(got_logits.data(), drafter.logits(), got_logits.size() * sizeof(float),
+  OBLINFER_TEST_CUDA(cudaMemcpy(got_logits.data(), drafter.logits(), got_logits.size() * sizeof(float),
                               cudaMemcpyDeviceToHost));
 
   bool ok = true;
@@ -706,11 +706,11 @@ bool run_case(qwen::DFlashDrafter& drafter, Reference& reference, const qwen::DF
 // The host copies stay because the FP64 reference reads the table and decodes the head itself.
 Trunk load_real_trunk(const fs::path& trunk_dir) {
   Trunk t;
-  ingine::SafetensorsModel model(trunk_dir);
-  const ingine::SafetensorsRef embed = model.at("model.language_model.embed_tokens.weight");
-  const ingine::SafetensorsRef head_w = model.at("lm_head.weight");
-  const ingine::SafetensorsRef scales = model.at("lm_head.weight_scale");
-  const ingine::SafetensorsRef scale2 = model.at("lm_head.weight_scale_2");
+  oblinfer::SafetensorsModel model(trunk_dir);
+  const oblinfer::SafetensorsRef embed = model.at("model.language_model.embed_tokens.weight");
+  const oblinfer::SafetensorsRef head_w = model.at("lm_head.weight");
+  const oblinfer::SafetensorsRef scales = model.at("lm_head.weight_scale");
+  const oblinfer::SafetensorsRef scale2 = model.at("lm_head.weight_scale_2");
   if (embed->dtype != "BF16") throw std::runtime_error("the trunk embedding table is " + embed->dtype);
   t.embed.resize(std::size_t(embed->bytes) / 2);
   embed.file->read_range(embed->offset, embed->bytes, t.embed.data());
@@ -722,13 +722,13 @@ Trunk load_real_trunk(const fs::path& trunk_dir) {
   scale2.file->read_range(scale2->offset, 4, four);
   std::memcpy(&t.head_scale, four, 4);
   {
-    ingine::DeviceUploader uploader({}, 0);
-    INGINE_TEST_CUDA(cudaMalloc(&t.d_embed, t.embed.size() * sizeof(__nv_bfloat16)));
-    INGINE_TEST_CUDA(cudaMalloc(&t.d_head_w, t.head_w.size()));
-    INGINE_TEST_CUDA(cudaMalloc(&t.d_head_scales, t.head_scales.size()));
-    const ingine::UploadRequest requests[] = {ingine::upload_request(embed, t.d_embed),
-                                              ingine::upload_request(head_w, t.d_head_w),
-                                              ingine::upload_request(scales, t.d_head_scales)};
+    oblinfer::DeviceUploader uploader({}, 0);
+    OBLINFER_TEST_CUDA(cudaMalloc(&t.d_embed, t.embed.size() * sizeof(__nv_bfloat16)));
+    OBLINFER_TEST_CUDA(cudaMalloc(&t.d_head_w, t.head_w.size()));
+    OBLINFER_TEST_CUDA(cudaMalloc(&t.d_head_scales, t.head_scales.size()));
+    const oblinfer::UploadRequest requests[] = {oblinfer::upload_request(embed, t.d_embed),
+                                              oblinfer::upload_request(head_w, t.d_head_w),
+                                              oblinfer::upload_request(scales, t.d_head_scales)};
     uploader.upload(requests, nullptr);
   }
   t.view.embed_tokens = static_cast<const __nv_bfloat16*>(t.d_embed);
@@ -742,15 +742,15 @@ Trunk load_real_trunk(const fs::path& trunk_dir) {
 // inventory and nothing else, and the tensor bytes are what weights_bytes() predicts from the shape.
 bool real_inventory_case(const fs::path& dir) {
   const qwen::DFlashShape real = qwen::kOrnithDFlashShape;
-  ingine::SafetensorsModel model(dir);
+  oblinfer::SafetensorsModel model(dir);
   std::set<std::string> wanted;
   for (const TensorSpec& t : inventory(real)) wanted.insert(t.name);
 
   bool ok = true;
   int tensors = 0;
   std::uint64_t file_bytes = 0;
-  for (const std::unique_ptr<ingine::SafetensorsFile>& file : model.files()) {
-    for (const ingine::SafetensorsTensor& t : file->tensors()) {
+  for (const std::unique_ptr<oblinfer::SafetensorsFile>& file : model.files()) {
+    for (const oblinfer::SafetensorsTensor& t : file->tensors()) {
       ++tensors;
       file_bytes += t.bytes;
       if (t.dtype != "BF16") {
@@ -786,7 +786,7 @@ bool real_inventory_case(const fs::path& dir) {
 // 1.0 is an identity gain; the trunk's (1 + w) convention stores 0.0 for identity and its tensors are 0-centred
 // with negative entries.
 bool real_norm_case(const fs::path& dir) {
-  ingine::SafetensorsModel model(dir);
+  oblinfer::SafetensorsModel model(dir);
   bool ok = true;
   int tensors = 0, off_identity = 0, negative = 0;
   for (const std::string& name : model.names()) {
@@ -825,7 +825,7 @@ bool real_norm_case(const fs::path& dir) {
 // The trunk's own norm tensors, for the contrast in the line above. Printed, not gated: it is another
 // checkpoint's business.
 void print_trunk_norm(const fs::path& trunk_dir) {
-  ingine::SafetensorsModel model(trunk_dir);
+  oblinfer::SafetensorsModel model(trunk_dir);
   for (const char* name : {"model.language_model.layers.0.input_layernorm.weight",
                            "model.language_model.layers.0.post_attention_layernorm.weight",
                            "model.language_model.norm.weight"}) {
@@ -853,9 +853,9 @@ bool real_forward_case(const fs::path& dir, const qwen::DFlashShape& shape, cons
   qwen::DFlashDrafter drafter;
   std::string error;
   std::size_t before = 0, total = 0, after = 0;
-  INGINE_TEST_CUDA(cudaMemGetInfo(&before, &total));
+  OBLINFER_TEST_CUDA(cudaMemGetInfo(&before, &total));
   if (!drafter.init(dir, trunk.view, shape, qwen::MAX_POS, 0, &error)) return fail("real init: " + error);
-  INGINE_TEST_CUDA(cudaMemGetInfo(&after, &total));
+  OBLINFER_TEST_CUDA(cudaMemGetInfo(&after, &total));
 
   const bool samples = drafter.verify_samples(dir, &error);
   std::printf("%s the real drafter at 262144: %zu tensors, weights %.4f GB, KV %.4f GB, scratch %.4f GB, "
@@ -897,8 +897,8 @@ bool real_cost_case(const fs::path& dir, const qwen::DFlashShape& shape, const T
   std::vector<__nv_bfloat16> taps(std::size_t(max_ctx) * shape.tap_cols());
   for (__nv_bfloat16& v : taps) v = float_to_bf16(float(0.6 * rng.normal()));
   void* d_taps = nullptr;
-  INGINE_TEST_CUDA(cudaMalloc(&d_taps, taps.size() * sizeof(__nv_bfloat16)));
-  INGINE_TEST_CUDA(
+  OBLINFER_TEST_CUDA(cudaMalloc(&d_taps, taps.size() * sizeof(__nv_bfloat16)));
+  OBLINFER_TEST_CUDA(
       cudaMemcpy(d_taps, taps.data(), taps.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
   std::vector<int> tokens(shape.block, qwen::kDFlashMaskToken);
   tokens[0] = 248044;
@@ -911,15 +911,15 @@ bool real_cost_case(const fs::path& dir, const qwen::DFlashShape& shape, const T
   };
   auto time_ms = [&](int reps, const std::function<void()>& fn) {
     cudaEvent_t a, b;
-    INGINE_TEST_CUDA(cudaEventCreate(&a));
-    INGINE_TEST_CUDA(cudaEventCreate(&b));
+    OBLINFER_TEST_CUDA(cudaEventCreate(&a));
+    OBLINFER_TEST_CUDA(cudaEventCreate(&b));
     fn();
-    INGINE_TEST_CUDA(cudaEventRecord(a));
+    OBLINFER_TEST_CUDA(cudaEventRecord(a));
     for (int i = 0; i < reps; ++i) fn();
-    INGINE_TEST_CUDA(cudaEventRecord(b));
-    INGINE_TEST_CUDA(cudaEventSynchronize(b));
+    OBLINFER_TEST_CUDA(cudaEventRecord(b));
+    OBLINFER_TEST_CUDA(cudaEventSynchronize(b));
     float ms = 0.0f;
-    INGINE_TEST_CUDA(cudaEventElapsedTime(&ms, a, b));
+    OBLINFER_TEST_CUDA(cudaEventElapsedTime(&ms, a, b));
     cudaEventDestroy(a);
     cudaEventDestroy(b);
     return double(ms) / reps;
@@ -996,7 +996,7 @@ bool real_cost_case(const fs::path& dir, const qwen::DFlashShape& shape, const T
       head.y = y;
       head.rows = shape.vocab;
       head.cols = shape.hidden;
-      INGINE_TEST_CUDA(quant::nvfp4_gemv(head, nullptr));
+      OBLINFER_TEST_CUDA(quant::nvfp4_gemv(head, nullptr));
     };
     const double seq = time_ms(6, [&] {
       for (int r = 0; r < kRows; ++r) row_head(r, logits.get() + std::size_t(r) * shape.vocab);
@@ -1016,12 +1016,12 @@ bool real_cost_case(const fs::path& dir, const qwen::DFlashShape& shape, const T
       args.rows = shape.vocab;
       args.cols = shape.hidden;
       args.n = n;
-      ms_of[n] = time_ms(6, [&] { INGINE_TEST_CUDA(dfl::nvfp4_gemv_batch(args, nullptr)); });
+      ms_of[n] = time_ms(6, [&] { OBLINFER_TEST_CUDA(dfl::nvfp4_gemv_batch(args, nullptr)); });
       // One row of the batched pass against the same row of the single-row kernel: same bytes, other order.
       row_head(n - 1, seq_row.get());
-      INGINE_TEST_CUDA(cudaMemcpy(batched.data(), logits.get() + std::size_t(n - 1) * shape.vocab,
+      OBLINFER_TEST_CUDA(cudaMemcpy(batched.data(), logits.get() + std::size_t(n - 1) * shape.vocab,
                                   std::size_t(shape.vocab) * sizeof(float), cudaMemcpyDeviceToHost));
-      INGINE_TEST_CUDA(cudaMemcpy(single.data(), seq_row.get(), std::size_t(shape.vocab) * sizeof(float),
+      OBLINFER_TEST_CUDA(cudaMemcpy(single.data(), seq_row.get(), std::size_t(shape.vocab) * sizeof(float),
                                   cudaMemcpyDeviceToHost));
       double worst = 0.0, rms = 0.0;
       for (int r = 0; r < shape.vocab; ++r) {
@@ -1082,14 +1082,14 @@ int main() {
     qwen::DFlashDrafter drafter;
     std::string error;
     std::size_t free_before = 0, total_mem = 0, free_after = 0;
-    INGINE_TEST_CUDA(cudaMemGetInfo(&free_before, &total_mem));
+    OBLINFER_TEST_CUDA(cudaMemGetInfo(&free_before, &total_mem));
     if (!drafter.init(good, trunk.view, small, kMaxPos, 0, &error)) {
       fail("init: " + error);
       free_trunk(&trunk);
       return 1;
     }
-    INGINE_TEST_CUDA(cudaMemGetInfo(&free_after, &total_mem));
-    ingine::SafetensorsModel model(good);
+    OBLINFER_TEST_CUDA(cudaMemGetInfo(&free_after, &total_mem));
+    oblinfer::SafetensorsModel model(good);
     const std::vector<TensorSpec> want = inventory(small);
     bool loaded = drafter.tensors().size() == want.size();
     if (!loaded) {
@@ -1101,7 +1101,7 @@ int main() {
     const auto* base = static_cast<const std::byte*>(drafter.weights());
     for (std::size_t i = 0; loaded && i < want.size(); ++i) {
       const qwen::DFlashTensor& t = drafter.tensors()[i];
-      const ingine::SafetensorsRef ref = model.find(t.name);
+      const oblinfer::SafetensorsRef ref = model.find(t.name);
       if (t.name != want[i].name || t.shape != want[i].shape || !ref || ref->bytes != t.bytes ||
           t.offset != next_offset) {
         fail("tensor " + t.name + ": name, shape, size or 256-byte offset does not match the header");
@@ -1115,7 +1115,7 @@ int main() {
                                         (t.bytes - window) & ~std::uint64_t(63)};
       for (std::uint64_t at : samples) {
         ref.file->read_range(ref->offset + at, window, file_bytes.data());
-        INGINE_TEST_CUDA(cudaMemcpy(device_bytes.data(), base + t.offset + at, window, cudaMemcpyDeviceToHost));
+        OBLINFER_TEST_CUDA(cudaMemcpy(device_bytes.data(), base + t.offset + at, window, cudaMemcpyDeviceToHost));
         if (std::memcmp(file_bytes.data(), device_bytes.data(), window) != 0) {
           fail(t.name + ": the bytes at " + std::to_string(at) + " differ from the file");
           loaded = false;
@@ -1216,8 +1216,8 @@ int main() {
     if (!drafter.init(corrupt, trunk.view, small, kMaxPos, 0, &error)) {
       ok &= fail("corrupt-case init: " + error);
     } else {
-      ingine::SafetensorsModel model(corrupt);
-      const ingine::SafetensorsRef ref = model.at("layers.0.self_attn.q_proj.weight");
+      oblinfer::SafetensorsModel model(corrupt);
+      const oblinfer::SafetensorsRef ref = model.at("layers.0.self_attn.q_proj.weight");
       const std::uint64_t at = ref->offset + ((ref->bytes / 2) & ~std::uint64_t(63));
       std::fstream file(corrupt / "model.safetensors", std::ios::in | std::ios::out | std::ios::binary);
       const std::uint64_t junk = 0x9e3779b97f4a7c15ull;
@@ -1346,9 +1346,9 @@ int main() {
         // Call D: the two windows differ, so the sliding mask is not a no-op.
         std::vector<float> got_wide(static_cast<std::size_t>(16) * wide.vocab);
         std::vector<float> got_narrow(static_cast<std::size_t>(16) * small.vocab);
-        INGINE_TEST_CUDA(cudaMemcpy(got_wide.data(), drafter.logits(), got_wide.size() * sizeof(float),
+        OBLINFER_TEST_CUDA(cudaMemcpy(got_wide.data(), drafter.logits(), got_wide.size() * sizeof(float),
                                     cudaMemcpyDeviceToHost));
-        INGINE_TEST_CUDA(cudaMemcpy(got_narrow.data(), narrow_drafter.logits(), got_narrow.size() * sizeof(float),
+        OBLINFER_TEST_CUDA(cudaMemcpy(got_narrow.data(), narrow_drafter.logits(), got_narrow.size() * sizeof(float),
                                     cudaMemcpyDeviceToHost));
         double worst = 0.0, rms = 0.0;
         for (std::size_t i = 0; i < got_wide.size(); ++i) {

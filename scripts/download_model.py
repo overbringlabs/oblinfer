@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Download and verify the pinned Inkling-2-Mini abliterated model for ingine.
+"""Download and verify the pinned Inkling-2-Mini abliterated model for oblinfer.
 
 Fetches exactly the files listed in runtime-manifest.json at the pinned revision of the model repo
 (base checkpoint, MTP drafter, tokenizer and the ablation file) and checks each one's size and SHA-256
 against the manifest. Interrupted downloads resume. Files that do not match are moved to
 <model folder>.previous-<time>/, never deleted, and downloaded again.
 
-Target folder: --model-dir, else <--models-dir>/Inkling-2-Mini, else $INGINE_MODEL_DIR, else
+Target folder: --model-dir, else <--models-dir>/Inkling-2-Mini, else $OBLINFER_MODEL_DIR, else
 <repo>/models/Inkling-2-Mini. Exit status: 0 verified, 1 missing/mismatching files or download error.
 """
 import argparse
@@ -98,8 +98,8 @@ def target_directory(args, model):
         return args.model_dir
     if args.models_dir:
         return args.models_dir / model["directory"]
-    if os.environ.get("INGINE_MODEL_DIR"):
-        return Path(os.environ["INGINE_MODEL_DIR"])
+    if os.environ.get("OBLINFER_MODEL_DIR"):
+        return Path(os.environ["OBLINFER_MODEL_DIR"])
     return ROOT / "models" / model["directory"]
 
 
@@ -134,7 +134,7 @@ def main():
         return
 
     destination.mkdir(parents=True, exist_ok=True)
-    fd = os.open(destination / ".ingine-download.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    fd = os.open(destination / ".oblinfer-download.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, "r+") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)

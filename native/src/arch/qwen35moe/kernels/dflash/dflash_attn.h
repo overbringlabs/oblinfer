@@ -20,7 +20,7 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
-namespace ingine::arch::qwen35moe::kernels {
+namespace oblinfer::arch::qwen35moe::kernels {
 
 // Largest block a draft pass proposes, and the largest head this attention kernel takes (4 dims per lane).
 inline constexpr int kDFlashMaxBlock = 16;
@@ -73,4 +73,4 @@ struct DFlashAttnArgs {
 
 cudaError_t dflash_block_attention(const DFlashAttnArgs& args, cudaStream_t stream);
 
-}  // namespace ingine::arch::qwen35moe::kernels
+}  // namespace oblinfer::arch::qwen35moe::kernels

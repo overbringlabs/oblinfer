@@ -14,9 +14,9 @@
 
 #include "kernels/quant/gemv.h"
 
-namespace ingine::arch::qwen35moe::kernels {
+namespace oblinfer::arch::qwen35moe::kernels {
 
-namespace quant = ingine::kernels::quant;
+namespace quant = oblinfer::kernels::quant;
 
 inline constexpr int MOE_TOP_K = 8;
 inline constexpr int MOE_INTER = 512;
@@ -48,4 +48,4 @@ cudaError_t axpy(float* y, const float* x, float a, int n, cudaStream_t stream);
 
 void silu_mul_cpu(float* out, const float* g, const float* u, int n);
 
-}  // namespace ingine::arch::qwen35moe::kernels
+}  // namespace oblinfer::arch::qwen35moe::kernels

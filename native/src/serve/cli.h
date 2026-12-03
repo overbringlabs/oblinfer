@@ -1,4 +1,4 @@
-// A small argparse work-alike for the ingine executables: `--name value`, `--name=value`, unique-prefix
+// A small argparse work-alike for the oblinfer executables: `--name value`, `--name=value`, unique-prefix
 // abbreviations, store_true flags, choices, required options and mutually exclusive groups, with argparse's
 // error messages (usage + "<prog>: error: ...", exit status 2) and -h/--help.
 #pragma once
@@ -7,7 +7,7 @@
 #include <string>
 #include <vector>
 
-namespace ingine::serve {
+namespace oblinfer::serve {
 
 class ArgParser {
  public:
@@ -57,4 +57,4 @@ class ArgParser {
 // range (the caller turns that into its own exit-2 usage error).
 bool parse_layer_range(const std::string& text, int layers, int* lo, int* hi);
 
-}  // namespace ingine::serve
+}  // namespace oblinfer::serve

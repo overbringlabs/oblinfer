@@ -18,7 +18,7 @@
 //
 // Cross-turn KV/GDN prefix reuse: Extend (prompt extends live state), Checkpoint (prompt shares prefix past
 // last prefill boundary via save_anchor_gdn/restore_anchor_gdn), or None (reset_linear_state + cold prefill).
-#include "ingine/generator.h"
+#include "oblinfer/generator.h"
 
 #include "arch/qwen35moe/model/decoder.h"
 #include "arch/qwen35moe/model/model_data.h"
@@ -42,8 +42,8 @@
 #include <utility>
 #include <vector>
 
-namespace ingine::model {
-namespace qwen = ingine::arch::qwen35moe;
+namespace oblinfer::model {
+namespace qwen = oblinfer::arch::qwen35moe;
 
 namespace {
 
@@ -217,7 +217,7 @@ class Qwen35MoeGenerator final : public Generator {
         dr_ = std::make_unique<qwen::MtpDrafter>();
         const int dev0 = arena_.spans[0].cuda_device;
         if (!dr_->init(options.model_dir, head, max_ctx_, qwen::kMtpKvDefault, dev0, &error)) {
-          std::fprintf(stderr, "ingine: qwen35moe MTP drafter init failed (%s) — serving plain\n", error.c_str());
+          std::fprintf(stderr, "oblinfer: qwen35moe MTP drafter init failed (%s) — serving plain\n", error.c_str());
           std::fflush(stderr);
           dr_.reset();
         } else {
@@ -585,4 +585,4 @@ std::unique_ptr<Generator> make_generator(const RuntimeOptions& options) {
   return std::make_unique<Qwen35MoeGenerator>(options);
 }
 
-}  // namespace ingine::model
+}  // namespace oblinfer::model

@@ -1,4 +1,4 @@
-// Adapted from fngine (github.com/satellitedown/fngine, Apache-2.0) for ingine.
+// Adapted from fngine (github.com/satellitedown/fngine, Apache-2.0) for oblinfer.
 // Jinja adapter over the vendored llama-jinja runtime: parse once, render with a JSON context. raise_exception
 // is provided like transformers' chat-template environment.
 #pragma once
@@ -9,7 +9,7 @@
 #include <stdexcept>
 #include <string>
 
-namespace ingine::text {
+namespace oblinfer::text {
 
 // Template failure. For raise_exception(msg), what() is exactly msg (jinja2.exceptions.TemplateError(msg));
 // other runtime errors carry the interpreter's message.
@@ -28,4 +28,4 @@ class JinjaTemplate {
   std::shared_ptr<const Impl> impl_;
 };
 
-}  // namespace ingine::text
+}  // namespace oblinfer::text

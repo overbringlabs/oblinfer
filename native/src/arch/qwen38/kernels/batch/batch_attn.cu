@@ -7,7 +7,7 @@
 
 #include "arch/qwen38/kernels/batch/attn_mma.cuh"
 
-namespace ingine::arch::qwen38::kernels {
+namespace oblinfer::arch::qwen38::kernels {
 namespace {
 
 constexpr int kDim = ATTN_HEAD_DIM;  // 256 threads, one per output dim
@@ -1302,24 +1302,24 @@ int head_pairing(const BatchAttnArgs& args) {
   return (args.head_begin % 2 == 0 && args.head_count % 2 == 0) ? 2 : 1;
 }
 
-#define INGINE_BATCH_VERIFY(PAIR, TK, TV) \
+#define OBLINFER_BATCH_VERIFY(PAIR, TK, TV) \
   batch_verify_kernel<TK, TV, PAIR><<<grid, kDim, 0, stream>>>(args)
 
-#define INGINE_BATCH_VERIFY_PAIR(TK, TV)                                     \
+#define OBLINFER_BATCH_VERIFY_PAIR(TK, TV)                                     \
   do {                                                                       \
-    if (pairing == 2) INGINE_BATCH_VERIFY(2, TK, TV);                        \
-    else INGINE_BATCH_VERIFY(1, TK, TV);                                     \
+    if (pairing == 2) OBLINFER_BATCH_VERIFY(2, TK, TV);                        \
+    else OBLINFER_BATCH_VERIFY(1, TK, TV);                                     \
   } while (0)
 
-#define INGINE_BATCH_STORE(TYPE, SIDE)                                                                   \
+#define OBLINFER_BATCH_STORE(TYPE, SIDE)                                                                   \
   do {                                                                                                   \
     batch_kv_store_kernel<TYPE, SIDE><<<args.n * args.kv_heads, kDim, 0, stream>>>(args);                \
   } while (0)
 
-#define INGINE_BATCH_VERIFY4(TK, TV) \
+#define OBLINFER_BATCH_VERIFY4(TK, TV) \
   batch_verify4_kernel<TK, TV><<<grid4, kDim, 0, stream>>>(args)
 
-#define INGINE_BATCH_VERIFY_MMA(TK, TV) \
+#define OBLINFER_BATCH_VERIFY_MMA(TK, TV) \
   batch_verify_mma_kernel<TK, TV><<<gridM, kDim, 0, stream>>>(args)
 
 // The widest verify block the four-query shape covers: four query streams, one z block. Above it the pair shape
@@ -1374,14 +1374,14 @@ namespace {
 // The n rows of the block, one block per (position, KV head slot of the cache).
 cudaError_t store_rows(const BatchAttnArgs& args, cudaStream_t stream) {
   switch (args.kv_type_k) {
-    case KvType::Bf16: INGINE_BATCH_STORE(KvType::Bf16, 0); break;
-    case KvType::Q8_0: INGINE_BATCH_STORE(KvType::Q8_0, 0); break;
-    default: INGINE_BATCH_STORE(KvType::Q4_0, 0); break;
+    case KvType::Bf16: OBLINFER_BATCH_STORE(KvType::Bf16, 0); break;
+    case KvType::Q8_0: OBLINFER_BATCH_STORE(KvType::Q8_0, 0); break;
+    default: OBLINFER_BATCH_STORE(KvType::Q4_0, 0); break;
   }
   switch (args.kv_type_v) {
-    case KvType::Bf16: INGINE_BATCH_STORE(KvType::Bf16, 1); break;
-    case KvType::Q8_0: INGINE_BATCH_STORE(KvType::Q8_0, 1); break;
-    default: INGINE_BATCH_STORE(KvType::Q4_0, 1); break;
+    case KvType::Bf16: OBLINFER_BATCH_STORE(KvType::Bf16, 1); break;
+    case KvType::Q8_0: OBLINFER_BATCH_STORE(KvType::Q8_0, 1); break;
+    default: OBLINFER_BATCH_STORE(KvType::Q4_0, 1); break;
   }
   return cudaGetLastError();
 }
@@ -1394,17 +1394,17 @@ cudaError_t verify_pair(const BatchAttnArgs& args, cudaStream_t stream) {
   const KvType tk = args.kv_type_k;
   const KvType tv = args.kv_type_v;
   if (tk == KvType::Bf16) {
-    if (tv == KvType::Bf16) INGINE_BATCH_VERIFY_PAIR(KvType::Bf16, KvType::Bf16);
-    else if (tv == KvType::Q8_0) INGINE_BATCH_VERIFY_PAIR(KvType::Bf16, KvType::Q8_0);
-    else INGINE_BATCH_VERIFY_PAIR(KvType::Bf16, KvType::Q4_0);
+    if (tv == KvType::Bf16) OBLINFER_BATCH_VERIFY_PAIR(KvType::Bf16, KvType::Bf16);
+    else if (tv == KvType::Q8_0) OBLINFER_BATCH_VERIFY_PAIR(KvType::Bf16, KvType::Q8_0);
+    else OBLINFER_BATCH_VERIFY_PAIR(KvType::Bf16, KvType::Q4_0);
   } else if (tk == KvType::Q8_0) {
-    if (tv == KvType::Bf16) INGINE_BATCH_VERIFY_PAIR(KvType::Q8_0, KvType::Bf16);
-    else if (tv == KvType::Q8_0) INGINE_BATCH_VERIFY_PAIR(KvType::Q8_0, KvType::Q8_0);
-    else INGINE_BATCH_VERIFY_PAIR(KvType::Q8_0, KvType::Q4_0);
+    if (tv == KvType::Bf16) OBLINFER_BATCH_VERIFY_PAIR(KvType::Q8_0, KvType::Bf16);
+    else if (tv == KvType::Q8_0) OBLINFER_BATCH_VERIFY_PAIR(KvType::Q8_0, KvType::Q8_0);
+    else OBLINFER_BATCH_VERIFY_PAIR(KvType::Q8_0, KvType::Q4_0);
   } else {
-    if (tv == KvType::Bf16) INGINE_BATCH_VERIFY_PAIR(KvType::Q4_0, KvType::Bf16);
-    else if (tv == KvType::Q8_0) INGINE_BATCH_VERIFY_PAIR(KvType::Q4_0, KvType::Q8_0);
-    else INGINE_BATCH_VERIFY_PAIR(KvType::Q4_0, KvType::Q4_0);
+    if (tv == KvType::Bf16) OBLINFER_BATCH_VERIFY_PAIR(KvType::Q4_0, KvType::Bf16);
+    else if (tv == KvType::Q8_0) OBLINFER_BATCH_VERIFY_PAIR(KvType::Q4_0, KvType::Q8_0);
+    else OBLINFER_BATCH_VERIFY_PAIR(KvType::Q4_0, KvType::Q4_0);
   }
   return cudaGetLastError();
 }
@@ -1415,17 +1415,17 @@ cudaError_t verify_four(const BatchAttnArgs& args, cudaStream_t stream) {
   const KvType tk = args.kv_type_k;
   const KvType tv = args.kv_type_v;
   if (tk == KvType::Bf16) {
-    if (tv == KvType::Bf16) INGINE_BATCH_VERIFY4(KvType::Bf16, KvType::Bf16);
-    else if (tv == KvType::Q8_0) INGINE_BATCH_VERIFY4(KvType::Bf16, KvType::Q8_0);
-    else INGINE_BATCH_VERIFY4(KvType::Bf16, KvType::Q4_0);
+    if (tv == KvType::Bf16) OBLINFER_BATCH_VERIFY4(KvType::Bf16, KvType::Bf16);
+    else if (tv == KvType::Q8_0) OBLINFER_BATCH_VERIFY4(KvType::Bf16, KvType::Q8_0);
+    else OBLINFER_BATCH_VERIFY4(KvType::Bf16, KvType::Q4_0);
   } else if (tk == KvType::Q8_0) {
-    if (tv == KvType::Bf16) INGINE_BATCH_VERIFY4(KvType::Q8_0, KvType::Bf16);
-    else if (tv == KvType::Q8_0) INGINE_BATCH_VERIFY4(KvType::Q8_0, KvType::Q8_0);
-    else INGINE_BATCH_VERIFY4(KvType::Q8_0, KvType::Q4_0);
+    if (tv == KvType::Bf16) OBLINFER_BATCH_VERIFY4(KvType::Q8_0, KvType::Bf16);
+    else if (tv == KvType::Q8_0) OBLINFER_BATCH_VERIFY4(KvType::Q8_0, KvType::Q8_0);
+    else OBLINFER_BATCH_VERIFY4(KvType::Q8_0, KvType::Q4_0);
   } else {
-    if (tv == KvType::Bf16) INGINE_BATCH_VERIFY4(KvType::Q4_0, KvType::Bf16);
-    else if (tv == KvType::Q8_0) INGINE_BATCH_VERIFY4(KvType::Q4_0, KvType::Q8_0);
-    else INGINE_BATCH_VERIFY4(KvType::Q4_0, KvType::Q4_0);
+    if (tv == KvType::Bf16) OBLINFER_BATCH_VERIFY4(KvType::Q4_0, KvType::Bf16);
+    else if (tv == KvType::Q8_0) OBLINFER_BATCH_VERIFY4(KvType::Q4_0, KvType::Q8_0);
+    else OBLINFER_BATCH_VERIFY4(KvType::Q4_0, KvType::Q4_0);
   }
   return cudaGetLastError();
 }
@@ -1436,17 +1436,17 @@ cudaError_t verify_mma(const BatchAttnArgs& args, cudaStream_t stream) {
   const KvType tk = args.kv_type_k;
   const KvType tv = args.kv_type_v;
   if (tk == KvType::Bf16) {
-    if (tv == KvType::Bf16) INGINE_BATCH_VERIFY_MMA(KvType::Bf16, KvType::Bf16);
-    else if (tv == KvType::Q8_0) INGINE_BATCH_VERIFY_MMA(KvType::Bf16, KvType::Q8_0);
-    else INGINE_BATCH_VERIFY_MMA(KvType::Bf16, KvType::Q4_0);
+    if (tv == KvType::Bf16) OBLINFER_BATCH_VERIFY_MMA(KvType::Bf16, KvType::Bf16);
+    else if (tv == KvType::Q8_0) OBLINFER_BATCH_VERIFY_MMA(KvType::Bf16, KvType::Q8_0);
+    else OBLINFER_BATCH_VERIFY_MMA(KvType::Bf16, KvType::Q4_0);
   } else if (tk == KvType::Q8_0) {
-    if (tv == KvType::Bf16) INGINE_BATCH_VERIFY_MMA(KvType::Q8_0, KvType::Bf16);
-    else if (tv == KvType::Q8_0) INGINE_BATCH_VERIFY_MMA(KvType::Q8_0, KvType::Q8_0);
-    else INGINE_BATCH_VERIFY_MMA(KvType::Q8_0, KvType::Q4_0);
+    if (tv == KvType::Bf16) OBLINFER_BATCH_VERIFY_MMA(KvType::Q8_0, KvType::Bf16);
+    else if (tv == KvType::Q8_0) OBLINFER_BATCH_VERIFY_MMA(KvType::Q8_0, KvType::Q8_0);
+    else OBLINFER_BATCH_VERIFY_MMA(KvType::Q8_0, KvType::Q4_0);
   } else {
-    if (tv == KvType::Bf16) INGINE_BATCH_VERIFY_MMA(KvType::Q4_0, KvType::Bf16);
-    else if (tv == KvType::Q8_0) INGINE_BATCH_VERIFY_MMA(KvType::Q4_0, KvType::Q8_0);
-    else INGINE_BATCH_VERIFY_MMA(KvType::Q4_0, KvType::Q4_0);
+    if (tv == KvType::Bf16) OBLINFER_BATCH_VERIFY_MMA(KvType::Q4_0, KvType::Bf16);
+    else if (tv == KvType::Q8_0) OBLINFER_BATCH_VERIFY_MMA(KvType::Q4_0, KvType::Q8_0);
+    else OBLINFER_BATCH_VERIFY_MMA(KvType::Q4_0, KvType::Q4_0);
   }
   return cudaGetLastError();
 }
@@ -1471,9 +1471,9 @@ cudaError_t batch_attention_store_k(const BatchAttnArgs& in, cudaStream_t stream
   const BatchAttnArgs args = normalised(in);
   if (!valid_core(args)) return cudaErrorInvalidValue;
   switch (args.kv_type_k) {
-    case KvType::Bf16: INGINE_BATCH_STORE(KvType::Bf16, 0); break;
-    case KvType::Q8_0: INGINE_BATCH_STORE(KvType::Q8_0, 0); break;
-    default: INGINE_BATCH_STORE(KvType::Q4_0, 0); break;
+    case KvType::Bf16: OBLINFER_BATCH_STORE(KvType::Bf16, 0); break;
+    case KvType::Q8_0: OBLINFER_BATCH_STORE(KvType::Q8_0, 0); break;
+    default: OBLINFER_BATCH_STORE(KvType::Q4_0, 0); break;
   }
   return cudaGetLastError();
 }
@@ -1482,9 +1482,9 @@ cudaError_t batch_attention_store_v(const BatchAttnArgs& in, cudaStream_t stream
   const BatchAttnArgs args = normalised(in);
   if (!valid_core(args)) return cudaErrorInvalidValue;
   switch (args.kv_type_v) {
-    case KvType::Bf16: INGINE_BATCH_STORE(KvType::Bf16, 1); break;
-    case KvType::Q8_0: INGINE_BATCH_STORE(KvType::Q8_0, 1); break;
-    default: INGINE_BATCH_STORE(KvType::Q4_0, 1); break;
+    case KvType::Bf16: OBLINFER_BATCH_STORE(KvType::Bf16, 1); break;
+    case KvType::Q8_0: OBLINFER_BATCH_STORE(KvType::Q8_0, 1); break;
+    default: OBLINFER_BATCH_STORE(KvType::Q4_0, 1); break;
   }
   return cudaGetLastError();
 }
@@ -1651,4 +1651,4 @@ void batch_attention_cpu(const BatchAttnArgs& in) {
   }
 }
 
-}  // namespace ingine::arch::qwen38::kernels
+}  // namespace oblinfer::arch::qwen38::kernels

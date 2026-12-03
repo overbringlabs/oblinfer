@@ -1,7 +1,7 @@
 // C++ mirrors of the Python engine's model data: weights.py (constants, visit plan, Weights/Layer/Experts),
 // model.py (State, Ablation, TAP_VISITS) and fast.py (projection layout, Buffers per call width).
 //
-// Tensors are ingine::Tensor views over device memory. Shape convention: Tensor::ne[] lists dimensions
+// Tensors are oblinfer::Tensor views over device memory. Shape convention: Tensor::ne[] lists dimensions
 // innermost first (ggml order), so a Python tensor of shape [a, b, c] has ne = {c, b, a}; every field
 // comment below gives the Python (row-major) shape. All tensors are contiguous unless noted.
 // `rm(data, dtype, {a, b, c})` builds a view from a Python-order shape.
@@ -10,7 +10,7 @@
 #include "core/arena.h"
 #include "core/tensor.h"
 
-#include "ingine/generator.h"
+#include "oblinfer/generator.h"
 
 #include <cuda_runtime.h>
 
@@ -20,7 +20,7 @@
 #include <utility>
 #include <vector>
 
-namespace ingine::model {
+namespace oblinfer::model {
 
 // ------------------------------------------------------------------------------------ weights.py constants
 
@@ -361,4 +361,4 @@ struct Buffers {
   std::vector<const float*> blocks(int l, int p) const;
 };
 
-}  // namespace ingine::model
+}  // namespace oblinfer::model

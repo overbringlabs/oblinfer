@@ -1,6 +1,6 @@
 // The vision tower with the checkpoint's weights against transformers (goldens of tools/vision_ref.py, FP32
 // arithmetic): embeddings, the residual stream after layers 0, 11 and 22 and the projector output of every
-// fixture. The tolerance of the output is transformers' own BF16 error (stored with each golden): ingine,
+// fixture. The tolerance of the output is transformers' own BF16 error (stored with each golden): oblinfer,
 // with BF16 matrix operands but an FP32 residual stream, must be at least as close to FP32. Also query
 // chunking and timings. Needs the model directory (skipped without it) and about 1.5 GB of GPU memory.
 #include "common/test_util.h"
@@ -19,11 +19,11 @@
 #include <string>
 #include <vector>
 
-using namespace ingine::test;
+using namespace oblinfer::test;
 namespace fs = std::filesystem;
-namespace image = ingine::image;
-using ingine::model::VISION_OUT;
-using ingine::model::VisionEncoder;
+namespace image = oblinfer::image;
+using oblinfer::model::VISION_OUT;
+using oblinfer::model::VisionEncoder;
 
 namespace {
 
@@ -36,10 +36,10 @@ void expect(bool ok, const char* what) {
   }
 }
 
-const fs::path kGolden = fs::path(INGINE_GOLDEN_DIR) / "vision";
+const fs::path kGolden = fs::path(OBLINFER_GOLDEN_DIR) / "vision";
 
 template <class T>
-std::vector<T> read_tensor(const ingine::SafetensorsFile& file, const char* name) {
+std::vector<T> read_tensor(const oblinfer::SafetensorsFile& file, const char* name) {
   const std::vector<std::byte> raw = file.read(name);
   std::vector<T> out(raw.size() / sizeof(T));
   std::memcpy(out.data(), raw.data(), out.size() * sizeof(T));
@@ -64,7 +64,7 @@ Error error_of(const float* got, const float* ref, std::size_t n) {
   return {std::sqrt(d2 / r2), gr / std::sqrt(g2 * r2)};
 }
 
-std::vector<float> rows_of(const ingine::DeviceBuffer& out, int tokens) {
+std::vector<float> rows_of(const oblinfer::DeviceBuffer& out, int tokens) {
   std::vector<std::uint16_t> bits(std::size_t(tokens) * VISION_OUT);
   out.copy_to_host(bits.data(), bits.size() * 2);
   std::vector<float> v(bits.size());
@@ -82,7 +82,7 @@ double seconds_since(std::chrono::steady_clock::time_point t) {
 void test_fixture(VisionEncoder& encoder, cudaStream_t stream, const fs::path& file) {
   const fs::path golden_path = kGolden / (file.stem().string() + ".safetensors");
   if (!fs::exists(golden_path)) return;
-  const ingine::SafetensorsFile golden(golden_path);
+  const oblinfer::SafetensorsFile golden(golden_path);
   // the reference's own pixels when the golden has them (the decoder is tested in tests/image)
   std::vector<std::uint8_t> rgb;
   int height = 0, width = 0;
@@ -104,13 +104,13 @@ void test_fixture(VisionEncoder& encoder, cudaStream_t stream, const fs::path& f
   std::map<int, std::vector<float>> states;
   encoder.observer = [&](int stage, const float* h, int n) {
     if (stage != -1 && stage != 0 && stage != 11 && stage != 22) return;
-    INGINE_TEST_CUDA(cudaStreamSynchronize(stream));
+    OBLINFER_TEST_CUDA(cudaStreamSynchronize(stream));
     std::vector<float> v(std::size_t(n) * 1024);
-    INGINE_TEST_CUDA(cudaMemcpy(v.data(), h, v.size() * 4, cudaMemcpyDeviceToHost));
+    OBLINFER_TEST_CUDA(cudaMemcpy(v.data(), h, v.size() * 4, cudaMemcpyDeviceToHost));
     states[stage] = std::move(v);
   };
   const auto start = std::chrono::steady_clock::now();
-  const ingine::DeviceBuffer out = encoder.encode(rgb.data(), height, width);
+  const oblinfer::DeviceBuffer out = encoder.encode(rgb.data(), height, width);
   const double seconds = seconds_since(start);
   encoder.observer = nullptr;
   const std::vector<float> got = rows_of(out, tokens);
@@ -156,7 +156,7 @@ void test_fixture(VisionEncoder& encoder, cudaStream_t stream, const fs::path& f
 // a hundredfold by its last layer, so the outputs are compared through the FP32 reference: each stays as
 // close to it as the other.
 void test_chunking(VisionEncoder& encoder, cudaStream_t stream) {
-  const ingine::SafetensorsFile golden(kGolden / "medium_720x680.safetensors");
+  const oblinfer::SafetensorsFile golden(kGolden / "medium_720x680.safetensors");
   const std::vector<std::int32_t> keep = read_tensor<std::int32_t>(golden, "rows");
   const std::vector<float> ref = read_tensor<float>(golden, "image_embeds");
   const std::vector<float> bf16 = read_tensor<float>(golden, "bf16_error");
@@ -167,9 +167,9 @@ void test_chunking(VisionEncoder& encoder, cudaStream_t stream) {
     states.clear();
     encoder.observer = [&](int stage, const float* h, int n) {
       if (stage != 0 && stage != 22) return;
-      INGINE_TEST_CUDA(cudaStreamSynchronize(stream));
+      OBLINFER_TEST_CUDA(cudaStreamSynchronize(stream));
       std::vector<float> v(std::size_t(n) * 1024);
-      INGINE_TEST_CUDA(cudaMemcpy(v.data(), h, v.size() * 4, cudaMemcpyDeviceToHost));
+      OBLINFER_TEST_CUDA(cudaMemcpy(v.data(), h, v.size() * 4, cudaMemcpyDeviceToHost));
       states[stage] = std::move(v);
     };
     std::vector<float> out = rows_of(encoder.encode(img.rgb.data(), img.height, img.width), img.tokens());
@@ -207,7 +207,7 @@ void timings(VisionEncoder& encoder) {
     std::vector<std::uint8_t> rgb(std::size_t(side) * side * 3);
     for (auto& v : rgb) v = std::uint8_t(rng.next() & 0xFF);
     std::size_t free_bytes = 0, total = 0;
-    INGINE_TEST_CUDA(cudaMemGetInfo(&free_bytes, &total));
+    OBLINFER_TEST_CUDA(cudaMemGetInfo(&free_bytes, &total));
     const std::size_t need = encoder.workspace_bytes(side, side);
     if (free_bytes < need + (std::size_t(512) << 20)) {
       std::printf("info: %dx%d skipped (%zu MiB free, %zu MiB of workspace)\n", side, side, free_bytes >> 20, need >> 20);
@@ -225,19 +225,19 @@ void timings(VisionEncoder& encoder) {
 
 int main() {
   if (skip_without_gpu()) return kSkip;
-  const fs::path model_dir = INGINE_MODEL_DIR;
+  const fs::path model_dir = OBLINFER_MODEL_DIR;
   if (!fs::exists(model_dir / "model.safetensors.index.json")) {
     std::printf("skip: no model in %s\n", model_dir.c_str());
     return kSkip;
   }
   std::size_t free_bytes = 0, total = 0;
-  INGINE_TEST_CUDA(cudaMemGetInfo(&free_bytes, &total));
+  OBLINFER_TEST_CUDA(cudaMemGetInfo(&free_bytes, &total));
   if (free_bytes < (std::size_t(2) << 30)) {
     std::printf("skip: %zu MiB of GPU memory free, 2048 needed\n", free_bytes >> 20);
     return kSkip;
   }
   cudaStream_t stream = nullptr;
-  INGINE_TEST_CUDA(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+  OBLINFER_TEST_CUDA(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
   {
     const auto start = std::chrono::steady_clock::now();
     VisionEncoder encoder(model_dir, stream);
@@ -250,7 +250,7 @@ int main() {
     test_chunking(encoder, stream);
     timings(encoder);
   }
-  INGINE_TEST_CUDA(cudaStreamDestroy(stream));
+  OBLINFER_TEST_CUDA(cudaStreamDestroy(stream));
   if (failures) {
     std::fprintf(stderr, "%d failure(s)\n", failures);
     return 1;

@@ -1,4 +1,4 @@
-// Prefill kernels (new for ingine): the pieces of model.Model.prefill for a chunk of T tokens that the decode
+// Prefill kernels (new for oblinfer): the pieces of model.Model.prefill for a chunk of T tokens that the decode
 // kernels do not cover. Launchers are raw-pointer, run on `stream`, never allocate or synchronise. Shapes are
 // row-major (Python order). H = 2304; positions of chunk row t are pos0 + t.
 #pragma once
@@ -10,7 +10,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace ingine::kernels::prefill {
+namespace oblinfer::kernels::prefill {
 
 inline constexpr int kHidden = 2304;
 inline constexpr int kHeads = 24, kKvHeads = 8, kHeadDim = 128, kRel = 16, kRelExtent = 1024;
@@ -162,7 +162,7 @@ struct MoeWork {
   int* offs_split = nullptr;  // [1] pairs of experts < split (the 64/64 hop's owned-count boundary)
 };
 // (token, expert) pairs per grouped-GEMM tile: 32 for small chunks (few pairs per expert: deeper weight
-// prefetch), 128 otherwise. INGINE_MOE_TILE_ROWS (32 or 128) overrides it (benchmarks).
+// prefetch), 128 otherwise. OBLINFER_MOE_TILE_ROWS (32 or 128) overrides it (benchmarks).
 int moe_tile_rows(int T);
 inline int moe_max_tiles(int T) { return (T * kTopK + moe_tile_rows(T) - 1) / moe_tile_rows(T) + kExperts; }
 // tile-list capacity for every chunk size up to max_T
@@ -249,4 +249,4 @@ void store_tap(const float* x, int T, __nv_bfloat16* out, int64_t out_stride, cu
 // as weights.dequant (bf16(fp8 * scale[v])); x bf16 [H].
 void head_logits(const __nv_bfloat16* x, const void* w, const float* scale, int V, float* out, cudaStream_t stream);
 
-}  // namespace ingine::kernels::prefill
+}  // namespace oblinfer::kernels::prefill

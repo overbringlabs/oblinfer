@@ -9,7 +9,7 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
-namespace ingine::vision::qwen3vl {
+namespace oblinfer::vision::qwen3vl {
 
 class Bf16Gemm {
  public:
@@ -27,4 +27,4 @@ class Bf16Gemm {
   Impl* impl_;
 };
 
-}  // namespace ingine::vision::qwen3vl
+}  // namespace oblinfer::vision::qwen3vl

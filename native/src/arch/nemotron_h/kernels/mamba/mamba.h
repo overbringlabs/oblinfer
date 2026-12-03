@@ -6,7 +6,7 @@
 
 #include <cuda_runtime.h>
 
-namespace ingine::arch::nemotron_h::kernels {
+namespace oblinfer::arch::nemotron_h::kernels {
 
 struct MambaShape {
   int hidden = 0;      // residual width, in_proj input and out_proj output
@@ -74,4 +74,4 @@ inline MambaPrefillArgs prefill_args(const MambaCommon& c) {
 void mamba_step(const MambaStepArgs& args, cudaStream_t stream);
 void mamba_prefill(const MambaPrefillArgs& args, cudaStream_t stream);
 
-}  // namespace ingine::arch::nemotron_h::kernels
+}  // namespace oblinfer::arch::nemotron_h::kernels

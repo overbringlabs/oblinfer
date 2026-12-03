@@ -11,12 +11,12 @@
 #include <string>
 #include <string_view>
 
-namespace ingine::text::test {
+namespace oblinfer::text::test {
 
 inline constexpr int kSkip = 77;
 
 inline nlohmann::ordered_json load_golden(const char* name) {
-  const std::filesystem::path path = std::filesystem::path(INGINE_GOLDEN_DIR) / "text" / name;
+  const std::filesystem::path path = std::filesystem::path(OBLINFER_GOLDEN_DIR) / "text" / name;
   std::ifstream in(path, std::ios::binary);
   if (!in) {
     std::fprintf(stderr, "missing golden %s (run tools/goldens_text.py)\n", path.c_str());
@@ -29,8 +29,8 @@ inline nlohmann::ordered_json load_golden(const char* name) {
 
 // Model directory with tokenizer.json and chat_template.jinja, or empty (test skipped).
 inline std::filesystem::path model_dir() {
-  std::filesystem::path dir = INGINE_MODEL_DIR;
-  if (const char* env = std::getenv("INGINE_MODEL_DIR"); env != nullptr && *env) dir = env;
+  std::filesystem::path dir = OBLINFER_MODEL_DIR;
+  if (const char* env = std::getenv("OBLINFER_MODEL_DIR"); env != nullptr && *env) dir = env;
   if (!std::filesystem::exists(dir / "tokenizer.json") || !std::filesystem::exists(dir / "chat_template.jinja")) {
     std::printf("skip: no tokenizer.json/chat_template.jinja in %s\n", dir.c_str());
     return {};
@@ -57,4 +57,4 @@ struct Checker {
   }
 };
 
-}  // namespace ingine::text::test
+}  // namespace oblinfer::text::test

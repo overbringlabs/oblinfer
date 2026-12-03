@@ -10,8 +10,8 @@
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Release",
         "CMAKE_CUDA_ARCHITECTURES": "120a",
-        "INGINE_BUILD_APPS": "ON",
-        "INGINE_BUILD_TESTS": "OFF"
+        "OBLINFER_BUILD_APPS": "ON",
+        "OBLINFER_BUILD_TESTS": "OFF"
       }
     },
     {
@@ -19,7 +19,7 @@
       "displayName": "Release binaries and tests",
       "inherits": "release",
       "cacheVariables": {
-        "INGINE_BUILD_TESTS": "ON"
+        "OBLINFER_BUILD_TESTS": "ON"
       }
     },
     {

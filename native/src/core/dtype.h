@@ -1,11 +1,11 @@
-// Adapted from fngine (github.com/satellitedown/fngine, Apache-2.0) for ingine.
+// Adapted from fngine (github.com/satellitedown/fngine, Apache-2.0) for oblinfer.
 // Modified for fngine from cinference:src/core/dtype.h @ 383e5db. See NOTICE.
 #pragma once
 
 #include <cstddef>
 #include <cstdint>
 
-namespace ingine {
+namespace oblinfer {
 
 enum class DType : std::uint8_t {
     BF16       = 0,
@@ -21,4 +21,4 @@ enum class DType : std::uint8_t {
 std::size_t dtype_size(DType dtype);
 const char* dtype_name(DType dtype);
 
-} // namespace ingine
+} // namespace oblinfer

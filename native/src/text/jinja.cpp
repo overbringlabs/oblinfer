@@ -1,4 +1,4 @@
-// Adapted from fngine (github.com/satellitedown/fngine, Apache-2.0) for ingine.
+// Adapted from fngine (github.com/satellitedown/fngine, Apache-2.0) for oblinfer.
 #include "text/jinja.h"
 
 #include <jinja/lexer.h>
@@ -8,7 +8,7 @@
 #include <cstdint>
 #include <limits>
 
-namespace ingine::text {
+namespace oblinfer::text {
 namespace {
 
 // Thrown by raise_exception. Deliberately not a std::exception: the interpreter decorates every
@@ -84,4 +84,4 @@ std::string JinjaTemplate::render(const nlohmann::ordered_json& input) const {
   }
 }
 
-}  // namespace ingine::text
+}  // namespace oblinfer::text

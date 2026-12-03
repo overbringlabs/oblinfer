@@ -19,7 +19,7 @@
 #include <string>
 #include <vector>
 
-namespace ingine::arch::qwen35moe {
+namespace oblinfer::arch::qwen35moe {
 
 class Decoder;
 class MtpDrafter;
@@ -46,4 +46,4 @@ bool prefill(Decoder& decoder, const int* ids, int n, int pos, const std::vector
 bool prefill_last(Decoder& decoder, const int* ids, int n, int pos, std::vector<float>* logits,
                   std::string* error, MtpDrafter* drafter = nullptr);
 
-}  // namespace ingine::arch::qwen35moe
+}  // namespace oblinfer::arch::qwen35moe

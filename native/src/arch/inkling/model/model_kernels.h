@@ -10,7 +10,7 @@
 
 #include <cstdint>
 
-namespace ingine::model {
+namespace oblinfer::model {
 
 // dst[r * dst_stride + c] = bf16(src[r * cols + c]) (round to nearest even, torch copy_ to BF16).
 void f32_to_bf16_rows(const float* src, int rows, int cols, __nv_bfloat16* dst, std::int64_t dst_stride,
@@ -126,4 +126,4 @@ void loopcd_answer_flags(const std::int64_t* tokens, int m, std::int32_t* answer
 // Host helper: whether the next token after `tokens` lies inside an answer/tool block (INKLING2_MARKERS).
 bool loopcd_in_answer(const std::int32_t* tokens, std::size_t n);
 
-}  // namespace ingine::model
+}  // namespace oblinfer::model

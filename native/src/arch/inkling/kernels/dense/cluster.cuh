@@ -10,7 +10,7 @@
 #include <string>
 #include <utility>
 
-namespace ingine::kernels::dense {
+namespace oblinfer::kernels::dense {
 
 // Host-side argument check (replaces TORCH_CHECK).
 inline void require(bool ok, const char* what) {
@@ -75,4 +75,4 @@ void launch_ex(void (*kernel)(KArgs...), dim3 grid, int block, int smem, int cl,
   CUDA_CHECK(cudaLaunchKernelEx(&cfg, kernel, std::forward<Args>(args)...));
 }
 
-}  // namespace ingine::kernels::dense
+}  // namespace oblinfer::kernels::dense

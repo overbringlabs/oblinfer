@@ -6,7 +6,7 @@
 
 #include <cuda_runtime.h>
 
-namespace ingine::arch::nemotron_h::kernels {
+namespace oblinfer::arch::nemotron_h::kernels {
 
 inline constexpr int NH_ATTN_HEADS = 32;
 inline constexpr int NH_KV_HEADS = 2;
@@ -50,4 +50,4 @@ struct AttnArgs {
 // Returns false without touching the cache when position >= max_pos or the cache band cannot hold the new row.
 bool decode_attn(const AttnArgs& args, cudaStream_t stream);
 
-}  // namespace ingine::arch::nemotron_h::kernels
+}  // namespace oblinfer::arch::nemotron_h::kernels

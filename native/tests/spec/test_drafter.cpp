@@ -4,7 +4,7 @@
 // maximum, -inf outside 1024 candidates, conf = 1 / sum exp(l - max)), sampled drafts are reproducible per
 // seed, and the shortlist head proposes only its ranked tokens and the noted context tokens.
 //
-// INGINE_BENCH=1 runs a timing instead (about 4 GB of GPU memory): the round transition (Drafter::advance:
+// OBLINFER_BENCH=1 runs a timing instead (about 4 GB of GPU memory): the round transition (Drafter::advance:
 // small commit + draft) at the full vocabulary with random weights for the target's embedding and
 // unembedding, at context lengths 2K / 20K / 70K, with the L2 flushed between rounds as a verify call does.
 #include "common/test_util.h"
@@ -19,10 +19,10 @@
 #include <filesystem>
 #include <vector>
 
-using namespace ingine::test;
-using ingine::DeviceBuffer;
-using ingine::DType;
-namespace model = ingine::model;
+using namespace oblinfer::test;
+using oblinfer::DeviceBuffer;
+using oblinfer::DType;
+namespace model = oblinfer::model;
 
 namespace {
 
@@ -45,11 +45,11 @@ struct DraftOut {
 };
 
 DraftOut fetch(const model::Drafter::Draft& d, cudaStream_t s) {
-  INGINE_TEST_CUDA(cudaStreamSynchronize(s));
+  OBLINFER_TEST_CUDA(cudaStreamSynchronize(s));
   DraftOut o{std::vector<int32_t>(7), std::vector<float>(size_t(7) * V), std::vector<float>(7)};
-  INGINE_TEST_CUDA(cudaMemcpy(o.tokens.data(), d.tokens, 7 * 4, cudaMemcpyDeviceToHost));
-  INGINE_TEST_CUDA(cudaMemcpy(o.logits.data(), d.logits, size_t(7) * V * 4, cudaMemcpyDeviceToHost));
-  INGINE_TEST_CUDA(cudaMemcpy(o.conf.data(), d.conf, 7 * 4, cudaMemcpyDeviceToHost));
+  OBLINFER_TEST_CUDA(cudaMemcpy(o.tokens.data(), d.tokens, 7 * 4, cudaMemcpyDeviceToHost));
+  OBLINFER_TEST_CUDA(cudaMemcpy(o.logits.data(), d.logits, size_t(7) * V * 4, cudaMemcpyDeviceToHost));
+  OBLINFER_TEST_CUDA(cudaMemcpy(o.conf.data(), d.conf, 7 * 4, cudaMemcpyDeviceToHost));
   return o;
 }
 
@@ -106,9 +106,9 @@ int bench(const std::filesystem::path& dir, cudaStream_t stream) {
     u16.copy_from_host(host.data(), host.size() * 2);
     auto& q = w.storage.emplace_back(host.size());
     auto& sc = w.storage.emplace_back(std::size_t(BV) * 4);
-    ingine::kernels::dense::fp8_rows(static_cast<const __nv_bfloat16*>(u16.p), BV, H, q.p, static_cast<float*>(sc.p),
+    oblinfer::kernels::dense::fp8_rows(static_cast<const __nv_bfloat16*>(u16.p), BV, H, q.p, static_cast<float*>(sc.p),
                                      nullptr);
-    INGINE_TEST_CUDA(cudaDeviceSynchronize());
+    OBLINFER_TEST_CUDA(cudaDeviceSynchronize());
     w.embed = model::rm(w.storage[0].p, DType::BF16, {BV, H});
     w.embed_norm = model::rm(w.storage[1].p, DType::FP32, {H});
     w.unembed.w = model::rm(w.storage[2].p, DType::FP8_E4M3FN, {BV, H});
@@ -124,7 +124,7 @@ int bench(const std::filesystem::path& dir, cudaStream_t stream) {
 
   model::Drafter d(dir, w, BCTX, stream);
   d.capture();
-  ingine::kernels::draft::RoundInputs in;
+  oblinfer::kernels::draft::RoundInputs in;
   in.nwidths = 1;
   in.widths[0] = 8;
   in.taps[0] = d_feats.get();
@@ -137,7 +137,7 @@ int bench(const std::filesystem::path& dir, cudaStream_t stream) {
   {
     std::vector<std::uint8_t> ranked(BV, 0);
     int taken = 0;
-    for (const std::uint32_t t : ingine::kernels::draft::draft_shortlist_ranks())
+    for (const std::uint32_t t : oblinfer::kernels::draft::draft_shortlist_ranks())
       if (taken < model::Drafter::SHORTLIST_ROWS && t < std::uint32_t(BV) && !ranked[t]) ranked[t] = 1, ++taken;
     std::vector<std::int32_t> extra;
     for (int t = 0; t < BV && extra.size() < 4000; ++t)
@@ -152,18 +152,18 @@ int bench(const std::filesystem::path& dir, cudaStream_t stream) {
       int P = len;
       d.draft(17, P, T);
       std::vector<cudaEvent_t> ev(2 * ROUNDS);
-      for (auto& e : ev) INGINE_TEST_CUDA(cudaEventCreate(&e));
+      for (auto& e : ev) OBLINFER_TEST_CUDA(cudaEventCreate(&e));
       for (int i = 0; i < ROUNDS; ++i) {
-        INGINE_TEST_CUDA(cudaMemsetAsync(junk.get(), i, flush_bytes, stream));
-        INGINE_TEST_CUDA(cudaEventRecord(ev[2 * i], stream));
+        OBLINFER_TEST_CUDA(cudaMemsetAsync(junk.get(), i, flush_bytes, stream));
+        OBLINFER_TEST_CUDA(cudaEventRecord(ev[2 * i], stream));
         d.advance(P);
-        INGINE_TEST_CUDA(cudaEventRecord(ev[2 * i + 1], stream));
+        OBLINFER_TEST_CUDA(cudaEventRecord(ev[2 * i + 1], stream));
         d.advanced(3);
         P += 3;
       }
-      INGINE_TEST_CUDA(cudaStreamSynchronize(stream));
+      OBLINFER_TEST_CUDA(cudaStreamSynchronize(stream));
       std::vector<float> ms(ROUNDS);
-      for (int i = 0; i < ROUNDS; ++i) INGINE_TEST_CUDA(cudaEventElapsedTime(&ms[i], ev[2 * i], ev[2 * i + 1]));
+      for (int i = 0; i < ROUNDS; ++i) OBLINFER_TEST_CUDA(cudaEventElapsedTime(&ms[i], ev[2 * i], ev[2 * i + 1]));
       for (auto& e : ev) cudaEventDestroy(e);
       std::sort(ms.begin(), ms.end());
       double mean = 0;
@@ -183,20 +183,20 @@ int bench(const std::filesystem::path& dir, cudaStream_t stream) {
 
 int main() {
   if (skip_without_gpu()) return kSkip;
-  const std::filesystem::path dir = INGINE_MODEL_DIR;
+  const std::filesystem::path dir = OBLINFER_MODEL_DIR;
   if (!std::filesystem::exists(dir / "mtp.safetensors")) {
     std::printf("skip: %s/mtp.safetensors not found\n", dir.c_str());
     return kSkip;
   }
   size_t free_b = 0, total_b = 0;
-  INGINE_TEST_CUDA(cudaMemGetInfo(&free_b, &total_b));
+  OBLINFER_TEST_CUDA(cudaMemGetInfo(&free_b, &total_b));
   if (free_b < (size_t(2) << 30)) {
     std::printf("skip: %.2f GB of GPU memory free, the test needs 2 GB\n", double(free_b) / (1 << 30));
     return kSkip;
   }
   cudaStream_t stream;
-  INGINE_TEST_CUDA(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
-  if (const char* on = std::getenv("INGINE_BENCH"); on && *on == '1') return bench(dir, stream);
+  OBLINFER_TEST_CUDA(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+  if (const char* on = std::getenv("OBLINFER_BENCH"); on && *on == '1') return bench(dir, stream);
 
   // synthetic target: embedding, its norm, FP8-row unembedding of V tokens
   Rng r(5);
@@ -216,9 +216,9 @@ int main() {
     u16.copy_from_host(unembed.data(), unembed.size() * 2);
     auto& q = w.storage.emplace_back(unembed.size());
     auto& sc = w.storage.emplace_back(size_t(V) * 4);
-    ingine::kernels::dense::fp8_rows(static_cast<const __nv_bfloat16*>(u16.p), V, H, q.p, static_cast<float*>(sc.p),
+    oblinfer::kernels::dense::fp8_rows(static_cast<const __nv_bfloat16*>(u16.p), V, H, q.p, static_cast<float*>(sc.p),
                                      nullptr);
-    INGINE_TEST_CUDA(cudaDeviceSynchronize());
+    OBLINFER_TEST_CUDA(cudaDeviceSynchronize());
     w.embed = model::rm(w.storage[0].p, DType::BF16, {V, H});
     w.embed_norm = model::rm(w.storage[1].p, DType::FP32, {H});
     w.unembed.w = model::rm(w.storage[2].p, DType::FP8_E4M3FN, {V, H});
@@ -240,7 +240,7 @@ int main() {
   std::vector<std::int32_t> outside;
   {
     int taken = 0;
-    for (const std::uint32_t t : ingine::kernels::draft::draft_shortlist_ranks())
+    for (const std::uint32_t t : oblinfer::kernels::draft::draft_shortlist_ranks())
       if (taken < SHORT && t < std::uint32_t(V) && !ranked[t]) ranked[t] = 1, ++taken;
     for (int t = 0; t < V; ++t)
       if (!ranked[t]) outside.push_back(t);
@@ -290,7 +290,7 @@ int main() {
       d.commit(d_taps.get(), acc + 1, rows);
       const DraftOut host_path = fetch(d.draft(next, rows + acc + 1, 0.f), stream);
       commit_a();
-      ingine::kernels::draft::RoundInputs in;
+      oblinfer::kernels::draft::RoundInputs in;
       in.nwidths = 3;
       for (int i = 0; i < 3; ++i) {
         in.widths[i] = widths[i];
@@ -337,7 +337,7 @@ int main() {
           theirs(outside.rbegin(), outside.rend());
       auto move = [&](uint8_t* to, const uint8_t* from) {
         for (const model::Drafter::Region& r : d.checkpoint_regions(rows))
-          INGINE_TEST_CUDA(cudaMemcpyAsync(to + r.offset, from + r.offset, r.bytes, cudaMemcpyDeviceToDevice, stream));
+          OBLINFER_TEST_CUDA(cudaMemcpyAsync(to + r.offset, from + r.offset, r.bytes, cudaMemcpyDeviceToDevice, stream));
       };
       d.reset();
       commit_b();
@@ -395,7 +395,7 @@ int main() {
     for (int t : s3.tokens) std::printf(" %d", t);
     std::printf("\n");
   }
-  INGINE_TEST_CUDA(cudaStreamDestroy(stream));
+  OBLINFER_TEST_CUDA(cudaStreamDestroy(stream));
   std::printf("%s: %d failure(s)\n", g_failures ? "FAILED" : "OK", g_failures);
   return g_failures ? 1 : 0;
 }

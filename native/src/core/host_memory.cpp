@@ -1,4 +1,4 @@
-// Adapted from fngine (github.com/satellitedown/fngine, Apache-2.0) for ingine.
+// Adapted from fngine (github.com/satellitedown/fngine, Apache-2.0) for oblinfer.
 #include "core/host_memory.h"
 
 #include <cuda_runtime.h>
@@ -14,7 +14,7 @@
 
 #include <sys/mman.h>
 
-namespace ingine {
+namespace oblinfer {
 namespace {
 
 std::size_t align_huge(std::size_t bytes) {
@@ -172,4 +172,4 @@ std::uint64_t mem_available_bytes() {
     return 0;
 }
 
-} // namespace ingine
+} // namespace oblinfer

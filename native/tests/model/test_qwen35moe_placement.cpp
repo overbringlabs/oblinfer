@@ -8,7 +8,7 @@
 #include <string>
 #include <vector>
 
-namespace qwen = ingine::arch::qwen35moe;
+namespace qwen = oblinfer::arch::qwen35moe;
 
 #define CHECK(cond)                                                                  \
   do {                                                                               \

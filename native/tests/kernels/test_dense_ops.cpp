@@ -10,8 +10,8 @@
 #include <cstdio>
 #include <vector>
 
-using namespace ingine::test;
-namespace dense = ingine::kernels::dense;
+using namespace oblinfer::test;
+namespace dense = oblinfer::kernels::dense;
 
 namespace {
 
@@ -86,7 +86,7 @@ int cuda_cases() {
     std::printf("FAIL gemv launch\n");
     return 1;
   }
-  INGINE_TEST_CUDA(cudaStreamSynchronize(nullptr));
+  OBLINFER_TEST_CUDA(cudaStreamSynchronize(nullptr));
   bool ok = close("cuda gemv_bf16", dy.download(), ref, 1e-5);
 
   // RMSNorm on the device.
@@ -104,7 +104,7 @@ int cuda_cases() {
     std::printf("FAIL rms launch\n");
     return 1;
   }
-  INGINE_TEST_CUDA(cudaStreamSynchronize(nullptr));
+  OBLINFER_TEST_CUDA(cudaStreamSynchronize(nullptr));
   ok &= close("cuda rms_norm", dny.download(), nref, 1e-5);
 
   // Embedding row lookup against the table itself.
@@ -118,7 +118,7 @@ int cuda_cases() {
     std::printf("FAIL embedding launch\n");
     return 1;
   }
-  INGINE_TEST_CUDA(cudaStreamSynchronize(nullptr));
+  OBLINFER_TEST_CUDA(cudaStreamSynchronize(nullptr));
   std::vector<double> eref(n);
   for (int i = 0; i < n; ++i) eref[i] = double(__bfloat162float(table[std::size_t(17) * n + i]));
   ok &= close("cuda embedding_row", de.download(), eref, 1e-7);

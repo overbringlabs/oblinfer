@@ -9,7 +9,7 @@
 #include <span>
 #include <string>
 
-namespace ingine::serve {
+namespace oblinfer::serve {
 namespace {
 
 struct Bound {
@@ -310,4 +310,4 @@ Json delta_json(const text::Delta& d) {
 
 std::string dump(const Json& value) { return value.dump(-1, ' ', false, Json::error_handler_t::replace); }
 
-}  // namespace ingine::serve
+}  // namespace oblinfer::serve

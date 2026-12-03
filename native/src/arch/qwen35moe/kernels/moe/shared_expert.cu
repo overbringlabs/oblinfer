@@ -5,7 +5,7 @@
 #include <cmath>
 #include <cstddef>
 
-namespace ingine::arch::qwen35moe::kernels {
+namespace oblinfer::arch::qwen35moe::kernels {
 namespace {
 
 // 128-thread blocks, one row per warp: 128 blocks for the 512-wide gate/up and 512 for the 2048-wide down.
@@ -64,7 +64,7 @@ __device__ __forceinline__ void deq4w(std::uint32_t word, const std::uint32_t*, 
       : "=r"(out[0]), "=r"(out[1]), "=r"(out[2]), "=r"(out[3])
       : "r"(word));
 }
-#define INGINE_SHARED_E2M1_TABLE(name) const std::uint32_t* const lut = nullptr
+#define OBLINFER_SHARED_E2M1_TABLE(name) const std::uint32_t* const lut = nullptr
 #else
 __device__ __forceinline__ void deq4w(std::uint32_t word, const std::uint32_t* lut, std::uint32_t* out) {
   out[0] = lut[word & 0xFFu];
@@ -83,7 +83,7 @@ __device__ __forceinline__ void init_e2m1_lut(std::uint32_t* lut) {
   }
 }
 
-#define INGINE_SHARED_E2M1_TABLE(name)                                                                   \
+#define OBLINFER_SHARED_E2M1_TABLE(name)                                                                   \
   __shared__ std::uint32_t name[256];                                                                    \
   init_e2m1_lut(name);                                                                                   \
   __syncthreads();                                                                                       \
@@ -96,7 +96,7 @@ __device__ __forceinline__ void init_e2m1_lut(std::uint32_t* lut) {
 // same x, and the down step needs it as a factor. The up projection never leaves registers, so the caller's
 // `scratch_up` is unused here and slot 0 of it carries the scalar across the two launches.
 __global__ __launch_bounds__(kThreads) void shared_gate_up_kernel(const SharedExpertArgs args) {
-  INGINE_SHARED_E2M1_TABLE(s_lut);
+  OBLINFER_SHARED_E2M1_TABLE(s_lut);
   const int lane = threadIdx.x & 31;
   if (blockIdx.x == kGateBlocks) {
     __shared__ float s_part[kWarps];
@@ -150,7 +150,7 @@ __global__ __launch_bounds__(kThreads) void shared_gate_up_kernel(const SharedEx
 
 // y[r] = sigmoid(gate_weight·x) * down_scale2 * down_r·h, with h kept in the scratch the step above wrote.
 __global__ __launch_bounds__(kThreads) void shared_down_kernel(const SharedExpertArgs args) {
-  INGINE_SHARED_E2M1_TABLE(s_lut);
+  OBLINFER_SHARED_E2M1_TABLE(s_lut);
   const float gate = args.scratch_up[0];
   const int row = blockIdx.x * kDownRowsPerBlock + (threadIdx.x >> 5);
   const int lane = threadIdx.x & 31;
@@ -268,4 +268,4 @@ cudaError_t shared_expert(const SharedExpertArgs& args, cudaStream_t stream) {
   return cudaGetLastError();
 }
 
-}  // namespace ingine::arch::qwen35moe::kernels
+}  // namespace oblinfer::arch::qwen35moe::kernels

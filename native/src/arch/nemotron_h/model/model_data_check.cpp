@@ -7,7 +7,7 @@
 
 namespace {
 
-using namespace ingine::arch::nemotron_h;
+using namespace oblinfer::arch::nemotron_h;
 
 // Walks a shape's three slot tables against LAYER_KIND and checks that each kind's slots are dense and exclusive.
 template <class S>

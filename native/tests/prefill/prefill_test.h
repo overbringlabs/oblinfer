@@ -8,7 +8,7 @@
 #include <cstring>
 #include <vector>
 
-namespace ingine::test::prefill {
+namespace oblinfer::test::prefill {
 
 inline uint16_t bf16_bits(float f) {
   const __nv_bfloat16 b = float_to_bf16(f);
@@ -68,4 +68,4 @@ inline bool check_close(const char* what, const std::vector<float>& got, const s
   return check_close(what, got, ref, rel, std::vector<double>(got.size(), abs), max_report);
 }
 
-}  // namespace ingine::test::prefill
+}  // namespace oblinfer::test::prefill

@@ -12,7 +12,7 @@
 
 #include "arch/qwen35moe/kernels/moe/moe_apply.h"
 
-namespace ingine::arch::qwen35moe::kernels {
+namespace oblinfer::arch::qwen35moe::kernels {
 
 struct Bf16MoeArgs {
   const __nv_bfloat16* gate_up = nullptr;  // [EXPERTS, 2 * MOE_INTER, MOE_HIDDEN]
@@ -27,4 +27,4 @@ struct Bf16MoeArgs {
 // Two launches: gate/up with the SiLU and the multiply folded in, then down with the weighted reduction.
 cudaError_t bf16_moe_apply(const Bf16MoeArgs& args, cudaStream_t stream);
 
-}  // namespace ingine::arch::qwen35moe::kernels
+}  // namespace oblinfer::arch::qwen35moe::kernels

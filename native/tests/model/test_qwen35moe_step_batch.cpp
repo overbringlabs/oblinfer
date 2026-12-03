@@ -32,9 +32,9 @@
 #include <string>
 #include <vector>
 
-using namespace ingine;
-using namespace ingine::test;
-namespace qwen = ingine::arch::qwen35moe;
+using namespace oblinfer;
+using namespace oblinfer::test;
+namespace qwen = oblinfer::arch::qwen35moe;
 
 namespace {
 

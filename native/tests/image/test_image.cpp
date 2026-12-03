@@ -19,8 +19,8 @@
 namespace {
 
 namespace fs = std::filesystem;
-using ingine::SafetensorsFile;
-namespace image = ingine::image;
+using oblinfer::SafetensorsFile;
+namespace image = oblinfer::image;
 
 int failures = 0;
 
@@ -39,7 +39,7 @@ bool rejects(const std::function<void()>& fn) {
   return false;
 }
 
-const fs::path kGolden = fs::path(INGINE_GOLDEN_DIR) / "vision";
+const fs::path kGolden = fs::path(OBLINFER_GOLDEN_DIR) / "vision";
 
 std::vector<std::uint8_t> read_file(const fs::path& path) {
   std::ifstream in(path, std::ios::binary);

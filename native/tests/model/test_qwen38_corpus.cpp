@@ -35,10 +35,10 @@
 #include <string>
 #include <vector>
 
-using namespace ingine;
-using namespace ingine::test;
+using namespace oblinfer;
+using namespace oblinfer::test;
 
-namespace qwen = ingine::arch::qwen38;
+namespace qwen = oblinfer::arch::qwen38;
 
 namespace {
 

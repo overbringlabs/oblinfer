@@ -11,8 +11,8 @@
 #include <string>
 #include <vector>
 
-using namespace ingine::text;
-using ingine::text::test::Checker;
+using namespace oblinfer::text;
+using oblinfer::text::test::Checker;
 
 namespace {
 
@@ -27,7 +27,7 @@ int main() {
   const char* dir = std::getenv("NEMOTRON_H_SNAPSHOT");
   if (dir == nullptr || !std::filesystem::exists(std::filesystem::path(dir) / "tokenizer.json")) {
     std::printf("skip: NEMOTRON_H_SNAPSHOT has no tokenizer.json\n");
-    return ingine::text::test::kSkip;
+    return oblinfer::text::test::kSkip;
   }
   std::optional<Tokenizer> tok;
   try {

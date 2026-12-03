@@ -9,10 +9,10 @@
 #include "arch/qwen35moe/kernels/batch/batch_gemv.h"
 #include "kernels/gdn/conv.h"
 
-namespace ingine::arch::qwen35moe::kernels {
+namespace oblinfer::arch::qwen35moe::kernels {
 namespace {
 
-namespace gdn = ingine::kernels::gdn;
+namespace gdn = oblinfer::kernels::gdn;
 
 constexpr int kK = gdn::GDN_K_DIM;      // 128 key dims
 constexpr int kV = gdn::GDN_V_DIM;      // 128 value dims
@@ -1007,4 +1007,4 @@ void gdn_recurrent_steps_cpu(const GdnStepsArgs& args, double* state, double* ou
   }
 }
 
-}  // namespace ingine::arch::qwen35moe::kernels
+}  // namespace oblinfer::arch::qwen35moe::kernels

@@ -3,7 +3,7 @@
 
 #include <string_view>
 
-namespace ingine::arch::nemotron_h {
+namespace oblinfer::arch::nemotron_h {
 
 enum class TensorKey {
   Skip,
@@ -58,4 +58,4 @@ struct TensorInfo {
 
 TensorInfo classify_tensor(std::string_view name);
 
-}  // namespace ingine::arch::nemotron_h
+}  // namespace oblinfer::arch::nemotron_h

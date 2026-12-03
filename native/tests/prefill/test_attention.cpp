@@ -9,9 +9,9 @@
 #include <cstdio>
 #include <vector>
 
-using namespace ingine::test;
-using namespace ingine::test::prefill;
-namespace pk = ingine::kernels::prefill;
+using namespace oblinfer::test;
+using namespace oblinfer::test::prefill;
+namespace pk = oblinfer::kernels::prefill;
 
 namespace {
 
@@ -114,7 +114,7 @@ bool run_attention(const char* name, const Inputs& in, const void* k_dev, const 
   p.proj = reinterpret_cast<const __nv_bfloat16*>(proj.get()), p.ld = PROJ_LD;
   p.out = reinterpret_cast<__nv_bfloat16*>(out.get());
   pk::attention(p, nullptr);
-  INGINE_TEST_CUDA(cudaDeviceSynchronize());
+  OBLINFER_TEST_CUDA(cudaDeviceSynchronize());
   const auto got_bits = out.download();
   std::vector<size_t> index;
   const auto ref = oracle(in, K, V, kpos, window, stride, index);
@@ -189,7 +189,7 @@ bool sliding_case(Rng& rng, int pos0, int T, bool stale, int stride) {
                   reinterpret_cast<__nv_bfloat16*>(kr.get()), reinterpret_cast<__nv_bfloat16*>(vr.get()), kp.get(),
                   kpos_rows, nullptr);
   pk::key_tile_bounds(kp.get(), L, bounds.get(), nullptr);
-  INGINE_TEST_CUDA(cudaDeviceSynchronize());
+  OBLINFER_TEST_CUDA(cudaDeviceSynchronize());
   bool ok = true;
   {
     const auto gk = kp.download();
@@ -208,7 +208,7 @@ bool sliding_case(Rng& rng, int pos0, int T, bool stale, int stride) {
   pk::ring_update(reinterpret_cast<const __nv_bfloat16*>(kr.get()), reinterpret_cast<const __nv_bfloat16*>(vr.get()),
                   pos0, T, reinterpret_cast<__nv_bfloat16*>(ring_k.get()),
                   reinterpret_cast<__nv_bfloat16*>(ring_v.get()), rpos.get(), nullptr);
-  INGINE_TEST_CUDA(cudaDeviceSynchronize());
+  OBLINFER_TEST_CUDA(cudaDeviceSynchronize());
   {
     auto exp_pos = ring_pos;
     auto exp_k = rk;

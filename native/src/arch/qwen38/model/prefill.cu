@@ -17,7 +17,7 @@
 #include <chrono>
 #include <cstdio>
 
-namespace ingine::arch::qwen38 {
+namespace oblinfer::arch::qwen38 {
 
 bool Decoder::prefill(const int* ids, int len, int pos, int* next, std::string* error) {
   return prefill(ids, len, pos, next, nullptr, error);
@@ -151,4 +151,4 @@ bool Decoder::prefill(const int* ids, int len, int pos, int* next, MtpDrafter* d
   return true;
 }
 
-}  // namespace ingine::arch::qwen38
+}  // namespace oblinfer::arch::qwen38

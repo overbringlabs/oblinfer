@@ -27,9 +27,9 @@
 #include <string>
 #include <vector>
 
-using namespace ingine::test;
-namespace attn = ingine::arch::qwen35moe::kernels;
-namespace kva = ingine::arch::qwen35moe;
+using namespace oblinfer::test;
+namespace attn = oblinfer::arch::qwen35moe::kernels;
+namespace kva = oblinfer::arch::qwen35moe;
 
 namespace {
 
@@ -363,9 +363,9 @@ struct DeviceBuf {
   }
   void alloc(int dev, std::size_t bytes) {
     device = dev;
-    INGINE_TEST_CUDA(cudaSetDevice(dev));
-    INGINE_TEST_CUDA(cudaMalloc(&p, bytes));
-    INGINE_TEST_CUDA(cudaMemset(p, 0, bytes));
+    OBLINFER_TEST_CUDA(cudaSetDevice(dev));
+    OBLINFER_TEST_CUDA(cudaMalloc(&p, bytes));
+    OBLINFER_TEST_CUDA(cudaMemset(p, 0, bytes));
   }
   template <class T>
   T* get() const {
@@ -373,14 +373,14 @@ struct DeviceBuf {
   }
   template <class T>
   void upload(const std::vector<T>& h) const {
-    INGINE_TEST_CUDA(cudaSetDevice(device));
-    INGINE_TEST_CUDA(cudaMemcpy(p, h.data(), h.size() * sizeof(T), cudaMemcpyHostToDevice));
+    OBLINFER_TEST_CUDA(cudaSetDevice(device));
+    OBLINFER_TEST_CUDA(cudaMemcpy(p, h.data(), h.size() * sizeof(T), cudaMemcpyHostToDevice));
   }
   template <class T>
   std::vector<T> download(std::size_t n) const {
     std::vector<T> h(n);
-    INGINE_TEST_CUDA(cudaSetDevice(device));
-    INGINE_TEST_CUDA(cudaMemcpy(h.data(), p, n * sizeof(T), cudaMemcpyDeviceToHost));
+    OBLINFER_TEST_CUDA(cudaSetDevice(device));
+    OBLINFER_TEST_CUDA(cudaMemcpy(h.data(), p, n * sizeof(T), cudaMemcpyDeviceToHost));
     return h;
   }
 };
@@ -525,9 +525,9 @@ void fill_plan(const Case& c, const kva::KvBands& bands) {
       if (band.device < 0 || !band.k) continue;
       const std::vector<std::uint8_t> pk = pack_head_band(c.type, c.kc, c.max_pos, b);
       const std::vector<std::uint8_t> pv = pack_head_band(c.type, c.vc, c.max_pos, b);
-      INGINE_TEST_CUDA(cudaSetDevice(band.device));
-      INGINE_TEST_CUDA(cudaMemcpy(band.k, pk.data(), pk.size(), cudaMemcpyHostToDevice));
-      INGINE_TEST_CUDA(cudaMemcpy(band.v, pv.data(), pv.size(), cudaMemcpyHostToDevice));
+      OBLINFER_TEST_CUDA(cudaSetDevice(band.device));
+      OBLINFER_TEST_CUDA(cudaMemcpy(band.k, pk.data(), pk.size(), cudaMemcpyHostToDevice));
+      OBLINFER_TEST_CUDA(cudaMemcpy(band.v, pv.data(), pv.size(), cudaMemcpyHostToDevice));
     }
     return;
   }
@@ -535,9 +535,9 @@ void fill_plan(const Case& c, const kva::KvBands& bands) {
     if (band.device < 0 || !band.k) continue;
     const std::vector<std::uint8_t> pk = pack_band(c.type, c.kc, c.max_pos, band.pos_begin, band.pos_end);
     const std::vector<std::uint8_t> pv = pack_band(c.type, c.vc, c.max_pos, band.pos_begin, band.pos_end);
-    INGINE_TEST_CUDA(cudaSetDevice(band.device));
-    INGINE_TEST_CUDA(cudaMemcpy(band.k, pk.data(), pk.size(), cudaMemcpyHostToDevice));
-    INGINE_TEST_CUDA(cudaMemcpy(band.v, pv.data(), pv.size(), cudaMemcpyHostToDevice));
+    OBLINFER_TEST_CUDA(cudaSetDevice(band.device));
+    OBLINFER_TEST_CUDA(cudaMemcpy(band.k, pk.data(), pk.size(), cudaMemcpyHostToDevice));
+    OBLINFER_TEST_CUDA(cudaMemcpy(band.v, pv.data(), pv.size(), cudaMemcpyHostToDevice));
   }
 }
 
@@ -641,17 +641,17 @@ bool run_head_case(const char* tag, const Case& c, const std::vector<int>& devs)
     const kva::KvBand& band = bands.bands[b];
     const std::vector<std::uint8_t> pk = pack_head_band(c.type, c.kc, c.max_pos, b);
     const std::vector<std::uint8_t> pv = pack_head_band(c.type, c.vc, c.max_pos, b);
-    INGINE_TEST_CUDA(cudaSetDevice(band.device));
-    INGINE_TEST_CUDA(cudaMemcpy(band.k, pk.data(), pk.size(), cudaMemcpyHostToDevice));
-    INGINE_TEST_CUDA(cudaMemcpy(band.v, pv.data(), pv.size(), cudaMemcpyHostToDevice));
+    OBLINFER_TEST_CUDA(cudaSetDevice(band.device));
+    OBLINFER_TEST_CUDA(cudaMemcpy(band.k, pk.data(), pk.size(), cudaMemcpyHostToDevice));
+    OBLINFER_TEST_CUDA(cudaMemcpy(band.v, pv.data(), pv.size(), cudaMemcpyHostToDevice));
   }
-  INGINE_TEST_CUDA(cudaSetDevice(dev0));
+  OBLINFER_TEST_CUDA(cudaSetDevice(dev0));
 
   Activations act;
   act.alloc(c, dev0);
   cudaStream_t s1 = nullptr;
-  INGINE_TEST_CUDA(cudaSetDevice(dev1));
-  INGINE_TEST_CUDA(cudaStreamCreateWithFlags(&s1, cudaStreamNonBlocking));
+  OBLINFER_TEST_CUDA(cudaSetDevice(dev1));
+  OBLINFER_TEST_CUDA(cudaStreamCreateWithFlags(&s1, cudaStreamNonBlocking));
   kva::KvBandExchange exch{};
   if (!kva::kv_band_exchange_init(&exch, dev0, dev1, &err)) {
     std::printf("FAIL %s: %s\n", tag, err.c_str());
@@ -659,7 +659,7 @@ bool run_head_case(const char* tag, const Case& c, const std::vector<int>& devs)
     kva::kv_bands_free(&bands);
     return false;
   }
-  INGINE_TEST_CUDA(cudaSetDevice(dev0));
+  OBLINFER_TEST_CUDA(cudaSetDevice(dev0));
 
   // Reference: one un-banded cache of the same bytes on the host card.
   kva::KvBands whole{};
@@ -672,12 +672,12 @@ bool run_head_case(const char* tag, const Case& c, const std::vector<int>& devs)
   attn::DecodeAttnArgs ref = act.args(c);
   ref.k_cache = whole.bands[0].k;
   ref.v_cache = whole.bands[0].v;
-  INGINE_TEST_CUDA(cudaSetDevice(dev0));
+  OBLINFER_TEST_CUDA(cudaSetDevice(dev0));
   if (attn::decode_attention(ref, nullptr) != cudaSuccess) {
     std::printf("FAIL %s: single-cache decode_attention\n", tag);
     std::exit(1);
   }
-  INGINE_TEST_CUDA(cudaStreamSynchronize(nullptr));
+  OBLINFER_TEST_CUDA(cudaStreamSynchronize(nullptr));
   const std::vector<float> single = act.result();
 
   act.reset(c);
@@ -688,11 +688,11 @@ bool run_head_case(const char* tag, const Case& c, const std::vector<int>& devs)
     std::printf("FAIL %s: %s\n", tag, err.c_str());
     ok = false;
   } else {
-    INGINE_TEST_CUDA(cudaSetDevice(dev0));
-    INGINE_TEST_CUDA(cudaStreamSynchronize(nullptr));
-    INGINE_TEST_CUDA(cudaSetDevice(dev1));
-    INGINE_TEST_CUDA(cudaStreamSynchronize(s1));
-    INGINE_TEST_CUDA(cudaSetDevice(dev0));
+    OBLINFER_TEST_CUDA(cudaSetDevice(dev0));
+    OBLINFER_TEST_CUDA(cudaStreamSynchronize(nullptr));
+    OBLINFER_TEST_CUDA(cudaSetDevice(dev1));
+    OBLINFER_TEST_CUDA(cudaStreamSynchronize(s1));
+    OBLINFER_TEST_CUDA(cudaSetDevice(dev0));
     const std::vector<float> got = act.result();
     int first_diff = -1;
     double worst = 0.0;
@@ -715,20 +715,20 @@ bool run_head_case(const char* tag, const Case& c, const std::vector<int>& devs)
     const kva::KvBand& band = bands.bands[b];
     const std::vector<std::uint8_t> want = pack_head_band(c.type, c.kc, c.max_pos, b);
     std::vector<std::uint8_t> got(want.size());
-    INGINE_TEST_CUDA(cudaSetDevice(band.device));
-    INGINE_TEST_CUDA(cudaMemcpy(got.data(), band.k, got.size(), cudaMemcpyDeviceToHost));
+    OBLINFER_TEST_CUDA(cudaSetDevice(band.device));
+    OBLINFER_TEST_CUDA(cudaMemcpy(got.data(), band.k, got.size(), cudaMemcpyDeviceToHost));
     // The store rewrote row `pos` of this head, with the same rounding the host reference used to write it.
     const bool same = head_bytes_match(c.type, got, want, c.max_pos, c.pos);
     std::printf("%s %s: band %d holds KV head %d's bytes\n", same ? "PASS" : "FAIL", tag, b, b);
     ok &= same;
   }
 
-  INGINE_TEST_CUDA(cudaSetDevice(dev1));
-  INGINE_TEST_CUDA(cudaStreamDestroy(s1));
+  OBLINFER_TEST_CUDA(cudaSetDevice(dev1));
+  OBLINFER_TEST_CUDA(cudaStreamDestroy(s1));
   kva::kv_band_exchange_free(&exch);
   kva::kv_bands_free(&whole);
   kva::kv_bands_free(&bands);
-  INGINE_TEST_CUDA(cudaSetDevice(dev0));
+  OBLINFER_TEST_CUDA(cudaSetDevice(dev0));
   return ok;
 }
 
@@ -769,16 +769,16 @@ bool run_banded_case(const char* tag, const Case& c, const std::vector<int>& dev
   kva::KvBandExchange exch{};
   const bool cross = bands.count == 2 && bands.bands[1].device != dev0;
   if (cross) {
-    INGINE_TEST_CUDA(cudaSetDevice(bands.bands[1].device));
-    INGINE_TEST_CUDA(cudaStreamCreateWithFlags(&s1, cudaStreamNonBlocking));
+    OBLINFER_TEST_CUDA(cudaSetDevice(bands.bands[1].device));
+    OBLINFER_TEST_CUDA(cudaStreamCreateWithFlags(&s1, cudaStreamNonBlocking));
     if (!kva::kv_band_exchange_init(&exch, dev0, bands.bands[1].device, &err)) {
       std::printf("FAIL %s: %s\n", tag, err.c_str());
-      INGINE_TEST_CUDA(cudaStreamDestroy(s1));
+      OBLINFER_TEST_CUDA(cudaStreamDestroy(s1));
       kva::kv_bands_free(&bands);
       return false;
     }
   }
-  INGINE_TEST_CUDA(cudaSetDevice(dev0));
+  OBLINFER_TEST_CUDA(cudaSetDevice(dev0));
 
   // Reference: one un-banded cache over the whole capacity, on the host card, split and combine.
   kva::KvBands whole{};
@@ -791,12 +791,12 @@ bool run_banded_case(const char* tag, const Case& c, const std::vector<int>& dev
   attn::DecodeAttnArgs ref = act.args(c);
   ref.k_cache = whole.bands[0].k;
   ref.v_cache = whole.bands[0].v;
-  INGINE_TEST_CUDA(cudaSetDevice(dev0));
+  OBLINFER_TEST_CUDA(cudaSetDevice(dev0));
   if (attn::decode_attention(ref, nullptr) != cudaSuccess) {
     std::printf("FAIL %s: single-cache decode_attention\n", tag);
     std::exit(1);
   }
-  INGINE_TEST_CUDA(cudaStreamSynchronize(nullptr));
+  OBLINFER_TEST_CUDA(cudaStreamSynchronize(nullptr));
   const std::vector<float> single = act.result();
 
   // The banded run, from the same activation bytes.
@@ -808,11 +808,11 @@ bool run_banded_case(const char* tag, const Case& c, const std::vector<int>& dev
     std::printf("FAIL %s: %s\n", tag, err.c_str());
     ok = false;
   } else {
-    INGINE_TEST_CUDA(cudaSetDevice(dev0));
-    INGINE_TEST_CUDA(cudaStreamSynchronize(nullptr));
+    OBLINFER_TEST_CUDA(cudaSetDevice(dev0));
+    OBLINFER_TEST_CUDA(cudaStreamSynchronize(nullptr));
     if (s1) {
-      INGINE_TEST_CUDA(cudaSetDevice(bands.bands[1].device));
-      INGINE_TEST_CUDA(cudaStreamSynchronize(s1));
+      OBLINFER_TEST_CUDA(cudaSetDevice(bands.bands[1].device));
+      OBLINFER_TEST_CUDA(cudaStreamSynchronize(s1));
     }
     const std::vector<float> got = act.result();
 
@@ -847,10 +847,10 @@ bool run_banded_case(const char* tag, const Case& c, const std::vector<int>& dev
       if (band.device < 0 || !band.k) continue;
       const std::vector<std::uint8_t> want_k = pack_band(c.type, c.kc, c.max_pos, band.pos_begin, band.pos_end);
       const std::vector<std::uint8_t> want_v = pack_band(c.type, c.vc, c.max_pos, band.pos_begin, band.pos_end);
-      INGINE_TEST_CUDA(cudaSetDevice(band.device));
+      OBLINFER_TEST_CUDA(cudaSetDevice(band.device));
       std::vector<std::uint8_t> got_k(want_k.size()), got_v(want_v.size());
-      INGINE_TEST_CUDA(cudaMemcpy(got_k.data(), band.k, want_k.size(), cudaMemcpyDeviceToHost));
-      INGINE_TEST_CUDA(cudaMemcpy(got_v.data(), band.v, want_v.size(), cudaMemcpyDeviceToHost));
+      OBLINFER_TEST_CUDA(cudaMemcpy(got_k.data(), band.k, want_k.size(), cudaMemcpyDeviceToHost));
+      OBLINFER_TEST_CUDA(cudaMemcpy(got_v.data(), band.v, want_v.size(), cudaMemcpyDeviceToHost));
       const bool stored = c.pos >= band.pos_begin && c.pos < band.pos_end;
       const int row = stored ? c.pos : -1;
       const bool same = band_bytes_match(c.type, got_k, want_k, band.pos_begin, band.pos_end, row) &&
@@ -861,13 +861,13 @@ bool run_banded_case(const char* tag, const Case& c, const std::vector<int>& dev
     }
   }
   if (s1) {
-    INGINE_TEST_CUDA(cudaSetDevice(bands.bands[1].device));
-    INGINE_TEST_CUDA(cudaStreamDestroy(s1));
+    OBLINFER_TEST_CUDA(cudaSetDevice(bands.bands[1].device));
+    OBLINFER_TEST_CUDA(cudaStreamDestroy(s1));
   }
   kva::kv_band_exchange_free(&exch);
   kva::kv_bands_free(&whole);
   kva::kv_bands_free(&bands);
-  INGINE_TEST_CUDA(cudaSetDevice(dev0));
+  OBLINFER_TEST_CUDA(cudaSetDevice(dev0));
   return ok;
 }
 
@@ -893,7 +893,7 @@ void bandwidth_probe(int depth, const std::vector<int>& devs, attn::KvType type 
     cudaEvent_t e0, e1;
     cudaEventCreate(&e0);
     cudaEventCreate(&e1);
-    INGINE_TEST_CUDA(cudaSetDevice(dev));
+    OBLINFER_TEST_CUDA(cudaSetDevice(dev));
     bool good = true;
     for (int i = 0; i < 3 && good; ++i) {
       if (attn::decode_split(a, attn::kMaxSplits, nullptr) != cudaSuccess) good = false;
@@ -905,7 +905,7 @@ void bandwidth_probe(int depth, const std::vector<int>& devs, attn::KvType type 
     cudaEventSynchronize(e1);
     float ms = 0;
     cudaEventElapsedTime(&ms, e0, e1);
-    INGINE_TEST_CUDA(cudaGetLastError());
+    OBLINFER_TEST_CUDA(cudaGetLastError());
     if (!good) {
       std::printf("[bw] dev %d: split launch failed\n", dev);
     } else {
@@ -956,15 +956,15 @@ void bench_banded(int depth, int splits, attn::KvType type, float ratio) {
 
   cudaStream_t s1 = nullptr;
   kva::KvBandExchange exch{};
-  INGINE_TEST_CUDA(cudaSetDevice(devs[1]));
-  INGINE_TEST_CUDA(cudaStreamCreateWithFlags(&s1, cudaStreamNonBlocking));
+  OBLINFER_TEST_CUDA(cudaSetDevice(devs[1]));
+  OBLINFER_TEST_CUDA(cudaStreamCreateWithFlags(&s1, cudaStreamNonBlocking));
   if (!kva::kv_band_exchange_init(&exch, devs[0], devs[1], &err)) {
     std::printf("[bench] %s\n", err.c_str());
     cudaStreamDestroy(s1);
     kva::kv_bands_free(&plan);
     return;
   }
-  INGINE_TEST_CUDA(cudaSetDevice(devs[0]));
+  OBLINFER_TEST_CUDA(cudaSetDevice(devs[0]));
 
   // The two bands' split launches on their own, so the cache read can be timed apart from the staging.
   attn::DecodeAttnArgs b0 = a, b1 = a;
@@ -1025,37 +1025,37 @@ void bench_banded(int depth, int splits, attn::KvType type, float ratio) {
   cudaEvent_t e0, e1, e2, e3;
   cudaEventCreate(&e0);
   cudaEventCreate(&e1);
-  INGINE_TEST_CUDA(cudaSetDevice(devs[1]));
+  OBLINFER_TEST_CUDA(cudaSetDevice(devs[1]));
   cudaEventCreate(&e2);
   cudaEventCreate(&e3);
-  INGINE_TEST_CUDA(cudaSetDevice(devs[0]));
+  OBLINFER_TEST_CUDA(cudaSetDevice(devs[0]));
   constexpr int kIters = 10;
   for (int i = 0; i < 2; ++i) {
-    INGINE_TEST_CUDA(attn::decode_split(b0, cols0, nullptr));
-    INGINE_TEST_CUDA(cudaSetDevice(devs[1]));
-    INGINE_TEST_CUDA(attn::decode_split(b1, cols1, s1));
-    INGINE_TEST_CUDA(cudaSetDevice(devs[0]));
+    OBLINFER_TEST_CUDA(attn::decode_split(b0, cols0, nullptr));
+    OBLINFER_TEST_CUDA(cudaSetDevice(devs[1]));
+    OBLINFER_TEST_CUDA(attn::decode_split(b1, cols1, s1));
+    OBLINFER_TEST_CUDA(cudaSetDevice(devs[0]));
   }
-  INGINE_TEST_CUDA(cudaDeviceSynchronize());
-  INGINE_TEST_CUDA(cudaSetDevice(devs[1]));
-  INGINE_TEST_CUDA(cudaDeviceSynchronize());
-  INGINE_TEST_CUDA(cudaSetDevice(devs[0]));
+  OBLINFER_TEST_CUDA(cudaDeviceSynchronize());
+  OBLINFER_TEST_CUDA(cudaSetDevice(devs[1]));
+  OBLINFER_TEST_CUDA(cudaDeviceSynchronize());
+  OBLINFER_TEST_CUDA(cudaSetDevice(devs[0]));
 
   cudaEventRecord(e0);
-  INGINE_TEST_CUDA(cudaSetDevice(devs[1]));
+  OBLINFER_TEST_CUDA(cudaSetDevice(devs[1]));
   cudaEventRecord(e2, s1);
-  INGINE_TEST_CUDA(cudaSetDevice(devs[0]));
+  OBLINFER_TEST_CUDA(cudaSetDevice(devs[0]));
   for (int i = 0; i < kIters; ++i) {
-    INGINE_TEST_CUDA(attn::decode_split(b0, cols0, nullptr));
-    INGINE_TEST_CUDA(cudaSetDevice(devs[1]));
-    INGINE_TEST_CUDA(attn::decode_split(b1, cols1, s1));
-    INGINE_TEST_CUDA(cudaSetDevice(devs[0]));
+    OBLINFER_TEST_CUDA(attn::decode_split(b0, cols0, nullptr));
+    OBLINFER_TEST_CUDA(cudaSetDevice(devs[1]));
+    OBLINFER_TEST_CUDA(attn::decode_split(b1, cols1, s1));
+    OBLINFER_TEST_CUDA(cudaSetDevice(devs[0]));
   }
   cudaEventRecord(e1);
-  INGINE_TEST_CUDA(cudaSetDevice(devs[1]));
+  OBLINFER_TEST_CUDA(cudaSetDevice(devs[1]));
   cudaEventRecord(e3, s1);
-  INGINE_TEST_CUDA(cudaEventSynchronize(e3));
-  INGINE_TEST_CUDA(cudaSetDevice(devs[0]));
+  OBLINFER_TEST_CUDA(cudaEventSynchronize(e3));
+  OBLINFER_TEST_CUDA(cudaSetDevice(devs[0]));
   cudaEventSynchronize(e1);
   float ms0 = 0.0f, ms1 = 0.0f;
   cudaEventElapsedTime(&ms0, e0, e1);
@@ -1065,20 +1065,20 @@ void bench_banded(int depth, int splits, attn::KvType type, float ratio) {
   for (int i = 0; i < 2; ++i) {
     kva::decode_attention_bands(a, plan, act.partial.get<attn::SplitState>(), cuts, nullptr, s1, &err, &exch);
   }
-  INGINE_TEST_CUDA(cudaSetDevice(devs[0]));
-  INGINE_TEST_CUDA(cudaDeviceSynchronize());
-  INGINE_TEST_CUDA(cudaSetDevice(devs[1]));
-  INGINE_TEST_CUDA(cudaDeviceSynchronize());
-  INGINE_TEST_CUDA(cudaSetDevice(devs[0]));
+  OBLINFER_TEST_CUDA(cudaSetDevice(devs[0]));
+  OBLINFER_TEST_CUDA(cudaDeviceSynchronize());
+  OBLINFER_TEST_CUDA(cudaSetDevice(devs[1]));
+  OBLINFER_TEST_CUDA(cudaDeviceSynchronize());
+  OBLINFER_TEST_CUDA(cudaSetDevice(devs[0]));
   cudaEventRecord(e0);
   for (int i = 0; i < kIters; ++i) {
     kva::decode_attention_bands(a, plan, act.partial.get<attn::SplitState>(), cuts, nullptr, s1, &err, &exch);
   }
   cudaEventRecord(e1);
-  INGINE_TEST_CUDA(cudaEventSynchronize(e1));
-  INGINE_TEST_CUDA(cudaSetDevice(devs[1]));
-  INGINE_TEST_CUDA(cudaDeviceSynchronize());
-  INGINE_TEST_CUDA(cudaSetDevice(devs[0]));
+  OBLINFER_TEST_CUDA(cudaEventSynchronize(e1));
+  OBLINFER_TEST_CUDA(cudaSetDevice(devs[1]));
+  OBLINFER_TEST_CUDA(cudaDeviceSynchronize());
+  OBLINFER_TEST_CUDA(cudaSetDevice(devs[0]));
   float ms_wall = 0.0f;
   cudaEventElapsedTime(&ms_wall, e0, e1);
 
@@ -1103,9 +1103,9 @@ void bench_banded(int depth, int splits, attn::KvType type, float ratio) {
   cudaEventDestroy(e2);
   cudaEventDestroy(e3);
   kva::kv_band_exchange_free(&exch);
-  INGINE_TEST_CUDA(cudaSetDevice(devs[1]));
-  INGINE_TEST_CUDA(cudaStreamDestroy(s1));
-  INGINE_TEST_CUDA(cudaSetDevice(devs[0]));
+  OBLINFER_TEST_CUDA(cudaSetDevice(devs[1]));
+  OBLINFER_TEST_CUDA(cudaStreamDestroy(s1));
+  OBLINFER_TEST_CUDA(cudaSetDevice(devs[0]));
   kva::kv_bands_free(&plan);
 }
 

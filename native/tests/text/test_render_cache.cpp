@@ -10,7 +10,7 @@
 #include <atomic>
 #include <thread>
 
-using namespace ingine::text;
+using namespace oblinfer::text;
 using Json = nlohmann::ordered_json;
 
 namespace {

@@ -3,7 +3,7 @@
 
 #include "kernels/dense/dense.cuh"
 
-namespace ingine::kernels::dense {
+namespace oblinfer::kernels::dense {
 
 // Block sum of N <= 32 values per thread over NW warps, every thread gets the totals in `v`: warp stage
 // (butterflies; for N >= 6 the transposing reduce_scatter), one shared round, then lane i sums the NW warp
@@ -37,4 +37,4 @@ __device__ __forceinline__ void block_sum_bcast(float (&v)[N], float* scratch) {
   for (int i = 0; i < N; ++i) v[i] = __shfl_sync(0xffffffffu, s, i);
 }
 
-}  // namespace ingine::kernels::dense
+}  // namespace oblinfer::kernels::dense

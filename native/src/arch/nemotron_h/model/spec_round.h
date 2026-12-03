@@ -12,7 +12,7 @@
 #include <string>
 #include <vector>
 
-namespace ingine::arch::nemotron_h {
+namespace oblinfer::arch::nemotron_h {
 
 struct DraftRound {
   std::vector<int32_t> emitted;   // tokens delivered to the client, in order
@@ -86,4 +86,4 @@ inline std::string spec_round_json(std::span<const int32_t> drafts, int32_t bonu
          ",\"next\":" + std::to_string(round.next) + "}";
 }
 
-}  // namespace ingine::arch::nemotron_h
+}  // namespace oblinfer::arch::nemotron_h

@@ -22,7 +22,7 @@
 
 #include "arch/qwen35moe/kernels/attn/decode_attn.h"
 
-namespace ingine::arch::qwen35moe::kernels {
+namespace oblinfer::arch::qwen35moe::kernels {
 
 // Cache element format of the drafter's layer, selectable like -ctkd/-ctvd. Q4_0 is the default.
 enum class MtpKvType : int { Q4_0 = 0, Q8_0 = 1, Bf16 = 2 };
@@ -53,4 +53,4 @@ cudaError_t mtp_kv_store_q4(const DecodeAttnArgs& args, cudaStream_t stream);
 // Merge the columns with decode_combine (decode_attn.cu): the state layout is the shipped one.
 cudaError_t mtp_decode_split_q4(const DecodeAttnArgs& args, int band_splits, cudaStream_t stream);
 
-}  // namespace ingine::arch::qwen35moe::kernels
+}  // namespace oblinfer::arch::qwen35moe::kernels

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""End-to-end check of image input through a running ingine server (OpenAI API).
+"""End-to-end check of image input through a running oblinfer server (OpenAI API).
 
 Sends the fixtures of native/tests/golden/vision/fixtures as base64 data: URIs and checks the answers and
 the reuse of the prompt caches: the colours of solid images (two in one message, in order), the text of a

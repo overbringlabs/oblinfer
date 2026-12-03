@@ -8,7 +8,7 @@
 
 #include "arch/qwen38/kernels/prefill/prefill_tile.cuh"
 
-namespace ingine::arch::qwen38::kernels {
+namespace oblinfer::arch::qwen38::kernels {
 namespace {
 
 namespace pf = prefill;
@@ -942,7 +942,7 @@ __global__ __launch_bounds__(pf::kThreads) void dense_kernel(const std::uint8_t*
                                                             float* __restrict__ y, int x_stride, int y_stride,
                                                             int m, float act_scale, int partial_stride,
                                                             int k_per_split) {
-  INGINE_BATCH_E2M1_TABLE(s_lut, pf::kThreads);
+  OBLINFER_BATCH_E2M1_TABLE(s_lut, pf::kThreads);
   __shared__ __align__(16) char smem[pf::smem_bytes<WT, MT, MMA, pf::kKT, NT, FP4, 0, F8>()];
   const int n0 = blockIdx.y * NT;
   const int kc = int(blockIdx.z) * k_per_split;
@@ -1225,4 +1225,4 @@ cudaError_t prefill_gemm(const PrefillGemmArgs& args, cudaStream_t stream) {
               : launch_mt<64, 64>(args, x_stride, y_stride, split, stream);
 }
 
-}  // namespace ingine::arch::qwen38::kernels
+}  // namespace oblinfer::arch::qwen38::kernels

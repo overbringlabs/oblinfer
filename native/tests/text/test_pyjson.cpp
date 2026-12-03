@@ -2,7 +2,7 @@
 #include "text/pyjson.h"
 #include "text_test.h"
 
-using namespace ingine::text;
+using namespace oblinfer::text;
 using Json = nlohmann::ordered_json;
 
 int main() {

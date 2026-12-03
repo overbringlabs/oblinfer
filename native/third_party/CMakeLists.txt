@@ -1,21 +1,21 @@
-# Adapted from fngine (github.com/satellitedown/fngine, Apache-2.0) for ingine.
+# Adapted from fngine (github.com/satellitedown/fngine, Apache-2.0) for oblinfer.
 # Repository-pinned third-party libraries. No configure-time downloads, no system packages.
 
 # nlohmann json (header only): #include <nlohmann/json.hpp>
-add_library(ingine_nlohmann_json INTERFACE)
-target_include_directories(ingine_nlohmann_json SYSTEM INTERFACE ${CMAKE_CURRENT_SOURCE_DIR})
-add_library(nlohmann_json::nlohmann_json ALIAS ingine_nlohmann_json)
+add_library(oblinfer_nlohmann_json INTERFACE)
+target_include_directories(oblinfer_nlohmann_json SYSTEM INTERFACE ${CMAKE_CURRENT_SOURCE_DIR})
+add_library(nlohmann_json::nlohmann_json ALIAS oblinfer_nlohmann_json)
 
 # cpp-httplib (header only): #include <httplib.h>
-add_library(ingine_httplib INTERFACE)
-target_include_directories(ingine_httplib SYSTEM INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/cpp-httplib)
-target_link_libraries(ingine_httplib INTERFACE Threads::Threads)
-add_library(httplib::httplib ALIAS ingine_httplib)
+add_library(oblinfer_httplib INTERFACE)
+target_include_directories(oblinfer_httplib SYSTEM INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/cpp-httplib)
+target_link_libraries(oblinfer_httplib INTERFACE Threads::Threads)
+add_library(httplib::httplib ALIAS oblinfer_httplib)
 
 # utf8proc (compiled, static): #include <utf8proc/utf8proc.h>
-add_library(ingine_utf8proc STATIC utf8proc/utf8proc.c)
-target_include_directories(ingine_utf8proc SYSTEM PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
-target_compile_definitions(ingine_utf8proc PUBLIC UTF8PROC_STATIC)
+add_library(oblinfer_utf8proc STATIC utf8proc/utf8proc.c)
+target_include_directories(oblinfer_utf8proc SYSTEM PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_definitions(oblinfer_utf8proc PUBLIC UTF8PROC_STATIC)
 
 # spdlog with bundled fmt: spdlog::spdlog
 add_subdirectory(spdlog)
@@ -24,12 +24,12 @@ add_subdirectory(spdlog)
 add_subdirectory(llama-jinja)
 
 # stb_image (header only, compiled once by src/image/stb_image_impl.cpp): #include <stb/stb_image.h>
-add_library(ingine_stb INTERFACE)
-target_include_directories(ingine_stb SYSTEM INTERFACE ${CMAKE_CURRENT_SOURCE_DIR})
+add_library(oblinfer_stb INTERFACE)
+target_include_directories(oblinfer_stb SYSTEM INTERFACE ${CMAKE_CURRENT_SOURCE_DIR})
 
 # libwebp 1.6.0, decoder only (compiled, static): src/dec, src/demux and the decoding parts of src/dsp and
 # src/utils, generic C and x86 SIMD (run-time dispatch; no threads). #include <webp/decode.h>, <webp/demux.h>
-add_library(ingine_webp STATIC
+add_library(oblinfer_webp STATIC
   libwebp/src/dec/alpha_dec.c
   libwebp/src/dec/buffer_dec.c
   libwebp/src/dec/frame_dec.c
@@ -75,7 +75,7 @@ add_library(ingine_webp STATIC
   libwebp/src/utils/thread_utils.c
   libwebp/src/utils/utils.c
 )
-target_include_directories(ingine_webp PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/libwebp)
-target_include_directories(ingine_webp SYSTEM PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/libwebp/src)
-target_compile_options(ingine_webp PRIVATE -w)
-set_target_properties(ingine_webp PROPERTIES C_VISIBILITY_PRESET hidden)
+target_include_directories(oblinfer_webp PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/libwebp)
+target_include_directories(oblinfer_webp SYSTEM PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/libwebp/src)
+target_compile_options(oblinfer_webp PRIVATE -w)
+set_target_properties(oblinfer_webp PROPERTIES C_VISIBILITY_PRESET hidden)

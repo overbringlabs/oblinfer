@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Measure one Nemotron-H serving row against a running llama.cpp or ingine server.
+"""Measure one Nemotron-H serving row against a running llama.cpp or oblinfer server.
 
 Sends a fixed prompt of `context - 32` tokens, asks for 32 greedy tokens, and writes one JSON row. llama.cpp gets
-the prompt as token ids (`/tokenize` + `/completion`); ingine has no token-id endpoint, so it gets filler text and
+the prompt as token ids (`/tokenize` + `/completion`); oblinfer has no token-id endpoint, so it gets filler text and
 the row records the token count the server actually prefilled.
 """
 
@@ -17,7 +17,7 @@ import urllib.error
 import urllib.request
 
 FILLER = "The quick brown fox jumps over the lazy dog. "
-# The single-user rendered prompt of ingine's Jinja template (verified against its reported prompt_tokens).
+# The single-user rendered prompt of oblinfer's Jinja template (verified against its reported prompt_tokens).
 CHAT_PREFIX = "<|im_start|>system\n<|im_end|>\n<|im_start|>user\n"
 CHAT_SUFFIX = "<|im_end|>\n"
 
@@ -85,7 +85,7 @@ def sized_chat_text(tokenizer_path, target):
     try:
         from tokenizers import Tokenizer as HFTokenizer
     except ImportError as exc:
-        raise RuntimeError("ingine prompt sizing needs the tokenizers package") from exc
+        raise RuntimeError("oblinfer prompt sizing needs the tokenizers package") from exc
     tok = HFTokenizer.from_file(str(tokenizer_path))
 
     def count(body):
@@ -139,12 +139,12 @@ def timing_values(timings, usage):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--engine", choices=["llama", "ingine"], required=True)
+    ap.add_argument("--engine", choices=["llama", "oblinfer"], required=True)
     ap.add_argument("--model", choices=["light", "bolt"], required=True)
     ap.add_argument("--context", type=int, required=True)
     ap.add_argument("--spec", type=int, choices=[0, 1], required=True)
     ap.add_argument("--base-url", default="http://127.0.0.1:8936")
-    ap.add_argument("--tokenizer", help="model tokenizer.json; required to size ingine chat prompts")
+    ap.add_argument("--tokenizer", help="model tokenizer.json; required to size oblinfer chat prompts")
     ap.add_argument("--n-predict", type=int, default=32)
     ap.add_argument("--spec-trace", help="JSONL trace written by the engine for this row")
     ap.add_argument("--timeout", type=float, default=7200.0)
@@ -164,7 +164,7 @@ def main():
                 "cache_prompt": False, "stream": False}
     else:
         if not args.tokenizer:
-            raise RuntimeError("ingine rows need --tokenizer to size the prompt; pass it via parity.sh")
+            raise RuntimeError("oblinfer rows need --tokenizer to size the prompt; pass it via parity.sh")
         text = sized_chat_text(args.tokenizer, target)
         body = {"messages": [{"role": "user", "content": text}], "max_tokens": args.n_predict,
                 "temperature": 0, "top_p": 1, "top_k": 1, "stream": False}
@@ -205,7 +205,7 @@ def main():
         "predicted_tokens": predicted_n,
         "draft_n": draft_n,
         "draft_n_accepted": draft_ok,
-        # llama rows send raw token ids and can be replayed anywhere; ingine rows send rendered chat text.
+        # llama rows send raw token ids and can be replayed anywhere; oblinfer rows send rendered chat text.
         "prompt_source": "token_ids" if args.engine == "llama" else "chat_text",
         "prompt_comparable": args.engine == "llama",
         "spec_trace": spec_trace,

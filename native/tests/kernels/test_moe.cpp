@@ -11,15 +11,15 @@
 
 #include <numeric>
 
-using namespace ingine::test;
-namespace moe = ingine::kernels::moe;
+using namespace oblinfer::test;
+namespace moe = oblinfer::kernels::moe;
 
 namespace {
 
 constexpr int H = 2304, I = 1152, TOPK = 8, E = 10;
 cudaStream_t g_stream = nullptr;
 
-void sync() { INGINE_TEST_CUDA(cudaStreamSynchronize(g_stream)); }
+void sync() { OBLINFER_TEST_CUDA(cudaStreamSynchronize(g_stream)); }
 
 // One expert weight [E, rows, cols] in checkpoint encoding plus its decoded values (model.decode_experts).
 struct ExpertWeight {
@@ -182,7 +182,7 @@ bool test_dequant(const ExpertWeight& w) {
 
 int main() {
   if (skip_without_gpu()) return kSkip;
-  INGINE_TEST_CUDA(cudaStreamCreateWithFlags(&g_stream, cudaStreamNonBlocking));
+  OBLINFER_TEST_CUDA(cudaStreamCreateWithFlags(&g_stream, cudaStreamNonBlocking));
   Rng rng(1152);
   bool ok = true;
   for (bool nv : {true, false}) {
@@ -195,7 +195,7 @@ int main() {
     for (int M : {1, 3, 8}) ok &= test_down(rng, w2, M);
     ok &= test_dequant(w2);
   }
-  INGINE_TEST_CUDA(cudaStreamDestroy(g_stream));
+  OBLINFER_TEST_CUDA(cudaStreamDestroy(g_stream));
   std::printf("%s\n", ok ? "ALL PASS" : "SOME FAILED");
   return ok ? 0 : 1;
 }

@@ -15,12 +15,12 @@
 #include <cstdio>
 #include <vector>
 
-using namespace ingine::test;
+using namespace oblinfer::test;
 
 namespace {
 
-namespace moe = ingine::arch::qwen35moe::kernels;
-namespace quant = ingine::kernels::quant;
+namespace moe = oblinfer::arch::qwen35moe::kernels;
+namespace quant = oblinfer::kernels::quant;
 constexpr int K = moe::MOE_TOP_K;
 constexpr int INTER = moe::MOE_INTER;
 constexpr int HID = moe::MOE_HIDDEN;
@@ -264,7 +264,7 @@ bool cuda_case(const Pack& p, const std::vector<float>& x, const std::vector<int
     std::printf("FAIL fused launch\n");
     return false;
   }
-  INGINE_TEST_CUDA(cudaStreamSynchronize(nullptr));
+  OBLINFER_TEST_CUDA(cudaStreamSynchronize(nullptr));
   const std::vector<float> got = dy.download();
   bool ok = check("cuda fused_moe y", got, ref);
 
@@ -276,7 +276,7 @@ bool cuda_case(const Pack& p, const std::vector<float>& x, const std::vector<int
     std::printf("FAIL fused reroute launch\n");
     return false;
   }
-  INGINE_TEST_CUDA(cudaStreamSynchronize(nullptr));
+  OBLINFER_TEST_CUDA(cudaStreamSynchronize(nullptr));
   const std::vector<float> rerouted = dy.download();
   ok &= check("cuda fused_moe y rerouted", rerouted, ref_b);
 
@@ -360,7 +360,7 @@ bool remote_case(const Pack& p, const std::vector<float>& x, const std::vector<i
       std::printf("FAIL fused remote launch\n");
       return false;
     }
-    INGINE_TEST_CUDA(cudaStreamSynchronize(nullptr));
+    OBLINFER_TEST_CUDA(cudaStreamSynchronize(nullptr));
     const std::vector<float> got = dy.download();
     ok &= check("cuda fused_moe y, half experts remote", got, want);
   }
@@ -369,7 +369,7 @@ bool remote_case(const Pack& p, const std::vector<float>& x, const std::vector<i
 
 }  // namespace
 
-int main() {  INGINE_CHECK(W_STRIDE < (1 << 30) && S_STRIDE < (1 << 30));  // the stride fields are ints
+int main() {  OBLINFER_CHECK(W_STRIDE < (1 << 30) && S_STRIDE < (1 << 30));  // the stride fields are ints
   Rng rng(41);
   const Pack p = make_pack(rng);
   std::vector<float> x(HID);

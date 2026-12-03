@@ -6,21 +6,21 @@
 #include "core/arena.h"
 #include "model/runtime.h"
 
-#include "ingine/generator.h"
+#include "oblinfer/generator.h"
 
 #include <cstdio>
 #include <filesystem>
 #include <string>
 #include <vector>
 
-using namespace ingine::model;
+using namespace oblinfer::model;
 
 int main() {
-  if (ingine::test::skip_without_gpu()) return ingine::test::kSkip;
-  const std::filesystem::path dir = INGINE_MODEL_DIR;
+  if (oblinfer::test::skip_without_gpu()) return oblinfer::test::kSkip;
+  const std::filesystem::path dir = OBLINFER_MODEL_DIR;
   if (!std::filesystem::exists(dir / "mtp.safetensors")) {
     std::printf("skip: no model at %s\n", dir.c_str());
-    return ingine::test::kSkip;
+    return oblinfer::test::kSkip;
   }
   RuntimeOptions opt;
   opt.model_dir = dir;
@@ -30,7 +30,7 @@ int main() {
   opt.park_mb = 0;  // the checkpoint tests below see no parked conversations
   auto gen = make_generator(opt);
 
-  ingine::test::Rng rng(3);
+  oblinfer::test::Rng rng(3);
   // a prompt of ordinary token ids (no special tokens), 900 long: generation crosses the 1024 bucket
   auto random_ids = [&](int n) {
     std::vector<std::int32_t> v(static_cast<std::size_t>(n));
@@ -149,7 +149,7 @@ int main() {
       run(fa, 64, greedy);  // parks B, restores A (still parked too)
       Sampling forced = greedy;
       forced.forced = rfa.tokens;
-      ingine::fail_next_allocations(1);
+      oblinfer::fail_next_allocations(1);
       const Out ofa = run(fa, 64, forced);  // the checkpoint of fa: nothing to park before the allocation
       const Out ofb = run(fb, 64, greedy);
       gen.reset();

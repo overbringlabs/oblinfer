@@ -16,7 +16,7 @@
 
 #include <cstdint>
 
-namespace ingine::arch::lfm3 {
+namespace oblinfer::arch::lfm3 {
 
 // Positions/token arrive as DEVICE CELLS; rows derive from *pos in-kernel, so one graph capture
 // replays at every position.
@@ -56,4 +56,4 @@ cudaError_t attn_prefill_m(const float* qkv, int q_stride, const float* kc, cons
 // blocks of 4 warps, and at 1024 a short-context token ran 16 warps on 36 SMs.
 inline constexpr int ATTN_CHUNK = 128;
 
-} // namespace ingine::arch::lfm3
+} // namespace oblinfer::arch::lfm3

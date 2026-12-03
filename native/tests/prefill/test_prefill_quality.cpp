@@ -8,7 +8,7 @@
 //                   [--save REF.bin | --compare REF.bin]
 #include "core/arena.h"
 #include "core/device.h"
-#include "ingine/generator.h"
+#include "oblinfer/generator.h"
 #include "model/model_data.h"
 #include "model/prefill.h"
 #include "model/runtime.h"
@@ -25,8 +25,8 @@
 #include <string>
 #include <vector>
 
-using namespace ingine;
-using namespace ingine::model;
+using namespace oblinfer;
+using namespace oblinfer::model;
 
 namespace {
 
@@ -173,7 +173,7 @@ void report_section(const char* name, int N, int V, const float* ref_l, const fl
 }  // namespace
 
 int main(int argc, char** argv) {
-  std::string model_dir = "/mnt/nvme/llm/ingine/Inkling-2-Mini";
+  std::string model_dir = "/mnt/nvme/llm/oblinfer/Inkling-2-Mini";
   std::string ablation;
   std::string corpus = "/home/tisaak/inkling-bar/ctx32k_same.txt";
   std::string save_path, compare_path;
@@ -199,7 +199,7 @@ int main(int argc, char** argv) {
   std::ifstream cf(corpus);
   if (!cf) throw std::runtime_error("cannot open corpus: " + corpus);
   std::string text((std::istreambuf_iterator<char>(cf)), std::istreambuf_iterator<char>());
-  auto tok = ingine::text::Tokenizer::load(model_dir);
+  auto tok = oblinfer::text::Tokenizer::load(model_dir);
   std::vector<std::int32_t> all_ids = tok.encode(text, false);
   constexpr int kPreCheckpoints = 16;
   constexpr int kPreStep = 512;

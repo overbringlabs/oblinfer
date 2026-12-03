@@ -5,7 +5,7 @@
 
 #include "model/model_data.h"  // NUM_FULL_LAYERS, KV_HEADS, HEAD_DIM
 
-namespace ingine::arch::qwen35moe {
+namespace oblinfer::arch::qwen35moe {
 
 namespace {
 
@@ -128,4 +128,4 @@ CapacityDecision resolve_capacity(const CapacityInputs& in, CacheType k_want, Ca
   return out;
 }
 
-}  // namespace ingine::arch::qwen35moe
+}  // namespace oblinfer::arch::qwen35moe

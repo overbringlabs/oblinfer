@@ -18,7 +18,7 @@
 #include <variant>
 #include <vector>
 
-namespace ingine {
+namespace oblinfer {
 
 // GGUF wire type ids for metadata values (gguf spec, stable; verified against real files 2026-12-02
 // — a self-consistent fixture will NOT catch an error here, only real files do).
@@ -107,4 +107,4 @@ private:
     std::vector<GgufTensor> tensors_;
 };
 
-} // namespace ingine
+} // namespace oblinfer

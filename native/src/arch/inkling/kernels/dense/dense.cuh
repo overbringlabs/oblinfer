@@ -7,7 +7,7 @@
 #include <cuda_fp8.h>
 #include <stdint.h>
 
-namespace ingine::kernels::dense {
+namespace oblinfer::kernels::dense {
 
 constexpr int H = 2304;
 constexpr float EPS = 1e-6f;
@@ -138,4 +138,4 @@ __device__ __forceinline__ void block_sum(float (&v)[N], float* scratch) {
   for (int i = 0; i < N; ++i) v[i] = tot[i];
 }
 
-}  // namespace ingine::kernels::dense
+}  // namespace oblinfer::kernels::dense

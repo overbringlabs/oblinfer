@@ -14,7 +14,7 @@
 #include <string>
 #include <vector>
 
-namespace ingine::bench {
+namespace oblinfer::bench {
 namespace {
 
 enum Kind { REASONING, TEXT, TOOL, OTHER, NKINDS };
@@ -301,4 +301,4 @@ std::string run_forced(model::Generator& gen, const std::string& path, double te
   return j.dump();
 }
 
-}  // namespace ingine::bench
+}  // namespace oblinfer::bench

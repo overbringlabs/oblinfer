@@ -4,7 +4,7 @@
 
 #include "arch/nemotron_h/kernels/attn/decode_attn.h"
 
-namespace ingine::arch::nemotron_h::kernels {
+namespace oblinfer::arch::nemotron_h::kernels {
 
 struct AttnPrefillArgs {
   const float* q = nullptr;      // [n, heads, head_dim]
@@ -28,4 +28,4 @@ struct AttnPrefillArgs {
 
 bool prefill_attn(const AttnPrefillArgs& args, cudaStream_t stream);
 
-}  // namespace ingine::arch::nemotron_h::kernels
+}  // namespace oblinfer::arch::nemotron_h::kernels

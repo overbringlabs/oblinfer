@@ -2,11 +2,11 @@
 // (see forced.cpp).
 #pragma once
 
-#include "ingine/generator.h"
+#include "oblinfer/generator.h"
 
 #include <string>
 
-namespace ingine::bench {
+namespace oblinfer::bench {
 
 // Replays every item of `path` (JSON lines {"name", "prompt": [ids], "output": [ids]}) through `gen` with
 // Sampling::forced = the item's output and prints per item and in total: tokens/s, tokens/verify, the width
@@ -24,4 +24,4 @@ namespace ingine::bench {
 std::string run_forced(model::Generator& gen, const std::string& path, double temperature, int skip, int items,
                        const std::string& trace_path, int free_seed = -1);
 
-}  // namespace ingine::bench
+}  // namespace oblinfer::bench

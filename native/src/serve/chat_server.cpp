@@ -15,7 +15,7 @@
 #include <utility>
 #include <vector>
 
-namespace ingine::serve {
+namespace oblinfer::serve {
 namespace {
 
 using engine::Clock;
@@ -202,7 +202,7 @@ Json ChatServer::model_card() const {
   return Json{{"id", model_id_},
               {"object", "model"},
               {"created", created_},
-              {"owned_by", "ingine"},
+              {"owned_by", "oblinfer"},
               {"max_model_len", max_model_len_},
               {"input_modalities", image_options_.enabled ? Json::array({"text", "image"}) : Json::array({"text"})}};
 }
@@ -390,4 +390,4 @@ void ChatServer::stop() {
   if (thread_.joinable()) thread_.join();
 }
 
-}  // namespace ingine::serve
+}  // namespace oblinfer::serve

@@ -13,8 +13,8 @@
 #include <string>
 #include <vector>
 
-using namespace ingine::test;
-namespace vk = ingine::kernels::vision;
+using namespace oblinfer::test;
+namespace vk = oblinfer::kernels::vision;
 
 namespace {
 
@@ -70,7 +70,7 @@ bool report_f32(const char* what, const std::vector<float>& got, const std::vect
   return ok;
 }
 
-void sync() { INGINE_TEST_CUDA(cudaDeviceSynchronize()); }
+void sync() { OBLINFER_TEST_CUDA(cudaDeviceSynchronize()); }
 
 // Row and column (in patches) of patch p: tile raster order, then the tile's quadrants.
 void patch_position(int p, int cols, int& row, int& col) {
@@ -115,8 +115,8 @@ void test_patchify_random(Rng& rng, int height, int width) {
 
 // The kernel's patches are the reference processor's pixel_values, rounded to BF16.
 void test_patchify_golden(const std::string& stem) {
-  const std::filesystem::path path = std::filesystem::path(INGINE_GOLDEN_DIR) / "vision" / (stem + ".safetensors");
-  const ingine::SafetensorsFile golden(path);
+  const std::filesystem::path path = std::filesystem::path(OBLINFER_GOLDEN_DIR) / "vision" / (stem + ".safetensors");
+  const oblinfer::SafetensorsFile golden(path);
   const auto& rgb_t = golden.at("rgb");
   const int height = int(rgb_t.shape[0]), width = int(rgb_t.shape[1]);
   const int rows = (height + 39) / 40, cols = (width + 39) / 40, tiles = rows * cols;

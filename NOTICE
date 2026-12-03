@@ -1,7 +1,7 @@
-Inkling-2-Mini abliterated - ingine
+Inkling-2-Mini abliterated - oblinfer
 Copyright 2026 satellitedown
 
-This repository contains ingine (a C++/CUDA inference engine for
+This repository contains oblinfer (a C++/CUDA inference engine for
 Inkling-2-Mini, in native/), the abliteration tools, the abliteration file
 ablation/inkling-2-mini-abliterated.safetensors, and an installer. All of it
 is licensed under the Apache License, Version 2.0 (see LICENSE), except the
@@ -16,12 +16,12 @@ Installer recipe
 ----------------
 Adapted from the Qwen3.8-Flash-Next heretic - fngine installer:
 https://github.com/satellitedown/flash-next-abliterated-fngine
-The recipe has been changed to build ingine's C++/CUDA server from this
+The recipe has been changed to build oblinfer's C++/CUDA server from this
 repository on the installing machine (CMake, Ninja and a private CUDA toolkit
 with cuBLAS from NVIDIA's pip packages), and to download the pinned
 satellitedown/Inkling-2-Mini-abliterated-ingine revision from Hugging Face.
 
-ingine's C++ engine
+oblinfer's C++ engine
 -------------------
 Its device, memory, weight-loading, CUDA-graph and tracing infrastructure, the
 OpenAI-compatible HTTP server and the tokenizer and chat-template pipeline are
@@ -32,10 +32,10 @@ https://github.com/satellitedown/cinference), which is derived from NInfer by
 Neroued and its contributors (https://github.com/Neroued/ninfer), all under
 the Apache License, Version 2.0. Adapted files carry a header of the form
 "Adapted from fngine (github.com/satellitedown/fngine, Apache-2.0) for
-ingine.", and files fngine took from Cinference keep their "Modified for
+oblinfer.", and files fngine took from Cinference keep their "Modified for
 fngine from cinference:<path> @ 383e5db. See NOTICE." header. The model
 kernels, the prefill, the DSpark drafter and the speculative decoding loop are
-written for Inkling-2-Mini; the decode kernels are ports of ingine's earlier
+written for Inkling-2-Mini; the decode kernels are ports of oblinfer's earlier
 PyTorch extension kernels.
 
 Vendored dependencies in native/third_party retain their original copyright
@@ -70,7 +70,7 @@ the abliteration file in:
 https://huggingface.co/satellitedown/Inkling-2-Mini-abliterated-ingine
 The installer downloads that repository at the immutable revision and with
 the per-file sizes and SHA-256 recorded in runtime-manifest.json. The
-abliteration is applied by ingine at run time; no weights were retrained or
+abliteration is applied by oblinfer at run time; no weights were retrained or
 modified.
 
 Method and references
@@ -91,11 +91,11 @@ Method and references
   licenses; they are downloaded by the tools, not redistributed.
 - Hugging Face transformers (Apache-2.0), pull request
   https://github.com/huggingface/transformers/pull/51050 (Inkling2Loop): the
-  reference model in tools/inkling_ref.py is built on it, and ingine's model
+  reference model in tools/inkling_ref.py is built on it, and oblinfer's model
   was checked against it.
 - PyTorch (BSD-3-Clause): the abliteration tools in tools/ run on PyTorch;
-  ingine does not use it.
-- vLLM (Apache-2.0): ingine's DSpark speculative decoding follows vLLM's
+  oblinfer does not use it.
+- vLLM (Apache-2.0): oblinfer's DSpark speculative decoding follows vLLM's
   implementation of the drafter.
 - NVIDIA: CUDA components downloaded by the installer (compiler, runtime,
   cuBLAS) retain NVIDIA's license terms.

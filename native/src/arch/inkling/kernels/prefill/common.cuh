@@ -1,4 +1,4 @@
-// Adapted from fngine (github.com/satellitedown/fngine, Apache-2.0) for ingine.
+// Adapted from fngine (github.com/satellitedown/fngine, Apache-2.0) for oblinfer.
 // Device helpers of the prefill kernels: ldmatrix / mma.sync wrappers and cp.async (from fngine
 // src/kernels/common/mma.cuh and memory.cuh), BF16/FP16/FP8 packing, swizzled shared-memory tiles.
 #pragma once
@@ -10,7 +10,7 @@
 
 #include <cstdint>
 
-namespace ingine::kernels::prefill {
+namespace oblinfer::kernels::prefill {
 
 __device__ __forceinline__ unsigned smem_addr(const void* ptr) {
   return static_cast<unsigned>(__cvta_generic_to_shared(ptr));
@@ -115,4 +115,4 @@ __device__ __forceinline__ int swz(int row, int chunk) {
   return row * (Chunks * 8) + ((chunk ^ (row & 7)) << 3);
 }
 
-}  // namespace ingine::kernels::prefill
+}  // namespace oblinfer::kernels::prefill

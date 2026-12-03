@@ -1,7 +1,7 @@
 // Whole-Prefiller timing without the checkpoint: every layer aliases one synthetic full-attention or sliding
 // layer (random FP8 dense rows, NVFP4 experts shared by all layers, the FP8 unembedding aliasing the expert
 // bytes), served profile otherwise (dense FP8, FP8 full caches). Prints tokens/s per 2048-token chunk up to
-// 16K context and checks the logits stay finite. < 2 GB of GPU memory. Runs only with INGINE_BENCH=1.
+// 16K context and checks the logits stay finite. < 2 GB of GPU memory. Runs only with OBLINFER_BENCH=1.
 #include "model/prefill.h"
 #include "model/runtime.h"
 #include "common/test_util.h"
@@ -14,9 +14,9 @@
 #include <string>
 #include <vector>
 
-using namespace ingine;
-using namespace ingine::model;
-using namespace ingine::test;
+using namespace oblinfer;
+using namespace oblinfer::model;
+using namespace oblinfer::test;
 
 namespace {
 
@@ -109,15 +109,15 @@ Layer make_layer(Alloc& a, bool full, const Experts& ex) {
 }  // namespace
 
 int main() {
-  const char* on = std::getenv("INGINE_BENCH");
+  const char* on = std::getenv("OBLINFER_BENCH");
   if (!on || std::string(on) != "1") {
-    std::printf("skip: set INGINE_BENCH=1 to run the synthetic prefill benchmark\n");
+    std::printf("skip: set OBLINFER_BENCH=1 to run the synthetic prefill benchmark\n");
     return kSkip;
   }
   if (skip_without_gpu()) return kSkip;
   const int H = HIDDEN, chunk = 2048, N = 16384;
   cudaStream_t s;
-  INGINE_TEST_CUDA(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
+  OBLINFER_TEST_CUDA(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
   Weights w;
   Alloc a{w.storage};
   Experts ex;
@@ -154,7 +154,7 @@ int main() {
   w.dense_fp8 = true;
   const Ablation abl = load_ablation({});
   State st = make_state(N, true);
-  INGINE_TEST_CUDA(cudaDeviceSynchronize());
+  OBLINFER_TEST_CUDA(cudaDeviceSynchronize());
 
   Prefiller pre(w, abl, chunk, s);
   size_t free_b = 0, total_b = 0;
@@ -165,13 +165,13 @@ int main() {
   for (auto& t : ids) t = int32_t(rng.next() % 4096);
   int32_t* d_ids = nullptr;
   float* d_logits = nullptr;
-  INGINE_TEST_CUDA(cudaMalloc(&d_ids, size_t(N) * 4));
-  INGINE_TEST_CUDA(cudaMalloc(&d_logits, size_t(UNPADDED_VOCAB) * 4));
-  INGINE_TEST_CUDA(cudaMemcpy(d_ids, ids.data(), size_t(N) * 4, cudaMemcpyHostToDevice));
+  OBLINFER_TEST_CUDA(cudaMalloc(&d_ids, size_t(N) * 4));
+  OBLINFER_TEST_CUDA(cudaMalloc(&d_logits, size_t(UNPADDED_VOCAB) * 4));
+  OBLINFER_TEST_CUDA(cudaMemcpy(d_ids, ids.data(), size_t(N) * 4, cudaMemcpyHostToDevice));
 
   reset_state(st, s);
   pre.run(st, d_ids, chunk, 0, d_logits, nullptr);  // warm-up
-  INGINE_TEST_CUDA(cudaStreamSynchronize(s));
+  OBLINFER_TEST_CUDA(cudaStreamSynchronize(s));
   reset_state(st, s);
   cudaEvent_t e0, e1;
   cudaEventCreate(&e0), cudaEventCreate(&e1);
@@ -181,12 +181,12 @@ int main() {
     cudaEventRecord(e0, s);
     pre.run(st, d_ids + p0, chunk, p0, d_logits, nullptr);
     cudaEventRecord(e1, s);
-    INGINE_TEST_CUDA(cudaEventSynchronize(e1));
+    OBLINFER_TEST_CUDA(cudaEventSynchronize(e1));
     float ms;
     cudaEventElapsedTime(&ms, e0, e1);
     total += ms;
     std::vector<float> lg(UNPADDED_VOCAB);
-    INGINE_TEST_CUDA(cudaMemcpy(lg.data(), d_logits, lg.size() * 4, cudaMemcpyDeviceToHost));
+    OBLINFER_TEST_CUDA(cudaMemcpy(lg.data(), d_logits, lg.size() * 4, cudaMemcpyDeviceToHost));
     size_t bad = 0;
     for (float x : lg) bad += !std::isfinite(x);
     finite &= bad == 0;

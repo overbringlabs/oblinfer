@@ -7,7 +7,7 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
-namespace ingine::kernels::dense {
+namespace oblinfer::kernels::dense {
 
 // y[rows] = W[rows, cols] @ x[cols], W in BF16, x and y in FP32.
 cudaError_t gemv_bf16(const __nv_bfloat16* w, const float* x, float* y, int rows, int cols, cudaStream_t stream);
@@ -25,4 +25,4 @@ void embedding_row_cpu(const __nv_bfloat16* table, int row, float* out, int n);
 cudaError_t argmax(const float* x, int n, int* index, float* value, cudaStream_t stream);
 int argmax_cpu(const float* x, int n);
 
-}  // namespace ingine::kernels::dense
+}  // namespace oblinfer::kernels::dense

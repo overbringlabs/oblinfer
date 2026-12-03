@@ -1,4 +1,4 @@
-// Adapted from fngine (github.com/satellitedown/fngine, Apache-2.0) for ingine.
+// Adapted from fngine (github.com/satellitedown/fngine, Apache-2.0) for oblinfer.
 // Modified for fngine from cinference:src/core/decode_graph.cpp @ 383e5db. See NOTICE.
 // Modified by satellitedown for Cinference: derive topology signatures from captured CUDA Graphs.
 // See NOTICE and upstream-provenance.json for upstream attribution.
@@ -13,7 +13,7 @@
 #include <string>
 #include <vector>
 
-namespace ingine {
+namespace oblinfer {
 namespace {
 
 void log_cuda_error(const char* op, cudaError_t err) noexcept {
@@ -175,4 +175,4 @@ bool DecodeGraphExecutable::ready() const noexcept { return exec_ != nullptr; }
 
 void DecodeGraphExecutable::reset() noexcept { destroy_graph_exec(exec_); }
 
-} // namespace ingine
+} // namespace oblinfer

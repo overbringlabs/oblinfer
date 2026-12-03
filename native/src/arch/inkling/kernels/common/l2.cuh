@@ -19,27 +19,27 @@
 // discard_line drops dead lines without a write-back; prefetch requests a line without waiting.
 //
 // Requires the CUDA 13.4 ptxas (13.1 left the hint operand of some fills uninitialized); older toolkits and
-// INGINE_L2_HINTS=0 compile every access without hints.
+// OBLINFER_L2_HINTS=0 compile every access without hints.
 #pragma once
 
 #include <cuda_runtime.h>
 
 #include <cstdint>
 
-#ifndef INGINE_L2_HINTS
+#ifndef OBLINFER_L2_HINTS
 #if __CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 4)
-#define INGINE_L2_HINTS 1
+#define OBLINFER_L2_HINTS 1
 #else
-#define INGINE_L2_HINTS 0
+#define OBLINFER_L2_HINTS 0
 #endif
 #endif
 
-namespace ingine::kernels::l2 {
+namespace oblinfer::kernels::l2 {
 
 enum class Evict { none, first, normal, last };
 
 template <Evict E>
-constexpr bool hinted = INGINE_L2_HINTS && E != Evict::none;
+constexpr bool hinted = OBLINFER_L2_HINTS && E != Evict::none;
 
 // The access policy of class E for whole lines (0 and unused for Evict::none).
 template <Evict E>
@@ -98,7 +98,7 @@ __device__ __forceinline__ void st16(void* p, uint4 v, std::uint64_t pol) {
 // Invalidates the 128-byte L2 line at `line` without writing it back. Only for lines whose data is dead:
 // every later read of the line must follow a new write.
 __device__ __forceinline__ void discard_line(const void* line) {
-#if INGINE_L2_HINTS
+#if OBLINFER_L2_HINTS
   asm volatile("discard.global.L2 [%0], 128;" ::"l"(line) : "memory");
 #else
   static_cast<void>(line);
@@ -114,4 +114,4 @@ __device__ __forceinline__ void prefetch(const void* p) {
   else asm volatile("prefetch.global.L2 [%0];" ::"l"(p));
 }
 
-}  // namespace ingine::kernels::l2
+}  // namespace oblinfer::kernels::l2

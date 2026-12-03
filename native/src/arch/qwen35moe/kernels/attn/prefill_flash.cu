@@ -7,7 +7,7 @@
 
 #include "arch/qwen35moe/kernels/attn/attn_mma.cuh"
 
-namespace ingine::arch::qwen35moe::kernels {
+namespace oblinfer::arch::qwen35moe::kernels {
 namespace {
 
 constexpr int kDim = ATTN_HEAD_DIM;
@@ -1340,4 +1340,4 @@ void prefill_attention_cpu(const PrefillAttnArgs& in) {
   }
 }
 
-}  // namespace ingine::arch::qwen35moe::kernels
+}  // namespace oblinfer::arch::qwen35moe::kernels

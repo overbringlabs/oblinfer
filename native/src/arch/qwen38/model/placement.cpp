@@ -6,7 +6,7 @@
 #include <string>
 #include <vector>
 
-namespace ingine::arch::qwen38 {
+namespace oblinfer::arch::qwen38 {
 namespace {
 
 // Mathematical (unpacked) dimensions per projection, outermost first. The quantization packing is
@@ -349,4 +349,4 @@ std::optional<PlacementPlan> plan_placement(std::span<const TensorSize> tensors,
   return plan;
 }
 
-}  // namespace ingine::arch::qwen38
+}  // namespace oblinfer::arch::qwen38

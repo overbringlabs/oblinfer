@@ -21,7 +21,7 @@
 
 #include "arch/qwen35moe/model/placement.h"
 
-namespace ingine::arch::qwen35moe {
+namespace oblinfer::arch::qwen35moe {
 
 // One device's slice of the model. Expert parallel: span 0 holds the model area, every layer's dense slots and
 // the first `experts_on_first` experts of each layer, span 1 the remaining experts. Tensor parallel: both spans
@@ -82,4 +82,4 @@ void free_text_arena(TextArena* arena);
 // Source tensor name of expert `expert` for a per-expert slot whose stored name is expert 0's.
 std::string with_expert(const std::string& name, int expert);
 
-}  // namespace ingine::arch::qwen35moe
+}  // namespace oblinfer::arch::qwen35moe

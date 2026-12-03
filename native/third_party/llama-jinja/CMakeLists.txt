@@ -1,5 +1,5 @@
-# Adapted from fngine (github.com/satellitedown/fngine, Apache-2.0) for ingine.
-add_library(ingine_jinja STATIC
+# Adapted from fngine (github.com/satellitedown/fngine, Apache-2.0) for oblinfer.
+add_library(oblinfer_jinja STATIC
   jinja/json.cpp
   jinja/lexer.cpp
   jinja/parser.cpp
@@ -9,5 +9,5 @@ add_library(ingine_jinja STATIC
   jinja/unicode.cpp
   jinja/utf8_support.cpp
 )
-target_include_directories(ingine_jinja PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
-target_link_libraries(ingine_jinja PUBLIC ingine_utf8proc nlohmann_json::nlohmann_json)
+target_include_directories(oblinfer_jinja PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(oblinfer_jinja PUBLIC oblinfer_utf8proc nlohmann_json::nlohmann_json)

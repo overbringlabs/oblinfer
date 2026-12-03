@@ -11,7 +11,7 @@
 #include <map>
 #include <tuple>
 
-namespace ingine::kernels::draft {
+namespace oblinfer::kernels::draft {
 
 class Bf16Gemm {
  public:
@@ -37,4 +37,4 @@ class Bf16Gemm {
   std::map<std::tuple<int, int, int>, Plan> plans_;
 };
 
-}  // namespace ingine::kernels::draft
+}  // namespace oblinfer::kernels::draft

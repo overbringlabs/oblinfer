@@ -3,7 +3,7 @@
 // (router + gate/up + down on real routing of random hidden rows), dense projections (proj + wo), relative
 // logits, sliding attention, full attention over an FP8 cache at 20K context, and full attention at 131K for
 // T = 2048. Prints ms, TFLOP/s of useful MMA work and GB/s of weight bytes. Needs the model (MODEL label) and
-// ~5 GB of GPU memory. Runs only with INGINE_BENCH=1.
+// ~5 GB of GPU memory. Runs only with OBLINFER_BENCH=1.
 #include "kernels/dense/dense.h"
 #include "kernels/prefill/prefill.h"
 #include "model/runtime.h"
@@ -19,10 +19,10 @@
 #include <string>
 #include <vector>
 
-using namespace ingine;
-using namespace ingine::model;
-using namespace ingine::test;
-namespace pk = ingine::kernels::prefill;
+using namespace oblinfer;
+using namespace oblinfer::model;
+using namespace oblinfer::test;
+namespace pk = oblinfer::kernels::prefill;
 
 namespace {
 
@@ -44,8 +44,8 @@ __global__ void fill_e4m3(uint8_t* p, size_t n, uint32_t seed) {
 template <class T>
 T* dalloc(size_t n) {
   T* p = nullptr;
-  INGINE_TEST_CUDA(cudaMalloc(&p, n * sizeof(T) + 256));
-  INGINE_TEST_CUDA(cudaMemset(p, 0, n * sizeof(T) + 256));
+  OBLINFER_TEST_CUDA(cudaMalloc(&p, n * sizeof(T) + 256));
+  OBLINFER_TEST_CUDA(cudaMemset(p, 0, n * sizeof(T) + 256));
   return p;
 }
 
@@ -56,7 +56,7 @@ float time_ms(const std::function<void(int)>& f, int reps = 6) {
   cudaEvent_t a, b;
   cudaEventCreate(&a), cudaEventCreate(&b);
   f(0);
-  INGINE_TEST_CUDA(cudaStreamSynchronize(g_stream));
+  OBLINFER_TEST_CUDA(cudaStreamSynchronize(g_stream));
   std::vector<float> t;
   for (int i = 0; i < reps; ++i) {
     cudaEventRecord(a, g_stream);
@@ -67,7 +67,7 @@ float time_ms(const std::function<void(int)>& f, int reps = 6) {
     cudaEventElapsedTime(&ms, a, b);
     t.push_back(ms);
   }
-  INGINE_TEST_CUDA(cudaGetLastError());
+  OBLINFER_TEST_CUDA(cudaGetLastError());
   std::sort(t.begin(), t.end());
   cudaEventDestroy(a), cudaEventDestroy(b);
   return t[t.size() / 2];
@@ -78,13 +78,13 @@ const __nv_bfloat16* bf(const void* p) { return static_cast<const __nv_bfloat16*
 }  // namespace
 
 int main(int argc, char** argv) {
-  const char* on = std::getenv("INGINE_BENCH");
+  const char* on = std::getenv("OBLINFER_BENCH");
   if (!on || std::string(on) != "1") {
-    std::printf("skip: set INGINE_BENCH=1 to run the prefill benchmark\n");
+    std::printf("skip: set OBLINFER_BENCH=1 to run the prefill benchmark\n");
     return kSkip;
   }
   if (skip_without_gpu()) return kSkip;
-  const std::string model_dir = INGINE_MODEL_DIR;
+  const std::string model_dir = OBLINFER_MODEL_DIR;
   if (!std::ifstream(model_dir + "/config.json")) {
     std::printf("skip: no model at %s\n", model_dir.c_str());
     return kSkip;
@@ -92,18 +92,18 @@ int main(int argc, char** argv) {
   // sections: moe dense attn (default all)
   std::string only = argc > 1 ? argv[1] : "all";
   auto want = [&](const char* s) { return only == "all" || only.find(s) != std::string::npos; };
-  INGINE_TEST_CUDA(cudaStreamCreateWithFlags(&g_stream, cudaStreamNonBlocking));
+  OBLINFER_TEST_CUDA(cudaStreamCreateWithFlags(&g_stream, cudaStreamNonBlocking));
   const cudaStream_t s = g_stream;
   const int H = HIDDEN, maxT = 2048;
   std::vector<int> Ts = {64, 256, 1024, 2048};
-  if (const char* ts = std::getenv("INGINE_BENCH_T")) Ts = {std::atoi(ts)};  // one chunk size (profiling)
+  if (const char* ts = std::getenv("OBLINFER_BENCH_T")) Ts = {std::atoi(ts)};  // one chunk size (profiling)
 
   std::vector<DeviceBuffer> storage;
   std::vector<Layer> nv;  // NVFP4 layers (sliding 1, 2, 3 and full 5)
   for (int l : {1, 2, 3, 5}) nv.push_back(load_layer(model_dir, l, true, s, storage));
   std::vector<Layer> mx;
   if (want("moe")) mx.push_back(load_layer(model_dir, 20, true, s, storage));
-  INGINE_TEST_CUDA(cudaStreamSynchronize(s));
+  OBLINFER_TEST_CUDA(cudaStreamSynchronize(s));
   pk::Gemm gemm;
 
   auto* x = dalloc<uint16_t>(size_t(maxT) * H);
@@ -149,7 +149,7 @@ int main(int argc, char** argv) {
         }) - t_route;
         // experts touched by the last routing
         std::vector<int> counts(128);
-        INGINE_TEST_CUDA(cudaMemcpy(counts.data(), w.counts, 512, cudaMemcpyDeviceToHost));
+        OBLINFER_TEST_CUDA(cudaMemcpy(counts.data(), w.counts, 512, cudaMemcpyDeviceToHost));
         const int hit = int(std::count_if(counts.begin(), counts.end(), [](int c) { return c > 0; }));
         const double per_expert13 = nvfp4 ? 2304.0 * 1152 * (1 + 1.0 / 8) : 2304.0 * 2304 * (1 + 1.0 / 32);
         const double per_expert2 = per_expert13 / 2;
@@ -222,7 +222,7 @@ int main(int argc, char** argv) {
         for (int j = 0; j < 1024; ++j) kpos[j] = pos0 - 1024 + j;
         for (int t = 0; t < T; ++t) kpos[1024 + t] = pos0 + t;
         for (int i = 0; i < 3; ++i) {
-          INGINE_TEST_CUDA(cudaMemcpy(kp_[i], kpos.data(), kr * 4, cudaMemcpyHostToDevice));
+          OBLINFER_TEST_CUDA(cudaMemcpy(kp_[i], kpos.data(), kr * 4, cudaMemcpyHostToDevice));
           pk::key_tile_bounds(kp_[i], 1024 + T, bd_[i], s);
         }
         const float t = time_ms([&](int r) {

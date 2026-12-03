@@ -1,10 +1,10 @@
-// E4M3-FN KV storage shared by decode and prefill. Codes match `ingine::kernels::quant::fp8_e4m3_to_float`.
+// E4M3-FN KV storage shared by decode and prefill. Codes match `oblinfer::kernels::quant::fp8_e4m3_to_float`.
 #pragma once
 
 #include <cmath>
 #include <cstdint>
 
-namespace ingine::arch::nemotron_h::kernels::detail {
+namespace oblinfer::arch::nemotron_h::kernels::detail {
 
 __device__ __forceinline__ float decode_fp8(std::uint8_t code) {
   const int exp = (code >> 3) & 0xF;
@@ -31,4 +31,4 @@ __device__ __forceinline__ std::uint8_t encode_fp8(float value) {
   return std::uint8_t((sign ? 0x80 : 0) | (exp << 3) | std::max(m, 0));
 }
 
-}  // namespace ingine::arch::nemotron_h::kernels::detail
+}  // namespace oblinfer::arch::nemotron_h::kernels::detail

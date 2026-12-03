@@ -9,7 +9,7 @@
 
 #include <cuda_runtime.h>
 
-namespace ingine::arch::nemotron_h {
+namespace oblinfer::arch::nemotron_h {
 
 class NemotronMtp {
  public:
@@ -32,4 +32,4 @@ class NemotronMtp {
   std::unique_ptr<Impl> impl_;
 };
 
-}  // namespace ingine::arch::nemotron_h
+}  // namespace oblinfer::arch::nemotron_h
