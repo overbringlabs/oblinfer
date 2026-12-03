@@ -84,6 +84,17 @@ non-volatile MMA asm (neutral).
 | 27 | Prefill attn: 16 queries/block vs 8 (`LFM3_ATTN_Q`) | attn.cu | 26 | KILL. Same-GPU A/B: GPU1 10539 (16) vs 10545 (8). Reverted. |
 | 28 | Prefill attn: KV tile pitch +4 floats | attn.cu | 26 | KILL. GPU0 8543 vs 9499, GPU1 10238 vs 10545: the loads were already conflict-free, and the non-power-of-2 index cost more. Reverted. |
 
+| 29 | MMA BX=64 at kPrefillM=512 (occupancy vs W passes) | q8_gemv.cu | 25 | KILL. GPU0 8794 vs 9499, GPU1 10091 vs 10545: BX=128's single pass still wins. |
+| 30 | Prefill attn: elide `expf(0)` when the running max does not move | attn.cu | 26 | KILL. GPU1 10517 vs 10545 (neutral): the branch costs what the transcendental saved. |
+
+**Plateau, measured.** GEMM runs at ~50 TFLOP/s and llama's own pp512 implies ~52, so the
+GEMM is at parity and the whole remaining gap is attention (7.8 ms, scalar fp32) plus ~5 ms of
+launch/tail gaps in a 54-60 ms prefill. Seven consecutive levers on those two items bounced
+(KQ=16, KV pitch, `launch_bounds` 4, BX=64@512, expf elision, position-copy hoist, K-stage 256).
+`ncu` is permission-blocked on this host (`ERR_NVGPUCTRPERM`), so the next move has to be a
+structural rewrite rather than another knob: tensor-core flash attention, or a CUDA-graph
+prefill chunk.
+
 **Card note:** GPU1 measures ~10% faster than GPU0 on identical runs (10545 vs 9499 pp512),
 because the desktop (Chrome/Viber) sits on GPU0. Official numbers stay GPU0; GPU1 is the
 cleaner exploratory card. Parallel A/B must be swapped between cards before believing a delta —
