@@ -29,6 +29,10 @@ get here".
 
 ## Last completed
 
+- 2026-12-03: `inkling` **pp strikes adversarially reviewed** (R-20261203-02, 3 DeepSeek-Flash
+  adversaries, rows re-derived). Strike 1 next-visit overlap KILL (consumer = next visit's first
+  mix). Strike 3 GPU1 partial combine KILL (fold seeded at k=0, not bitwise). Strike 2 owned-slot
+  compaction REWORK (+7–9%, needs 4 B count). Zero-idle pp ceiling ~4670 (+72%), not 2× free.
 - 2026-12-03: `fleet` **beat-llamacpp paper phase DONE** (agent qwen38-gdn-split, per GO). Portfolio
   P-20261203-01 + 3 sequential deepseek-flash adversarial reviews (tg / pp / inkling+fleet); every
   load-bearing reviewer row re-derived in code by the parent (all held). Pinned truth: qwen38 tg
