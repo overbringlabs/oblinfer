@@ -383,14 +383,14 @@ bool Decoder::init(const TextArena& arena, int max_pos, std::string* error) {
       a.h = static_cast<float*>(alloc(d, std::size_t(S::HIDDEN) * 4));
       a.h2 = static_cast<float*>(alloc(d, std::size_t(S::HIDDEN) * 4));
       a.y = static_cast<float*>(alloc(d, std::size_t(S::HIDDEN) * 4));
-      a.qkvz = static_cast<float*>(alloc(d, std::size_t(S::LIN_CONV_DIM + S::LIN_VALUE_DIM_TOT) * 4));
-      a.qkv2 = static_cast<float*>(alloc(d, std::size_t(S::LIN_CONV_DIM) * 4));
+      a.qkvz = static_cast<float*>(alloc(d, std::size_t(gdn_wqkv()) * 4));
+      a.qkv2 = static_cast<float*>(alloc(d, std::size_t(gdn_conv_dim()) * 4));
       // One block of 4 x value-heads: a, b, beta and g are slices of it.
-      a.a = static_cast<float*>(alloc(d, 4 * std::size_t(S::LIN_VALUE_HEADS) * 4));
-      a.b = a.a + S::LIN_VALUE_HEADS;
-      a.beta = a.b + S::LIN_VALUE_HEADS;
-      a.g = a.beta + S::LIN_VALUE_HEADS;
-      a.gout = static_cast<float*>(alloc(d, std::size_t(S::LIN_VALUE_DIM_TOT) * 4));
+      a.a = static_cast<float*>(alloc(d, 4 * std::size_t(gdn_heads()) * 4));
+      a.b = a.a + gdn_heads();
+      a.beta = a.b + gdn_heads();
+      a.g = a.beta + gdn_heads();
+      a.gout = static_cast<float*>(alloc(d, std::size_t(gdn_vdim_tot()) * 4));
       a.qgate = static_cast<float*>(alloc(d, std::size_t(Q_PROJ_ROWS + 2 * S::KV_DIM) * 4));
       a.q = static_cast<float*>(alloc(d, 2 * std::size_t(S::Q_DIM) * 4));  // q and its gate slice
       a.gate = a.q + S::Q_DIM;
@@ -400,12 +400,10 @@ bool Decoder::init(const TextArena& arena, int max_pos, std::string* error) {
       a.logits = static_cast<float*>(alloc(d, std::size_t(VOCAB / 2) * 4));
       a.partial = static_cast<kernels::SplitState*>(
           alloc(d, std::size_t(S::HEADS / 2) * std::size_t(attn_splits_) * sizeof(kernels::SplitState)));
-      const std::size_t gdn_bytes =
-          std::size_t(S::NUM_LINEAR_LAYERS) * S::LIN_VALUE_HEADS * LIN_KEY_DIM * LIN_VALUE_DIM * 4;
+      const std::size_t gdn_bytes = gdn_state_f() * 4;  // card-sized under the split (half 4)
       a.gdn_state = static_cast<float*>(alloc(d, gdn_bytes));
       check(cudaMemset(a.gdn_state, 0, gdn_bytes), "gdn state clear");
-      const std::size_t conv_bytes =
-          std::size_t(S::NUM_LINEAR_LAYERS) * (CONV_K - 1) * S::LIN_CONV_DIM * 4;
+      const std::size_t conv_bytes = gdn_conv_f() * 4;
       a.conv_state = static_cast<float*>(alloc(d, conv_bytes));
       check(cudaMemset(a.conv_state, 0, conv_bytes), "conv state clear");
       for (int f = 0; f < S::NUM_FULL_LAYERS; ++f) {
@@ -998,23 +996,24 @@ bool Decoder::ensure_batch_scratch(std::string* error) {
         owned_.emplace_back(dev, static_cast<void*>(*p));
       };
       const int K = kBatchMax;
-      const int WQKV = S::LIN_CONV_DIM + S::LIN_VALUE_DIM_TOT;
+      // qkvz/qkv2/gq/gk/gv/gout/head-gate sizing goes through the gdn_* helpers (half 4): card-
+      // width under QWEN38_GDN_SPLIT, full otherwise — matching the step_batch walk exactly.
       const int WQGATE = Q_PROJ_ROWS + 2 * S::KV_DIM;
       a(&b.x, std::size_t(K) * S::HIDDEN);
       a(&b.hshift, (std::size_t(K) + 1) * S::HIDDEN);
       a(&b.h, std::size_t(K) * S::HIDDEN);
       a(&b.h2, std::size_t(K) * S::HIDDEN);
       a(&b.y, std::size_t(K) * S::HIDDEN);
-      a(&b.qkvz, std::size_t(K) * WQKV);
-      a(&b.qkv2, std::size_t(K) * S::LIN_CONV_DIM);
-      a(&b.gq, std::size_t(K) * S::LIN_KEY_DIM_TOT);
-      a(&b.gk, std::size_t(K) * S::LIN_KEY_DIM_TOT);
-      a(&b.gv, std::size_t(K) * S::LIN_VALUE_DIM_TOT);
-      a(&b.a, std::size_t(K) * S::LIN_VALUE_HEADS);
-      a(&b.b, std::size_t(K) * S::LIN_VALUE_HEADS);
-      a(&b.beta, std::size_t(K) * S::LIN_VALUE_HEADS);
-      a(&b.g, std::size_t(K) * S::LIN_VALUE_HEADS);
-      a(&b.gout, std::size_t(K) * S::LIN_VALUE_DIM_TOT);
+      a(&b.qkvz, std::size_t(K) * gdn_wqkv());
+      a(&b.qkv2, std::size_t(K) * gdn_conv_dim());
+      a(&b.gq, std::size_t(K) * gdn_kdim_tot());
+      a(&b.gk, std::size_t(K) * gdn_kdim_tot());
+      a(&b.gv, std::size_t(K) * gdn_vdim_tot());
+      a(&b.a, std::size_t(K) * gdn_heads());
+      a(&b.b, std::size_t(K) * gdn_heads());
+      a(&b.beta, std::size_t(K) * gdn_heads());
+      a(&b.g, std::size_t(K) * gdn_heads());
+      a(&b.gout, std::size_t(K) * gdn_vdim_tot());
       a(&b.qgate, std::size_t(K) * WQGATE);
       a(&b.q, std::size_t(K) * S::Q_DIM);
       a(&b.gate, std::size_t(K) * S::Q_DIM);
@@ -1035,9 +1034,9 @@ bool Decoder::ensure_batch_scratch(std::string* error) {
       owned_.emplace_back(dev, static_cast<void*>(b.bpartial));
       // 4-D row snapshots: state after each verify row, per linear layer, sized to the rollback
       // window kSnapWin (accept depths beyond it fall back to checkpoint+replay in the driver).
-      const std::size_t statelen = std::size_t(S::LIN_VALUE_HEADS) * LIN_KEY_DIM * LIN_VALUE_DIM;
+      const std::size_t statelen = std::size_t(gdn_heads()) * LIN_KEY_DIM * LIN_VALUE_DIM;
       a(&b.gsnaps, std::size_t(NUM_LINEAR_LAYERS) * kSnapWin * statelen);
-      a(&b.csnaps, std::size_t(NUM_LINEAR_LAYERS) * kSnapWin * (CONV_K - 1) * S::LIN_CONV_DIM);
+      a(&b.csnaps, std::size_t(NUM_LINEAR_LAYERS) * kSnapWin * (CONV_K - 1) * gdn_conv_dim());
       ai(&b.ids, K);
       ai(&b.argmax, K);
       a(&b.argmax_val, K);
@@ -1060,8 +1059,8 @@ bool Decoder::ensure_batch_scratch(std::string* error) {
 bool Decoder::ensure_checkpoint(std::string* error) {
   if (ckpt_state_[0] && ckpt_state_[1]) return true;
   try {
-    const std::size_t state_f = std::size_t(NUM_LINEAR_LAYERS) * S::LIN_VALUE_HEADS * LIN_KEY_DIM * LIN_VALUE_DIM;
-    const std::size_t conv_f = std::size_t(NUM_LINEAR_LAYERS) * (CONV_K - 1) * S::LIN_CONV_DIM;
+    const std::size_t state_f = gdn_state_f();  // card-sized under the split (half 4)
+    const std::size_t conv_f = gdn_conv_f();
     for (int d = 0; d < 2; ++d) {
       const int dev = d == 0 ? dev0_ : dev1_;
       check(cudaSetDevice(dev), "ckpt device");
@@ -1085,8 +1084,8 @@ void Decoder::checkpoint_gdn() {
   // ensure_checkpoint; the 2026-11-30 speck line aborted on a null dst when it tried.
   std::string eerr;
   if (!ensure_checkpoint(&eerr)) throw StepError("decoder: checkpoint ring: " + eerr);
-  const std::size_t state_f = std::size_t(NUM_LINEAR_LAYERS) * S::LIN_VALUE_HEADS * LIN_KEY_DIM * LIN_VALUE_DIM;
-  const std::size_t conv_f = std::size_t(NUM_LINEAR_LAYERS) * (CONV_K - 1) * S::LIN_CONV_DIM;
+  const std::size_t state_f = gdn_state_f();  // card-sized under the split (half 4)
+  const std::size_t conv_f = gdn_conv_f();
   for (int d = 0; d < 2; ++d) {
     use(d);
     check(cudaMemcpyAsync(ckpt_state_[d], acts_[d].gdn_state, state_f * 4, cudaMemcpyDeviceToDevice,
@@ -1098,8 +1097,8 @@ void Decoder::checkpoint_gdn() {
 }
 
 void Decoder::restore_gdn() {
-  const std::size_t state_f = std::size_t(NUM_LINEAR_LAYERS) * S::LIN_VALUE_HEADS * LIN_KEY_DIM * LIN_VALUE_DIM;
-  const std::size_t conv_f = std::size_t(NUM_LINEAR_LAYERS) * (CONV_K - 1) * S::LIN_CONV_DIM;
+  const std::size_t state_f = gdn_state_f();  // card-sized under the split (half 4)
+  const std::size_t conv_f = gdn_conv_f();
   for (int d = 0; d < 2; ++d) {
     use(d);
     check(cudaMemcpyAsync(acts_[d].gdn_state, ckpt_state_[d], state_f * 4, cudaMemcpyDeviceToDevice,
@@ -1117,10 +1116,8 @@ bool Decoder::restore_gdn_row(int a) {
   if (a >= kSnapWin) return false;
   // Card strides under the GDN split — these MUST match the writers (gdn_recurrent_steps/conv use
   // runtime v_heads/conv_dim) and the per-lin bases in step_batch, or a rollback row lands wrong.
-  const std::size_t statelen = std::size_t(gdn_split_ ? S::LIN_VALUE_HEADS / 2 : S::LIN_VALUE_HEADS) *
-                               LIN_KEY_DIM * LIN_VALUE_DIM;
-  const std::size_t convlen =
-      std::size_t(CONV_K - 1) * (gdn_split_ ? S::LIN_CONV_DIM / 2 : S::LIN_CONV_DIM);
+  const std::size_t statelen = std::size_t(gdn_heads()) * LIN_KEY_DIM * LIN_VALUE_DIM;
+  const std::size_t convlen = std::size_t(CONV_K - 1) * gdn_conv_dim();
   for (int d = 0; d < 2; ++d) {
     use(d);
     for (int lin = 0; lin < NUM_LINEAR_LAYERS; ++lin) {

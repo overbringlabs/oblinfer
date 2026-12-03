@@ -88,7 +88,6 @@ void dump_layers_chunk(int layer, const float* x, int row0, int rows, int dev, i
 bool Decoder::ensure_chunk_scratch(std::string* error) {
   if (chunk_[0].x) return true;
   const int CR = kChunkRows;
-  const int WQKV = S::LIN_CONV_DIM + S::LIN_VALUE_DIM_TOT;
   const int WQGATE = Q_PROJ_ROWS + 2 * S::KV_DIM;
   // (nvcc rejects a member-pointer table over a function-local alias — plain macro walk instead.)
 #define CH_AL(field, floats)                                                       \
@@ -109,16 +108,16 @@ bool Decoder::ensure_chunk_scratch(std::string* error) {
   CH_AL(h, std::size_t(CR) * S::HIDDEN);
   CH_AL(h2, std::size_t(CR) * S::HIDDEN);
   CH_AL(y, std::size_t(CR) * S::HIDDEN);
-  CH_AL(qkvz, std::size_t(CR) * WQKV);
-  CH_AL(qkv2, std::size_t(CR) * S::LIN_CONV_DIM);
-  CH_AL(gq, std::size_t(CR) * LIN_KEY_DIM_TOT);
-  CH_AL(gk, std::size_t(CR) * LIN_KEY_DIM_TOT);
-  CH_AL(gv, std::size_t(CR) * S::LIN_VALUE_DIM_TOT);
-  CH_AL(a, std::size_t(CR) * S::LIN_VALUE_HEADS);
-  CH_AL(b, std::size_t(CR) * S::LIN_VALUE_HEADS);
-  CH_AL(beta, std::size_t(CR) * S::LIN_VALUE_HEADS);
-  CH_AL(g, std::size_t(CR) * S::LIN_VALUE_HEADS);
-  CH_AL(gout, std::size_t(CR) * S::LIN_VALUE_DIM_TOT);
+  CH_AL(qkvz, std::size_t(CR) * gdn_wqkv());  // card-width under the split (half 4)
+  CH_AL(qkv2, std::size_t(CR) * gdn_conv_dim());
+  CH_AL(gq, std::size_t(CR) * gdn_kdim_tot());
+  CH_AL(gk, std::size_t(CR) * gdn_kdim_tot());
+  CH_AL(gv, std::size_t(CR) * gdn_vdim_tot());
+  CH_AL(a, std::size_t(CR) * gdn_heads());
+  CH_AL(b, std::size_t(CR) * gdn_heads());
+  CH_AL(beta, std::size_t(CR) * gdn_heads());
+  CH_AL(g, std::size_t(CR) * gdn_heads());
+  CH_AL(gout, std::size_t(CR) * gdn_vdim_tot());
   CH_AL(qgate, std::size_t(CR) * WQGATE);
   CH_AL(q, std::size_t(CR) * S::Q_DIM);
   CH_AL(gate, std::size_t(CR) * S::Q_DIM);

@@ -136,6 +136,21 @@ class Decoder {
   // Rounds enqueued by the steps so far (a property of the call sites, reported once per run).
   // A replayed graph never calls round(), so its fixed per-token count is added here instead.
   int rounds() const { return rounds_ + graph_replays_ * (gdn_split_ ? kRoundsPerTokenSplit : kRoundsPerToken); }
+
+  // Half-4 (plans/20261202_gdn-head-split.md): the GDN-split card sizes, single-sourced so every
+  // ALLOCATION matches the half-3 walk math (strides are card-width under the flag). Default path
+  // returns the full constants.
+  int gdn_heads() const { return gdn_split_ ? Qwen38Shape::LIN_VALUE_HEADS / 2 : Qwen38Shape::LIN_VALUE_HEADS; }
+  int gdn_kdim_tot() const { return gdn_split_ ? Qwen38Shape::LIN_KEY_DIM_TOT / 2 : Qwen38Shape::LIN_KEY_DIM_TOT; }
+  int gdn_conv_dim() const { return gdn_split_ ? Qwen38Shape::LIN_CONV_DIM / 2 : Qwen38Shape::LIN_CONV_DIM; }
+  int gdn_vdim_tot() const { return gdn_split_ ? Qwen38Shape::LIN_VALUE_DIM_TOT / 2 : Qwen38Shape::LIN_VALUE_DIM_TOT; }
+  int gdn_wqkv() const { return gdn_conv_dim() + gdn_vdim_tot(); }
+  std::size_t gdn_state_f() const {
+    return std::size_t(Qwen38Shape::NUM_LINEAR_LAYERS) * gdn_heads() * LIN_KEY_DIM * LIN_VALUE_DIM;
+  }
+  std::size_t gdn_conv_f() const {
+    return std::size_t(Qwen38Shape::NUM_LINEAR_LAYERS) * (CONV_K - 1) * gdn_conv_dim();
+  }
   int attn_splits() const { return attn_splits_; }
   kernels::KvType kv_type_k() const { return kv_type_k_; }
   kernels::KvType kv_type_v() const { return kv_type_v_; }
