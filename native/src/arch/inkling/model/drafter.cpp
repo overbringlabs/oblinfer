@@ -346,6 +346,12 @@ void Drafter::note_tokens(std::span<const std::int32_t> ids) {
 
 void Drafter::set_seed(std::uint64_t seed) { kd::set_seed(params_, seed, stream_); }
 
+void Drafter::override_draft(const std::int32_t* tokens, const float* conf, int n) {
+  if (n < 1 || n > GAMMA) throw std::invalid_argument("Drafter::override_draft: n must be in 1..GAMMA");
+  CUDA_CHECK(cudaMemcpyAsync(tokens_, tokens, std::size_t(n) * 4, cudaMemcpyHostToDevice, stream_));
+  CUDA_CHECK(cudaMemcpyAsync(conf_, conf, std::size_t(n) * 4, cudaMemcpyHostToDevice, stream_));
+}
+
 void Drafter::global_written(int begin, int end) {
   if (checkpoint_ == nullptr || checkpoint_clobbered_ || end <= begin) return;
   // global slot = position % ctx; the checkpoint holds slots [0, min(L, ctx))

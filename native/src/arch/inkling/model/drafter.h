@@ -84,6 +84,10 @@ class Drafter {
   // Seed of the Gumbel noise of sampled drafts (resets the draw counter). Stream-ordered.
   void set_seed(std::uint64_t seed);
 
+  // Replace the last draft()'s proposals with host-supplied ones (a context-lookup drafter): greedy
+  // acceptance checks these by equality, so any token sequence is a legal proposal. `n` = 1..GAMMA.
+  void override_draft(const std::int32_t* tokens, const float* conf, int n);
+
   // Tokens of the context (prompt and generated): those outside the shortlist join it (up to CONTEXT_ROWS
   // until reset()), so the drafter can propose them. Stream-ordered; call before the drafts that should see them.
   void note_tokens(std::span<const std::int32_t> ids);

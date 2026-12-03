@@ -5,8 +5,12 @@
 #include "model/model_kernels.h"
 
 #include <algorithm>
+#include <array>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
+#include <unordered_map>
 
 namespace ingine::model {
 
@@ -150,6 +154,34 @@ void SpecLoop::generate(std::int32_t token, int max_new_tokens, const Sampling& 
     CUDA_CHECK(cudaEventCreate(&events.back().e[i]));
     CUDA_CHECK(cudaEventRecord(events.back().e[i], stream));
   };
+  // Context-lookup drafter (greedy only): the model copies spans of its context in code work, so a 3-gram
+  // suffix that occurred earlier proposes the tokens that followed it. Proposals go through the same verify
+  // and equality acceptance as DSpark's, so a wrong proposal costs the round, never correctness. When no
+  // suffix matches, DSpark's drafts stand.
+  // Off by default: measured +21% tok/s at 250k on repeat-heavy code and -20% at 8k (it displaces DSpark's
+  // better drafts). INGINE_LOOKUP=1 opts in.
+  const char* lookup_env = std::getenv("INGINE_LOOKUP");
+  const bool lookup_on = greedy && !forced && lookup_env && lookup_env[0] == '1';
+  struct Occ {
+    int last = -1, prev = -1;  // positions after the 3-gram: latest, then the one before it
+  };
+  std::unordered_map<std::uint64_t, Occ> ngram;
+  std::vector<std::int32_t> ctx;
+  auto key3 = [](std::int32_t a, std::int32_t b, std::int32_t c) {
+    return (std::uint64_t(std::uint32_t(a)) << 42) ^ (std::uint64_t(std::uint32_t(b)) << 21) ^
+           std::uint64_t(std::uint32_t(c));
+  };
+  auto index_end = [&](std::size_t i) {  // 3-gram ending at i - 1 maps to the position after it, i
+    if (i < 3) return;
+    Occ& o = ngram[key3(ctx[i - 3], ctx[i - 2], ctx[i - 1])];
+    o.prev = o.last;
+    o.last = int(i);
+  };
+  if (lookup_on) {
+    ctx.assign(tokens_in_state.begin(), tokens_in_state.end());
+    ngram.reserve(ctx.size() * 2 + 16);
+    for (std::size_t i = 3; i <= ctx.size(); ++i) index_end(i);
+  }
   // the first draft; later ones are enqueued by the previous round (they leave the target state alone, so
   // the last one is wasted when the generation ends) and run while the host emits
   drafter_.draft(token, P, sampling.temperature);
@@ -194,6 +226,28 @@ void SpecLoop::generate(std::int32_t token, int max_new_tokens, const Sampling& 
       events.emplace_back();
       record_event(0);
     }
+    if (lookup_on) {
+      if (ctx.empty() || ctx.back() != anchor) {
+        ctx.push_back(anchor);
+        index_end(ctx.size());
+      }
+      int nprop = 0;
+      std::array<std::int32_t, kd::GAMMA> prop{};
+      std::array<float, kd::GAMMA> conf{};
+      if (ctx.size() >= 3) {
+        auto it = ngram.find(key3(ctx[ctx.size() - 3], ctx[ctx.size() - 2], ctx[ctx.size() - 1]));
+        if (it != ngram.end()) {
+          int p = it->second.last;
+          if (p >= int(ctx.size())) p = it->second.prev;  // the suffix matched itself
+          if (p > 0 && p < int(ctx.size()))
+            for (int j = 0; j < kd::GAMMA && p + j < int(ctx.size()); ++j) prop[nprop++] = ctx[std::size_t(p + j)];
+        }
+      }
+      if (nprop > 0) {
+        for (int j = nprop; j < kd::GAMMA; ++j) prop[j] = prop[nprop - 1], conf[j] = 0.f;
+        drafter_.override_draft(prop.data(), conf.data(), kd::GAMMA);
+      }
+    }
     if (!greedy) kh::uniform(kd::GAMMA, rng, scratch.uniforms, stream);
     if (rt_.expert_parallel()) {
       // the verify step spans two devices, so it is no switch graph: the width the draft picks on the device
@@ -232,7 +286,14 @@ void SpecLoop::generate(std::int32_t token, int max_new_tokens, const Sampling& 
       stats.spec_trace.push_back({r.m, acc, all, 0.f, 0.f});
     }
 
+    if (std::getenv("INGINE_SPEC_TRACE"))
+      std::fprintf(stderr, "round %d P=%d anchor=%d m=%d acc=%d next=%d\n", rounds, P, anchor, r.m, acc, r.next);
     drafter_.advanced(commit);
+    if (lookup_on)  // the processed rows join the lookup context (the anchor is already in)
+      for (int i = 0; i < acc; ++i) {
+        ctx.push_back(r.drafts[i]);
+        index_end(ctx.size());
+      }
     tokens_in_state.push_back(anchor);
     tokens_in_state.insert(tokens_in_state.end(), r.drafts, r.drafts + acc);
     P += commit;

@@ -391,6 +391,12 @@ int main(int argc, char** argv) {
         for (int32_t id : gen_ids) std::printf(" %d", id);
         std::printf("\n");
       }
+      if (const char* pp = std::getenv("INGINE_BENCH_PROMPT_IDS")) {  // one int32 per token, little-endian
+        if (std::FILE* f = std::fopen(pp, "wb")) {
+          std::fwrite(ids.data(), sizeof(std::int32_t), ids.size(), f);
+          std::fclose(f);
+        }
+      }
       std::fflush(stdout);
     }
     std::printf("%s}\n", json.c_str());
