@@ -138,3 +138,13 @@ ignores the truncated last round. Fix for the k-measurement step, in priority or
    and kmax beyond ~6 buys only cost; if E' climbs with k, the original table was pure window artifact;
 3. no change to `choose_drafts` (it already re-maximizes E/T from measured widths; over-drafts only).
 
+## P1 remnant — CLOSED NULL (2026-12-03, parent + agent)
+
+Q-as-B MMA2: FP64 oracle green (rms 3.9e-4), ids parity at 4096/16384 — but the isolated kernel is
+1.06-1.13x SLOWER on ALL 33 paired rows at equal block counts (32k/98k/258k), and the 12-run e2e
+confirms (78.25 -> 79.57 ms/blk at 32k; decode 142.8/142.3 unchanged). The m1/s4 row-63 margin trip is
+config-deterministic rounding, another reason never to enable. Flag stays off; the prefill-attention
+re-shape family is fully falsified (6 variants: half-group occupancy, ldmatrix.trans, one-warp/head,
+K8V4, 4-query packing, Q-as-B). Remaining pp axes: P5a fp8 dense rate (in flight) + the unattributed
+"rest" bucket.
+
