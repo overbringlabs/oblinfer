@@ -218,6 +218,30 @@ bar on EVERY measured cell by 1.6x-17.8x on banked synthetic rows; same-text eng
 Pre-registered thresholds: tg bar >=316 = behind -> actual 41 best: PASS. pp bar >=2722 = behind ->
 actual 1038: PASS. **INKLING EXCEEDS LLAMA.CPP ON BOTH METRICS AT DEPTH, measured, first pass.**
 Artifacts: /home/tisaak/inkling-bar/*.json + run.log + server logs (disk).
+
+### ENGINE SAME-TEXT ROWS + hop exposure measured (2026-12-03 ~19:3x, build-h4 = head incl. b64ed49)
+
+Identical calibrated text through each engine's tokenizer (id counts EQUAL both sides):
+| prompt | engine pp | engine tg (tok/verify) | llama bar pp / tg-on / tg-off | lead |
+|---|---|---|---|---|
+| 8,174 | 4181 | 225.4 (2.7) | 1938 / 61.6 / — | 2.2x pp, 3.7x tg |
+| 116,823 | 3914 | 238.7 (3.8) | 1384 / — / — | 2.8x pp |
+| 251,578 | **3305.9** | **117.4 (1.6!)** | 1038 / 17.75 / **41.0** | **3.2x pp, 2.9x tg-best, 6.6x tg-served** |
+
+1. **Banked 316.3 @250k tg was a corpus artifact** (main.cpp-repeat fill lets the drafter ace
+   self-repeating text: 6.1 vs 1.6 tok/verify real). Honest inkling tg ~= 117 at 250k on real code
+   text - STILL beats llama 2.9x (their best) / 6.6x (their served profile). PASS stands, multiplier
+   corrected. No other pack affected (qwen38 rows use real-session ids).
+2. Hop exposure post-compaction MEASURED from the hop8 trace (size-signature filtered): returns
+   14.16 MB/visit at 28.7 GB/s (wire saturated), DtoH ~24 ms + return-side HtoD ~47 ms over ~850 ms
+   prefill wall -> ~8% residual. Further overlap work worth <=8% -> I1-FOLLOW PRICE CLOSED,
+   deprioritized (was modeled +20%).
+3. NEW inkling tg top lever (now #1, replaces MoE-GEMV): DSpark ACCEPTANCE DEGRADES WITH CONTEXT on
+   real text (2.7 -> 3.8 -> 1.6 tok/verify at 8k/117k/250k). First probes, zero kernel work:
+   draft-n-max sweep at fixed corpus, accept histogram by depth, --reasoning interference check.
+4. pp uplift of b64ed49 confirmed in situ: 3306/3914/4181 (was 2722/3190 banked, +13..22%).
+NEXT: qwen38 probe slice (GEMV geometry A/B 40 min; bench_exchange fence A/B 20 min; n=1-mma decision
+rows) then inkling acceptance probes - all inside the R3 window's remaining budget.
 Harness caveat recorded: inc cell delta was chars-vs-tokens mixup (1496 tok delta, not 4096) — the
 conclusion (inc slower than cold) is directionally safe at either size; fix = unit-correct slice.
 

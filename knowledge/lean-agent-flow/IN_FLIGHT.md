@@ -34,12 +34,17 @@ landed:  P-20261203-01 portfolio + 3 deepseek-flash adversarial reviews (tg/pp/i
          load-bearing rows parent-verified in code (incl. llama.cpp INKLING2 support + the 2x hop
          slot waste + slice-2 bitwise + 398 prod row). ADDENDUM carries corrected verdict tables,
          pinned bars, kill-pool audit, physics ruling (1760 = 63.1 TF/s/card; not lever-reachable).
-landed2: A/yes/yes IN. I0 BAR MEASURED (llama.cpp inkling: pp 1938/1384/1038 @8k/117k/250k, tg
-         17.75 spec-ON vs 41.0 spec-OFF best, inc delta 686 SLOWER than cold; engine beats every
-         cell - both pre-registered thresholds PASS). Surprise: colleague b64ed49 (13:58 today)
-         already shipped I1+I3 while reviews ran (L-20261203-03) - banked engine rows are
-         pre-compaction. Engine same-text rows queued on a FRESH build-h4 (the mirror-tree build
-         provenance trap), chain eng_rows w/ nsys hop lap; then report + next lever (MoE decode GEMV).
+landed2: A/yes/yes IN. I0 BAR + SAME-TEXT ROWS ALL MEASURED: engine 3305.9 pp / 117.4 tg @251,578
+         real-corpus ids vs llama 1038 / 17.75-on-41.0-off -> 3.2x pp, 2.9x tg-best, 6.6x tg-served.
+         KEY CORRECTIONS: banked 316.3 tg was a repeat-fill artifact (drafter aces self-similar
+         text; real acceptance 1.6 tok/verify @250k); hop exposure post-b64ed49 measured ~8% ->
+         I1-follow CLOSED; NEW inkling tg #1 = context-degrading DSpark acceptance (probes, no
+         kernels). All artifacts /home/tisaak/inkling-bar/ (disk). Bench --long-file landed (e8d6faa
+         +1 fix). b64ed49 shipped I1+I3 mid-review (L-20261203-03).
+next:    qwen38 probe slice (GEMV rows-per-warp A/B 40 min; bench_exchange fence A/B 20 min;
+         n=1-mma decision rows) + inkling acceptance probes (draft-n-max x depth, fixed corpus).
+released: bar chains all closed; no GPU held now.
+gpu-window: ~2h remaining of the R3 allowance, per-run flock, idle-gated chains only.
 aware:   use workspace-relative paths this session (an absolute-path alias broke mid-run; handle +
          relative resolve fine). inkling EP+KV-split already shipped -> AGENTS.md line is stale
          (flag to owner).
