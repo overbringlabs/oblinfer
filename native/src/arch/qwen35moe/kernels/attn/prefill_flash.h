@@ -65,6 +65,14 @@ inline constexpr int PREFILL_TILE_Q_WIDE = 64;
 // heads a block holds 128 query vectors in 64 accumulator floats a lane, the largest group the register file
 // takes at 512 threads.
 inline constexpr int PREFILL_TILE_Q_MMA = 16;
+// Query rows one v2 tensor-core block carries (8 query tokens x 8 GQA heads = 64 query vectors, 4 warps,
+// 2 blocks/SM occupancy, Q permanently in registers, cp.async nstages=2 from pre-dequantized f16 scratch).
+inline constexpr int PREFILL_TILE_Q_V2 = 8;
+
+// Bytes required per side (K or V) for the pre-dequantized f16 scratch buffer `[kv_heads, rows, ATTN_HEAD_DIM]`.
+inline std::uint64_t prefill_kv_f16_bytes(int rows, int kv_heads = ATTN_KV_HEADS) {
+  return std::uint64_t(rows) * std::uint64_t(kv_heads) * ATTN_HEAD_DIM * sizeof(__half);
+}
 
 // One split's state for one (query head, query row): the running max, the denominator and the unnormalised
 // numerator, exactly as SplitState carries them for one position.
@@ -109,6 +117,10 @@ struct PrefillAttnArgs {
   // head window must then start and end on a group boundary; the FFMA tiles take any window. tile_q is not used
   // by the mma path.
   int impl = kAttnFfma;
+  // Optional pre-dequantized f16 KV scratch `[kv_heads, used_rows, ATTN_HEAD_DIM]` per side (head-major).
+  // Required when `impl` is kAttnMmaV2 or kAttnMmaV2F16; unused otherwise.
+  void* k_f16 = nullptr;
+  void* v_f16 = nullptr;
 };
 
 // Stores the chunk's n rows into the cache, then attends them. With splits == 1 this is store + split; above
@@ -119,6 +131,7 @@ cudaError_t prefill_attention(const PrefillAttnArgs& args, cudaStream_t stream);
 // The three passes on their own, for a caller that pipelines layers or runs one band per card. `split` never
 // touches `out` when `partial` is set, so a peer band needs no pointer into another device's memory.
 cudaError_t prefill_attention_store(const PrefillAttnArgs& args, cudaStream_t stream);
+cudaError_t prefill_attention_dequant(const PrefillAttnArgs& args, cudaStream_t stream);
 cudaError_t prefill_attention_split(const PrefillAttnArgs& args, cudaStream_t stream);
 cudaError_t prefill_attention_combine(const PrefillAttnArgs& args, cudaStream_t stream);
 

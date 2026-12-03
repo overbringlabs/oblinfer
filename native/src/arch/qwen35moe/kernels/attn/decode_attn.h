@@ -41,7 +41,7 @@ enum class KvType : int { Bf16 = 0, Q8_0 = 1, Q4_0 = 2 };
 // existing caller and every existing 1e-5 gate is untouched. Mma stages each KV tile to f16 in shared memory
 // once per position and runs m16n8k16 tensor-core fragments for the score and value passes (attn_mma.cuh); it
 // carries its own error bound, an order below the cache's own quantisation.
-enum AttnImpl : int { kAttnFfma = 0, kAttnMma = 1 };
+enum AttnImpl : int { kAttnFfma = 0, kAttnMma = 1, kAttnMmaV2 = 2, kAttnMmaV2F16 = 3 };
 
 inline constexpr int KV_BLOCK = 32;
 

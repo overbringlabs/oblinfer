@@ -91,7 +91,7 @@ class Decoder {
   // pay; 256 is where an expert sees eight rows instead of four, which is the next step on its staging cost, and the
   // chunk state's cost is linear in it (the largest buffer, the tp grouped-MoE stage, is 12,288 floats a row).
   // The default chunk stays at kPrefillChunk; QWEN35MOE_PREFILL_CHUNK selects up to this.
-  static constexpr int kPrefillRows = 256;
+  static constexpr int kPrefillRows = 512;
   bool step_chunk_ingest(const int* ids, int n, int pos, const int* head_rows, int head_count, float* logits,
                          std::string* error);
   // Logits of position t of the last step_batch (VOCAB values), or null when they were not kept: the block
@@ -964,6 +964,10 @@ class Decoder {
   // block's. One per span, sized for the widest head range a span runs.
   static constexpr int kChunkAttnSplits = 4;
   kernels::PrefillSplitState* chunk_partial_[2] = {nullptr, nullptr};
+  // V2 flash-attention pre-dequantized f16 KV scratch `[span][0=K, 1=V]`, allocated in ensure_chunk().
+  // attn_mma_v2_: 0 = off (v1 mma), 1 = v2 f16-acc (default), 2 = v2 f32-acc.
+  int attn_mma_v2_ = 1;
+  void* chunk_kv_f16_[2][2] = {{nullptr, nullptr}, {nullptr, nullptr}};
   // QWEN35MOE_CHUNK_PROF=1: one event per stage transition of a chunk, printed per chunk as ms. Measurement only.
   bool prof_on_ = false;
   std::vector<cudaEvent_t> prof_ev_;

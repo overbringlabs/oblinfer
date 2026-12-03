@@ -609,6 +609,342 @@ __global__ __launch_bounds__(kMmaThreads, 1) void prefill_flash_mma_kernel(Prefi
   }
 }
 
+// ---- v2 tensor-core tile (pre-dequantized f16 scratch + Q-in-reg + cp.async nstages=2 + ldmatrix) -----------
+//
+// One block per (KV head, key split, 8-token query tile): 8 tokens x 8 GQA heads = 64 query vectors across
+// 4 warps (128 threads), 2 blocks/SM occupancy. Each warp owns 16 query vectors (2 adjacent token positions
+// across all 8 heads of the GQA group) and all 256 dims permanently in registers: zero cross-warp score
+// reduction, zero inner-loop dequantization, XOR-swizzled 32-row K/V tiles loaded via 16-byte cp.async
+// overlapped with Q*K^T and P*V, and bank-conflict-free ldmatrix.x4 / ldmatrix.x4.trans fragment loads.
+//
+// Template `FP16_ACC`: false runs HMMA.16816.F32 on P*V (FP32 accumulators); true runs HMMA.16816.F16 on P*V
+// (2x GeForce tensor-core rate, half the accumulator registers, with FATTN_KQ_MAX_OFFSET = 3*ln(2) to keep
+// unnormalized sums inside FP16 range).
+constexpr int kV2TileQ = PREFILL_TILE_Q_V2;  // 8 query token rows per block
+constexpr int kV2TileK = 32;                 // 32 KV positions per tile
+constexpr int kV2Warps = 4;                  // 4 warps = 128 threads, 16 query vectors per warp
+constexpr int kV2Threads = 32 * kV2Warps;
+constexpr int kV2KSteps = kDim / 16;         // 16
+constexpr int kV2NFrags = kDim / 8;          // 32
+
+__device__ __forceinline__ std::uint32_t v2_swz_byte(int r, int c) {
+  // Row stride = 256 halfs = 512 bytes; 32 chunks of 16 bytes per row; XOR chunk with (row & 7).
+  return std::uint32_t(r * 512 + ((c ^ (r & 7)) << 4));
+}
+
+__device__ __forceinline__ std::uint32_t v2_smem_u32(const void* ptr) {
+  return static_cast<std::uint32_t>(__cvta_generic_to_shared(ptr));
+}
+
+__device__ __forceinline__ void v2_cp_async_16(std::uint32_t dst_smem, const void* src_glob) {
+  asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(dst_smem), "l"(src_glob));
+}
+
+__device__ __forceinline__ void v2_cp_async_commit() { asm volatile("cp.async.commit_group;\n" ::); }
+
+__device__ __forceinline__ void v2_cp_async_wait0() { asm volatile("cp.async.wait_group 0;\n" ::); }
+
+__device__ __forceinline__ void v2_mma_f16_acc(std::uint32_t (&d)[2], const std::uint32_t (&a)[4],
+                                               const std::uint32_t (&b)[2]) {
+  asm volatile(
+      "mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 "
+      "{%0, %1}, {%2, %3, %4, %5}, {%6, %7}, {%0, %1};\n"
+      : "+r"(d[0]), "+r"(d[1])
+      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+}
+
+// Pre-dequantize one cache side `[cache_rows, kv_heads, 256]` (positions `0..used_rows-1`) into head-major
+// f16 scratch `[kv_heads, used_rows, 256]`. 1 warp per row (32 lanes x 8 dims), 8 warps per block.
+template <KvType T>
+__global__ __launch_bounds__(256) void prefill_kv_dequant_f16_kernel(const void* __restrict__ src,
+                                                                     __half* __restrict__ dst,
+                                                                     std::uint64_t values, int kv_heads,
+                                                                     int used_rows) {
+  const int warp = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int row = int(blockIdx.x) * 8 + warp;
+  const int kh = int(blockIdx.y);
+  if (row >= used_rows) return;
+  const std::size_t at = (std::size_t(row) * kv_heads + kh) * kDim + lane * 8;
+  std::uint32_t out4[4];
+  attn_mma::row8_f16<T>(src, values, at, out4);
+  __half* const drow = dst + (std::size_t(kh) * used_rows + row) * kDim + lane * 8;
+  *reinterpret_cast<uint4*>(drow) = make_uint4(out4[0], out4[1], out4[2], out4[3]);
+}
+
+template <bool FP16_ACC>
+__global__ __launch_bounds__(kV2Threads, 2) void prefill_flash_v2_kernel(PrefillAttnArgs args, int used_rows) {
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int g = lane >> 2;
+  const int t = lane & 3;
+
+  const int kv_slot = (args.head_begin / kGroup - args.kv_head_base) + int(blockIdx.x);
+  const int h_base = (args.kv_head_base + kv_slot) * kGroup;
+  const int split = int(blockIdx.y);
+  const int q0 = int(blockIdx.z) * kV2TileQ;
+
+  // This warp owns token rows `tok0 = q0 + 2*warp` and `tok1 = q0 + 2*warp + 1`, across all 8 heads of the group.
+  // Lane `4*g + t` owns head `h = h_base + g` for both token rows (m16 rows g and g+8).
+  const int h0 = h_base + g;
+  const int tok0 = q0 + 2 * warp;
+  const int tok1 = tok0 + 1;
+  const int lim0 = args.pos0 + tok0;
+  const int lim1 = args.pos0 + tok1;
+
+  const int count = args.pos0 + args.n;
+  const int per_split = (count + args.splits - 1) / args.splits;
+  const int begin = split * per_split;
+  const int end = min(count, begin + per_split);
+  const int lo = max(begin, args.pos_begin);
+  const int hi_raw = min(end, args.pos_begin + args.cache_rows);
+  // Clamp the split's upper bound to the highest position any query in this block can attend to.
+  const int blk_max_pos = args.pos0 + min(q0 + kV2TileQ, args.n) - 1;
+  const int hi = min(hi_raw, blk_max_pos + 1);
+
+  // Fold 1/sqrt(256) * log2(e) into Q so every softmax step is a single MUFU.EX2 (`exp2f`).
+  constexpr float kScaleLog2e = 0.0625f * 1.4426950408889634074f;
+  constexpr float kLn2 = 0.69314718055994530942f;
+  constexpr float kMaxOffsetLog2 = FP16_ACC ? 3.0f : 0.0f;
+
+  const float* const qp0 = tok0 < args.n ? args.q + (std::size_t(tok0) * ATTN_HEADS + h0) * kDim : nullptr;
+  const float* const qp1 = tok1 < args.n ? args.q + (std::size_t(tok1) * ATTN_HEADS + h0) * kDim : nullptr;
+  std::uint32_t qa[kV2KSteps][4];
+#pragma unroll
+  for (int kk = 0; kk < kV2KSteps; ++kk) {
+    const int d = kk * 16;
+    qa[kk][0] = qp0 ? attn_mma::pack2(qp0[d + 2 * t], qp0[d + 2 * t + 1], kScaleLog2e) : 0u;
+    qa[kk][1] = qp1 ? attn_mma::pack2(qp1[d + 2 * t], qp1[d + 2 * t + 1], kScaleLog2e) : 0u;
+    qa[kk][2] = qp0 ? attn_mma::pack2(qp0[d + 8 + 2 * t], qp0[d + 9 + 2 * t], kScaleLog2e) : 0u;
+    qa[kk][3] = qp1 ? attn_mma::pack2(qp1[d + 8 + 2 * t], qp1[d + 9 + 2 * t], kScaleLog2e) : 0u;
+  }
+
+  float mx[2] = {-INFINITY, -INFINITY};
+  float sm[2] = {0.0f, 0.0f};
+  float acc_f32[FP16_ACC ? 1 : kV2NFrags][4];
+  std::uint32_t acc_f16[FP16_ACC ? kV2NFrags : 1][2];
+  if constexpr (FP16_ACC) {
+#pragma unroll
+    for (int j = 0; j < kV2NFrags; ++j) {
+      acc_f16[j][0] = 0u;
+      acc_f16[j][1] = 0u;
+    }
+  } else {
+#pragma unroll
+    for (int j = 0; j < kV2NFrags; ++j) {
+      acc_f32[j][0] = 0.0f;
+      acc_f32[j][1] = 0.0f;
+      acc_f32[j][2] = 0.0f;
+      acc_f32[j][3] = 0.0f;
+    }
+  }
+
+  __shared__ __align__(128) __half s_k[kV2TileK * kDim];
+  __shared__ __align__(128) __half s_v[kV2TileK * kDim];
+  const std::uint32_t sk_u32 = v2_smem_u32(s_k);
+  const std::uint32_t sv_u32 = v2_smem_u32(s_v);
+
+  if (lo < hi) {
+    const __half* const k_head =
+        static_cast<const __half*>(args.k_f16) + std::size_t(kv_slot) * used_rows * kDim;
+    const __half* const v_head =
+        static_cast<const __half*>(args.v_f16) + std::size_t(kv_slot) * used_rows * kDim;
+    const int row_base = args.pos_begin;
+    const int row_last = hi - 1 - row_base;
+
+    auto load_tile = [&](std::uint32_t dst_u32, const __half* src_head, int base_pos) {
+      const int r_off = base_pos - row_base;
+#pragma unroll
+      for (int it = 0; it < kV2TileK / kV2Warps; ++it) {
+        const int r = warp * (kV2TileK / kV2Warps) + it;
+        const int gr = min(r_off + r, row_last);
+        v2_cp_async_16(dst_u32 + v2_swz_byte(r, lane), src_head + std::size_t(gr) * kDim + lane * 8);
+      }
+      v2_cp_async_commit();
+    };
+
+    // Prologue: prefetch K for the first tile.
+    load_tile(sk_u32, k_head, lo);
+
+    for (int base = lo; base < hi; base += kV2TileK) {
+      // Wait for K[base], then immediately start prefetching V[base] overlapped with Q*K^T + softmax.
+      v2_cp_async_wait0();
+      __syncthreads();
+      load_tile(sv_u32, v_head, base);
+
+      // ---- Q * K^T (16 query rows x 32 KV positions) via ldmatrix.x4
+      float s[4][4] = {{0.0f, 0.0f, 0.0f, 0.0f},
+                       {0.0f, 0.0f, 0.0f, 0.0f},
+                       {0.0f, 0.0f, 0.0f, 0.0f},
+                       {0.0f, 0.0f, 0.0f, 0.0f}};
+#pragma unroll
+      for (int kk = 0; kk < kV2KSteps; ++kk) {
+        const int mc = 2 * kk + (lane >> 4);
+        {
+          const std::uint32_t addr = sk_u32 + v2_swz_byte(lane & 15, mc);
+          std::uint32_t kb0, kb1, kb2, kb3;
+          asm volatile("ldmatrix.sync.aligned.m8n8.x4.b16 {%0, %1, %2, %3}, [%4];\n"
+                       : "=r"(kb0), "=r"(kb1), "=r"(kb2), "=r"(kb3)
+                       : "r"(addr));
+          const std::uint32_t b0[2] = {kb0, kb2};
+          const std::uint32_t b1[2] = {kb1, kb3};
+          attn_mma::mma_m16n8k16(s[0], qa[kk], b0);
+          attn_mma::mma_m16n8k16(s[1], qa[kk], b1);
+        }
+        {
+          const std::uint32_t addr = sk_u32 + v2_swz_byte(16 + (lane & 15), mc);
+          std::uint32_t kb0, kb1, kb2, kb3;
+          asm volatile("ldmatrix.sync.aligned.m8n8.x4.b16 {%0, %1, %2, %3}, [%4];\n"
+                       : "=r"(kb0), "=r"(kb1), "=r"(kb2), "=r"(kb3)
+                       : "r"(addr));
+          const std::uint32_t b2[2] = {kb0, kb2};
+          const std::uint32_t b3[2] = {kb1, kb3};
+          attn_mma::mma_m16n8k16(s[2], qa[kk], b2);
+          attn_mma::mma_m16n8k16(s[3], qa[kk], b3);
+        }
+      }
+
+      // ---- causal mask + base-2 online softmax in registers (zero shared memory, zero sync)
+      const bool need_mask = (base + kV2TileK > hi) || (base + kV2TileK - 1 > lim0);
+      const int lim[2] = {lim0, lim1};
+      float px[2][8];
+#pragma unroll
+      for (int r = 0; r < 2; ++r) {
+        float v[8];
+        if (need_mask) {
+#pragma unroll
+          for (int nf = 0; nf < 4; ++nf) {
+            const int p0 = base + 8 * nf + 2 * t;
+            const int p1 = p0 + 1;
+            v[2 * nf + 0] = (p0 <= lim[r] && p0 < hi) ? s[nf][2 * r + 0] : -INFINITY;
+            v[2 * nf + 1] = (p1 <= lim[r] && p1 < hi) ? s[nf][2 * r + 1] : -INFINITY;
+          }
+        } else {
+#pragma unroll
+          for (int nf = 0; nf < 4; ++nf) {
+            v[2 * nf + 0] = s[nf][2 * r + 0];
+            v[2 * nf + 1] = s[nf][2 * r + 1];
+          }
+        }
+        float local = fmaxf(fmaxf(fmaxf(v[0], v[1]), fmaxf(v[2], v[3])),
+                            fmaxf(fmaxf(v[4], v[5]), fmaxf(v[6], v[7])));
+        local = fmaxf(local, __shfl_xor_sync(0xffffffffu, local, 1));
+        local = fmaxf(local, __shfl_xor_sync(0xffffffffu, local, 2));
+        const float m_cand = local == -INFINITY ? -INFINITY : local + kMaxOffsetLog2;
+        const float m_new = fmaxf(mx[r], m_cand);
+        const float corr = (m_new == mx[r]) ? 1.0f : exp2f(mx[r] - m_new);
+        float sum = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          px[r][i] = v[i] == -INFINITY ? 0.0f : exp2f(v[i] - m_new);
+          sum += px[r][i];
+        }
+        sum += __shfl_xor_sync(0xffffffffu, sum, 1);
+        sum += __shfl_xor_sync(0xffffffffu, sum, 2);
+        sm[r] = fmaf(sm[r], corr, sum);
+        mx[r] = m_new;
+        if (corr != 1.0f) {
+          if constexpr (FP16_ACC) {
+            const __half2 ch2 = __float2half2_rn(corr);
+#pragma unroll
+            for (int j = 0; j < kV2NFrags; ++j) {
+              __half2 h = *reinterpret_cast<const __half2*>(&acc_f16[j][r]);
+              h = __hmul2(h, ch2);
+              acc_f16[j][r] = *reinterpret_cast<const std::uint32_t*>(&h);
+            }
+          } else {
+#pragma unroll
+            for (int j = 0; j < kV2NFrags; ++j) {
+              acc_f32[j][2 * r + 0] *= corr;
+              acc_f32[j][2 * r + 1] *= corr;
+            }
+          }
+        }
+      }
+
+      // Pack probabilities into two m16n8k16 A-fragments (pk=0 for pos 0..15, pk=1 for pos 16..31).
+      const std::uint32_t pa[2][4] = {
+          {attn_mma::pack2(px[0][0], px[0][1], 1.0f), attn_mma::pack2(px[1][0], px[1][1], 1.0f),
+           attn_mma::pack2(px[0][2], px[0][3], 1.0f), attn_mma::pack2(px[1][2], px[1][3], 1.0f)},
+          {attn_mma::pack2(px[0][4], px[0][5], 1.0f), attn_mma::pack2(px[1][4], px[1][5], 1.0f),
+           attn_mma::pack2(px[0][6], px[0][7], 1.0f), attn_mma::pack2(px[1][6], px[1][7], 1.0f)}};
+
+      // Wait for V[base] (and ensure all warps finished reading s_k), then immediately prefetch K[base+32].
+      v2_cp_async_wait0();
+      __syncthreads();
+      if (base + kV2TileK < hi) load_tile(sk_u32, k_head, base + kV2TileK);
+
+      // ---- O += P * V via ldmatrix.x4.trans (16 jj pairs = 32 output-dim N-tiles)
+#pragma unroll
+      for (int pk = 0; pk < 2; ++pk) {
+        const int mr = 16 * pk + (lane & 15);
+#pragma unroll
+        for (int jj = 0; jj < kV2NFrags / 2; ++jj) {
+          const int mc = 2 * jj + (lane >> 4);
+          const std::uint32_t addr = sv_u32 + v2_swz_byte(mr, mc);
+          std::uint32_t vb0, vb1, vb2, vb3;
+          asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.b16 {%0, %1, %2, %3}, [%4];\n"
+                       : "=r"(vb0), "=r"(vb1), "=r"(vb2), "=r"(vb3)
+                       : "r"(addr));
+          const std::uint32_t b0[2] = {vb0, vb1};
+          const std::uint32_t b1[2] = {vb2, vb3};
+          if constexpr (FP16_ACC) {
+            v2_mma_f16_acc(acc_f16[2 * jj + 0], pa[pk], b0);
+            v2_mma_f16_acc(acc_f16[2 * jj + 1], pa[pk], b1);
+          } else {
+            attn_mma::mma_m16n8k16(acc_f32[2 * jj + 0], pa[pk], b0);
+            attn_mma::mma_m16n8k16(acc_f32[2 * jj + 1], pa[pk], b1);
+          }
+        }
+      }
+    }
+  }
+
+  // ---- epilogue: write normalized output or split state
+  const float inv[2] = {sm[0] > 0.0f ? 1.0f / sm[0] : 0.0f, sm[1] > 0.0f ? 1.0f / sm[1] : 0.0f};
+  const int toks[2] = {tok0, tok1};
+  PrefillSplitState* const part_base =
+      args.splits > 1 ? args.partial + (std::size_t(h0 - args.head_begin) * args.n) * args.splits + split : nullptr;
+#pragma unroll
+  for (int j = 0; j < kV2NFrags; ++j) {
+    const int dim = 8 * j + 2 * t;
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+      const int row = toks[r];
+      if (row >= args.n) continue;
+      float v0, v1;
+      if constexpr (FP16_ACC) {
+        const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&acc_f16[j][r]));
+        v0 = f.x;
+        v1 = f.y;
+      } else {
+        v0 = acc_f32[j][2 * r + 0];
+        v1 = acc_f32[j][2 * r + 1];
+      }
+      if (part_base == nullptr) {
+        float* const dst = args.out + (std::size_t(row) * ATTN_HEADS + h0) * kDim + dim;
+        dst[0] = v0 * inv[r];
+        dst[1] = v1 * inv[r];
+      } else {
+        PrefillSplitState& st = part_base[std::size_t(row) * args.splits];
+        st.acc[dim] = v0;
+        st.acc[dim + 1] = v1;
+      }
+    }
+  }
+  if (part_base != nullptr && t == 0) {
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+      const int row = toks[r];
+      if (row >= args.n) continue;
+      PrefillSplitState& st = part_base[std::size_t(row) * args.splits];
+      st.m = mx[r] == -INFINITY ? -INFINITY : mx[r] * kLn2;
+      st.l = sm[r];
+    }
+  }
+}
+
 // Merge the splits per (head, query): log-sum-exp over the split maxima, then normalise.
 __global__ __launch_bounds__(kDim) void prefill_combine_kernel(PrefillAttnArgs args) {
   const int h_local = int(blockIdx.x);
@@ -722,7 +1058,8 @@ bool valid_core(const PrefillAttnArgs& args) {
   }
   // The mma block runs whole GQA groups, so a head window has to start and end on a group boundary; the FFMA
   // blocks are per head and take any window.
-  if (args.impl == kAttnMma && (args.head_begin % kGroup != 0 || args.head_count % kGroup != 0)) return false;
+  const bool is_group_mma = args.impl == kAttnMma || args.impl == kAttnMmaV2 || args.impl == kAttnMmaV2F16;
+  if (is_group_mma && (args.head_begin % kGroup != 0 || args.head_count % kGroup != 0)) return false;
   const int first = args.head_begin / kGroup - args.kv_head_base;
   const int last = (args.head_begin + args.head_count - 1) / kGroup - args.kv_head_base;
   if (first < 0 || last >= args.kv_heads) return false;
@@ -734,7 +1071,9 @@ bool valid_core(const PrefillAttnArgs& args) {
 
 // The split path writes one state per (head, query, split), so above one split it needs somewhere to put them.
 bool valid_split(const PrefillAttnArgs& args) {
-  return valid_core(args) && (args.splits == 1 || args.partial != nullptr);
+  if (!valid_core(args)) return false;
+  if ((args.impl == kAttnMmaV2 || args.impl == kAttnMmaV2F16) && (!args.k_f16 || !args.v_f16)) return false;
+  return args.splits == 1 || args.partial != nullptr;
 }
 
 // Thirty-two query rows to a 256-thread block (two blocks an SM) or sixty-four to a 512-thread one (one, the
@@ -790,9 +1129,64 @@ cudaError_t prefill_attention_store(const PrefillAttnArgs& in, cudaStream_t stre
   return cudaGetLastError();
 }
 
+cudaError_t prefill_attention_dequant(const PrefillAttnArgs& in, cudaStream_t stream) {
+  const PrefillAttnArgs args = normalised(in);
+  if (!valid_core(args)) return cudaErrorInvalidValue;
+  if (!args.k_f16 || !args.v_f16) return cudaErrorInvalidValue;
+  const int hi_all = std::min(args.pos0 + args.n, args.pos_begin + args.cache_rows);
+  const int used_rows = hi_all - args.pos_begin;
+  if (used_rows <= 0) return cudaSuccess;
+  const std::uint64_t values = std::uint64_t(args.cache_rows) * args.kv_heads * kDim;
+  const dim3 grid((used_rows + 7) / 8, args.kv_heads);
+  switch (args.kv_type_k) {
+    case KvType::Bf16:
+      prefill_kv_dequant_f16_kernel<KvType::Bf16>
+          <<<grid, 256, 0, stream>>>(args.k_cache, static_cast<__half*>(args.k_f16), values, args.kv_heads, used_rows);
+      break;
+    case KvType::Q8_0:
+      prefill_kv_dequant_f16_kernel<KvType::Q8_0>
+          <<<grid, 256, 0, stream>>>(args.k_cache, static_cast<__half*>(args.k_f16), values, args.kv_heads, used_rows);
+      break;
+    default:
+      prefill_kv_dequant_f16_kernel<KvType::Q4_0>
+          <<<grid, 256, 0, stream>>>(args.k_cache, static_cast<__half*>(args.k_f16), values, args.kv_heads, used_rows);
+      break;
+  }
+  cudaError_t err = cudaGetLastError();
+  if (err != cudaSuccess) return err;
+  switch (args.kv_type_v) {
+    case KvType::Bf16:
+      prefill_kv_dequant_f16_kernel<KvType::Bf16>
+          <<<grid, 256, 0, stream>>>(args.v_cache, static_cast<__half*>(args.v_f16), values, args.kv_heads, used_rows);
+      break;
+    case KvType::Q8_0:
+      prefill_kv_dequant_f16_kernel<KvType::Q8_0>
+          <<<grid, 256, 0, stream>>>(args.v_cache, static_cast<__half*>(args.v_f16), values, args.kv_heads, used_rows);
+      break;
+    default:
+      prefill_kv_dequant_f16_kernel<KvType::Q4_0>
+          <<<grid, 256, 0, stream>>>(args.v_cache, static_cast<__half*>(args.v_f16), values, args.kv_heads, used_rows);
+      break;
+  }
+  return cudaGetLastError();
+}
+
 cudaError_t prefill_attention_split(const PrefillAttnArgs& in, cudaStream_t stream) {
   const PrefillAttnArgs args = normalised(in);
   if (!valid_split(args)) return cudaErrorInvalidValue;
+  if (args.impl == kAttnMmaV2 || args.impl == kAttnMmaV2F16) {
+    const int tiles = (args.n + PREFILL_TILE_Q_V2 - 1) / PREFILL_TILE_Q_V2;
+    const int groups = args.head_count / (ATTN_HEADS / ATTN_KV_HEADS);
+    const dim3 grid(groups, args.splits, tiles);
+    const int hi_all = std::min(args.pos0 + args.n, args.pos_begin + args.cache_rows);
+    const int used_rows = std::max(1, hi_all - args.pos_begin);
+    if (args.impl == kAttnMmaV2F16) {
+      prefill_flash_v2_kernel<true><<<grid, kV2Threads, 0, stream>>>(args, used_rows);
+    } else {
+      prefill_flash_v2_kernel<false><<<grid, kV2Threads, 0, stream>>>(args, used_rows);
+    }
+    return cudaGetLastError();
+  }
   // The mma block is one KV head's whole GQA group over PREFILL_TILE_Q_MMA query rows, so its grid walks the KV
   // slots the head window covers; the wide 64-row FFMA tile has no mma form, so it takes the narrow tile's grid.
   const int tile = args.impl == kAttnMma ? PREFILL_TILE_Q_MMA : tile_for(args);
@@ -831,6 +1225,10 @@ cudaError_t prefill_attention(const PrefillAttnArgs& in, cudaStream_t stream) {
   if (!valid_split(args)) return cudaErrorInvalidValue;
   cudaError_t err = prefill_attention_store(args, stream);
   if (err != cudaSuccess) return err;
+  if (args.impl == kAttnMmaV2 || args.impl == kAttnMmaV2F16) {
+    err = prefill_attention_dequant(args, stream);
+    if (err != cudaSuccess) return err;
+  }
   err = prefill_attention_split(args, stream);
   if (err != cudaSuccess) return err;
   return prefill_attention_combine(args, stream);

@@ -1240,6 +1240,14 @@ Decoder::~Decoder() {
     if (ba_alt_.band_states) cudaFree(ba_alt_.band_states);
     if (ba_alt_.head_states) cudaFree(ba_alt_.head_states);
   }
+  for (int d = 0; d < 2; ++d) {
+    if (!chunk_kv_f16_[d][0] && !chunk_kv_f16_[d][1]) continue;
+    cudaSetDevice(layer_split_ ? phys_[d] : (d == 0 ? dev0_ : dev1_));
+    if (chunk_kv_f16_[d][0]) cudaFree(chunk_kv_f16_[d][0]);
+    if (chunk_kv_f16_[d][1]) cudaFree(chunk_kv_f16_[d][1]);
+    chunk_kv_f16_[d][0] = chunk_kv_f16_[d][1] = nullptr;
+  }
+  cudaSetDevice(dev0_);
   // A teardown must not leave a sticky error for the next Decoder in the process.
   const cudaError_t dtor_sticky = cudaGetLastError();
   if (dtor_sticky != cudaSuccess) {
@@ -3820,6 +3828,13 @@ void Decoder::ensure_chunk() {
   const bool ffma_pinned = std::getenv("QWEN35MOE_ATTN_FFMA") != nullptr;
   attn_mma_ = !ffma_pinned;
   attn_step_mma_ = !ffma_pinned && std::getenv("QWEN35MOE_ATTN_MMA") != nullptr;
+  attn_mma_v2_ = attn_mma_ ? 1 : 0;
+  if (const char* v = std::getenv("QWEN35MOE_ATTN_V2")) {
+    const std::string s(v);
+    if (s == "0" || s == "off") attn_mma_v2_ = 0;
+    else if (s == "2" || s == "f32") attn_mma_v2_ = attn_mma_ ? 2 : 0;
+    else attn_mma_v2_ = attn_mma_ ? 1 : 0;
+  }
   if (const char* v = std::getenv("QWEN35MOE_PREFILL_ATTN_TILE")) {
     const int tile = std::atoi(v);
     if (tile != kernels::PREFILL_TILE_Q && tile != kernels::PREFILL_TILE_Q_WIDE) {
@@ -3899,6 +3914,20 @@ void Decoder::ensure_chunk() {
     const int attn_heads = tp_head_split_ ? HEADS / 2 : HEADS;
     chunk_partial_[d] = static_cast<kernels::PrefillSplitState*>(
         alloc(std::size_t(rows) * attn_heads * kChunkAttnSplits * sizeof(kernels::PrefillSplitState)));
+    if (attn_mma_v2_ > 0) {
+      const int f16_kv_heads = tp_head_split_ ? 1 : KV_HEADS;
+      const std::size_t f16_bytes = kernels::prefill_kv_f16_bytes(max_pos_, f16_kv_heads);
+      void* kf = nullptr;
+      void* vf = nullptr;
+      if (cudaMalloc(&kf, f16_bytes) == cudaSuccess && cudaMalloc(&vf, f16_bytes) == cudaSuccess) {
+        chunk_kv_f16_[d][0] = kf;
+        chunk_kv_f16_[d][1] = vf;
+      } else {
+        if (kf) cudaFree(kf);
+        if (vf) cudaFree(vf);
+        cudaGetLastError();  // clear OOM sticky error and fall back cleanly to v1 mma
+      }
+    }
     if (tp_) {
       chunk_stage_[d] = allocate(kChunkMoeWidth);
       chunk_mid_[d] = allocate(2 * HIDDEN);
@@ -3913,6 +3942,19 @@ void Decoder::ensure_chunk() {
       check(cudaSetDevice(dev1_), "chunk peer partial");
       chunk_partial_[1] = static_cast<kernels::PrefillSplitState*>(
           alloc(std::size_t(rows) * (HEADS / 2) * kChunkAttnSplits * sizeof(kernels::PrefillSplitState)));
+      if (attn_mma_v2_ > 0) {
+        const std::size_t f16_bytes = kernels::prefill_kv_f16_bytes(max_pos_, 1);
+        void* kf = nullptr;
+        void* vf = nullptr;
+        if (cudaMalloc(&kf, f16_bytes) == cudaSuccess && cudaMalloc(&vf, f16_bytes) == cudaSuccess) {
+          chunk_kv_f16_[1][0] = kf;
+          chunk_kv_f16_[1][1] = vf;
+        } else {
+          if (kf) cudaFree(kf);
+          if (vf) cudaFree(vf);
+          cudaGetLastError();
+        }
+      }
       check(cudaSetDevice(dev0_), "chunk device 0");
     }
     // The grouped expert path: one plan and one set of pair-major scratch per card, and the chunk hop.
@@ -4117,6 +4159,14 @@ int Decoder::chunk_attn_splits(int head_count, int n, int impl, int kv_heads) co
   // chunk under a tile is on the sub-block path anyway. Split-K leaves the key traffic unchanged (the splits
   // partition the column) and only adds the state write and the merge, so it is worth exactly the blocks it
   // fills.
+  if (impl == kernels::kAttnMmaV2 || impl == kernels::kAttnMmaV2F16) {
+    // v2 runs 128 threads/block at 2 blocks/SM, so target 2 * sm_count_ blocks to saturate every SM.
+    const int tiles = (n + kernels::PREFILL_TILE_Q_V2 - 1) / kernels::PREFILL_TILE_Q_V2;
+    const int blocks = kv_heads * tiles;
+    const int target = 2 * sm_count_;
+    if (blocks >= target) return 1;
+    return std::min(kChunkAttnSplits, std::max(1, target / blocks));
+  }
   if (impl == kernels::kAttnMma) {
     // The tensor-core block is one KV head's whole GQA group over PREFILL_TILE_Q_MMA rows: kv_heads x ceil(n/16)
     // blocks of 512 threads, one an SM. Floor rather than ceiling, because a split past the SM count adds a
@@ -4143,7 +4193,15 @@ void Decoder::chunk_attention_flash(const Mixer& m, int pos, int n, const KvBand
   a.v_cache = band.v;
   a.kv_type_k = kv_type_k_;
   a.kv_type_v = kv_type_v_;
-  a.impl = attn_mma_ ? kernels::kAttnMma : kernels::kAttnFfma;
+  const int scratch_idx = (partial == chunk_partial_[1]) ? 1 : 0;
+  const bool use_v2 = attn_mma_v2_ > 0 && chunk_kv_f16_[scratch_idx][0] && chunk_kv_f16_[scratch_idx][1];
+  a.impl = !attn_mma_ ? kernels::kAttnFfma
+         : use_v2     ? (attn_mma_v2_ == 2 ? kernels::kAttnMmaV2 : kernels::kAttnMmaV2F16)
+                      : kernels::kAttnMma;
+  if (use_v2) {
+    a.k_f16 = chunk_kv_f16_[scratch_idx][0];
+    a.v_f16 = chunk_kv_f16_[scratch_idx][1];
+  }
   a.out = m.out;
   a.pos0 = pos;
   a.n = n;

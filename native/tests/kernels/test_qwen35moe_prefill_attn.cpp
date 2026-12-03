@@ -109,6 +109,12 @@ const char* cache_name(attn::KvType tk, attn::KvType tv) {
   return buf;
 }
 
+bool is_v2_impl(int impl) { return impl == attn::kAttnMmaV2 || impl == attn::kAttnMmaV2F16; }
+bool is_mma_impl(int impl) { return impl == attn::kAttnMma || is_v2_impl(impl); }
+const char* impl_suffix(int impl) {
+  return impl == attn::kAttnMma ? " mma" : impl == attn::kAttnMmaV2 ? " mma-v2" : impl == attn::kAttnMmaV2F16 ? " mma-v2-f16" : "";
+}
+
 // max |got - ref| against the rms of the reference, the bar every attention test in this pack uses.
 bool close(const char* tag, const std::vector<float>& got, const std::vector<float>& ref, double tol = 1e-5) {
   double worst = 0.0, rms = 0.0;
@@ -279,12 +285,20 @@ bool parity_case(const char* tag, int pos0, int n, int max_pos, int tile_q, int 
   DeviceArray<float> dq(c.q), dk(c.k_new), dv(c.v_new), dout(std::size_t(n) * H * D);
   DeviceArray<std::uint8_t> dkc(c.kc), dvc(c.vc);
   DeviceArray<attn::PrefillSplitState> dpart(std::size_t(H) * n * splits);
+  std::unique_ptr<DeviceArray<std::uint8_t>> dkf16, dvf16;
   attn::PrefillAttnArgs a = host_args(c, dout.get());
   a.q = dq.get();
   a.k_new = dk.get();
   a.v_new = dv.get();
   a.k_cache = dkc.get();
   a.v_cache = dvc.get();
+  if (is_v2_impl(impl)) {
+    const std::size_t fb = attn::prefill_kv_f16_bytes(max_pos, KV);
+    dkf16.reset(new DeviceArray<std::uint8_t>(fb));
+    dvf16.reset(new DeviceArray<std::uint8_t>(fb));
+    a.k_f16 = dkf16->get();
+    a.v_f16 = dvf16->get();
+  }
   a.tile_q = tile_q;
   a.splits = splits;
   a.partial = splits > 1 ? dpart.get() : nullptr;
@@ -296,9 +310,9 @@ bool parity_case(const char* tag, int pos0, int n, int max_pos, int tile_q, int 
 
   char name[192];
   std::snprintf(name, sizeof name, "%s n %d pos0 %d tile %d splits %d (%s cache)%s", tag, n, pos0, tile_q, splits,
-                cache_name(tk, tv), impl == attn::kAttnMma ? " mma" : "");
+                cache_name(tk, tv), impl_suffix(impl));
   const std::vector<float> got_all = dout.download();
-  bool ok = impl == attn::kAttnMma ? close_mma(name, got_all, ref) : close(name, got_all, ref);
+  bool ok = is_mma_impl(impl) ? close_mma(name, got_all, ref) : close(name, got_all, ref);
   {
     // The device store and the FP64 mirror must leave the same bytes, or the two sides are not comparing the
     // same cache at all.
@@ -366,12 +380,20 @@ bool shipped_decode_case(const char* tag, int pos0, int n, attn::KvType type, un
 
   DeviceArray<float> cq(c.q), ck(c.k_new), cv(c.v_new), cout(std::size_t(n) * H * D);
   DeviceArray<std::uint8_t> ckc(c.kc), cvc(c.vc);
+  std::unique_ptr<DeviceArray<std::uint8_t>> ckf16, cvf16;
   attn::PrefillAttnArgs a = host_args(c, cout.get());
   a.q = cq.get();
   a.k_new = ck.get();
   a.v_new = cv.get();
   a.k_cache = ckc.get();
   a.v_cache = cvc.get();
+  if (is_v2_impl(impl)) {
+    const std::size_t fb = attn::prefill_kv_f16_bytes(max_pos, KV);
+    ckf16.reset(new DeviceArray<std::uint8_t>(fb));
+    cvf16.reset(new DeviceArray<std::uint8_t>(fb));
+    a.k_f16 = ckf16->get();
+    a.v_f16 = cvf16->get();
+  }
   a.splits = 1;
   if (attn::prefill_attention(a, nullptr) != cudaSuccess) {
     std::printf("FAIL %s: chunk launch\n", tag);
@@ -404,8 +426,8 @@ bool shipped_decode_case(const char* tag, int pos0, int n, attn::KvType type, un
 
   char name[160];
   std::snprintf(name, sizeof name, "%s: chunk n %d at pos0 %d vs %d single-token calls (%s)%s", tag, n, pos0, n,
-                kv_label(type), impl == attn::kAttnMma ? " mma" : "");
-  return impl == attn::kAttnMma ? close_mma(name, chunk, dout.download()) : close(name, chunk, dout.download());
+                kv_label(type), impl_suffix(impl));
+  return is_mma_impl(impl) ? close_mma(name, chunk, dout.download()) : close(name, chunk, dout.download());
 }
 
 bool run_chunk(const Case& in, std::vector<float>& out) {
@@ -413,14 +435,21 @@ bool run_chunk(const Case& in, std::vector<float>& out) {
   DeviceArray<std::uint8_t> dkc(in.kc), dvc(in.vc);
   DeviceArray<float> dout(out.size());
   Case copy = in;
+  std::unique_ptr<DeviceArray<std::uint8_t>> dkf16, dvf16;
   attn::PrefillAttnArgs a = host_args(copy, dout.get());
   a.q = dq.get();
   a.k_new = dk.get();
   a.v_new = dv.get();
   a.k_cache = dkc.get();
   a.v_cache = dvc.get();
+  if (is_v2_impl(in.impl)) {
+    const std::size_t fb = attn::prefill_kv_f16_bytes(in.max_pos, KV);
+    dkf16.reset(new DeviceArray<std::uint8_t>(fb));
+    dvf16.reset(new DeviceArray<std::uint8_t>(fb));
+    a.k_f16 = dkf16->get();
+    a.v_f16 = dvf16->get();
+  }
   if (attn::prefill_attention(a, nullptr) != cudaSuccess) return false;
-  INGINE_TEST_CUDA(cudaStreamSynchronize(nullptr));
   out = dout.download();
   return true;
 }
@@ -466,8 +495,7 @@ bool causal_case(int pos0, int n, attn::KvType type, int impl = attn::kAttnFfma)
     }
   }
   std::printf("%s causal staircase (n %d, cut %d, %s%s): rows below the cut unchanged, rows above moved\n",
-              below_same && above_moved ? "PASS" : "FAIL", n, cut, kv_label(type),
-              impl == attn::kAttnMma ? " mma" : "");
+              below_same && above_moved ? "PASS" : "FAIL", n, cut, kv_label(type), impl_suffix(impl));
   if (!below_same) std::printf("      a row below the cut read rows it must not see\n");
   if (!above_moved) std::printf("      the perturbation never reached the outputs, the case proves nothing\n");
   return ok && below_same && above_moved;
@@ -510,19 +538,26 @@ bool head_split_case(int pos0, int n, attn::KvType type, unsigned seed, int impl
     if (two) INGINE_TEST_CUDA(cudaSetDevice(card));
     DeviceArray<float> dq(c.q), dk(c.k_new), dv(c.v_new), dout(std::size_t(n) * H * D);
     DeviceArray<std::uint8_t> dkc(kc[card]), dvc(vc[card]);
+    std::unique_ptr<DeviceArray<std::uint8_t>> dkf16, dvf16;
     attn::PrefillAttnArgs a = host_args(c, dout.get());
     a.q = dq.get();
     a.k_new = dk.get();
     a.v_new = dv.get();
     a.k_cache = dkc.get();
     a.v_cache = dvc.get();
+    if (is_v2_impl(impl)) {
+      const std::size_t fb = attn::prefill_kv_f16_bytes(c.max_pos, 1);
+      dkf16.reset(new DeviceArray<std::uint8_t>(fb));
+      dvf16.reset(new DeviceArray<std::uint8_t>(fb));
+      a.k_f16 = dkf16->get();
+      a.v_f16 = dvf16->get();
+    }
     a.kv_heads = 1;
     a.kv_head_base = card;
     a.head_begin = card * (H / 2);
     a.head_count = H / 2;
     a.splits = 1;
     if (attn::prefill_attention(a, nullptr) != cudaSuccess) {
-      std::printf("FAIL head split: card %d launch\n", card);
       ok = false;
       continue;
     }
@@ -542,9 +577,8 @@ bool head_split_case(int pos0, int n, attn::KvType type, unsigned seed, int impl
     }
     char tag[160];
     std::snprintf(tag, sizeof tag, "head split card %d (heads %d..%d, %s%s, two devices %d)", card,
-                  card * (H / 2), card * (H / 2) + H / 2 - 1, kv_label(type),
-                  impl == attn::kAttnMma ? " mma" : "", int(two));
-    ok = (impl == attn::kAttnMma ? close_mma(tag, mine, want) : close(tag, mine, want)) && ok;
+                  card * (H / 2), card * (H / 2) + H / 2 - 1, kv_label(type), impl_suffix(impl), int(two));
+    ok = (is_mma_impl(impl) ? close_mma(tag, mine, want) : close(tag, mine, want)) && ok;
   }
   if (two) INGINE_TEST_CUDA(cudaSetDevice(0));
   return ok;
@@ -677,6 +711,8 @@ struct BenchCtx {
   DeviceArray<float>* out = nullptr;
   DeviceArray<std::uint8_t>* kc = nullptr;
   DeviceArray<std::uint8_t>* vc = nullptr;
+  DeviceArray<std::uint8_t>* kf16 = nullptr;
+  DeviceArray<std::uint8_t>* vf16 = nullptr;
 };
 
 double time_prefill(const BenchCtx& b, int pos0, int n, int row_off, int tile_q, int splits,
@@ -691,6 +727,10 @@ double time_prefill(const BenchCtx& b, int pos0, int n, int row_off, int tile_q,
   a.kv_type_k = b.type;
   a.kv_type_v = b.type;
   a.impl = impl;
+  if (is_v2_impl(impl)) {
+    a.k_f16 = b.kf16->get();
+    a.v_f16 = b.vf16->get();
+  }
   a.out = b.out->get();
   a.pos0 = pos0;
   a.n = n;
@@ -759,8 +799,8 @@ int bench_mode(int impl = attn::kAttnFfma) {
   const attn::KvType type = attn::KvType::Q8_0;
   const int shipped_splits = std::max(1, std::min(attn::kMaxSplits, sms / 4));
 
-  std::printf("bench: %s, one layer, one card, q8_0 cache, %d SMs, %s\n", p.name, sms,
-              impl == attn::kAttnMma ? "mma tiles" : "ffma lanes");
+  const char* impl_label = impl == attn::kAttnMma ? "mma tiles" : impl == attn::kAttnMmaV2 ? "mma-v2 (f32 acc)" : impl == attn::kAttnMmaV2F16 ? "mma-v2 (f16 acc)" : "ffma lanes";
+  std::printf("bench: %s, one layer, one card, q8_0 cache, %d SMs, %s\n", p.name, sms, impl_label);
   std::printf("bench: shipped path = batch_attention over 8-row blocks, %d columns (the decoder's rule)\n",
               shipped_splits);
   std::printf("%-8s %5s %9s %10s %6s %9s %10s %6s\n", "depth", "n", "pref_us", "pref_GB/s", "tile",
@@ -785,6 +825,14 @@ int bench_mode(int impl = attn::kAttnFfma) {
     b.out = &out;
     b.kc = &kc;
     b.vc = &vc;
+    std::unique_ptr<DeviceArray<std::uint8_t>> kf16, vf16;
+    if (is_v2_impl(impl)) {
+      const std::size_t fb = attn::prefill_kv_f16_bytes(depth, KV);
+      kf16.reset(new DeviceArray<std::uint8_t>(fb));
+      vf16.reset(new DeviceArray<std::uint8_t>(fb));
+      b.kf16 = kf16.get();
+      b.vf16 = vf16.get();
+    }
     // The widest split plan any width asks for: 8 waves of the card.
     DeviceArray<attn::PrefillSplitState> partial(std::size_t(H) * max_n * 8);
     const int iters = depth >= 258048 ? 3 : 8;
@@ -793,7 +841,7 @@ int bench_mode(int impl = attn::kAttnFfma) {
       const int row_off = max_n - n;
       double best_us = 1e30, best_demanded = 0.0;
       int best_splits = 1, best_tile = WIDE;
-      for (int q : (impl == attn::kAttnMma ? std::vector<int>{NARROW} : std::vector<int>{WIDE, NARROW})) {
+      for (int q : (is_mma_impl(impl) ? std::vector<int>{NARROW} : std::vector<int>{WIDE, NARROW})) {
         const int tile = q;
         const int tiles = (n + tile - 1) / tile;
         for (int splits : {1, 2, 4, 8, 16, 32}) {
@@ -918,17 +966,20 @@ int bench_mode(int impl = attn::kAttnFfma) {
 }  // namespace
 
 int main(int argc, char** argv) {
-  bool bench = false, force = false, brief = false, mma = false;
+  bool bench = false, force = false, brief = false;
+  int bench_impl = attn::kAttnFfma;
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];
     if (a == "--bench") bench = true;
     else if (a == "--force") force = true;
     else if (a == "--brief") brief = true;
-    else if (a == "--mma") mma = true;
+    else if (a == "--mma") bench_impl = attn::kAttnMma;
+    else if (a == "--mma2") bench_impl = attn::kAttnMmaV2;
+    else if (a == "--mma2-f16") bench_impl = attn::kAttnMmaV2F16;
   }
 
   if (!have_usable_gpu(force)) return kSkip;
-  if (bench) return bench_mode(mma ? attn::kAttnMma : attn::kAttnFfma);
+  if (bench) return bench_mode(bench_impl);
   if (brief) {
     // The subset `compute-sanitizer --tool memcheck` runs: the two serving widths, a tail that is not a
     // multiple of the tile, a tail inside the causal staircase, and the two-card split.
@@ -949,6 +1000,13 @@ int main(int argc, char** argv) {
                      attn::KvType::Q8_0, 25, attn::kAttnMma) && ok;
     ok = causal_case(64, 64, attn::KvType::Q8_0, attn::kAttnMma) && ok;
     ok = head_split_case(32, 64, attn::KvType::Q8_0, 41, attn::kAttnMma) && ok;
+    for (int v2 : {attn::kAttnMmaV2, attn::kAttnMmaV2F16}) {
+      ok = parity_case("memcheck 64 (v2)", 7, 64, 96, WIDE, 1, attn::KvType::Q8_0, attn::KvType::Q8_0, 11, v2) && ok;
+      ok = parity_case("memcheck 512 (v2)", 8, 512, 528, NARROW, 1, attn::KvType::Q8_0, attn::KvType::Q8_0, 22, v2) && ok;
+      ok = parity_case("memcheck 192 (v2, split)", 64, 192, 272, NARROW, 2, attn::KvType::Q8_0, attn::KvType::Q8_0, 25, v2) && ok;
+      ok = causal_case(64, 64, attn::KvType::Q8_0, v2) && ok;
+      ok = head_split_case(32, 64, attn::KvType::Q8_0, 41, v2) && ok;
+    }
     std::printf(ok ? "ALL PASS\n" : "FAILURES\n");
     return ok ? 0 : 1;
   }
@@ -1012,6 +1070,24 @@ int main(int argc, char** argv) {
   ok = causal_case(64, 64, attn::KvType::Q8_0, MMA) && ok;
   ok = causal_case(0, 64, attn::KvType::Bf16, MMA) && ok;
   ok = head_split_case(32, 64, attn::KvType::Q8_0, 41, MMA) && ok;
+
+  for (int v2 : {attn::kAttnMmaV2, attn::kAttnMmaV2F16}) {
+    ok = parity_case("v2 wide tile", 7, 37, 64, WIDE, 1, attn::KvType::Q8_0, attn::KvType::Q8_0, 11, v2) && ok;
+    ok = parity_case("v2 wide tile, split", 7, 37, 64, WIDE, 4, attn::KvType::Q8_0, attn::KvType::Q8_0, 12, v2) && ok;
+    ok = parity_case("v2 narrow tile", 5, 100, 128, NARROW, 1, attn::KvType::Q8_0, attn::KvType::Q8_0, 13, v2) && ok;
+    ok = parity_case("v2 narrow tile, split", 5, 100, 128, NARROW, 8, attn::KvType::Q8_0, attn::KvType::Q8_0, 14, v2) && ok;
+    ok = parity_case("v2 one row", 0, 1, 8, WIDE, 1, attn::KvType::Q8_0, attn::KvType::Q8_0, 15, v2) && ok;
+    ok = parity_case("v2 tail", 3, 17, 32, WIDE, 1, attn::KvType::Q8_0, attn::KvType::Q8_0, 16, v2) && ok;
+    ok = parity_case("v2 bf16", 9, 64, 96, WIDE, 1, attn::KvType::Bf16, attn::KvType::Bf16, 17, v2) && ok;
+    ok = parity_case("v2 q4_0", 9, 64, 96, WIDE, 1, attn::KvType::Q4_0, attn::KvType::Q4_0, 18, v2) && ok;
+    ok = parity_case("v2 q8 K q4 V", 9, 64, 96, WIDE, 2, attn::KvType::Q8_0, attn::KvType::Q4_0, 19, v2) && ok;
+    ok = parity_case("v2 chunk 256", 8, 256, 272, WIDE, 1, attn::KvType::Q8_0, attn::KvType::Q8_0, 23, v2) && ok;
+    ok = parity_case("v2 chunk 256, split", 8, 256, 272, WIDE, 2, attn::KvType::Q8_0, attn::KvType::Q8_0, 24, v2) && ok;
+    ok = parity_case("v2 chunk 512", 8, 512, 528, NARROW, 1, attn::KvType::Q8_0, attn::KvType::Q8_0, 22, v2) && ok;
+    ok = shipped_decode_case("v2 shipped", 40, 32, attn::KvType::Q8_0, 32, v2) && ok;
+    ok = causal_case(64, 64, attn::KvType::Q8_0, v2) && ok;
+    ok = head_split_case(32, 64, attn::KvType::Q8_0, 41, v2) && ok;
+  }
 
   if (!ok) {
     std::printf("FAILURES\n");
