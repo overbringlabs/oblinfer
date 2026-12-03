@@ -22,8 +22,8 @@ writing: native/src/arch/lfm3/kernels/quant/q8_gemv.cu
          native/src/arch/lfm3/model/decoder.h
          knowledge/lean-agent-flow/plans/20261203_lfm3-beat-llamacpp.md
          knowledge/lean-agent-flow/IN_FLIGHT.md
-released: kPrefillM=64; cp.async MMA double-buffer pp512 1807→2478
-next:    PP: kPrefillM=128 (M cap already 128). TG: graph node tax. Desktop on GPU0.
+released: cp.async MMA 1807→2478; kPrefillM=128 →2576, extra-id ok
+next:    PP: attn in prefill_chunk (GEMM no longer the only wall). TG: graph node tax. Desktop on GPU0.
 aware:   qwen35moe holds decoder.cu/h + test_qwen35moe_bench.cpp — foreign.
 gpu-window: turbo GPU0+GPU1, per-run, two cards in parallel
 ```
