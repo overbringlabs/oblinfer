@@ -6,22 +6,13 @@ A claim older than ~15 minutes with no matching fresh write is stale — delete 
 This file is a whiteboard, not a ledger.
 
 ```
-## agent: qwen35moe-defectclose   since: 2026-12-02T21:56Z (updated 2026-12-03T00:58Z)
-writing: native/src/arch/qwen35moe/model/decoder.cu  native/tests/model/test_qwen35moe_mtp_accept.cpp
-         native/src/arch/qwen35moe/kernels/batch/*.cu (read-only audit so far)
-         knowledge/lean-agent-flow/{IN_FLIGHT.md,PROGRESS.md,LESSONS_LEARNED.md,lessons_learned/20261203_*,
-         todo/20261202_lever-exec-open-defects.md,reviews/20261201_qwen35moe-pp-tg-lever-map.md}
-done:    DEFECT A CLOSED as root-cause-only (92e4cf9): the verify path is not a bitwise decode; the loop's ids
-         break at the first logit near-tie (prose_weather token 32 = pos 164) in every arm and in the new
-         batch-path-only control. No numeric change made — ruling requested (todo item 1). Lesson L-20261203-01.
-         Gates green: decoder ep+layer ids 1879 314 3377 13 271 71093 3237 198, step_batch ep+layer,
-         chunk parity 4096+16384, mtp_accept spec default.
-doing:   DEFECT B (todo item 2, row-0 race, layer mode, max ctx). Blind tally so far: 4 full-length 258048
-         runs + 13 fast runs (DEPTHS=1024 MAXPOS=258064, layout-identical init lines) = 0 fails.
-         Now running 16-trials-per-process soaks on the depth loop's first-block byte gate.
-gpu:     supra per-invocation via /tmp/gpu-run.sh; build tree /home/tisaak/work/ob-lay/native mirrors HEAD
-         plus my two edited files (md5-verified).
-aware:   qwen38 is running model_qwen38_* on the same lock — my runs queue behind theirs.
+## agent: qwen35moe-defectclose   released 2026-12-03 ~02:5xZ
+Two defects of T-20261202-01 worked. A: root-caused, committed 92e4cf9, no numeric change — the verify path is
+not a bitwise decode, so the accept loop flips the first logit near-tie (lesson L-20261203-01); ruling
+requested on the todo item 1. B: captured and narrowed (147 process-trials → 3 hits, all the first ingest of a
+process; the non-ordering QWEN35MOE_BUSYCHECK probe is idle in the probed hits) — NOT fixed, next steps in the
+todo item 2. Nothing of mine left dirty in native/src/arch/qwen35moe/**. GPU released. supra build tree
+/home/tisaak/work/ob-lay/native carries my files (md5-verified, rebuilt green).
 ```
 
 ```

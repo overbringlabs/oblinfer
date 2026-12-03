@@ -78,8 +78,11 @@ as future ids-file inputs.
   recurrent-state outliers after one batch row: gdn 6e-5, conv 1.5e-4). `SKIP_MOE=1` or `SKIP_ATTN=1` makes
   the batch-only arm id-equal for all 255 tokens, so the noise lives in the verify-width MoE and attention
   kernels (`kernels/batch/batch_gdn.h:15-17` already says the recurrence agrees "to fp32 rounding, not
-  bitwise"). NOT FIXED: bitwise parity between the verify and sequential paths is a numerics-by-design change
-  with a verify-throughput cost — ruling needed (todo/20261202_lever-exec-open-defects.md item 1).
+  bitwise"). Open sub-question for the parity work: the same row-0 residual comparison inside the full loop arm
+  measured 1.5e-4 relative against the control's 5.2e-6 — ~30x more, unattributed; the checkpoint, the recorded
+  inputs and the drafter's stream are the only things the control leaves out. NOT FIXED: bitwise parity between
+  the verify and sequential paths is a numerics-by-design change with a verify-throughput cost — ruling needed
+  (todo/20261202_lever-exec-open-defects.md item 1).
 - NEW DEFECT B (policy): `choose_drafts` collapses to plain on prose (0/3 accepted in warmup_rounds=2,
   alpha_hat has no prior) — over-drafts-or-never semantics starved; adaptive beat fixed nowhere on
   prose, matched/beat on code (273.6).

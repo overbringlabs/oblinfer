@@ -29,6 +29,13 @@ get here".
 
 ## Last completed
 
+- 2026-12-03: `qwen35moe` lever-exec open defects worked (agent qwen35moe-defectclose, T-20261202-01, supra).
+  A (spec ids break) root-caused, NOT fixed (92e4cf9): the verify path is not a bitwise decode, so the accept loop
+  flips the first logit near-tie — every arm and the new `QWEN35MOE_SPEC_ORACLE=k` control break at token 32 =
+  position 164 of prose_weather. Ruling requested: tolerance gate vs verify-parity pass. Lesson L-20261203-01.
+  B (row-0 race, layer, max ctx) captured: 147 process-trials → 3 hits, BUSYCHECK idle, only the first ingest per
+  process wrong → first-use window, not a steady-state race. Gates green: decoder ep+layer ids `1879 … 198`.
+
 - 2026-12-03: `qwen38` **GDN head-split half 3 swept** (agent qwen38-gdn-split, plan
   `plans/20261202_gdn-head-split.md`; commits 2d05eab..unpushed). Card heads live behind
   `QWEN38_GDN_SPLIT=1`: **spec tg @117k 55.61 -> 61.40 (+10.4%), pp +13.1%, eager +3.6%,

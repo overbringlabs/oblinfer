@@ -2602,6 +2602,33 @@ static void top2_dump(const char* path, int pos, int row, const float* logits, i
   std::fflush(stdout);
 }
 
+// Non-ordering probe (QWEN35MOE_BUSYCHECK, layer split only): cudaStreamQuery the streams this mode owns at a
+// point of the run and print only when something is still in flight there. Unlike QWEN35MOE_DRAIN and the hash
+// knobs it waits for nothing, so it cannot close the race window it is meant to catch; a clean run prints
+// nothing at all. Streams are queried with their own device current, and the sticky error a pending query
+// leaves is cleared by design.
+static void busy_probe(const char* where, int pos, cudaStream_t a, cudaStream_t b, int dev_a, int dev_b) {
+  const auto busy = [](cudaStream_t st, int dev) {
+    int current = 0;
+    cudaGetDevice(&current);
+    if (current != dev) cudaSetDevice(dev);
+    const cudaError_t q = cudaStreamQuery(st);
+    cudaGetLastError();
+    if (current != dev) cudaSetDevice(current);
+    return q != cudaSuccess;
+  };
+  const bool ba = busy(a, dev_a), bb = busy(b, dev_b);
+  if (ba || bb) {
+    // Step entry happens thousands of times a run; the rare checkpoints are not capped, the hot one is, since
+    // an unbounded stderr line per step is itself a timing perturbation.
+    static int entered = 0;
+    if (std::string_view(where) != "enter" || entered++ < 64) {
+      std::fprintf(stderr, "[busy] %s pos=%d a=%d b=%d\n", where, pos, ba ? 1 : 0, bb ? 1 : 0);
+      std::fflush(stderr);
+    }
+  }
+}
+
 bool Decoder::checkpoint_gdn(std::string* error) {
   try {
     ensure_gdn_checkpoint();
@@ -2626,7 +2653,13 @@ bool Decoder::restore_gdn(std::string* error) {
   try {
     if (!gdn_ckpt_ready_) throw std::runtime_error("restore_gdn: no checkpoint was taken");
     if (tp_ || layer_split_) {
+      if (layer_split_ && std::getenv("QWEN35MOE_BUSYCHECK")) {
+        busy_probe("restore", last_pos_, streams_[0], streams_[1], phys_[0], phys_[1]);
+      }
       tp_gdn_copies(false);
+      if (layer_split_ && std::getenv("QWEN35MOE_BUSYCHECK")) {
+        busy_probe("restored", last_pos_, s_, s1_, dev0_, dev1_);
+      }
       return true;
     }
     const std::size_t state = std::size_t(NUM_LINEAR_LAYERS) * LIN_VALUE_HEADS * LIN_KEY_DIM * LIN_VALUE_DIM * 4;
@@ -5870,6 +5903,9 @@ void Decoder::body(int token, int pos, bool captured) {
 bool Decoder::step(int token, int pos, int* next_token, std::string* error) {
   try {
     last_pos_ = pos;
+    if (layer_split_ && layer_roles_ready_ && std::getenv("QWEN35MOE_BUSYCHECK")) {
+      busy_probe("enter", pos, streams_[0], streams_[1], phys_[0], phys_[1]);
+    }
     // Diagnostic (QWEN35MOE_DRAIN=1: drain card 0, 2: card 1, 3: both). Layer-eager divergence is
     // timing-dependent and memcheck-clean; bisect which card's tail is not waited on.
     if (layer_split_ && std::getenv("QWEN35MOE_DRAIN")) {

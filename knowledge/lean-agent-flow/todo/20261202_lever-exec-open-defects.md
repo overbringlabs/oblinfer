@@ -59,6 +59,24 @@ Four named items from the lever-exec panel (`reviews/20261201_qwen35moe-lever-ex
    surface: the layer-mode chunk bridge itself, added in `git show 28ec6e5` (not yet read), plus the
    first-block stage/scratch allocation timing at max ctx. k-sweep agent runs concurrently (result will
    land in reviews via its report).
+   CAPTURED + LOCALISED TO A FIRST-USE WINDOW (2026-12-03, agent qwen35moe-defectclose). Repro does not need
+   the 87-second prefill: the same max_pos is what matters. Config: SPLIT_MODE=layer PREFILL=batch DEPTHS=64
+   MAXPOS=258064 GEN=8, ~15 s a process. 147 fresh-process trials → 3 hits: row 0 = 1.1e-01 (the recorded
+   value; rows 8/63 near-normal at 4.6e-03/4.0e-02), 1.6e-02, 5.2e-03 — ~2%, so the ~2/8 figure was a
+   small-sample read. Two classes eliminated, both with non-ordering instruments only: (i) `QWEN35MOE_BUSYCHECK`
+   (new: cudaStreamQuery at step entry and after `restore_gdn`, prints only when a stream is in flight) logged
+   **0 busy lines, including in the two probed hits** → no unwaited tail on `streams_[0/1]`/`s_`/`s1_` at those
+   checkpoints, so the L-20261201-02 legacy-aliasing class does not explain this one; (ii) ~400 in-process
+   repetitions of the identical ingest are byte-identical (`first block within contract`, same ids) while only
+   the FIRST ingest per process is ever wrong → the window is in first-use initialization (a cold allocator),
+   not in the block loop, and not a steady-state race. `layer_stage_` itself (decoder.cu:2357-2390) is
+   D2H-sync then H2D-sync on the owner's stream, so a crossing cannot reorder. NOT FIXED. Differential arms,
+   25 fresh processes each: plain 1 hit, `DRAIN=3` 0, `SKIP_MOE=1` 0, `TOPDUMP=1` 0 — every perturbation closed
+   the window, and none of it is significant at n=25 against a ~2% base rate. Next steps, in order: (a) 60+60
+   plain-vs-DRAIN to make the differential real; (b) on a hit, diff the two arms' state post-hoc (one
+   device-sync, then `read_linear_state`/`read_kv_rows` per span) — a bench-side addition, since the engine's
+   own dumps add ordering; (c) initcheck for a read of never-written memory, capped small: at max_pos 258064
+   and 99000 the sanitizer had not reached the first step after 12 minutes.
 3. **P5a alignment**: the CP ring plumbing is fine but `cp_async8` (`prefill_tile.cuh:207`) needs an
    8-byte global source and e4m3 dense tensor bases are 4-aligned (chain harness prints
    `ALIGN ... align=4`). Two cures, decision needed when someone takes the pp work: (a) align e4m3
