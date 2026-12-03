@@ -141,14 +141,16 @@ Lfm3Weights::Lfm3Weights(const std::filesystem::path& gguf) {
   }
   std::stable_sort(ordered.begin(), ordered.end(),
                    [](const auto& a, const auto& b) { return a.first < b.first; });
-  for (auto& [kord, p] : ordered) {
+  for (auto& [kord, p] : ordered) plans.push_back(p);
+  // Data planes first so q|k|v|gate and gate|up are contiguous (Group / next_eq).
+  for (auto& p : plans) {
     p.data_off = total;
     total = align256(total + p.data_bytes);
-    if (p.scale_bytes) {
-      p.scale_off = total;
-      total = align256(total + p.scale_bytes);
-    }
-    plans.push_back(p);
+  }
+  for (auto& p : plans) {
+    if (!p.scale_bytes) continue;
+    p.scale_off = total;
+    total = align256(total + p.scale_bytes);
   }
 
   if (cudaMalloc(&dev_, total) != cudaSuccess) throw std::runtime_error("lfm3 loader: cudaMalloc arena failed");

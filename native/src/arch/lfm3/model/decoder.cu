@@ -48,52 +48,6 @@ __global__ void swiglu_kernel(const float* __restrict__ g, const float* __restri
   a[i] = (g[i] / (1.0f + expf(-g[i]))) * u[i];
 }
 
-__global__ void emb_gather_rows_kernel(const std::int8_t* __restrict__ w, const std::uint16_t* __restrict__ sc,
-                                       const int* toks, float* __restrict__ out) {
-  const int m = blockIdx.y;
-  const int d = blockIdx.x * 256 + threadIdx.x;
-  const int t = toks[m];
-  const float s = __half2float(*reinterpret_cast<const __half*>(&sc[std::size_t(t) * (HIDDEN / 32) + d / 32]));
-  out[std::size_t(m) * HIDDEN + d] = s * float(w[std::size_t(t) * HIDDEN + d]);
-}
-
-__global__ void add_rows_kernel(float* __restrict__ x, const float* __restrict__ y, int n) {
-  const int m = blockIdx.y;
-  const int d = blockIdx.x * 256 + threadIdx.x;
-  x[std::size_t(m) * n + d] += y[std::size_t(m) * n + d];
-}
-
-__global__ void swiglu_rows_kernel(const float* __restrict__ gu, float* __restrict__ a, int n) {
-  const int m = blockIdx.y;
-  const int i = blockIdx.x * 256 + threadIdx.x;
-  const float gv = gu[std::size_t(m) * (2 * n) + i];
-  const float uv = gu[std::size_t(m) * (2 * n) + n + i];
-  a[std::size_t(m) * n + i] = (gv / (1.0f + expf(-gv))) * uv;
-}
-
-__global__ void rms_rows_kernel(const float* __restrict__ x, const float* __restrict__ weight, float* __restrict__ y,
-                                int n, float eps) {
-  constexpr int kT = 256;
-  __shared__ float warp_sums[kT / 32];
-  __shared__ float inv;
-  const float* xr = x + std::size_t(blockIdx.x) * n;
-  float* yr = y + std::size_t(blockIdx.x) * n;
-  const int lane = threadIdx.x & 31;
-  const int warp = threadIdx.x >> 5;
-  float sum = 0.f;
-  for (int i = threadIdx.x; i < n; i += kT) sum += xr[i] * xr[i];
-  for (int off = 16; off > 0; off >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, off);
-  if (lane == 0) warp_sums[warp] = sum;
-  __syncthreads();
-  if (threadIdx.x == 0) {
-    float total = 0.f;
-    for (int w = 0; w < kT / 32; ++w) total += warp_sums[w];
-    inv = rsqrtf(total / float(n) + eps);
-  }
-  __syncthreads();
-  for (int i = threadIdx.x; i < n; i += kT) yr[i] = xr[i] * inv * weight[i];
-}
-
 void sync_or_throw(const char* where, cudaStream_t s) {
   const cudaError_t e = cudaStreamSynchronize(s);
   if (e != cudaSuccess) throw std::runtime_error(std::string("lfm3 decoder: ") + where + ": " +
@@ -219,7 +173,7 @@ float* Lfm3Decoder::v_base(int slot) const {
                          : vc_ + (kv_full_bytes_ / 4) + std::size_t(slot - NUM_FULL) * SWA_WINDOW * KV_HEADS * HEAD_DIM;
 }
 
-void Lfm3Decoder::gemv(const Entry& e, const float* in, float* out) {
+void Lfm3Decoder::gemv(const Entry& e, const float* in, float* out, const float* rms_w) {
   if (e.stored == Stored::Q8) {
     Q8GemvArgs a;
     a.w = static_cast<const std::int8_t*>(e.data);
@@ -228,6 +182,8 @@ void Lfm3Decoder::gemv(const Entry& e, const float* in, float* out) {
     a.y = out;
     a.rows = e.rows;
     a.cols = e.cols;
+    a.rms_w = rms_w;
+    a.rms_eps = EPS;
     if (q8_gemv(a, s_) != cudaSuccess) throw std::runtime_error("lfm3 decoder: q8_gemv launch");
   } else if (e.stored == Stored::Nvfp4) {
     kernels::quant::Nvfp4GemvArgs a;
@@ -266,7 +222,7 @@ void Lfm3Decoder::launch_step() {
       const bool swa = is_swa_layer(l);
       const Group& qg = w_.qkv_group(l);
       if (qg.rows > 0) {
-        gemv_group(qg, n1_, q_);  // one launch: q|k|v|gate rows land in the qkv_ slices
+        gemv_group(qg, n1_, q_);
       } else {
         gemv(w_.at(Role::AttnQ, l), n1_, q_);
         gemv(w_.at(Role::AttnK, l), n1_, kraw_);
@@ -290,7 +246,7 @@ void Lfm3Decoder::launch_step() {
     kernels::dense::rms_norm(x_, static_cast<const float*>(w_.at(Role::FfnNorm, l).data), n1_, HIDDEN, EPS, s_);
     const Group& ggu = w_.gateup_group(l);
     if (ggu.rows > 0) {
-      gemv_group(ggu, n1_, fg_);  // gate rows then up rows -> fg_/fu_ are adjacent slices
+      gemv_group(ggu, n1_, fg_);
     } else {
       gemv(w_.at(Role::FfnGate, l), n1_, fg_);
       gemv(w_.at(Role::FfnUp, l), n1_, fu_);
@@ -310,7 +266,7 @@ void Lfm3Decoder::launch_step() {
   advance_kernel<<<1, 1, 0, s_>>>(d_ctl_);
 }
 
-void Lfm3Decoder::gemv_group(const Group& g, const float* in, float* out) {
+void Lfm3Decoder::gemv_group(const Group& g, const float* in, float* out, const float* rms_w) {
   Q8GemvArgs a;
   a.w = static_cast<const std::int8_t*>(g.data);
   a.sc = static_cast<const std::uint16_t*>(g.scales);
@@ -318,6 +274,8 @@ void Lfm3Decoder::gemv_group(const Group& g, const float* in, float* out) {
   a.y = out;
   a.rows = g.rows;
   a.cols = g.cols;
+  a.rms_w = rms_w;
+  a.rms_eps = EPS;
   if (q8_gemv(a, s_) != cudaSuccess) throw std::runtime_error("lfm3 decoder: group gemv launch");
 }
 
@@ -385,24 +343,19 @@ void Lfm3Decoder::ensure_prefill() {
 }
 
 void Lfm3Decoder::prefill(const std::vector<std::int32_t>& ids) {
-  const char* chunk = std::getenv("LFM3_PREFILL_CHUNK");
-  if (chunk && chunk[0] == '1') {
-    if (ids.empty()) return;
-    ensure_prefill();
-    int off = 0;
-    while (off < int(ids.size())) {
-      const int rem = int(ids.size()) - off;
-      if (rem >= kPrefillM) {
-        prefill_chunk(ids.data() + off, kPrefillM);
-        off += kPrefillM;
-      } else {
-        for (int i = off; i < int(ids.size()); ++i) step(ids[i]);
-        break;
-      }
+  if (ids.empty()) return;
+  ensure_prefill();
+  int off = 0;
+  while (off < int(ids.size())) {
+    const int rem = int(ids.size()) - off;
+    if (rem >= kPrefillM) {
+      prefill_chunk(ids.data() + off, kPrefillM);
+      off += kPrefillM;
+    } else {
+      for (int i = off; i < int(ids.size()); ++i) step(ids[i]);
+      break;
     }
-    return;
   }
-  for (const auto t : ids) step(t);
 }
 
 void Lfm3Decoder::prefill_chunk(const std::int32_t* toks, int M) {
@@ -425,23 +378,28 @@ void Lfm3Decoder::prefill_chunk(const std::int32_t* toks, int M) {
                                pn1_ + std::size_t(m) * HIDDEN, HIDDEN, EPS, s_);
     if (is_conv_layer(l)) {
       float* st = static_cast<float*>(st_) + std::size_t(conv_slot) * HIDDEN * 6;
+      gemm(w_.at(Role::ConvIn, l), pn1_, pz_, M);
       for (int m = 0; m < M; ++m) {
-        gemv(w_.at(Role::ConvIn, l), pn1_ + std::size_t(m) * HIDDEN, pz_ + std::size_t(m) * 3 * HIDDEN);
         if (shortconv_decode(pz_ + std::size_t(m) * 3 * HIDDEN,
                              static_cast<const float*>(w_.at(Role::ConvKernel, l).data), st,
                              py_ + std::size_t(m) * HIDDEN, s_) != cudaSuccess)
           throw std::runtime_error("lfm3 prefill: shortconv");
-        gemv(w_.at(Role::ConvOut, l), py_ + std::size_t(m) * HIDDEN, ph_ + std::size_t(m) * HIDDEN);
       }
+      gemm(w_.at(Role::ConvOut, l), py_, ph_, M);
       ++conv_slot;
     } else {
       const int slot = attn_slot_[l];
       const bool swa = is_swa_layer(l);
       const Group& qg = w_.qkv_group(l);
-      for (int m = 0; m < M; ++m) {
-        if (qg.rows > 0) gemv_group(qg, pn1_ + std::size_t(m) * HIDDEN, pq_ + std::size_t(m) * QKV_ROWS);
-        else {
-          gemv(w_.at(Role::AttnQ, l), pn1_ + std::size_t(m) * HIDDEN, pq_ + std::size_t(m) * QKV_ROWS);
+      if (qg.rows > 0) gemm_group(qg, pn1_, pq_, M);
+      else {
+        for (int m = 0; m < M; ++m) {
+          float* qm = pq_ + std::size_t(m) * QKV_ROWS;
+          gemv(w_.at(Role::AttnQ, l), pn1_ + std::size_t(m) * HIDDEN, qm);
+          gemv(w_.at(Role::AttnK, l), pn1_ + std::size_t(m) * HIDDEN, qm + HEADS * HEAD_DIM);
+          gemv(w_.at(Role::AttnV, l), pn1_ + std::size_t(m) * HIDDEN, qm + HEADS * HEAD_DIM + KV_HEADS * HEAD_DIM);
+          gemv(w_.at(Role::AttnGate, l), pn1_ + std::size_t(m) * HIDDEN,
+               qm + HEADS * HEAD_DIM + 2 * KV_HEADS * HEAD_DIM);
         }
       }
       const float* fr = swa ? nullptr : static_cast<const float*>(w_.at(Role::RopeFreqs).data);
@@ -460,8 +418,7 @@ void Lfm3Decoder::prefill_chunk(const std::int32_t* toks, int M) {
         attn_decode(qm, k_base(slot), v_base(slot), gm, d_ctl_ + 1, swa ? SWA_WINDOW : 0, sm_, sl_, so_, maxch_,
                     py_ + std::size_t(m) * HIDDEN, s_);
       }
-      for (int m = 0; m < M; ++m)
-        gemv(w_.at(Role::AttnO, l), py_ + std::size_t(m) * HIDDEN, ph_ + std::size_t(m) * HIDDEN);
+      gemm(w_.at(Role::AttnO, l), py_, ph_, M);
     }
     for (int m = 0; m < M; ++m) {
       kernels::dense::rms_norm(ph_ + std::size_t(m) * HIDDEN,
@@ -471,16 +428,23 @@ void Lfm3Decoder::prefill_chunk(const std::int32_t* toks, int M) {
       kernels::dense::rms_norm(px_ + std::size_t(m) * HIDDEN,
                                static_cast<const float*>(w_.at(Role::FfnNorm, l).data),
                                pn1_ + std::size_t(m) * HIDDEN, HIDDEN, EPS, s_);
+    }
+    {
       const Group& ggu = w_.gateup_group(l);
-      if (ggu.rows > 0) gemv_group(ggu, pn1_ + std::size_t(m) * HIDDEN, pgu_ + std::size_t(m) * 2 * FFN);
+      if (ggu.rows > 0) gemm_group(ggu, pn1_, pgu_, M);
       else {
-        gemv(w_.at(Role::FfnGate, l), pn1_ + std::size_t(m) * HIDDEN, pgu_ + std::size_t(m) * 2 * FFN);
-        gemv(w_.at(Role::FfnUp, l), pn1_ + std::size_t(m) * HIDDEN, pgu_ + std::size_t(m) * 2 * FFN + FFN);
+        for (int m = 0; m < M; ++m) {
+          gemv(w_.at(Role::FfnGate, l), pn1_ + std::size_t(m) * HIDDEN, pgu_ + std::size_t(m) * 2 * FFN);
+          gemv(w_.at(Role::FfnUp, l), pn1_ + std::size_t(m) * HIDDEN, pgu_ + std::size_t(m) * 2 * FFN + FFN);
+        }
       }
+    }
+    for (int m = 0; m < M; ++m)
       swiglu_kernel<<<FFN / 256, 256, 0, s_>>>(pgu_ + std::size_t(m) * 2 * FFN,
                                                pgu_ + std::size_t(m) * 2 * FFN + FFN,
                                                pact_ + std::size_t(m) * FFN);
-      gemv(w_.at(Role::FfnDown, l), pact_ + std::size_t(m) * FFN, ph_ + std::size_t(m) * HIDDEN);
+    gemm(w_.at(Role::FfnDown, l), pact_, ph_, M);
+    for (int m = 0; m < M; ++m) {
       kernels::dense::rms_norm(ph_ + std::size_t(m) * HIDDEN,
                                static_cast<const float*>(w_.at(Role::PostFfnNorm, l).data),
                                pn1_ + std::size_t(m) * HIDDEN, HIDDEN, EPS, s_);

@@ -76,9 +76,7 @@ void run_model(const char* env, const char* label) {
     s1.set_readback(false);
     s2.set_readback(false);
     for (int t : p32) s1.step(t);
-    setenv("LFM3_PREFILL_CHUNK", "1", 1);
     s2.prefill(p32);
-    unsetenv("LFM3_PREFILL_CHUNK");
     const int extra1 = s1.step(99);
     const int extra2 = s2.step(99);
     std::printf("%s: prefill vs step extra-id %d vs %d (%s)\n", label, extra2, extra1,

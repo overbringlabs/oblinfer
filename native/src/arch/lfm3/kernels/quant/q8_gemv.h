@@ -22,6 +22,8 @@ struct Q8GemvArgs {
   float* y = nullptr;                 // [rows]
   int rows = 0;
   int cols = 0;  // multiple of 32
+  const float* rms_w = nullptr;       // if set, RMSNorm(x, rms_w, eps) then GEMV (fused)
+  float rms_eps = 1e-5f;
 };
 
 // LFM3_Q8_GEMV_MODE: unset/"qonce" (default, quantize x once into smem) | "baseline" | "w4".

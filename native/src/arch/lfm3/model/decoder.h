@@ -77,8 +77,8 @@ class Lfm3Decoder {
 
   float* k_base(int slot) const;
   float* v_base(int slot) const;
-  void gemv(const class Entry& e, const float* in, float* out);
-  void gemv_group(const Group& g, const float* in, float* out);  // single q8 bundle launch (step 8)
+  void gemv(const class Entry& e, const float* in, float* out, const float* rms_w = nullptr);
+  void gemv_group(const Group& g, const float* in, float* out, const float* rms_w = nullptr);
   void gemm(const Entry& e, const float* x, float* y, int M);
   void gemm_group(const Group& g, const float* x, float* y, int M);
   void ensure_prefill();

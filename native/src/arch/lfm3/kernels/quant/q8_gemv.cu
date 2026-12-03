@@ -109,15 +109,36 @@ __global__ void q8_gemv_kernel_w4(const std::int8_t* __restrict__ w, const std::
 
 // Quantize x once into smem; 8 rows/block then dp4a against that. Same 256-thread occupancy as baseline.
 __global__ void q8_gemv_kernel_qonce(const std::int8_t* __restrict__ w, const std::uint16_t* __restrict__ sc,
-                                     const float* __restrict__ x, float* __restrict__ y, int rows, int cols) {
+                                     const float* __restrict__ x, float* __restrict__ y, int rows, int cols,
+                                     const float* __restrict__ rms_w, float rms_eps) {
   pdl_trigger();
   extern __shared__ char sm[];
-  int* qwords = reinterpret_cast<int*>(sm);                    // [cols/4]
-  float* dxs = reinterpret_cast<float*>(qwords + cols / 4);    // [cols/32]
+  float* xr = reinterpret_cast<float*>(sm);
+  int* qwords = reinterpret_cast<int*>(sm + (rms_w ? std::size_t(cols) * sizeof(float) : 0));
+  float* dxs = reinterpret_cast<float*>(qwords + cols / 4);
 
   const int tid = threadIdx.x;
   const int nblk = cols / 32;
-  pdl_wait();  // x is a producer write; W/sc are immutable and may already be in flight
+  pdl_wait();
+  if (rms_w) {
+    __shared__ float warp_sums[8];
+    __shared__ float inv;
+    float sum = 0.f;
+    for (int i = tid; i < cols; i += blockDim.x) sum += x[i] * x[i];
+    for (int off = 16; off > 0; off >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, off);
+    if ((tid & 31) == 0) warp_sums[tid >> 5] = sum;
+    __syncthreads();
+    if (tid == 0) {
+      float total = 0.f;
+#pragma unroll
+      for (int w = 0; w < 8; ++w) total += warp_sums[w];
+      inv = rsqrtf(total / float(cols) + rms_eps);
+    }
+    __syncthreads();
+    for (int i = tid; i < cols; i += blockDim.x) xr[i] = x[i] * inv * rms_w[i];
+    __syncthreads();
+    x = xr;
+  }
   for (int b = tid; b < nblk; b += blockDim.x) {
     int q[8];
     float dx;
@@ -243,10 +264,11 @@ cudaError_t q8_gemv(const Q8GemvArgs& args, cudaStream_t stream) {
   }
   if (mode == 2) {
     const int nblk = args.cols / 32;
-    const std::size_t smem = std::size_t(args.cols) + std::size_t(nblk) * sizeof(float);
+    std::size_t smem = std::size_t(args.cols) + std::size_t(nblk) * sizeof(float);
+    if (args.rms_w) smem += std::size_t(args.cols) * sizeof(float);
     const int blocks = (args.rows + kRowsPerBlock - 1) / kRowsPerBlock;
     return launch_k(q8_gemv_kernel_qonce, dim3(blocks), dim3(kThreads), smem, stream, args.w, args.sc, args.x,
-                    args.y, args.rows, args.cols);
+                    args.y, args.rows, args.cols, args.rms_w, args.rms_eps);
   }
   const int blocks = (args.rows + kRowsPerBlock - 1) / kRowsPerBlock;
   return launch_k(q8_gemv_kernel, dim3(blocks), dim3(kThreads), 0, stream, args.w, args.sc, args.x, args.y,
