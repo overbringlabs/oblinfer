@@ -81,6 +81,13 @@ non-volatile MMA asm (neutral).
 | 24 | MMA BX=128 with pre-quantized x | q8_gemv.cu | 23 | DONE (it lost at step 21 under in-kernel quantization). tiles_m=1 at kPrefillM=128. extra-id ok, ids 64/64. pp512 **8258 tok/s**. |
 | 25 | kPrefillM=512 (whole prompt, one chunk) | decoder.h | 24 | DONE. tiles_m=4 launch adjacent, so the 4 M-tiles share W through L2 — the only way to beat the tokens/BX traffic identity without acc[64]. extra-id ok, ids 64/64. pp512 **9226–9538 tok/s**. |
 | 26 | One position H2D per chunk (was one per attn layer) | decoder.cu | 25 | +0 (9216 vs 9226, noise). Kept: strictly fewer pageable copies. The ~8 ms gap is not this. |
+| 27 | Prefill attn: 16 queries/block vs 8 (`LFM3_ATTN_Q`) | attn.cu | 26 | KILL. Same-GPU A/B: GPU1 10539 (16) vs 10545 (8). Reverted. |
+| 28 | Prefill attn: KV tile pitch +4 floats | attn.cu | 26 | KILL. GPU0 8543 vs 9499, GPU1 10238 vs 10545: the loads were already conflict-free, and the non-power-of-2 index cost more. Reverted. |
+
+**Card note:** GPU1 measures ~10% faster than GPU0 on identical runs (10545 vs 9499 pp512),
+because the desktop (Chrome/Viber) sits on GPU0. Official numbers stay GPU0; GPU1 is the
+cleaner exploratory card. Parallel A/B must be swapped between cards before believing a delta —
+the failed KQ=16 (9121 GPU0) vs KQ=8 (10545 GPU1) first read as a 13% regression that was the card.
 
 ## Where pp stands (2026-12-03, kPrefillM=512, BX=128, preq)
 
