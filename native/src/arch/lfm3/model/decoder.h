@@ -84,7 +84,7 @@ class Lfm3Decoder {
   void ensure_prefill();
   void prefill_chunk(const std::int32_t* toks, int M);
 
-  static constexpr int kPrefillM = 32;  // s8 MMA 32x64: 103k tok-equiv vs M=8 48k (gemv_perf 15360x2048)
+  static constexpr int kPrefillM = 64;  // MMA 32x64 tiles M; microbench tok-equiv ≈ M=32, fewer chunks
   void* pws_ = nullptr;
   float *px_ = nullptr, *pn1_ = nullptr, *ph_ = nullptr, *pq_ = nullptr, *pz_ = nullptr, *py_ = nullptr,
         *pgu_ = nullptr, *pact_ = nullptr;

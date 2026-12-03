@@ -29,6 +29,8 @@ get here".
 
 ## Last completed
 
+- 2026-12-03: `lfm3` **kPrefillM=64** (agent lfm3-beat-llama). extra-id 34034=34034, short 64/64. pp512 **1807 tok/s** (was 1258). MMA still two BX=32 tiles (W twice). llama 14k / 163.
+
 - 2026-12-03: `lfm3` **s8 MMA prefill, kPrefillM=32** (agent lfm3-beat-llama). `mma.sync.m16n8k32.s8` 32×64 tile, K-stage 128. extra-id 34034=34034, ids 64/64. pp512 **1258 tok/s** (was 548). Microbench 103k tok-equiv vs M=8 48k. llama still 14k / 163.
 
 - 2026-12-03: `lfm3` **batched prefill add/swiglu/emb** (agent lfm3-beat-llama). extra-id 34034=34034, ids 64/64. pp512 **548 tok/s** (was 510). eager 119.6 held. llama still 163 / 14k. Next: TG rms+add fuse; PP needs INT8 MMA mmq.
