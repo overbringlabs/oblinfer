@@ -29,6 +29,22 @@ get here".
 
 ## Last completed
 
+- 2026-12-03: `fleet` **beat-llamacpp paper phase DONE** (agent qwen38-gdn-split, per GO). Portfolio
+  P-20261203-01 + 3 sequential deepseek-flash adversarial reviews (tg / pp / inkling+fleet); every
+  load-bearing reviewer row re-derived in code by the parent (all held). Pinned truth: qwen38 tg
+  55.61 SHIPPED vs bar 49.90 (+11.4%; 61.4 opt-in), pp 398 vs 1760 = 4.4x — and the physics says
+  1760 needs 63.1 TF/s/card (ledger's "45" omitted attention's 43% FLOPs) = 100% of the best tile
+  with zero overhead: NOT lever-reachable, a named kernel project (A-resident tile + fattn; root
+  cause verified: activations re-read per row-block by every class — why fp4==mma==ffma) or a
+  written concede. Inkling = the live frontier: llama.cpp SUPPORTS the arch (INKLING2 + DSpark
+  export + moe-cache in ~/git/llama.cpp) but NO bar is on record; two verified wins queued — kv-split
+  4/4 one constant (+5-12% pp, fit-risk was wrong-signed: GPU0 shrinks) and hop-return compaction
+  (8-slot rowb copies 2x needed bytes, bitwise +11-20% pp). Inkling tg lives in MoE decode GEMV
+  (~32% DRAM, 20.6 ms context-independent/round), not attention ("316 near ceiling" retired).
+  Rulings asked: R1 priority (inkling-first recommended), R2 49 GB BF16 download (CPU), R3 one 3-h
+  window. Shared-investment audit: ~zero cross-pack transfer (one GEMV dividend). Kills hold except
+  fence-fold (splits off staged-ring) and "k=4 optimal" (unproven, artifact-adjacent).
+
 - 2026-12-03: `lfm3` **GQA prefill attn** (agent lfm3-beat-llama). 8 queries × 4 Q-heads share 32-row KV tiles. extra-id 34034=34034, short 64/64. pp512 **2673 tok/s** (was 2576). nsys: MMA 80% of prefill (153 ms), this attn 10 ms. K-stage 256 killed.
 
 - 2026-12-03: `inkling` **hop-return sub-batch shipped** (default 8, `INGINE_HOP_PARTS`). 3072

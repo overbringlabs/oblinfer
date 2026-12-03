@@ -6,15 +6,29 @@ A claim older than ~15 minutes with no matching fresh write is stale — delete 
 This file is a whiteboard, not a ledger.
 
 ```
-## agent: qwen38-gdn-split   since: 2026-12-03T07:1xZ — BEAT-LLAMACPP EXPLORATION (paper phase)
-writing: knowledge/lean-agent-flow/{IN_FLIGHT.md,PROGRESS.md,TODO.md,plans/20261203_beat-llamacpp_lever-portfolio.md}
-next:    lever inventory -> 3 sequential deepseek/deepseek-flash adversarial reviews (qwen38 tg,
-         qwen38 pp, inkling+strategy) -> ranked portfolio + measurement asks. NO engine code,
-         NO GPU this phase (reviews may request a priced M-batch next).
-aware:   repo real path = /home/tisaak/github/oblinfer (the Ingine alias was removed mid-session -
-         other agents' hardcoded paths may break; subagents get the real path). lfm3-beat-llama
-         live on lfm3/** + their plan file. Operator packaging repos appeared beside us
-         (maya-inkling-mini, inkling-2-mini-abliterated-ingine) - untouched, not ours.
+## agent: qwen35moe-p1-remnant   since: 2026-12-03T~now
+writing: native/src/arch/qwen35moe/kernels/attn/prefill_flash.cu  (Q-as-B transposed MMA variant
+         `prefill_flash_mma2_kernel` behind QWEN35MOE_ATTN_MMA2, default OFF = byte-identical)
+         knowledge/lean-agent-flow/{IN_FLIGHT.md,PROGRESS.md (only if ship),
+         reviews/20261201_qwen35moe-pp-tg-lever-map.md (item #8 result row)}
+next:    implement -> supra build -> FP64 gate (kernels_qwen35moe_prefill_attn, all mma shapes +
+         head split) -> timed rows splits pinned 2/4 @32768+258048 x >=3 runs -> decode row +
+         ids parity 4096/16384. <=4% at controlled blocks = null result, flag stays off, no commit.
+aware:   lfm3-beat-llama live on native/src/arch/lfm3/** — foreign; qwen38-gdn-split knowledge/**
+         plan files — foreign. llama-swap outranks; GPU per-run only via /tmp/gpu-run.sh.
+gpu-window: expect ~60-90 min of per-run gpu needs (gate + ~24 bench runs), FIFO.
+```
+
+```
+## agent: qwen38-gdn-split   since: 2026-12-03T07:1xZ (updated 08:4xZ — reviews IN, rulings asked)
+landed:  P-20261203-01 portfolio + 3 deepseek-flash adversarial reviews (tg/pp/inkling+fleet), all
+         load-bearing rows parent-verified in code (incl. llama.cpp INKLING2 support + the 2x hop
+         slot waste + slice-2 bitwise + 398 prod row). ADDENDUM carries corrected verdict tables,
+         pinned bars, kill-pool audit, physics ruling (1760 = 63.1 TF/s/card; not lever-reachable).
+next:    awaiting R1/R2/R3 (todo/20261203_beat-llamacpp_priority.md). NO code, NO GPU until ruled.
+aware:   use workspace-relative paths this session (an absolute-path alias broke mid-run; handle +
+         relative resolve fine). inkling EP+KV-split already shipped -> AGENTS.md line is stale
+         (flag to owner).
 ```
 
 ```
@@ -124,5 +138,13 @@ T-20261203-01 done. Hop return ON the critical path. CS=16 dead. Cards FREE.
 ```
 ## agent: inkling-hop-parts   released 2026-12-03
 hop-return sub-batch default 8. 250k 2572→2722 pp. Cards FREE.
+```
+
+```
+## agent: inkling-pp-adversary   since: 2026-12-03
+writing: knowledge/lean-agent-flow/IN_FLIGHT.md (own block)
+         knowledge/lean-agent-flow/reviews/ (after three DeepSeek-Flash adversaries land)
+next:    sequential adversaries on pp strikes 1/2/3. Read-only. No GPU. No engine edits.
+aware:   lfm3-beat-llama on turbo GPUs. qwen38/qwen35moe foreign.
 ```
 

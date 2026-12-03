@@ -81,3 +81,105 @@ CS=16-as-env.
 Per lever: verdict SURVIVE/KILL/REWORK + one-line reason citing a file you OPENED (not this doc) +
 first experiment with its runtime + expected delta. Then: (a) levers MISSING from this map,
 (b) the top-3 sequencing corrections, (c) any claim above that contradicts the ledger — quote it.
+
+---
+
+# ADDENDUM 2026-12-03 ~08:3x — three adversarial reviews IN (deepseek/deepseek-flash, sequential)
+
+Reviewers: 01a23ba3-d (qwen38 tg), 01a23ba4-7 (qwen38 pp), 01a23ba9-f (inkling + fleet). Load-bearing
+rows re-derived against the files by the parent (batch_attn.cu:351-354 bitwise-slice-2, p3c 398-row +
+k256-break, chunk.cu:590 axpy-landed, make_generator inkling-only, prefill.cpp:608 rowb=TOP_K*H*2
+8-slot copy, attn.cu:1237 grid(cs,heads), llama.cpp LLM_ARCH_INKLING2 + llama-moe-cache.h + DSpark
+export, prefill_gemm.cu block topology) — ALL HELD. Verdicts below SUPERSEDE the tables above.
+
+## Corrected bars (pinned, no generation mixing)
+| metric | llama.cpp | engine SHIPPED default | engine flag-opt-in |
+|---|---|---|---|
+| qwen38 tg @117k real, spec | 49.90 | **55.61 (+11.4%)** | 61.40 (+23%, opt-in) |
+| qwen38 pp @117k cold TP2 | 1760 | **398** (f-ses4 prod row) | ~455 projected (flag +13.1% NOT re-measured on prod base) |
+| qwen38 tg short (k2 2k) | no mid/short llama row on record | 110.33 flag / (mid 72.47 default) | — |
+| inkling tg @250k / pp @250k | **NONE — llama.cpp SUPPORTS the arch** (LLM_ARCH_INKLING2 + DSpark export + moe-cache) — the bar is one CPU-side convert+run away | 316.3 / 2722 | — |
+| STRUCTURAL FINDING | qwen38 has NO serving generator (make_generator = inkling only; apps/serve never mentions qwen38; spec loop lives in the test binary). "user-visible" for qwen38 is a BENCHMARK claim today. | | |
+
+## qwen38 tg — corrected verdicts
+- **T1 REWORKed**: slice-2 SHIPPED (n=1==n>1 pair bitwise, axis B pair-family CLOSED); graph-vs-eager
+  DECIDED (eager wins); MTP slice-3 = drafter-stats bookkeeping, non-blocking. Remaining T1 =
+  **n=1 mma fragment ONLY** (shipped default runs mma n>=3, pair n=1 — the unnamed shape-family delta);
+  it directly gates T2. M, not L.
+- **T2 gate re-worded**: flip blocked by measured THINNER tail (0.003 vs 0.037 at mid L+35 = ~12x
+  higher flip rate, NOT "same class"). Gate = n=1-mma sub-item, or explicit operator acceptance.
+- **T3 fence-scope fold** (~1 ms/step, +5%) separated from bf16 (+2-3% pp/~+5-6% tg); bench_exchange
+  A/B first (15-30 min).
+- **T4 RE-PRICED as the TOP tg item**: batch gemv n=1 = 410 vs scalar 556.8 GB/s — batch1 made it the
+  default decode path; closing the gap = +8%, to 766 = +14% (−3.3..−5.9 ms/token). 40-min rows-per-warp
+  A/B, no new arch. (Portfolio's "0.6 ms x-slice" understated ~5x.)
+- **T5 dp4a**: demoted behind T4 (kernel NOT ALU-bound: fp8-vs-nvfp4 per-element parity 95%).
+- **T6 KILL** (host needs the token anyway; eager path). New T8: **batch1 CUDA-graph capture** is the
+  real remnant (+2-4%); new T9: **drafter cache-family parity** (fill-scalar vs warm-batch, b-b1-gate
+  P1 FAIL) — changes acceptance silently; S/M. New T10: **exchange floor as tg term**: 288-384 rounds
+  x 3-19 us = 4.6-6.1 ms/token (~25% of the token) — the round-count levers (qgate split +1.5%,
+  out_proj +4%) are tg items, not just pp. New T11: **qwen38 serving generator** = prereq for the
+  mission claim (M). New T12: **mid-window llama.cpp head-to-head** (S) — the 117k window degrades
+  llama's own acceptance (E 1.97); "dominating" needs the mid row.
+- **T7 adaptive-k**: +0-2% served (corpus artifact framing corrected; offline oracle on W/m dumps first).
+
+## qwen38 pp — the physics ruling
+- 1760 @117k needs **63.1 TF/s/card SUSTAINED** (the ledger's "45" omitted attention = 43% of FLOPs
+  at depth — 1.47x error, correct every downstream claim). Engine in-situ: 14.3 TF/s/card. Best
+  microbench tile: 62.8. **1760 = 100% of the best tile with every other term FREE.**
+- Root cause found in code: **A (activations) re-read per row-block by every class** — one reason
+  fp4==mma==ffma-class at ~0.24 ms and width-ladder NULL. The real lever = **A-resident tile rewrite**
+  (+ warp-owned softmax attention, no score round-trip through smem barriers) — a NAMED KERNEL
+  PROJECT (3-6 wks), not a lever row. Perfect P1+P2+P3+P4 tops ~700-900, NOT 1760.
+- Verdicts: P1 REWORK (+40-70%, bench-first A-resident variant 60-90 min), P2 REWORK-scope (+5-10%,
+  kChunkRows 256 = measured ids-break — bench-tile knobs only), P3 KILL-banked (already in 398),
+  P4 SURVIVE-best-wire (qgate = 25.9% of wire, ~+4-6%), P5 SURVIVE-stale (+1-2%, axpy landed),
+  P6 KILL (residual 5-7% for L + identity risk), P7 KILL (Fp8Mma wired, measured pp-flat).
+- Missing rows: 2-chunk pipelining to hide the exchange (only fit for a 72.7 ms budget, M/L),
+  wire TRANSPORT 9.4->~29 GB/s (fences outside tid==0, S), **post-flip CHUNK_TIME profile — the
+  single biggest instrumentation hole (no current-gen stage shares exist)**.
+
+## inkling — corrected verdicts (highest-EV section on the board)
+- **I3 PROMOTED #1**: KV_SPLIT_SECOND_HEADS 3->4 = ONE CONSTANT; GPU0 shrinks 0.54 GB (fit risk was
+  WRONG-SIGNED — re-derived: 4/4 = 2.15/2.15 GB), GPU0 is the attn pacer; +5-12% pp, +2-4% tg. 1 h.
+- **I1 REWORK+PROMOTE**: hop returns ALL 8 slots (rowb=TOP_K*H*2) though only ~half are GPU1-owned
+  (moe.h shard comment) — **2x waste verified in code**; compaction = bitwise +11-20% pp (~3050 at
+  250k); per-token partial sums +18-28% (needs numerics ruling); next-visit double-buffer impossible
+  (moe_sum->y2_ data chain). 1-day patch + 20-min nsys re-lap.
+- **I2 KILL** (depth delta of the whole round 2.6 ms ~= KV DRAM floor 2.8 ms — attn is AT the wall;
+  the +8-15% model was arithmetically impossible). **I4 KILL** (unpriceable under graph trace; <=2%).
+  **I5 KILL** (serial by data dependency, not streams). **I6 KILL as posed** — experts are ALL
+  resident VRAM (6.9 GB/card, 4.48 MB/expert verified vs model_data shapes), no cache to manage;
+  llama.cpp's moe-cache is THEIR host-RAM fallback, not an advantage. Byte SHAPE is the lever -> I1.
+- **NEW inkling tg top lever** (was missing): context-independent ~20.6 ms/round runs expert GEMV at
+  **~32% of DRAM** (4.3 GB/round vs 4.8 ms floor) — moe.cu grouped tiles with ~1.5 pairs/expert;
+  that is where inkling tg lives, not attention. "316 near its own ceiling" = framing error (retire
+  the PROGRESS phrase).
+- **I0 = CPU gate first**: convert BF16 thinkingmachines/Inkling-2-Mini (NOT the NVFP4 pack — u8
+  planes are not weights) -> Q4_K_M + DSpark GGUF (~49 GB download + conversion, half-day, no lock),
+  then one 3-h GPU window for the full cell matrix (cold/incremental x pp/tg x spec on/off, -sm both,
+  n_cpu_moe recorded). Pre-registered thresholds in reviewer report: tg>=316 => behind; pp>=2722 =>
+  behind; n_cpu_moe>0 rows = footnote, re-run 131k.
+
+## Fleet strategy (all three reviewers converge)
+1. qwen38 tg: WON at default; finish n=1-mma (T1') to make it STRUCTURAL (ids-exactness) and unlock
+   the T2 flip; fund T4 first (40-min probe, +8-14%).
+2. qwen38 pp: NOT a lever list — one decision: fund the A-resident-tile + fattn kernel project
+   (3-6 wks, ceiling ~700-900, STILL short of 1760) or concede cold-pp explicitly and re-anchor the
+   mission on inkling + tg. (Ruling asked below.)
+3. inkling: where this quarter's pp win lives (I3 1 h + I1 1 day = ~+18-32% pp modeled) and where the
+   BAR IS UNMEASURED — I0 first, its CPU gate needs no lock.
+4. Shared-investment claim AUDITED: near-zero transfer (A-resident=none, wire transport=none — inkling
+   already 29 GB/s, fences=none); ONE dividend: x-staged GEMV in kernels/dense ~ +3% inkling tg.
+5. Kill-pool audit: all holds except (a) staged-ring -> SPLIT (fence-fold survives), (b) "k=4 optimal"
+   is UNPROVEN (k=5 row = w=6 replay artifact), (c) "w=5/48-row mma" kill rests on contaminated bench
+   rows, (d) adaptive-k stays dead-but-retestable via the offline oracle.
+
+## RULINGS REQUESTED (Isaak)
+- **R1 fleet priority**: A (Recommended) inkling-first (I3->I0-CPU->I0-GPU->I1) + qwen38 pp gets a
+  named fund-or-concede decision after the post-flip profile; B qwen38-pp-rewrite-first (3-6 wks,
+  tops ~700-900, inkling waste stays).  -> todo/20261203_beat-llamacpp_priority.md
+- **R2 download approval**: ~49 GB BF16 Inkling-2-Mini + CPU conversion (operator infra, no lock).
+- **R3 GPU window**: one 3-h fragmented supra window this week for I0 rows + qwen38 probes (per-run
+  flock, yield to owner llama-server and defectclose).
+
