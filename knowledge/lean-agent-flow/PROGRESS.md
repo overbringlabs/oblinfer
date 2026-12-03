@@ -29,6 +29,10 @@ get here".
 
 ## Last completed
 
+- 2026-12-03: `inkling` **decode verdict** (R-20261203-03, agent inkling-decode-accept). Acceptance is
+  text, not depth (1.45–3.0 same-suffix). DSpark **+77% @8k, 0% @250k**; spec greedy ids are **not
+  bitwise** with plain (250k token 17, 8k token 47; L-20261203-04). Decode at the memory wall:
+  93.7 tok/s vs ~106 floor. Lookup drafter +21% @250k / −20% @8k, `INGINE_LOOKUP=1`, default off.
 - 2026-12-03: `qwen35moe` **P5a e4m3 dense QMMA measured, shipped default-OFF** (agent qwen35moe-p5a, `ffebebc`
   + this). QMMA.16832.F32.E4M3.E4M3 is native on sm_120a at **2.00x** the f16 opcode rate (102→204 TF/s) — the #5
   kill had measured a staging ceiling — so the dense GEMM runs 1.5–1.9x (in_proj_qkv M=512: 50.4→91.8 TF/s) and pp
