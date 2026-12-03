@@ -54,6 +54,8 @@ nsys, not as 4.4 ms closers on paper.
 | 12 | s8 mma.sync.m16n8k32, kPrefillM=32 | q8_gemv.cu + decoder.h | 10 | DONE. pp512 **1258**. |
 | 13 | kPrefillM=64 | decoder.h | 12 | DONE. extra-id ok, ids 64/64. pp512 **1807 tok/s** (was 1258). MMA still 2× W re-read (BX=32). |
 | 14 | MMA BX=64 (one W pass at M=64) | q8_gemv.cu | 13 | KILL. acc[16] occupancy: M=32 103k→69k tok-equiv. M=64 50.8 GB/s ≡ two BX=32 passes. Reverted. |
+| 15 | MMA BY=128 × 512 thr | q8_gemv.cu | 13 | KILL. M=32 103k→73k tok-equiv (reg/occupancy). |
+| 16 | cp.async double-buffer W | q8_gemv.cu | 13 | DONE. M=32 103k→154k tok-equiv. extra-id ok, ids 64/64. pp512 **2478 tok/s** (was 1807). |
 
 ## Step 2–3 numbers (2026-12-03, GPU0, mem 13801 MHz P1)
 

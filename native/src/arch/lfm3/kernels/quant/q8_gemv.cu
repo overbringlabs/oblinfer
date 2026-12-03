@@ -255,10 +255,11 @@ __global__ void q8_gemm_kernel(const std::int8_t* __restrict__ w, const std::uin
 //   A a0=row g K 4t.., a1=row g+8, a2=row g K 16+4t, a3=row g+8
 //   B b0=row g K 4t.., b1=row g K 16+4t   (B stored [n][k] row-major)
 //   D d0=C[g][2t], d1=C[g][2t+1], d2=C[g+8][2t], d3=C[g+8][2t+1]
-// Tile 32 tokens x 64 rows, K staged 128 (4 MMA / sync). Smem ~14 KB.
+// Tile 32 tokens x 64 rows, K staged 128. Double-buffered cp.async W so the next
+// 8 KB lands while this stage's 8 MMA fire. acc[8] occupancy (BX=64 / BY=128 killed).
 constexpr int kMmaBX = 32;
 constexpr int kMmaBY = 64;
-constexpr int kMmaK32 = 4;  // 128-wide K stage
+constexpr int kMmaK32 = 4;
 
 __device__ __forceinline__ void mma_s8k32(int& d0, int& d1, int& d2, int& d3, unsigned a0, unsigned a1,
                                           unsigned a2, unsigned a3, unsigned b0, unsigned b1) {
@@ -269,14 +270,23 @@ __device__ __forceinline__ void mma_s8k32(int& d0, int& d1, int& d2, int& d3, un
       : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
 
+__device__ __forceinline__ void cp16(void* sm, const void* gm) {
+  const unsigned smp = static_cast<unsigned>(__cvta_generic_to_shared(sm));
+  asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(smp), "l"(gm));
+}
+
 __global__ void q8_gemm_mma(const std::int8_t* __restrict__ w, const std::uint16_t* __restrict__ sc,
                             const float* __restrict__ x, float* __restrict__ y, int rows, int cols, int M) {
   constexpr int kK = kMmaK32 * 32;
+  constexpr int kXq = kMmaBX * kK;
+  constexpr int kDxs = kMmaK32 * kMmaBX;
+  constexpr int kWq = kMmaBY * kK;
+  constexpr int kDws = kMmaK32 * kMmaBY;
   extern __shared__ char sm[];
-  std::int8_t* xq = reinterpret_cast<std::int8_t*>(sm);  // [32][128]
-  float* dxs = reinterpret_cast<float*>(xq + kMmaBX * kK);  // [4][32]
-  std::int8_t* wq = reinterpret_cast<std::int8_t*>(dxs + kMmaK32 * kMmaBX);  // [64][128]
-  float* dws = reinterpret_cast<float*>(wq + kMmaBY * kK);  // [4][64]
+  std::int8_t* xq0 = reinterpret_cast<std::int8_t*>(sm);
+  float* dxs0 = reinterpret_cast<float*>(xq0 + 2 * kXq);
+  std::int8_t* wq0 = reinterpret_cast<std::int8_t*>(dxs0 + 2 * kDxs);
+  float* dws0 = reinterpret_cast<float*>(wq0 + 2 * kWq);
 
   const int tid = threadIdx.x;
   const int lane = tid & 31;
@@ -291,7 +301,11 @@ __global__ void q8_gemm_mma(const std::int8_t* __restrict__ w, const std::uint16
 #pragma unroll
   for (int i = 0; i < 8; ++i) acc[i] = 0.f;
 
-  for (int c0 = 0; c0 < nblk; c0 += kMmaK32) {
+  auto load_stage = [&](int buf, int c0) {
+    std::int8_t* xq = xq0 + buf * kXq;
+    float* dxs = dxs0 + buf * kDxs;
+    std::int8_t* wq = wq0 + buf * kWq;
+    float* dws = dws0 + buf * kDws;
     const int ns = (nblk - c0 < kMmaK32) ? (nblk - c0) : kMmaK32;
     for (int i = tid; i < kMmaBX * ns; i += blockDim.x) {
       const int m = i / ns;
@@ -308,26 +322,32 @@ __global__ void q8_gemm_mma(const std::int8_t* __restrict__ w, const std::uint16
 #pragma unroll
       for (int k = 0; k < 8; ++k) reinterpret_cast<int*>(xq + m * kK + s * 32)[k] = q[k];
     }
-    {
-      const int r = tid & 63;
-      const int s = tid >> 6;
-      int* dst = reinterpret_cast<int*>(wq + r * kK + s * 32);
-      if (s < ns) {
-        const int gr = row0 + r;
-        if (gr < rows) {
-          const int* src = reinterpret_cast<const int*>(w + std::size_t(gr) * cols + (c0 + s) * 32);
+    const int r = tid % kMmaBY;
+    const int s = tid / kMmaBY;
+    if (s < ns) {
+      std::int8_t* dst = wq + r * kK + s * 32;
+      const int gr = row0 + r;
+      if (gr < rows) {
+        const std::int8_t* src = w + std::size_t(gr) * cols + (c0 + s) * 32;
+        cp16(dst, src);
+        cp16(dst + 16, src + 16);
+        dws[s * kMmaBY + r] = __half2float(*reinterpret_cast<const __half*>(&sc[std::size_t(gr) * nblk + c0 + s]));
+      } else {
+        int* z = reinterpret_cast<int*>(dst);
 #pragma unroll
-          for (int k = 0; k < 8; ++k) dst[k] = src[k];
-          dws[s * kMmaBY + r] = __half2float(*reinterpret_cast<const __half*>(&sc[std::size_t(gr) * nblk + c0 + s]));
-        } else {
-#pragma unroll
-          for (int k = 0; k < 8; ++k) dst[k] = 0;
-          dws[s * kMmaBY + r] = 0.f;
-        }
+        for (int k = 0; k < 8; ++k) z[k] = 0;
+        dws[s * kMmaBY + r] = 0.f;
       }
     }
-    __syncthreads();
+    asm volatile("cp.async.commit_group;");
+  };
 
+  auto mma_stage = [&](int buf, int c0) {
+    std::int8_t* xq = xq0 + buf * kXq;
+    float* dxs = dxs0 + buf * kDxs;
+    std::int8_t* wq = wq0 + buf * kWq;
+    float* dws = dws0 + buf * kDws;
+    const int ns = (nblk - c0 < kMmaK32) ? (nblk - c0) : kMmaK32;
 #pragma unroll
     for (int s = 0; s < kMmaK32; ++s) {
       if (s >= ns) break;
@@ -353,7 +373,21 @@ __global__ void q8_gemm_mma(const std::int8_t* __restrict__ w, const std::uint16
         acc[mt * 4 + 3] += float(d3) * dw1 * dx1;
       }
     }
-    __syncthreads();
+  };
+
+  load_stage(0, 0);
+  asm volatile("cp.async.wait_group 0;");
+  __syncthreads();
+  int buf = 0;
+  for (int c0 = 0; c0 < nblk; c0 += kMmaK32) {
+    const int c1 = c0 + kMmaK32;
+    if (c1 < nblk) load_stage(buf ^ 1, c1);
+    mma_stage(buf, c0);
+    if (c1 < nblk) {
+      asm volatile("cp.async.wait_group 0;");
+      __syncthreads();
+    }
+    buf ^= 1;
   }
 
   const int row_a = row0 + warp * 8 + 2 * t;
@@ -371,8 +405,11 @@ __global__ void q8_gemm_mma(const std::int8_t* __restrict__ w, const std::uint16
 
 cudaError_t launch_gemm_mma(const Q8GemmArgs& args, cudaStream_t stream) {
   constexpr int kK = kMmaK32 * 32;
-  const std::size_t smem = kMmaBX * kK + kMmaK32 * kMmaBX * sizeof(float) + kMmaBY * kK +
-                           kMmaK32 * kMmaBY * sizeof(float);
+  constexpr int kXq = kMmaBX * kK;
+  constexpr int kDxs = kMmaK32 * kMmaBX;
+  constexpr int kWq = kMmaBY * kK;
+  constexpr int kDws = kMmaK32 * kMmaBY;
+  const std::size_t smem = 2 * (kXq + kDxs * sizeof(float) + kWq + kDws * sizeof(float));
   const int tiles_n = (args.rows + kMmaBY - 1) / kMmaBY;
   const int tiles_m = (args.M + kMmaBX - 1) / kMmaBX;
   return launch_k(q8_gemm_mma, dim3(tiles_n, tiles_m), dim3(kThreads), smem, stream, args.w, args.sc, args.x,
