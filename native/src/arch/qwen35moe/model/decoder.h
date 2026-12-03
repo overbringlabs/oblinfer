@@ -145,7 +145,8 @@ class Decoder {
   // Zeroes the GDN recurrent and conv state (what init leaves), on every span in use.
   bool reset_linear_state(std::string* error);
   // One span's linear-attention state, flat: the GDN recurrent array [NUM_LINEAR_LAYERS, heads, key, value] then
-  // the conv history [NUM_LINEAR_LAYERS, CONV_K - 1, LIN_CONV_DIM]. Span 1 exists only under tensor parallel.
+  // the conv history [NUM_LINEAR_LAYERS, CONV_K - 1, LIN_CONV_DIM]. Span 1 exists under tensor parallel and
+  // under the layer split, where the two cards each hold their own layers' recurrence.
   bool read_linear_state(int span, std::vector<float>* out, std::string* error);
   // Trunk residual of row `row` of the last batch block (HIDDEN floats, before the final norm).
   bool read_batch_residual(int row, std::vector<float>* out, std::string* error);

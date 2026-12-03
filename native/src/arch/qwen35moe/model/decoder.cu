@@ -1274,6 +1274,33 @@ void* Decoder::span_base(int span) const {
   return arena_->spans[std::size_t(span_of_[span])].device;
 }
 
+// A host->device copy that the calling stream, and every stream launched after it, is guaranteed to see:
+// enqueued on `st` so it is ordered against the work already queued there, then waited so the bytes are
+// resident before the function returns and the caller moves on to another stream. `st` null means the legacy
+// stream, where a synchronous copy is already ordered with every blocking stream of the device.
+inline cudaError_t stream_write(void* dst, const void* src, std::size_t bytes, cudaStream_t st, bool wait) {
+  const cudaError_t err = cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, st);
+  if (err != cudaSuccess || !wait) return err;  // inside a capture the node carries the order, no host wait
+  return cudaStreamSynchronize(st);
+}
+
+// QWEN35MOE_F32PROOF=1: does the step's stream see the lazy FP32 weight view the way the next kernel will?
+// The copy that fills the view rides the legacy stream, which orders nothing against this mode's private
+// non-blocking streams, so a D2H sample enqueued on the step's own stream is a faithful witness of what the
+// step reads next. One check per tensor, once per process.
+static void f32_proof(const char* key, const float* device, const std::vector<float>& host, cudaStream_t st) {
+  if (!std::getenv("QWEN35MOE_F32PROOF") || !st) return;  // never during a capture: it would stop the stream
+  std::vector<float> seen(host.size());
+  if (cudaMemcpyAsync(seen.data(), device, seen.size() * 4, cudaMemcpyDeviceToHost, st) != cudaSuccess) return;
+  if (cudaStreamSynchronize(st) != cudaSuccess) return;
+  std::size_t i = 0;
+  while (i < seen.size() && seen[i] == host[i]) ++i;
+  std::printf("[f32proof] %-52s %s", key, i < seen.size() ? "RACE" : "ok");
+  if (i < seen.size()) std::printf(" at %zu/%zu host %.9g seen %.9g", i, seen.size(), host[i], seen[i]);
+  std::printf("\n");
+  std::fflush(stdout);
+}
+
 const float* Decoder::f32(const std::string& name, bool plus_one) {
   const std::string key = plus_one ? name + "#1" : name;
   const auto hit = f32_.find(key);
@@ -1287,7 +1314,11 @@ const float* Decoder::f32(const std::string& name, bool plus_one) {
   std::vector<float> fp32(count);
   for (std::size_t i = 0; i < count; ++i) fp32[i] = __bfloat162float(staging[i]) + (plus_one ? 1.0f : 0.0f);
   float* device = static_cast<float*>(alloc(count * 4));
-  check(cudaMemcpy(device, fp32.data(), count * 4, cudaMemcpyHostToDevice), "fp32 write");
+  // The view is filled on the stream that reads it and waited on: a synchronous copy rides the legacy stream,
+  // which orders nothing against the private non-blocking streams the step runs on, so the stage that asked
+  // for this tensor could read the fresh allocation (zeros) before the bytes landed.
+  check(stream_write(device, fp32.data(), count * 4, s_, !cap_), "fp32 write");
+  f32_proof(key.c_str(), device, fp32, s_);
   f32_[key] = device;
   return device;
 }
@@ -1309,7 +1340,8 @@ const float* Decoder::f32_on(const std::string& name, bool plus_one, int span) {
   std::vector<float> fp32(count);
   for (std::size_t i = 0; i < count; ++i) fp32[i] = __bfloat162float(staging[i]) + (plus_one ? 1.0f : 0.0f);
   float* device = static_cast<float*>(alloc(count * 4));
-  check(cudaMemcpy(device, fp32.data(), count * 4, cudaMemcpyHostToDevice), "fp32 write");
+  check(stream_write(device, fp32.data(), count * 4, span == 0 ? s_ : s1_, !cap_), "fp32 write");
+  f32_proof(key.c_str(), device, fp32, span == 0 ? s_ : s1_);
   check(cudaSetDevice(current), "f32 restore device");
   f32_[key] = device;
   return device;
@@ -1828,6 +1860,17 @@ bool Decoder::init(const TextArena& arena, int max_pos, std::string* error) {
         use_graph_ = false;
       }
     }
+    // Init filled its buffers (activation sets, zeroed recurrence, expert tables) on the legacy stream while
+    // the step paths run on the private non-blocking streams created above. Legacy orders nothing against
+    // non-blocking, so hand each card's content over once, here: without it the first stage that reads a
+    // table or a zeroed state on the peer's stream can see the fresh allocation instead of the bytes.
+    check(cudaSetDevice(dev0_), "init handoff device 0");
+    check(cudaDeviceSynchronize(), "init handoff card 0");
+    if (dev1_ != dev0_) {
+      check(cudaSetDevice(dev1_), "init handoff device 1");
+      check(cudaDeviceSynchronize(), "init handoff card 1");
+    }
+    check(cudaSetDevice(dev0_), "init handoff restore");
     return true;
   } catch (const std::exception& e) {
     if (error) *error = e.what();
@@ -2314,6 +2357,15 @@ void Decoder::ensure_layer_roles() {
   }
   streams_[0] = layer_streams_[0];
   streams_[1] = layer_streams_[1];
+  // Everything init filled — the per-span activation sets, the zeroed GDN/conv state, the expert tables — was
+  // written on the legacy stream, which orders nothing against these non-blocking ones. One sync per card
+  // hands that content over; without it the first step of a process can read a fresh allocation before its
+  // bytes land (cudaDeviceSynchronize is per device, so both cards get their own).
+  for (int d = 0; d < 2; ++d) {
+    check(cudaSetDevice(phys_[d]), "layer streams sync device");
+    check(cudaDeviceSynchronize(), "layer streams handoff");
+  }
+  check(cudaSetDevice(dev0_), "layer streams sync restore");
   if (active_span_ == 0 && s_ == nullptr) s_ = streams_[0];
   check(cudaSetDevice(phys_[0]), "layer stream restore");
   if (layer_stage_ == nullptr) {
@@ -2494,8 +2546,11 @@ void Decoder::ensure_batch() {
       b.up_scale2 = f.up_scale2;
       b.down_scale2 = f.down_scale2;
     }
-    check(cudaMemcpy(c.layers, host.data(), host.size() * sizeof(kernels::BatchExpertBlock),
-                     cudaMemcpyHostToDevice),
+    // Stream-ordered like the weight views: the verify block reads this table on the card's own stream, and a
+    // legacy-stream copy is not ordered against the private non-blocking streams of the two-card modes.
+    const cudaStream_t table_stream = layer_split_ ? streams_[d] : (d == 0 ? s_ : s1_);
+    check(stream_write(c.layers, host.data(), host.size() * sizeof(kernels::BatchExpertBlock), table_stream,
+                       true),
           "batch expert table");
     if (dev1_ != dev0_ && d == 1) {
       c.peer_x = alloc(h4);
@@ -2951,13 +3006,16 @@ bool Decoder::reset_linear_state(std::string* error) {
 bool Decoder::read_linear_state(int span, std::vector<float>* out, std::string* error) {
   try {
     if (!out) throw std::runtime_error("read_linear_state: null output");
-    if (span < 0 || span > (tp_ ? 1 : 0)) throw std::runtime_error("read_linear_state: no such span");
+    // The layer split keeps a recurrence per physical card too, and its roles are collapsed (dev1_ == dev0_),
+    // so the card comes from phys_ there — reading dev1_ would hand back span 0's card twice.
+    const bool two_spans = tp_ || layer_split_;
+    if (span < 0 || span > (two_spans ? 1 : 0)) throw std::runtime_error("read_linear_state: no such span");
     const std::size_t state = std::size_t(NUM_LINEAR_LAYERS) * LIN_VALUE_HEADS * LIN_KEY_DIM * LIN_VALUE_DIM;
     const std::size_t conv = std::size_t(NUM_LINEAR_LAYERS) * (CONV_K - 1) * LIN_CONV_DIM;
     out->assign(state + conv, 0.0f);
-    check(cudaSetDevice(span == 0 ? dev0_ : dev1_), "read state device");
-    const float* from_state = tp_ ? acts_[span].gdn_state : gdn_state_;
-    const float* from_conv = tp_ ? acts_[span].conv_state : conv_state_;
+    check(cudaSetDevice(layer_split_ ? phys_[span] : (span == 0 ? dev0_ : dev1_)), "read state device");
+    const float* from_state = two_spans ? acts_[span].gdn_state : gdn_state_;
+    const float* from_conv = two_spans ? acts_[span].conv_state : conv_state_;
     check(cudaMemcpy(out->data(), from_state, state * 4, cudaMemcpyDeviceToHost), "read gdn state");
     check(cudaMemcpy(out->data() + state, from_conv, conv * 4, cudaMemcpyDeviceToHost),
           "read conv history");

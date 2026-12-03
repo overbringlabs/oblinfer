@@ -244,6 +244,88 @@ std::uint64_t hash_kv(const KvRows& kv, int rows) {
   return h;
 }
 
+// FNV over a state vector or byte buffer, for the row-0 diagnostic below.
+std::uint64_t fnv_bytes(const void* data, std::size_t bytes) {
+  std::uint64_t h = 1469598103934665603ull;
+  const std::uint32_t* w = static_cast<const std::uint32_t*>(data);
+  for (std::size_t i = 0; i < bytes / 4; ++i) {
+    h ^= w[i];
+    h *= 1099511628211ull;
+  }
+  return h;
+}
+
+// QWEN35MOE_ROWDIAG=1: row 0 of the gate below is the SAME call twice — step(prompt[0], 0) from the same
+// rollback point — and it is occasionally not the same logits, only on the FIRST ingest a process does. What
+// else can a step at position 0 read? This runs row 0 a THIRD time from the same checkpoint and reports which
+// of the three arms agree, so the reader can tell "the driver's run was wrong" (arm3 == arm1) from "the first
+// run was the odd one" (arm3 == arm2, i.e. something the first ingest saw undefined). It also hashes the
+// state the third arm starts from, twice, to show the rollback copy itself is stable, and hashes the cache
+// rows a position-0 step could reach. Every read happens where the path has already synchronised (a step ends
+// with its logits read back, a restore with its stream syncs), so this orders no stream that was unordered.
+void rowdiag(qwen::Decoder& decoder, const std::vector<int>& prompt, const std::vector<float>& per_token,
+             const std::vector<float>& got, std::string* error) {
+  const auto rel = [](const float* a, const float* b, std::size_t n) {
+    double d = 0.0, m = 0.0;
+    for (std::size_t i = 0; i < n; ++i) {
+      d = std::max(d, std::fabs(double(a[i]) - double(b[i])));
+      m = std::max(m, std::fabs(double(a[i])));
+    }
+    return m > 0.0 ? d / m : d;
+  };
+  int spans = 0;
+  std::vector<float> live[2], rolled[2], rolled_again[2];
+  for (int d = 0; d < 2; ++d) {
+    if (!decoder.read_linear_state(d, &live[d], error)) break;
+    ++spans;
+  }
+  if (spans == 0) return;
+  if (!decoder.restore_gdn(error)) return;
+  for (int d = 0; d < spans; ++d) {
+    if (!decoder.read_linear_state(d, &rolled[d], error)) return;
+  }
+  if (!decoder.restore_gdn(error)) return;  // the same rollback again: the copy must be reproducible
+  for (int d = 0; d < spans; ++d) {
+    if (!decoder.read_linear_state(d, &rolled_again[d], error)) return;
+  }
+  int next = 0;
+  if (!decoder.step(prompt[0], 0, &next, error)) return;
+  const std::vector<float> third = decoder.logits();
+  std::vector<float> res;
+  if (!decoder.read_residual(&res, error)) return;
+  std::vector<std::uint64_t> kv;
+  for (int slot = 0; slot < qwen::NUM_FULL_LAYERS; ++slot) {
+    std::vector<std::uint8_t> key, val;
+    std::size_t krow = 0, vrow = 0;
+    std::string band_error;
+    if (!decoder.read_kv_rows(slot, 0, 9, &key, &val, &krow, &vrow, &band_error)) break;
+    kv.push_back(fnv_bytes(key.data(), key.size()) * 1099511628211ull ^ fnv_bytes(val.data(), val.size()));
+  }
+  const std::size_t nv = qwen::VOCAB;
+  const double d12 = per_token.empty() || got.size() < nv ? -1.0 : rel(per_token.data(), got.data(), nv);
+  const double d13 = per_token.empty() ? -1.0 : rel(per_token.data(), third.data(), nv);
+  const double d23 = got.size() < nv ? -1.0 : rel(got.data(), third.data(), nv);
+  std::printf("  rowdiag spans=%d rollback-copy %s\n", spans,
+              fnv_bytes(rolled[0].data(), rolled[0].size() * 4) == fnv_bytes(rolled_again[0].data(),
+                                                                            rolled_again[0].size() * 4)
+                  ? "stable"
+                  : "UNSTABLE");
+  for (int d = 0; d < spans; ++d) {
+    std::printf("    span%d live=%016llx rolled=%016llx rolled2=%016llx\n", d,
+                static_cast<unsigned long long>(fnv_bytes(live[d].data(), live[d].size() * 4)),
+                static_cast<unsigned long long>(fnv_bytes(rolled[d].data(), rolled[d].size() * 4)),
+                static_cast<unsigned long long>(fnv_bytes(rolled_again[d].data(), rolled_again[d].size() * 4)));
+  }
+  const int third_argmax = static_cast<int>(std::distance(third.begin(), std::max_element(third.begin(), third.end())));
+  std::printf("  rowdiag row0 logits rel: per-token-vs-driver %.2e, third-vs-per-token %.2e, third-vs-driver %.2e"
+              " (third argmax %d)\n",
+              d12, d13, d23, third_argmax);
+  std::printf("  rowdiag kv rows 0..8 of %zu layers: ", kv.size());
+  for (std::uint64_t h : kv) std::printf("%08llx", static_cast<unsigned long long>(h & 0xffffffffull));
+  std::printf("  residual max %.4g\n", *std::max_element(res.begin(), res.end()));
+  std::fflush(stdout);
+}
+
 // The driver's requested-rows path, at three rows that live in three different chunks (row 0 in the first, row 8
 // in the second, row 63 in the last): each row's logits are compared with the same row from the per-token
 // prefill. A row that lands in the wrong slot, or a chunk whose block is not the one the row belongs to, shows
@@ -287,6 +369,7 @@ bool check_requested_rows(qwen::Decoder& decoder, std::string* error) {
     good &= rel <= rows_bound;  // a mis-mapped row is order 1, so this still catches it
   }
   std::printf(" %s\n", good ? "PASS" : "FAIL");
+  if (std::getenv("QWEN35MOE_ROWDIAG")) rowdiag(decoder, prompt, per_token[0], got, error);
   return good;
 }
 

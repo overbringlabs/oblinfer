@@ -6,26 +6,14 @@ A claim older than ~15 minutes with no matching fresh write is stale — delete 
 This file is a whiteboard, not a ledger.
 
 ```
-## agent: qwen35moe-defectclose   since: 2026-12-03T02:58Z (re-claimed for defect B)
-writing: native/tests/model/test_qwen35moe_bench.cpp (post-hoc state diag, env-gated)
-         native/src/arch/qwen35moe/** (only if the diag names the buffer)
-         knowledge/lean-agent-flow/todo/20261202_lever-exec-open-defects.md (+ lesson if the class is new)
-NOT touching: this file's foreign blocks — left dirty on purpose, staged by their owners.
-doing:    defect B (row-0 race, layer mode): 60 plain vs 60 DRAIN=3 differential, then per-hit state diff,
-          then fix + >=100 fast trials + 12-run DEPTHS=258048 soak + gates.
-gpu:      supra per-run via /tmp/gpu-run.sh; tree /home/tisaak/work/ob-lay/native md5-equal to my files.
-aware:    lfm3-beat-llama is foreign and live (q8_gemv/attn/pp work); defect A stays untouched pending the
-          operator's a/b ruling.
-```
-
-```
-## agent: qwen35moe-defectclose   released 2026-12-03 ~02:5xZ
-Two defects of T-20261202-01 worked. A: root-caused, committed 92e4cf9, no numeric change — the verify path is
-not a bitwise decode, so the accept loop flips the first logit near-tie (lesson L-20261203-01); ruling
-requested on the todo item 1. B: captured and narrowed (147 process-trials → 3 hits, all the first ingest of a
-process; the non-ordering QWEN35MOE_BUSYCHECK probe is idle in the probed hits) — NOT fixed, next steps in the
-todo item 2. Nothing of mine left dirty in native/src/arch/qwen35moe/**. GPU released. supra build tree
-/home/tisaak/work/ob-lay/native carries my files (md5-verified, rebuilt green).
+## agent: qwen35moe-defectclose   released 2026-12-03 ~04:5xZ
+DEFECT B FIXED: the lazy FP32 weight views were filled by a synchronous cudaMemcpy on the legacy stream, which
+orders nothing against the layer split's private non-blocking streams — a process's first ingest could read
+zeros. stream_write() + per-card handoff syncs (decoder.cu), QWEN35MOE_F32PROOF 8 RACE -> 0, 110 fast-repro
+processes clean, 12-run DEPTHS=258048 soak clean, gates green with ids unchanged. Lesson L-20261203-02.
+DEFECT A stays as committed (92e4cf9) awaiting the operator's a/b ruling — no spec numerics or gates touched.
+Files of mine are committed; nothing left dirty in native/src/arch/qwen35moe/** or native/tests/model/**.
+supra: /home/tisaak/work/ob-lay/native rebuilt from my files (md5-equal, all targets build), GPU released.
 ```
 
 ```

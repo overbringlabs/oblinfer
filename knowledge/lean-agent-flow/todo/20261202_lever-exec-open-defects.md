@@ -77,6 +77,28 @@ Four named items from the lever-exec panel (`reviews/20261201_qwen35moe-lever-ex
    device-sync, then `read_linear_state`/`read_kv_rows` per span) — a bench-side addition, since the engine's
    own dumps add ordering; (c) initcheck for a read of never-written memory, capped small: at max_pos 258064
    and 99000 the sanitizer had not reached the first step after 12 minutes.
+   RESOLVED (2026-12-03, same agent): never the chunk bridge, never a state leak, never numerics — a
+   legacy-stream copy that the private streams do not order against. `f32()`/`f32_on()` fill a freshly
+   cudaMalloc'd FP32 weight view with a SYNCHRONOUS `cudaMemcpy` (legacy default stream), while the layer-mode
+   step launches on `streams_[owner]` — non-blocking, so the legacy stream orders nothing there. When the DMA
+   lost, the stage that had just asked for `post_attention_layernorm.weight#1` read the fresh allocation
+   (zeros): `(1 + 0)` is the identity gate, the residual moves, the argmax moves. Only the FIRST ingest of a
+   process converts views — that is the whole signature: first ingest, ~2% of processes, memcheck-clean,
+   streams idle at step entry, hidden by any perturbation. Audit suspects (1) and (3) were both wrong: the
+   collapsed pair is correct and `layer_stage_` is D2H-sync then H2D-sync.
+   Fix (`decoder.cu`): `stream_write()` — enqueue the fill on the stream that reads it and wait (skipped inside
+   a capture, where the copy node carries the order) — for `f32`, `f32_on` and `ensure_batch`'s expert table,
+   plus a per-card `cudaDeviceSynchronize()` handoff at the end of `Decoder::init` and in `ensure_layer_roles`
+   for what init zeroed before those streams existed. Same shape the drafter's init already used
+   (`mtp.cu:770-773`).
+   Proof: `QWEN35MOE_F32PROOF=1` (new) samples each lazy view with a witness copy on the consuming stream —
+   221 views, **8 RACE before** (all `seen 0`), **0 after**. Behaviour: **0 hits in 110 fast-repro processes**
+   against the 3/147 (~2%) baseline, and the **12-run `DEPTHS=258048` soak clean**. Gates unchanged, numerics
+   identical: decoder ep+layer `ALL PASS` with ids `1879 314 3377 13 271 71093 3237 198`, step_batch ep
+   2.179e-06 / layer 3.128e-07 worst rel (to the digit the pre-fix figures), chunk parity 4096+16384
+   `PASS identical`, mtp_accept spec `ALL PASS accept loop`. Lesson L-20261203-02.
+   Consequence: the serve-config flip this item gated is no longer blocked by nondeterminism; decide it on
+   throughput.
 3. **P5a alignment**: the CP ring plumbing is fine but `cp_async8` (`prefill_tile.cuh:207`) needs an
    8-byte global source and e4m3 dense tensor bases are 4-aligned (chain harness prints
    `ALIGN ... align=4`). Two cures, decision needed when someone takes the pp work: (a) align e4m3
