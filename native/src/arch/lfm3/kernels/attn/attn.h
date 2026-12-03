@@ -52,6 +52,8 @@ cudaError_t attn_decode_m(const float* qkv, int q_stride, const float* kc, const
 cudaError_t attn_prefill_m(const float* qkv, int q_stride, const float* kc, const float* vc, const int* pos_m,
                            int M, int ring_size, float* y, int y_stride, cudaStream_t stream);
 
-inline constexpr int ATTN_CHUNK = 1024;  // positions per split chunk (70-SM fill at depth)
+// Positions per split chunk. 128 (was 1024): the split grid was KV_HEADS x (ctx/ATTN_CHUNK)
+// blocks of 4 warps, and at 1024 a short-context token ran 16 warps on 36 SMs.
+inline constexpr int ATTN_CHUNK = 128;
 
 } // namespace ingine::arch::lfm3

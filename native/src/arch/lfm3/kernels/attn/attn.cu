@@ -84,13 +84,18 @@ __global__ void norm_rope_store_kernel(const float* __restrict__ q, const float*
 
 constexpr float SCALE = 0.08838834764831845f;  // 1/sqrt(128), matches llama.cpp build_attn scale
 
+// One block = one KV head x one chunk, 4 warps = the 4 Q heads of that GQA group. They read the
+// same K/V rows, so this is 4x fewer K/V reads than one block per head, and 4x more warps resident.
+constexpr int kQH = HEADS / KV_HEADS;  // 4
+
 __global__ void attn_split_kernel(const float* __restrict__ q, const float* __restrict__ kc,
                                   const float* __restrict__ vc, const int* pos, int ring_size,
                                   float* __restrict__ sm, float* __restrict__ sl,
                                   float* __restrict__ so, int max_chunks) {
-  const int h = blockIdx.x % HEADS;
-  const int c = blockIdx.x / HEADS;
-  const int lane = threadIdx.x;
+  const int kvb = blockIdx.x;
+  const int c = blockIdx.y;
+  const int h = kvb * kQH + (threadIdx.x >> 5);
+  const int lane = threadIdx.x & 31;
   const int p = *pos;
 
   const int t_begin = ring_size ? (p - ring_size + 1 > 0 ? p - ring_size + 1 : 0) : 0;
@@ -106,7 +111,6 @@ __global__ void attn_split_kernel(const float* __restrict__ q, const float* __re
   float m = -INFINITY;
   float l = 0.f;
   float o[4] = {0.f, 0.f, 0.f, 0.f};
-  const int kvb = h / (HEADS / KV_HEADS);
 
   for (int t = t0; t < t1; ++t) {
     const int row = ring_size ? (t % ring_size) : t;
@@ -184,8 +188,8 @@ cudaError_t attn_decode(const float* q_rot, const float* kc, const float* vc, co
                         const int* pos, int ring_size, float* scratch_m, float* scratch_l,
                         float* scratch_o, int max_chunks, float* y, cudaStream_t stream) {
   if (max_chunks < 1) return cudaErrorInvalidValue;
-  attn_split_kernel<<<HEADS * max_chunks, 32, 0, stream>>>(q_rot, kc, vc, pos, ring_size, scratch_m,
-                                                           scratch_l, scratch_o, max_chunks);
+  attn_split_kernel<<<dim3(KV_HEADS, max_chunks), kQH * 32, 0, stream>>>(
+      q_rot, kc, vc, pos, ring_size, scratch_m, scratch_l, scratch_o, max_chunks);
   attn_merge_kernel<<<HEADS, HEAD_DIM, 0, stream>>>(scratch_m, scratch_l, scratch_o, gate_logits, pos,
                                                     ring_size, max_chunks, y);
   return cudaGetLastError();

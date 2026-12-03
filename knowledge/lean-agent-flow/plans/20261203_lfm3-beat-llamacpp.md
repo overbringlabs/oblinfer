@@ -66,7 +66,8 @@ nsys, not as 4.4 ms closers on paper.
 | test | llama | engine | gap |
 |---|---:|---:|---:|
 | pp512 | **15124 ± 2196** | 9226–9538 | 1.6× |
-| tg128 | **199.80 ± 0.58** (GPU1) / 168.78 (GPU0) | 143.5 (GPU1) / 124 (GPU0) | 1.38× |
+| tg128 | **199.80 ± 0.58** (GPU1) / 168.78 (GPU0) | 163.1 (GPU1) / 134.1 (GPU0) | 1.22× |
+| tg graph @400 | — | 166.8 (GPU1) / 137.3 (GPU0) | — |
 
 The 163 tok/s tg bar quoted earlier in this file was stale. Re-measured 2026-12-03 with
 `llama-bench -p 0 -n 128 -r 3 -fa 1 -ngl 99` on both cards.
