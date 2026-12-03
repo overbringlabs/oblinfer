@@ -329,10 +329,62 @@ int main() {
   ok &= run(rng, 0, 200);
   ok &= run(rng, 1, 200);
   ok &= run(rng, 0, 9);
-  ok &= run(rng, 0, 700);  // 128-row tiles (T > 512)
+  ok &= run(rng, 0, 700);  // 64/128-row tiles (T > 512)
   ok &= run(rng, 1, 700);
   ok &= run_compact(rng, 0, 200);
   ok &= run_compact(rng, 1, 700);
+
+  // Native sm_120a NVFP4 mxf4nvf4 pre-quantized wgemm vs BF16 wgemm RMS check (T=200)
+  {
+    const int T = 200;
+    const Mat w13 = make_mat(rng, 0, 2 * I, H), w2 = make_mat(rng, 0, H, I);
+    std::vector<float> logits(size_t(T) * E), bias(E);
+    for (auto& x : logits) x = float(rng.normal() * 2);
+    for (int e = 0; e < E; ++e) bias[e] = e < kAlloc ? float(rng.uniform(-0.1, 0.1)) : -1e30f;
+    std::vector<uint16_t> x(size_t(T) * H);
+    for (auto& v : x) v = bf16_bits(float(rng.normal()));
+    DeviceArray<float> d_logits(logits), d_bias(bias), d_wts(size_t(T) * TOPK);
+    DeviceArray<int> d_idx(size_t(T) * TOPK), counts(E), tiles_n(1), pair_token(size_t(T) * TOPK),
+        pair_dst(size_t(T) * TOPK);
+    DeviceArray<int4> tiles(pk::moe_tiles_capacity(T));
+    DeviceArray<uint8_t> c13(w13.codes), s13(w13.scales), c2(w2.codes), s2(w2.scales);
+    DeviceArray<float> f13(w13.factor), f2(w2.factor);
+    DeviceArray<uint16_t> d_x(x), act_bf(size_t(T) * TOPK * I), act_fp4(size_t(T) * TOPK * I);
+    DeviceArray<uint16_t> down_bf(size_t(T) * TOPK * H), down_fp4(size_t(T) * TOPK * H);
+    DeviceArray<uint8_t> x_fc(size_t(T) * (H / 2)), x_fs(size_t(T) * (H / 16));
+    DeviceArray<uint8_t> a_fc(size_t(T) * TOPK * (I / 2)), a_fs(size_t(T) * TOPK * (I / 16));
+    pk::Nvfp4Act xf{x_fc.get(), x_fs.get()}, af{a_fc.get(), a_fs.get()};
+    pk::MoeWork wk{counts.get(), tiles_n.get(), tiles.get(), pair_token.get(), pair_dst.get()};
+    pk::MoeExperts ex{0, 0, pk::kExperts, c13.get(), s13.get(), f13.get(), c2.get(), s2.get(), f2.get()};
+    pk::moe_topk(d_logits.get(), d_bias.get(), T, d_idx.get(), d_wts.get(), counts.get(), nullptr);
+    pk::moe_route(d_idx.get(), T, wk, 0, nullptr);
+    pk::moe_gate_up(ex, reinterpret_cast<const __nv_bfloat16*>(d_x.get()), T, wk,
+                    reinterpret_cast<__nv_bfloat16*>(act_bf.get()), nullptr);
+    pk::moe_down(ex, reinterpret_cast<const __nv_bfloat16*>(act_bf.get()), T, wk,
+                 reinterpret_cast<__nv_bfloat16*>(down_bf.get()), nullptr);
+    pk::moe_quant_nvfp4(reinterpret_cast<const __nv_bfloat16*>(d_x.get()), T, H, xf, nullptr);
+    pk::moe_gate_up(ex, reinterpret_cast<const __nv_bfloat16*>(d_x.get()), T, wk,
+                    reinterpret_cast<__nv_bfloat16*>(act_fp4.get()), nullptr, &xf);
+    pk::moe_quant_nvfp4(reinterpret_cast<const __nv_bfloat16*>(act_bf.get()), T * TOPK, I, af, nullptr);
+    pk::moe_down(ex, reinterpret_cast<const __nv_bfloat16*>(act_bf.get()), T, wk,
+                 reinterpret_cast<__nv_bfloat16*>(down_fp4.get()), nullptr, -1, &af);
+    INGINE_TEST_CUDA(cudaDeviceSynchronize());
+    auto rel_rms = [](const std::vector<uint16_t>& a, const std::vector<uint16_t>& b) {
+      double se = 0, sr = 0;
+      for (size_t i = 0; i < a.size(); ++i) {
+        const double va = bf16_val(a[i]), vb = bf16_val(b[i]);
+        se += (va - vb) * (va - vb);
+        sr += vb * vb;
+      }
+      return std::sqrt(se / sr);
+    };
+    const double ru = rel_rms(act_fp4.download(), act_bf.download());
+    const double rd = rel_rms(down_fp4.download(), down_bf.download());
+    const bool pass = ru < 0.18 && rd < 0.12;
+    std::printf("%s nvfp4 tc vs bf16: gate_up rel_rms=%.4f, down rel_rms=%.4f\n", pass ? "PASS" : "FAIL", ru, rd);
+    ok &= pass;
+  }
+
   std::printf("%s\n", ok ? "ALL PASS" : "SOME FAILED");
   return ok ? 0 : 1;
 }

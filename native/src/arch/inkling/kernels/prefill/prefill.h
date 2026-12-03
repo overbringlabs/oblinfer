@@ -188,16 +188,27 @@ struct MoeExperts {
   const void* w2_scale = nullptr;
   const float* w2_factor = nullptr;
 };
+// Pre-quantized NVFP4 activation tensor (row-major [rows, K/2] e2m1 codes + [rows, K/16] ue4m3 block-16 scales).
+struct Nvfp4Act {
+  uint8_t* codes = nullptr;
+  uint8_t* scales = nullptr;
+};
+// Dynamically quantize BF16 [rows, K] -> NVFP4 (K % 16 == 0). If row_split != nullptr:
+//   take_hi == false -> quantize rows [0, *row_split); take_hi == true -> quantize rows [*row_split, rows).
+void moe_quant_nvfp4(const __nv_bfloat16* x, int rows, int K, const Nvfp4Act& out, cudaStream_t stream,
+                     const int* row_split = nullptr, bool take_hi = false);
+
 // act[pair] = bf16(softcap(g, 4) * sigmoid(g) * softcap(u, 25)), g/u = bf16(W13_e . x[token]) (experts decoded
 // exactly as model.decode_experts). x bf16 [T, H], act bf16 [T * 8, 1152] by sorted pair. Tiles whose expert is
 // outside the shard are skipped (the device holding it runs them), so a shard may take a subset of the tiles.
+// When a_fp4 != nullptr and e.fmt == 0, uses native sm_120a mxf4nvf4.m16n8k64 tensor cores on pre-quantized A.
 void moe_gate_up(const MoeExperts& e, const __nv_bfloat16* x, int T, const MoeWork& w, __nv_bfloat16* act,
-                 cudaStream_t stream);
+                 cudaStream_t stream, const Nvfp4Act* a_fp4 = nullptr);
 // down[t * 8 + slot] = bf16(W2_e . act[pair]), bf16 [T * 8, H]. With `rank_base >= 0` the row goes to
 // pair position - rank_base instead (compact return of a shard's owned pairs; pairs are expert-sorted, so a
 // shard holding experts >= split owns the contiguous tail from rank_base).
 void moe_down(const MoeExperts& e, const __nv_bfloat16* act, int T, const MoeWork& w, __nv_bfloat16* down,
-              cudaStream_t stream, int rank_base = -1);
+              cudaStream_t stream, int rank_base = -1, const Nvfp4Act* a_fp4 = nullptr);
 // out[t] = bf16(sum over slots in order of down[t, slot] * wts[t, slot]), bf16 [T, H].
 void moe_combine(const __nv_bfloat16* down, const float* wts, int T, __nv_bfloat16* out, cudaStream_t stream);
 // down[p] = down_hi[p] for every slot p = t * 8 + k whose expert is >= ebase (the slots the second device's

@@ -115,6 +115,14 @@ bool fp8_dense_prefill() {
   return on;
 }
 
+bool nvfp4_moe_prefill() {
+  static const bool on = [] {
+    const char* e = std::getenv("INGINE_PREFILL_NVFP4_MOE");
+    return e && e[0] == '1';
+  }();
+  return on;
+}
+
 bool hop_compact() {
   static const bool off = [] {
     const char* e = std::getenv("INGINE_HOP_COMPACT");
@@ -194,9 +202,15 @@ Prefiller::Prefiller(const Weights& w, const Ablation& abl, int max_chunk, cudaS
   act_ = bf16(C * TOP_K * INTER), down_ = bf16(C * TOP_K * H), moe_sum_ = bf16(C * H);
   gin_ = rel_;
   fpre_ = reinterpret_cast<float*>(down_), gpre_ = fpre_ + C * H;
+  const bool alloc_fp4 = nvfp4_moe_prefill();
+  xm_fp4_c_ = alloc_fp4 ? static_cast<std::uint8_t*>(alloc(C * (H / 2))) : nullptr;
+  xm_fp4_s_ = alloc_fp4 ? static_cast<std::uint8_t*>(alloc(C * (H / 16))) : nullptr;
+  act_fp4_c_ = alloc_fp4 ? static_cast<std::uint8_t*>(alloc(C * TOP_K * (INTER / 2))) : nullptr;
+  act_fp4_s_ = alloc_fp4 ? static_cast<std::uint8_t*>(alloc(C * TOP_K * (INTER / 16))) : nullptr;
   wscratch_ = w.dense_fp8 ? bf16(std::max(std::size_t(PROJ_ROWS_FULL) * H, std::size_t(H) * HEADS * HEAD_DIM)) : nullptr;
   xq_scale_ = w.dense_fp8 ? f32(3 * C) : nullptr;
   ids_ = static_cast<std::int64_t*>(alloc(C * 8));
+  for (auto& b : storage_) b.fill(0);
 
   if (second_ == nullptr) return;
   hop_stream_ = second_->stream;
@@ -206,18 +220,16 @@ Prefiller::Prefiller(const Weights& w, const Ablation& abl, int max_chunk, cudaS
   CUDA_CHECK(cudaEventCreateWithFlags(&hop_count_, cudaEventDisableTiming));  // device 0: the owned count
   for (cudaEvent_t& e : hop_xm_part_) CUDA_CHECK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
   if (remote || shard) {
-    // The hop's staging is sized for the whole chunk: xm out (bf16 [T, H]), the router's tile/pair/idx/wts lists
-    // out, and the partial-sum / combined rows back (sized for FP32 [T, H]).
     hop_x_ = MappedHostBuffer(C * H * 2);
     hop_sum_ = MappedHostBuffer(C * H * 4);
-    hop_work_ = MappedHostBuffer(4 + std::size_t(tiles_capacity_) * sizeof(int4) + 4 * C * TOP_K * 4);
+    hop_work_ = MappedHostBuffer(8 + std::size_t(tiles_capacity_) * sizeof(int4) + 4 * C * TOP_K * 4);
     const BindDevice bind(second_->device);
     CUDA_CHECK(cudaEventCreateWithFlags(&hop_x_done_, cudaEventDisableTiming));
     CUDA_CHECK(cudaEventCreateWithFlags(&hop_back_, cudaEventDisableTiming));
     for (cudaEvent_t& e : hop_part_) CUDA_CHECK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
     hop_hi_.device = second_->device;
-    hop_hi_.buffers.emplace_back(C * H * 2);                                    // 0: xm
-    hop_hi_.buffers.emplace_back(4);                                            // 1: tiles_n
+    hop_hi_.buffers.emplace_back(C * H * 2);                                    // 0: xm (or xm_fp4 codes + scales)
+    hop_hi_.buffers.emplace_back(8);                                            // 1: [tiles_n, owned_n]
     hop_hi_.buffers.emplace_back(std::size_t(tiles_capacity_) * sizeof(int4));  // 2: tiles
     hop_hi_.buffers.emplace_back(C * TOP_K * 4);                                // 3: pair_token
     hop_hi_.buffers.emplace_back(C * TOP_K * 4);                                // 4: pair_dst
@@ -226,6 +238,10 @@ Prefiller::Prefiller(const Weights& w, const Ablation& abl, int max_chunk, cudaS
     hop_hi_.buffers.emplace_back(C * TOP_K * H * 2);                            // 7: per-slot rows
     hop_hi_.buffers.emplace_back(C * H * 4);                                    // 8: combined / partial sum rows
     hop_hi_.buffers.emplace_back(C * TOP_K * 4);                                // 9: idx (for shard combine)
+    if (alloc_fp4) {
+      hop_hi_.buffers.emplace_back(C * TOP_K * (INTER / 2));                    // 10: act1_fp4 codes
+      hop_hi_.buffers.emplace_back(C * TOP_K * (INTER / 16));                   // 11: act1_fp4 scales
+    }
   }
   if (shard) {  // a 64/64 split merges shard rows or partial sums on device 0
     hop_rows_ = MappedHostBuffer(C * TOP_K * H * 2);
@@ -589,31 +605,47 @@ void Prefiller::run(State& st, const std::int32_t* tokens, int T, int pos0, floa
     // ---- routed experts (model._moe_grouped) + post-MLP conv
     const Experts& ex = layer.experts;
     const bool shard = ex.split != 0 && ex.split != EXPERTS;
+    const bool use_fp4 = nvfp4_moe_prefill() && ex.fmt == ExpertFormat::NVFP4 && T >= 32;
+    if (use_fp4) {
+      pk::moe_quant_nvfp4(xm_, T, H, {xm_fp4_c_, xm_fp4_s_}, s);
+    }
     if (shard) {
-      // xm_ is ready now: stream it GPU0->host->GPU1 in slices on the copy stream while router + topk + route run.
+      // xm_ (or 3.55x smaller xm_fp4!) is ready now: stream GPU0->host->GPU1 while router + topk + route run.
       CUDA_CHECK(cudaEventRecord(hop_ready_, s));
       CUDA_CHECK(cudaStreamWaitEvent(hop_copy_stream_, hop_ready_, 0));
       CUDA_CHECK(cudaStreamWaitEvent(hop_copy_stream_, hop_x_done_, 0));
-      const int xparts = std::min(kXmParts, T);
-      const std::size_t rowb = std::size_t(H) * 2;
-      auto* xm_src = reinterpret_cast<const char*>(xm_);
       auto* xm_host = static_cast<char*>(hop_x_.data());
-      for (int q = 0; q < xparts; ++q) {
-        const int r0 = (T * q) / xparts, rn = (T * (q + 1)) / xparts - r0;
-        CUDA_CHECK(cudaMemcpyAsync(xm_host + std::size_t(r0) * rowb, xm_src + std::size_t(r0) * rowb,
-                                   std::size_t(rn) * rowb, cudaMemcpyDeviceToHost, hop_copy_stream_));
-        CUDA_CHECK(cudaEventRecord(hop_xm_part_[q], hop_copy_stream_));
-      }
-      {
+      if (use_fp4) {
+        const std::size_t cb = std::size_t(T) * (H / 2), sb = std::size_t(T) * (H / 16);
+        CUDA_CHECK(cudaMemcpyAsync(xm_host, xm_fp4_c_, cb, cudaMemcpyDeviceToHost, hop_copy_stream_));
+        CUDA_CHECK(cudaMemcpyAsync(xm_host + cb, xm_fp4_s_, sb, cudaMemcpyDeviceToHost, hop_copy_stream_));
+        CUDA_CHECK(cudaEventRecord(hop_xm_part_[0], hop_copy_stream_));
         const BindDevice bind(second_->device);
         auto* x1 = static_cast<char*>(hop_hi_.buffers[0].p);
+        CUDA_CHECK(cudaStreamWaitEvent(hop_stream_, hop_xm_part_[0], 0));
+        CUDA_CHECK(cudaMemcpyAsync(x1, xm_host, cb + sb, cudaMemcpyHostToDevice, hop_stream_));
+        CUDA_CHECK(cudaEventRecord(hop_x_done_, hop_stream_));
+      } else {
+        const int xparts = std::min(kXmParts, T);
+        const std::size_t rowb = std::size_t(H) * 2;
+        auto* xm_src = reinterpret_cast<const char*>(xm_);
         for (int q = 0; q < xparts; ++q) {
           const int r0 = (T * q) / xparts, rn = (T * (q + 1)) / xparts - r0;
-          CUDA_CHECK(cudaStreamWaitEvent(hop_stream_, hop_xm_part_[q], 0));
-          CUDA_CHECK(cudaMemcpyAsync(x1 + std::size_t(r0) * rowb, xm_host + std::size_t(r0) * rowb,
-                                     std::size_t(rn) * rowb, cudaMemcpyHostToDevice, hop_stream_));
+          CUDA_CHECK(cudaMemcpyAsync(xm_host + std::size_t(r0) * rowb, xm_src + std::size_t(r0) * rowb,
+                                     std::size_t(rn) * rowb, cudaMemcpyDeviceToHost, hop_copy_stream_));
+          CUDA_CHECK(cudaEventRecord(hop_xm_part_[q], hop_copy_stream_));
         }
-        CUDA_CHECK(cudaEventRecord(hop_x_done_, hop_stream_));
+        {
+          const BindDevice bind(second_->device);
+          auto* x1 = static_cast<char*>(hop_hi_.buffers[0].p);
+          for (int q = 0; q < xparts; ++q) {
+            const int r0 = (T * q) / xparts, rn = (T * (q + 1)) / xparts - r0;
+            CUDA_CHECK(cudaStreamWaitEvent(hop_stream_, hop_xm_part_[q], 0));
+            CUDA_CHECK(cudaMemcpyAsync(x1 + std::size_t(r0) * rowb, xm_host + std::size_t(r0) * rowb,
+                                       std::size_t(rn) * rowb, cudaMemcpyHostToDevice, hop_stream_));
+          }
+          CUDA_CHECK(cudaEventRecord(hop_x_done_, hop_stream_));
+        }
       }
     }
     gemm_->run(xm_, H, bf16p(layer.router_bf16), H, router_logits_, EXPERTS, true, T, EXPERTS, H, s);
@@ -622,15 +654,22 @@ void Prefiller::run(State& st, const std::int32_t* tokens, int T, int pos0, floa
     const pk::MoeWork work{counts_, tiles_n_, tiles_, pair_token_, pair_dst_,
                            shard ? static_cast<int*>(owned_n_.p) : nullptr};
     pk::moe_route(idx_, T, work, shard ? ex.split : 0, s);
-    if (ex.split == 0) {  // EP: every expert of this layer is on the second device
+    if (ex.split == 0) {
       expert_hop(ex, T, s);
-    } else if (shard) {  // 64/64: each device runs the grouped GEMMs of its half
+    } else if (shard) {
       expert_split_hop(ex, T, s);
     } else {
       const pk::MoeExperts me{ex.fmt == ExpertFormat::NVFP4 ? 0 : 1, 0, EXPERTS, ex.w13.data, ex.w13_scale.data,
                               f32p(ex.w13_factor), ex.w2.data, ex.w2_scale.data, f32p(ex.w2_factor)};
-      pk::moe_gate_up(me, xm_, T, work, act_, s);
-      pk::moe_down(me, act_, T, work, down_, s);
+      if (use_fp4) {
+        const pk::Nvfp4Act xm_fp4{xm_fp4_c_, xm_fp4_s_}, act_fp4{act_fp4_c_, act_fp4_s_};
+        pk::moe_gate_up(me, xm_, T, work, act_, s, &xm_fp4);
+        pk::moe_quant_nvfp4(act_, T * TOP_K, INTER, act_fp4, s);
+        pk::moe_down(me, act_, T, work, down_, s, -1, &act_fp4);
+      } else {
+        pk::moe_gate_up(me, xm_, T, work, act_, s);
+        pk::moe_down(me, act_, T, work, down_, s);
+      }
       pk::moe_combine(down_, wts_, T, moe_sum_, s);
     }
     pk::static_conv(moe_sum_, H, T, H, f32p(layer.mlp_conv), st.conv_mlp_at(v), y2_, s);
@@ -718,18 +757,19 @@ void Prefiller::expert_split_hop(const Experts& ex, int T, cudaStream_t stream) 
   const std::size_t tb = std::size_t(tiles_capacity_) * sizeof(int4);
   const int parts = hop_parts(T);
   const HopReturn ret = hop_return_mode();
+  const bool use_fp4 = nvfp4_moe_prefill() && ex.fmt == ExpertFormat::NVFP4 && T >= 32;
 
   char* work = static_cast<char*>(hop_work_.data());
-  char* pair_token = work + 4 + tb;
+  char* pair_token = work + 8 + tb;
   char* pair_dst = pair_token + pb;
   char* wts = pair_dst + pb;
   char* idx_h = wts + pb;
 
-  // Copy tiny routing metadata on hop_copy_stream_ right after route_kernel finishes on `stream`.
   CUDA_CHECK(cudaEventRecord(hop_ready_, stream));
   CUDA_CHECK(cudaStreamWaitEvent(hop_copy_stream_, hop_ready_, 0));
   CUDA_CHECK(cudaMemcpyAsync(work, tiles_n_, 4, cudaMemcpyDeviceToHost, hop_copy_stream_));
-  CUDA_CHECK(cudaMemcpyAsync(work + 4, tiles_, tb, cudaMemcpyDeviceToHost, hop_copy_stream_));
+  CUDA_CHECK(cudaMemcpyAsync(work + 4, owned_n_.p, 4, cudaMemcpyDeviceToHost, hop_copy_stream_));
+  CUDA_CHECK(cudaMemcpyAsync(work + 8, tiles_, tb, cudaMemcpyDeviceToHost, hop_copy_stream_));
   CUDA_CHECK(cudaMemcpyAsync(pair_token, pair_token_, pb, cudaMemcpyDeviceToHost, hop_copy_stream_));
   CUDA_CHECK(cudaMemcpyAsync(pair_dst, pair_dst_, pb, cudaMemcpyDeviceToHost, hop_copy_stream_));
   if (ret != HopReturn::Exact) {
@@ -745,6 +785,7 @@ void Prefiller::expert_split_hop(const Experts& ex, int T, cudaStream_t stream) 
       const BindDevice bind(second_->device);
       __nv_bfloat16* x1 = static_cast<__nv_bfloat16*>(hop_hi_.buffers[0].p);
       int* tiles_n1 = static_cast<int*>(hop_hi_.buffers[1].p);
+      int* owned_n1 = tiles_n1 + 1;
       int4* tiles1 = static_cast<int4*>(hop_hi_.buffers[2].p);
       int* pair_token1 = static_cast<int*>(hop_hi_.buffers[3].p);
       int* pair_dst1 = static_cast<int*>(hop_hi_.buffers[4].p);
@@ -754,8 +795,8 @@ void Prefiller::expert_split_hop(const Experts& ex, int T, cudaStream_t stream) 
       void* sum1 = hop_hi_.buffers[8].p;
       int* idx1 = static_cast<int*>(hop_hi_.buffers[9].p);
       CUDA_CHECK(cudaStreamWaitEvent(hop_stream_, hop_work_ready_, 0));
-      CUDA_CHECK(cudaMemcpyAsync(tiles_n1, work, 4, cudaMemcpyHostToDevice, hop_stream_));
-      CUDA_CHECK(cudaMemcpyAsync(tiles1, work + 4, tb, cudaMemcpyHostToDevice, hop_stream_));
+      CUDA_CHECK(cudaMemcpyAsync(tiles_n1, work, 8, cudaMemcpyHostToDevice, hop_stream_));
+      CUDA_CHECK(cudaMemcpyAsync(tiles1, work + 8, tb, cudaMemcpyHostToDevice, hop_stream_));
       CUDA_CHECK(cudaMemcpyAsync(pair_token1, pair_token, pb, cudaMemcpyHostToDevice, hop_stream_));
       CUDA_CHECK(cudaMemcpyAsync(pair_dst1, pair_dst, pb, cudaMemcpyHostToDevice, hop_stream_));
       CUDA_CHECK(cudaMemcpyAsync(wts1, wts, pb, cudaMemcpyHostToDevice, hop_stream_));
@@ -763,8 +804,18 @@ void Prefiller::expert_split_hop(const Experts& ex, int T, cudaStream_t stream) 
       const pk::MoeWork work1{nullptr, tiles_n1, tiles1, pair_token1, pair_dst1};
       const pk::MoeExperts me1{fmt, split, there, ex.w13_hi.data, ex.w13_scale_hi.data, f32p(ex.w13_factor_hi),
                                ex.w2_hi.data, ex.w2_scale_hi.data, f32p(ex.w2_factor_hi)};
-      pk::moe_gate_up(me1, x1, T, work1, act1, hop_stream_);
-      pk::moe_down(me1, act1, T, work1, rows1, hop_stream_);
+      if (use_fp4) {
+        auto* x1b = static_cast<std::uint8_t*>(hop_hi_.buffers[0].p);
+        const pk::Nvfp4Act x1_fp4{x1b, x1b + std::size_t(T) * (H / 2)};
+        const pk::Nvfp4Act a1_fp4{static_cast<std::uint8_t*>(hop_hi_.buffers[10].p),
+                                  static_cast<std::uint8_t*>(hop_hi_.buffers[11].p)};
+        pk::moe_gate_up(me1, x1, T, work1, act1, hop_stream_, &x1_fp4);
+        pk::moe_quant_nvfp4(act1, T * TOP_K, INTER, a1_fp4, hop_stream_, owned_n1, /*take_hi=*/true);
+        pk::moe_down(me1, act1, T, work1, rows1, hop_stream_, -1, &a1_fp4);
+      } else {
+        pk::moe_gate_up(me1, x1, T, work1, act1, hop_stream_);
+        pk::moe_down(me1, act1, T, work1, rows1, hop_stream_);
+      }
       if (f16) {
         pk::moe_combine_shard_f16(rows1, wts1, idx1, T, split, EXPERTS, static_cast<__half*>(sum1), hop_stream_);
       } else {
@@ -780,15 +831,22 @@ void Prefiller::expert_split_hop(const Experts& ex, int T, cudaStream_t stream) 
         CUDA_CHECK(cudaEventRecord(hop_part_[p], hop_stream_));
       }
     }
-    // GPU0 computes its shard + partial sum concurrently while GPU1 computes and streams sum1 back.
     float* sum0 = static_cast<float*>(hop_rows0_.p);
     char* sum1_dst = static_cast<char*>(hop_rows0_.p) + std::size_t(max_chunk_) * H * 4;
     {
       const pk::MoeExperts me0{fmt, 0, split, ex.w13.data, ex.w13_scale.data, f32p(ex.w13_factor),
                                ex.w2.data, ex.w2_scale.data, f32p(ex.w2_factor)};
       const pk::MoeWork work0{counts_, tiles_n_, tiles_, pair_token_, pair_dst_};
-      pk::moe_gate_up(me0, xm_, T, work0, act_, stream);
-      pk::moe_down(me0, act_, T, work0, down_, stream);
+      if (use_fp4) {
+        const pk::Nvfp4Act x0_fp4{xm_fp4_c_, xm_fp4_s_}, a0_fp4{act_fp4_c_, act_fp4_s_};
+        pk::moe_gate_up(me0, xm_, T, work0, act_, stream, &x0_fp4);
+        pk::moe_quant_nvfp4(act_, T * TOP_K, INTER, a0_fp4, stream, static_cast<const int*>(owned_n_.p),
+                            /*take_hi=*/false);
+        pk::moe_down(me0, act_, T, work0, down_, stream, -1, &a0_fp4);
+      } else {
+        pk::moe_gate_up(me0, xm_, T, work0, act_, stream);
+        pk::moe_down(me0, act_, T, work0, down_, stream);
+      }
       pk::moe_combine_shard_f32(down_, wts_, idx_, T, 0, split, sum0, stream);
     }
     auto* hostb = static_cast<char*>(hop_sum_.data());
@@ -831,8 +889,8 @@ void Prefiller::expert_split_hop(const Experts& ex, int T, cudaStream_t stream) 
     __nv_bfloat16* act1 = static_cast<__nv_bfloat16*>(hop_hi_.buffers[6].p);
     __nv_bfloat16* rows1 = static_cast<__nv_bfloat16*>(hop_hi_.buffers[7].p);
     CUDA_CHECK(cudaStreamWaitEvent(hop_stream_, hop_work_ready_, 0));
-    CUDA_CHECK(cudaMemcpyAsync(tiles_n1, work, 4, cudaMemcpyHostToDevice, hop_stream_));
-    CUDA_CHECK(cudaMemcpyAsync(tiles1, work + 4, tb, cudaMemcpyHostToDevice, hop_stream_));
+    CUDA_CHECK(cudaMemcpyAsync(tiles_n1, work, 8, cudaMemcpyHostToDevice, hop_stream_));
+    CUDA_CHECK(cudaMemcpyAsync(tiles1, work + 8, tb, cudaMemcpyHostToDevice, hop_stream_));
     CUDA_CHECK(cudaMemcpyAsync(pair_token1, pair_token, pb, cudaMemcpyHostToDevice, hop_stream_));
     CUDA_CHECK(cudaMemcpyAsync(pair_dst1, pair_dst, pb, cudaMemcpyHostToDevice, hop_stream_));
     const pk::MoeWork work1{nullptr, tiles_n1, tiles1, pair_token1, pair_dst1};
