@@ -52,6 +52,12 @@ constexpr std::uint64_t kMaxReduceFloats = std::uint64_t(HIDDEN) * 4;
 // A plane starts on a 16-float boundary so a kernel's 16-byte loads stay aligned; the expert-parallel layout
 // keeps its pack-by-size placement because its weights are read one row at a time.
 constexpr std::uint64_t kPlaneAlign = 256;
+// ...except that a prefill-width read is not a row at a time: the dense tile stages a weight row with
+// `cp.async` of 8 and 16 bytes, and pack-by-size left the expert-parallel dense slots at 4 mod 8 (the FP8
+// planes are byte-packed, and a 0-D scale of 4 bytes sits between them). So a dense slot of the
+// expert-parallel layout starts on a 16-byte boundary; the area sizes are rounded the same way so the next
+// area, which the uploader lays out by summing them, starts aligned too.
+constexpr std::uint64_t kDenseSlotAlign = 16;
 
 std::uint64_t align_up(std::uint64_t value, std::uint64_t unit) { return (value + unit - 1) / unit * unit; }
 
@@ -233,11 +239,13 @@ std::optional<PlacementPlan> plan_placement(std::span<const TensorSize> tensors,
                        : plan_artifact_split(t, *parsed, group == weight_split.end() ? nullptr : &group->second,
                                              mode);
       if (parsed->layer < 0) {
+        model_bytes = align_up(model_bytes, kDenseSlotAlign);
         slot.offset = model_bytes;
         model_bytes += t.bytes;
         plan.model.push_back(std::move(slot));
       } else {
         LayerPlan& lp = layers[parsed->layer];
+        lp.dense_bytes = align_up(lp.dense_bytes, kDenseSlotAlign);
         slot.offset = lp.dense_bytes;
         lp.dense_bytes += t.bytes;
         lp.dense.push_back(std::move(slot));
@@ -332,10 +340,12 @@ std::optional<PlacementPlan> plan_placement(std::span<const TensorSize> tensors,
     }
   }
 
-  // Arena layout: model area first, then each layer's dense slots followed by its expert block.
-  std::uint64_t cursor = model_bytes;
+  // Arena layout: model area first, then each layer's dense slots followed by its expert block. The areas are
+  // rounded to the dense slot alignment so the next area, laid out by summing them, starts aligned too.
+  std::uint64_t cursor = align_up(model_bytes, kDenseSlotAlign);
   for (LayerPlan& lp : layers) {
     lp.dense_arena_offset = cursor;
+    lp.dense_bytes = align_up(lp.dense_bytes, kDenseSlotAlign);
     cursor += lp.dense_bytes;
     if (lp.has_experts) {
       lp.experts.arena_offset = cursor;
@@ -426,6 +436,19 @@ std::optional<PlacementPlan> plan_placement(std::span<const TensorSize> tensors,
     }
     std::fprintf(stderr, "[plan] check done: spans %.0f / %.0f MiB\n", double(plan.total_bytes_span[0]) / 1048576.0,
                  double(plan.total_bytes_span[1]) / 1048576.0);
+    // The worst misalignment of the non-expert slots of the expert-parallel arena, which is what a dense tile's
+    // `cp.async` staging needs (kDenseSlotAlign). An expert-parallel base is a slot offset inside an area whose
+    // base the uploader picks by summing the areas, so this is the readout that the sums stayed aligned.
+    std::uint64_t worst_dense_misalign = 0;
+    auto note_align = [&](std::uint64_t offset) {
+      worst_dense_misalign = std::max(worst_dense_misalign, offset % kDenseSlotAlign);
+    };
+    for (const TensorSlot& slot : plan.model) note_align(slot.offset);
+    for (const LayerPlan& lp : plan.layers)
+      for (const TensorSlot& slot : lp.dense) note_align(slot.offset);
+    std::fprintf(stderr, "[plan] dense slots: worst offset %% %llu = %llu\n",
+                 static_cast<unsigned long long>(kDenseSlotAlign),
+                 static_cast<unsigned long long>(worst_dense_misalign));
     // The fused expert table synthesises each expert's base as ptr - e * stride - off, so a stride that is not a
     // multiple of the widest vector load misaligns every expert after the first.
     for (const LayerPlan& lp : plan.layers) {

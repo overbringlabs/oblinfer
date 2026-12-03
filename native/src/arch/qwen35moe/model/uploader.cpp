@@ -382,12 +382,15 @@ bool upload_text_model(const std::filesystem::path& snapshot_dir, bool include_m
   }
 
   // Model area size: the planner lays the model slots out from 0, so the area ends at the last slot's end.
+  // Rounded up to the dense slot alignment, because the layer dense areas are laid out behind it and their
+  // tensors are staged by 16-byte `cp.async` copies (placement.cpp, kDenseSlotAlign).
   std::uint64_t model_bytes = 0;
   for (const TensorSlot& slot : plan.model) {
     const SafetensorsRef ref = model->find(slot.source);
     if (!ref) return fail("missing tensor: " + slot.source);
     model_bytes = std::max(model_bytes, slot.offset + ref->bytes);
   }
+  model_bytes = align_up(model_bytes, 16);
 
   constexpr int kSpans = 2;
   std::uint64_t expert_stride_sum = 0;  // bytes one expert adds to a span, every per-expert layer summed
