@@ -164,6 +164,26 @@ dims per lane while the dot wants many, so the scalar layout cannot be fixed by 
 Tried and reverted: 4-position flash blocks (pp 10456 → 9576, *slower*, and it reorders the
 softmax so prefill numerics move).
 
+## pp option A′ (3xTF32 attention): de-risked 2026-12-03
+
+fp16 rounds the operands and fails the 32k anchor, so the tensor-core path needs an
+accuracy-preserving split. **3xTF32 (Ozaki)**: split each fp32 value into a tf32 high part
+(`cvt.rna.tf32.f32`) plus its residual, issue `mma.m16n8k8.f32.tf32.tf32.f32` three times
+(hi*hi + hi*lo + lo*hi). Measured on this card by `kernels_lfm3_attn_tf32`
+(16x8 Q·K^T tile, contraction over head_dim 128, vs an fp64 oracle):
+
+| path | worst rel err |
+|---|---:|
+| single-pass tf32 | 1.30e-02 |
+| **3xTF32** | **1.51e-05** |
+
+That also confirms the fragment map (a wrong map gives O(1) error). 1.5e-5 is ~1000x below the
+smallest flip margin we have ever seen (0.026 on logits), so the anchor gates should hold — to be
+proven by the gates, not assumed.
+
+Expected effect: prefill attention 7.85 ms -> ~1.5-2 ms (both QK and PV move to the tiles, and a
+32-score block update halves the silu/softmax transcendentals), i.e. pp 49 -> ~43 ms, ~12k on GPU1.
+
 ## pp option A (tensor-core attention): quality probe, 2026-12-03
 
 `LFM3_ATTN_F16=1` rounds stored prefill Q/K to the fp16 grid — exactly the values an

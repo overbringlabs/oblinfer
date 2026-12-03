@@ -226,3 +226,8 @@ if(TARGET nemotron_h_attn)
   ingine_add_test(NAME kernels_nemotron_h_attn SOURCES test_nemotron_h_attn.cpp
                   LIBS nemotron_h_attn ingine_kernels_quant CUDA::cudart GPU ORACLE TIMEOUT 900)
 endif()
+
+# LFM3 prefill attention on tensor cores: m16n8k8 tf32 fragment map, and 3xTF32 (Ozaki) accuracy
+# versus plain tf32. Pins the two facts the attention kernel is built on (fp16 Q/K fails the 32k
+# anchor; single-pass tf32 is ~1e-2).
+ingine_add_test(NAME kernels_lfm3_attn_tf32 SOURCES test_lfm3_attn_tf32.cu LIBS CUDA::cudart TIMEOUT 120)
