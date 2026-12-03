@@ -34,8 +34,8 @@ writing: native/src/arch/lfm3/model/decoder.cu
          native/src/arch/lfm3/kernels/attn/attn.cu
          knowledge/lean-agent-flow/plans/20261203_lfm3-beat-llamacpp.md
          knowledge/lean-agent-flow/IN_FLIGHT.md
-released: kPrefillM=8 (448→510); batched add/swiglu/emb (510→548); k-tile/mmq killed
-next:    TG: fuse rms+add in launch_step (leave gemv occupancy). PP: INT8 MMA mmq for large M.
+released: kPrefillM=8 (448→510); batched add/swiglu/emb (510→548); k-tile/mmq/rms_add killed
+next:    PP: s8 mma.sync.m16n8k32 mmq (house pattern in qwen38 prefill_tile). TG: graph node tax (~300 launches).
          llama-swap empty. Desktop on GPU0, do not kill.
 aware:   qwen35moe holds decoder.cu/h + test_qwen35moe_bench.cpp — foreign. New lesson file foreign.
 gpu-window: turbo GPU0+GPU1, per-run, two cards in parallel
