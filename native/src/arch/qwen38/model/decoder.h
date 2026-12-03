@@ -128,6 +128,11 @@ class Decoder {
   // one D2D sweep (~157 MB, ~0.35 ms) instead of restore + replay of a+1 verify rows. False = a is
   // outside the window; the caller falls back to restore_gdn + a replay verify.
   bool restore_gdn_row(int a);
+  // Serving cold turn (model/generator.cpp): GDN/conv state is RECURRENT - stale contents leak into
+  // every fresh position - so it must be zeroed to restart a conversation. KV and drafter rows are
+  // written by the coming prefill before any read (the same overwrite discipline the spec replay
+  // path relies on), so they are left alone. Sizes follow the gdn_* helpers (card under the split).
+  bool reset_states(std::string* error);
   // One card's whole step, enqueued in the same relative order the eager per-card calls produce. The
   // three position-bearing launches register their nodes with `cap`. Never switches the device and
   // never syncs: the caller holds the capture window and the device this card owns.

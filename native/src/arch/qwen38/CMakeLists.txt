@@ -74,6 +74,17 @@ target_link_libraries(qwen38_decoder PUBLIC qwen38_uploader qwen38_collective qw
   ingine_kernels_gdn ingine_kernels_quant ingine_kernels_dense_ops
   PRIVATE qwen38_data CUDA::cudart)
 
+# Serving entry point (apps/serve binds ingine::model::make_generator): built only when this pack
+# is THE selected pack - one model library per server binary (INGINE_ARCH_PACK convention).
+if(INGINE_ARCH_PACK STREQUAL "qwen38")
+  add_library(ingine_model STATIC model/generator.cpp)
+  ingine_cuda_target(ingine_model)
+  target_include_directories(ingine_model PUBLIC ${CMAKE_CURRENT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/include)
+  target_link_libraries(ingine_model PUBLIC qwen38_decoder qwen38_prefill qwen38_batch qwen38_uploader
+    qwen38_collective qwen38_attn qwen38_placement qwen38_names
+    ingine_core ingine_kernels_gdn ingine_kernels_quant ingine_kernels_dense_ops CUDA::cudart)
+endif()
+
 # NVFP4 decode GEMV variants beside the shared quant unit: the constant-LUT decode (V2), the same decode
 # with read-only tables (V4), and the block-per-lane restructure (V3). Every variant carries the shared
 # kernel's decoded values, so both TUs must build with the same --fmad setting (the default) or the

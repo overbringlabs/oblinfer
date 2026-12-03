@@ -1,0 +1,294 @@
+// qwen38 serving generator (Isaak GO 2026-12-03: "make_generator port first"). The
+// ingine::model::Generator the HTTP layer drives, over the two-span qwen38 engine. v1 scope, stated
+// honestly:
+//  - GREEDY only (temperature/top_k/top_p beyond greedy -> std::invalid_argument: every ids-exact
+//    row this family ships was measured greedy; a sampler is a separate, ruled ticket);
+//  - spec ON = the MTP DSpark loop transcribed from test_qwen38_spec_depth.cpp (chain 4): draft ->
+//    step_batch verify -> accept run -> snapshot rewind (restore_gdn_row) with checkpoint+replay
+//    fallback -> hidden commit through the per-position stash ring;
+//  - cross-turn reuse: Extend (prompt continues the live state: prefill only the suffix),
+//    Checkpoint (prompt diverges after the last prefill boundary: restore_gdn to it, prefill from
+//    there); everything else cold (reset_states + full prefill, Reuse::None). A mid-request cancel
+//    invalidates the live session: committed verify rows are ahead of the emitted stream, and
+//    re-ingesting beats bookkeeping tricks.
+// Dual-card-mandatory: weights exceed one card (C-20261128-01); a single-device boot fails at the
+// upload, which this file surfaces as a clear error.
+#include "ingine/generator.h"
+
+#include "arch/qwen38/model/decoder.h"
+#include "arch/qwen38/model/mtp.h"
+#include "arch/qwen38/model/uploader.h"
+
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <memory>
+#include <utility>
+#include <vector>
+
+namespace ingine::model {
+namespace qwen = ingine::arch::qwen38;
+using S = qwen::Qwen38Shape;
+
+namespace {
+constexpr int kSpecChain = 4;  // serving profile: mid k4 > k3 (reviews/20261201)
+constexpr int kStash = 16;     // hidden stash ring slots; commit distance <= kSpecChain + margin
+inline int span_device(const qwen::TextArena& arena, int d) { return arena.spans[d].cuda_device; }
+}  // namespace
+
+class Qwen38Generator final : public Generator {
+ public:
+  explicit Qwen38Generator(const RuntimeOptions& options) {
+    max_ctx_ = options.max_ctx > 0 ? options.max_ctx : 262144;  // serving profile
+    std::string error;
+    if (!qwen::upload_text_model(options.model_dir, &arena_, &error))
+      throw std::runtime_error("qwen38 upload: " + error);
+    dec_ = std::make_unique<qwen::Decoder>();
+    if (!dec_->init(arena_, max_ctx_, &error)) {
+      qwen::free_text_arena(&arena_);
+      throw std::runtime_error("qwen38 decoder init: " + error);
+    }
+    if (options.spec) {
+      dr_ = std::make_unique<qwen::MtpDrafter>();
+      if (!dr_->init(*dec_, max_ctx_, &error)) {
+        std::fprintf(stderr, "ingine: qwen38 drafter init failed (%s) - serving plain\n", error.c_str());
+        dr_.reset();
+      }
+    }
+    for (int d = 0; d < 2; ++d) {
+      cudaSetDevice(span_device(arena_, d));
+      if (cudaMalloc(&stash_[d], std::size_t(kStash) * S::HIDDEN * 4) != cudaSuccess) {
+        qwen::free_text_arena(&arena_);
+        throw std::runtime_error("qwen38 generator: stash alloc failed");
+      }
+    }
+    cudaGetLastError();
+  }
+
+  ~Qwen38Generator() override {
+    dr_.reset();
+    dec_.reset();  // device views die before the arena they point into
+    for (int d = 0; d < 2; ++d)
+      if (stash_[d]) cudaFree(stash_[d]);
+    qwen::free_text_arena(&arena_);
+  }
+
+  std::string model_id() const override { return "qwen38-27b-nvfp4"; }
+  int max_model_len() const override { return max_ctx_; }
+
+  GenerateStats generate(std::span<const int32_t> prompt, int max_new_tokens, const Sampling& sampling,
+                         std::span<const int32_t> stop_ids,
+                         const std::function<bool(std::span<const int32_t>)>& on_tokens) override {
+    if (sampling.temperature != 0.0f || sampling.top_k > 0 || sampling.top_p < 1.0f)
+      throw std::invalid_argument("qwen38 generator v1 is greedy-only (temperature 0; no top_k/top_p)");
+    GenerateStats st;
+    std::string error;
+    if (int(prompt.size()) + 2 >= max_ctx_)
+      throw std::invalid_argument("qwen38 generator: prompt does not fit the context");
+    if (max_new_tokens <= 0) max_new_tokens = 1;
+    int budget = std::min(max_new_tokens, max_ctx_ - int(prompt.size()) - 2);
+    if (!sampling.forced.empty() && int(sampling.forced.size()) < budget) budget = int(sampling.forced.size());
+
+    // --- reuse decision (states of the contract live in ingine/generator.h) ---
+    const size_t cp = common_prefix(prompt);
+    int prefill_from = 0;
+    if (!live_) {
+      cold_reset();
+      st.reuse = Reuse::None;
+    } else if (cp == live_len_ && prompt.size() >= cp) {
+      st.reuse = Reuse::Extend;
+      prefill_from = int(cp);
+    } else if (cp >= boundary_len_ && prompt.size() > boundary_len_) {
+      st.reuse = Reuse::Checkpoint;
+      dec_->restore_gdn();
+      cudaDeviceSynchronize();  // restore completes before the ingest reads (decoder.cu:494 lesson)
+      prefill_from = int(boundary_len_);
+    } else {
+      cold_reset();
+      st.reuse = Reuse::None;
+    }
+    st.reused_tokens = prefill_from;
+
+    // --- ingest (wide-chunk prefill; fills the drafter cache rows for the prompt) ---
+    const auto t0 = std::chrono::steady_clock::now();
+    int seed = -1;
+    if (!dec_->prefill(prompt.data() + prefill_from, int(prompt.size()) - prefill_from, prefill_from,
+                       &seed, dr_.get(), &error))
+      throw std::runtime_error("qwen38 prefill: " + error);
+    cudaDeviceSynchronize();
+    st.prefill_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+
+    stream_.assign(prompt.begin(), prompt.end());
+    live_len_ = prompt.size();
+    boundary_len_ = prompt.size();
+    live_ = true;
+    // Boundary checkpoint for next-turn Checkpoint reuse; failure only degrades reuse, never
+    // correctness (a miss falls to cold).
+    checkpoint_valid_ = false;
+    if (dr_ && dec_->ensure_checkpoint(&error)) {
+      dec_->checkpoint_gdn();
+      cudaDeviceSynchronize();
+      checkpoint_valid_ = true;
+    } else {
+      error.clear();
+    }
+
+    // --- generate ---
+    const auto t1 = std::chrono::steady_clock::now();
+    int emitted = 0;
+    bool stopped = false;
+    if (dr_)
+      stopped = run_spec(prompt, seed, budget, stop_ids, sampling.forced, on_tokens, &st, &emitted, &error);
+    else
+      stopped = run_plain(prompt, seed, budget, stop_ids, sampling.forced, on_tokens, &st, &emitted, &error);
+    cudaDeviceSynchronize();
+    st.decode_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count();
+    st.prompt_tokens = int(prompt.size());
+    st.generated_tokens = emitted;
+    if (stopped || !error.empty()) live_ = false;  // committed-vs-emitted divergence (see header)
+    if (!error.empty()) throw std::runtime_error("qwen38 generate: " + error);
+    return st;
+  }
+
+ private:
+  size_t common_prefix(std::span<const int32_t> prompt) const {
+    const size_t n = std::min(live_len_, prompt.size());
+    size_t i = 0;
+    while (i < n && stream_[i] == prompt[i]) ++i;
+    return i;
+  }
+
+  void cold_reset() {
+    std::string error;
+    if (!dec_->reset_states(&error)) throw std::runtime_error("qwen38 reset: " + error);
+    live_len_ = 0;
+    boundary_len_ = 0;
+    checkpoint_valid_ = false;
+    stream_.clear();
+    live_ = false;
+  }
+
+  // The emitted token at position p continues from p+1; seed sits at prompt.size().
+  bool run_plain(std::span<const int32_t> prompt, int seed, int budget, std::span<const int32_t> stop_ids,
+                 std::span<const int32_t> forced,
+                 const std::function<bool(std::span<const int32_t>)>& on, GenerateStats* st,
+                 int* emitted, std::string* error) {
+    int pos = int(prompt.size());  // position the seed occupies; step() produces for pos+1
+    int tok = seed;
+    std::vector<std::int32_t> one_tok;
+    one_tok.push_back(std::int32_t(tok));
+    stream_.push_back(std::int32_t(tok));
+    ++*emitted;
+    if (std::find(stop_ids.begin(), stop_ids.end(), tok) != stop_ids.end()) return true;
+    if (!on(std::span<const std::int32_t>(one_tok))) return true;
+    while (*emitted < budget) {
+      int next = -1;
+      if (!dec_->step(tok, pos + 1, &next, error)) return true;
+      ++pos;
+      tok = !forced.empty() && *emitted < int(forced.size()) ? int(forced[size_t(*emitted)]) : next;
+      st->spec_accepted += 0;  // plain path has no spec stats
+      one_tok[0] = std::int32_t(tok);
+      stream_.push_back(std::int32_t(tok));
+      ++*emitted;
+      if (std::find(stop_ids.begin(), stop_ids.end(), tok) != stop_ids.end()) return true;
+      if (!on(std::span<const std::int32_t>(one_tok))) return true;
+    }
+    return false;
+  }
+
+  // DSpark verify loop, chain kSpecChain - transcribed from test_qwen38_spec_depth (positions:
+  // W[j] occupies p+j; the stream grows by the accepted run W[0..a] per round).
+  bool run_spec(std::span<const int32_t> prompt, int seed, int budget, std::span<const int32_t> stop_ids,
+                std::span<const int32_t> forced,
+                const std::function<bool(std::span<const int32_t>)>& on, GenerateStats* st,
+                int* emitted, std::string* error) {
+    qwen::MtpDrafter& dr = *dr_;
+    qwen::Decoder& dec = *dec_;
+    int p = int(prompt.size());  // the seed's position
+    int t = seed;
+    std::array<const float*, 2> h = {dec.ingest_hidden(0, p - 1), dec.ingest_hidden(1, p - 1)};
+    constexpr int k = kSpecChain;
+    std::vector<std::int32_t> out;
+    while (*emitted < budget && p < dec.max_pos() - k) {
+      dr.snapshot_rows(p, k);
+      std::vector<int> W = {t};
+      std::array<const float*, 2> hid = h;
+      for (int j = 1; j < k && *emitted + j - 1 < budget; ++j) {
+        int one = -1;
+        const int tok_in = W.back();
+        if (!dr.draft_chain(&tok_in, hid.data(), 1, p + j - 1, &one, error)) return true;
+        W.push_back(one);
+        hid = {dr.chain_hidden(0), dr.chain_hidden(1)};
+      }
+      const int w = int(W.size());
+      if (w > 5) {  // beyond the snapshot ring: force checkpoint+replay (test's norestore tier)
+        if (!dec.ensure_checkpoint(error)) return true;
+        dec.checkpoint_gdn();
+        cudaDeviceSynchronize();
+      }
+      std::vector<int> m(std::size_t(w), -1);
+      if (!dec.step_batch(W.data(), w, p, m.data(), error)) return true;
+      int a = 0;
+      while (a + 1 < w && W[size_t(a + 1)] == m[size_t(a)]) ++a;
+      st->spec_rounds += 1;
+      st->spec_drafted += w - 1;
+      st->spec_accepted += a;
+      out.clear();
+      for (int j = 0; j <= a && *emitted < budget; ++j) {
+        const int tok = !forced.empty() && *emitted < int(forced.size()) ? int(forced[size_t(*emitted)])
+                                                                        : W[size_t(j)];
+        out.push_back(std::int32_t(tok));
+        stream_.push_back(std::int32_t(tok));
+        ++*emitted;
+      }
+      if (a + 1 < w) {  // rejected tail: rewind state to the accepted point
+        dr.restore_rows(p, w);
+        if (!dec.restore_gdn_row(a)) {
+          dec.restore_gdn();
+          cudaDeviceSynchronize();  // drain the verify window before the replay (slot pairing)
+          std::vector<int> sub(W.begin(), W.begin() + a + 1);
+          std::vector<int> msub(std::size_t(a + 1), -1);
+          if (!dec.step_batch(sub.data(), a + 1, p, msub.data(), error)) return true;
+          m[a] = msub[size_t(a)];
+        }
+      }
+      t = m[size_t(a)];
+      const int newp = p + a + 1;
+      for (int d = 0; d < 2; ++d) {
+        cudaSetDevice(span_device(arena_, d));
+        cudaMemcpyAsync(stash_[d] + std::size_t(newp % kStash) * S::HIDDEN,
+                        dec.batch_hidden(d) + std::size_t(a) * S::HIDDEN, std::size_t(S::HIDDEN) * 4,
+                        cudaMemcpyDeviceToDevice, dec.graph_stream(d));
+      }
+      cudaDeviceSynchronize();
+      h = {stash_[0] + std::size_t(newp % kStash) * S::HIDDEN,
+           stash_[1] + std::size_t(newp % kStash) * S::HIDDEN};
+      p = newp;
+      if (!out.empty()) {
+        if (!on(std::span<const std::int32_t>(out))) return true;
+        for (std::int32_t tok : out)
+          if (std::find(stop_ids.begin(), stop_ids.end(), int(tok)) != stop_ids.end()) return true;
+      }
+    }
+    return false;
+  }
+
+  qwen::TextArena arena_;
+  std::unique_ptr<qwen::Decoder> dec_;
+  std::unique_ptr<qwen::MtpDrafter> dr_;
+  int max_ctx_ = 262144;
+  std::vector<std::int32_t> stream_;  // every token the caches reflect (prompt + emitted)
+  size_t live_len_ = 0;               // prefix of stream_ present in KV/GDN
+  size_t boundary_len_ = 0;           // last prefill boundary (checkpoint position)
+  bool live_ = false;
+  bool checkpoint_valid_ = false;
+  float* stash_[2] = {nullptr, nullptr};
+};
+
+std::unique_ptr<Generator> make_generator(const RuntimeOptions& options) {
+  return std::make_unique<Qwen38Generator>(options);
+}
+
+}  // namespace ingine::model

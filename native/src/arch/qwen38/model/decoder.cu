@@ -1133,6 +1133,19 @@ bool Decoder::restore_gdn_row(int a) {
   return true;
 }
 
+bool Decoder::reset_states(std::string* error) {
+  // Cold-turn reset (model/generator.cpp): zero the recurrent state on both spans; card-sized under
+  // the GDN split (gdn_state_f/gdn_conv_f), full otherwise. KV/drafter rows are overwritten by the
+  // next prefill before any read - untouched here.
+  for (int d = 0; d < 2; ++d) {
+    check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "reset set device");
+    check(cudaMemset(acts_[d].gdn_state, 0, gdn_state_f() * 4), "reset gdn state");
+    check(cudaMemset(acts_[d].conv_state, 0, gdn_conv_f() * 4), "reset conv state");
+  }
+  use(0);
+  return true;
+}
+
 void Decoder::gb(int d, const TpMatmul& m, const float* x, int xs, float* y, int ys, int rows, int n) {
   const cudaStream_t st = stream(d);
   const float* xr = x + m.span_begin[d];
