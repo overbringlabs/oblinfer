@@ -73,6 +73,7 @@ landed3: GENERATOR PORT COMPILES (ab77057): model/generator.cpp (greedy v1, Exte
          ob-38 default tree stays inkling). Serve smoke QUEUED (tools/qwen38_serve_smoke.sh): two
          boots (default + GDN-split), 3 chat calls each (cold/extend/divergent), server HOLDS the
          gpu lock for its lifecycle <=11 min/boot - other agents' runs queue ahead in flock.
+landed4: serving smoke deepened - Qwen3 BPE family in shared text layer (ec64ef8, goldens 15/15, inkling suite unbroken), serve boots+renders+200-OK at 131k ctx (262k OOMs, KV differs from inkling); OPEN bug: stop-on-token-1 (ordered suspects in handover SS6). ARCHITECTURE HANDOVER written: plans/20261203_qwen38-architecture-handover.md - incl. the Qwen3.6-27B answer (Shape27 IS 3.6-27B, model_data.h:136; safetensors export is the only condition).
 released: bar chains all closed; no GPU held now.
 gpu-window: ~2h remaining of the R3 allowance, per-run flock, idle-gated chains only.
 aware:   use workspace-relative paths this session (an absolute-path alias broke mid-run; handle +
