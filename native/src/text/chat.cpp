@@ -365,6 +365,8 @@ ChatFormat ChatFormat::load(const std::filesystem::path& model_dir) {
       if (const auto id = tok.token_id(tag)) data->stop_ids.insert(*id);
     }
     if (data->stop_ids.empty()) throw std::invalid_argument("tokenizer.json lacks an end-of-turn token");
+    if (const auto think = tok.token_id("<think>")) data->content_kind[*think] = 1;       // Kind::Thinking
+    if (const auto end_think = tok.token_id("</think>")) data->content_kind[*end_think] = 2;  // Kind::Text
     return ChatFormat(std::move(data));
   }
   data->message_model = require_id(tok, MESSAGE_MODEL);
@@ -470,6 +472,7 @@ RenderedPrompt ChatFormat::render(const Json& messages, const Json& tools, const
   context["tools"] = std::move(tool_schemas);
   context["documents"] = nullptr;
   context["add_generation_prompt"] = data_->plain;
+  if (data_->plain) context["enable_thinking"] = py::truthy(options.enable_thinking);
   context["reasoning_effort"] = effort;
 
   RenderedPrompt prompt;
@@ -482,6 +485,14 @@ RenderedPrompt ChatFormat::render(const Json& messages, const Json& tools, const
     prompt.text += MESSAGE_MODEL;
     prompt.text += CONTENT_TEXT;
     prompt.prefill_ids = no_thinking_prefill();
+  } else if (data_->plain) {
+    if (const auto think_id = data_->tokenizer.token_id("<think>")) {
+      const std::size_t last_open = prompt.text.rfind("<think>");
+      const std::size_t last_close = prompt.text.rfind("</think>");
+      if (last_open != std::string::npos && (last_close == std::string::npos || last_open > last_close)) {
+        prompt.prefill_ids = {*think_id};
+      }
+    }
   }
   prompt.ids = encode_prompt(*data_, prompt.text);
   return prompt;
