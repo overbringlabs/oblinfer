@@ -29,6 +29,23 @@ get here".
 
 ## Last completed
 
+- 2026-12-03: `qwen35moe` **serving cutover + MMA MTP drafter + turbo topology LANDED** (agent
+  qwen35moe-serve-cutover, commits `c6518df`, `fabd258`):
+  (1) **Tensor-core `kAttnMma` MTP drafter attention** on Q4_0/Q8_0 (`mtp.cu`, BF16 kept on FFMA for 1e-4
+  FP64 oracle): `model_qwen35moe_mtp` ALL PASS; 258k `draft_auto(3)` **1.403→0.863 ms/draft**, lifting 258k
+  spec decode **219.3→247.9 tok/s adaptive / 250.8 k=3 / 255.3 k=5** (128/128 id-for-id PASS; 1.95× llama.cpp
+  code 130.8, 2.84× prose 89.9);
+  (2) **Serving defaults flipped**: `tp-megatron`, `Q8_0` trunk KV (auto-degrades to `Q4_0` on tight/desktop
+  GPUs), `kPrefillChunk=512`, `PREFILL_FP8MMA=1`, `ATTN_V2=1`, `PREFILL_FP4=1`; zero-flag `model_qwen35moe_decoder`
+  ALL PASS (248.5 tok/s) and `model_qwen35moe_bench` @4096 (7,369 pp / 252.7 tg) & @32768 (7,087 pp / 238.2 tg)
+  PASS identical 64/64;
+  (3) **`ingine-serve` wired (`INGINE_ARCH_PACK=qwen35moe`, `model/generator.cpp`)** + `chat.cpp` fixes
+  (`tokenizer_config.json['chat_template']` fallback + `add_generation_prompt=true` for plain/Qwen templates,
+  fixing stop-on-token-1): live 262,144-ctx `--spec` smoke on supra returned **338.0 tok/s (cold) / 368.0 tok/s
+  (warm, 78–80% MTP accept)** greedy and **255.8 tok/s** sampled (`temp=0.7/top_p=0.95/top_k=20`);
+  (4) **Turbo 2× RTX 5060 Ti topology**: `uploader.cpp` supports `--device`/`--second-gpu`, `QWEN35MOE_DEVICES`,
+  and auto-selects GPU 1 (clean x8) as primary over GPU 0 (desktop x4, >512 MiB delta), SM-scales verify/MTP
+  splits to 36 SMs, and `ingine-serve` built cleanly on turbo (CUDA 13.5; snapshot not yet on turbo disk).
 - 2026-12-03: `qwen35moe` **ludicrous pp + tg wave LANDED on supra** (agent qwen35moe-ludicrous, commits
   `bbd9ca0`, `950933d`, `779cb48`, `43583af`). Four verified wins:
   (1) `prefill_flash_v2` (`QWEN35MOE_ATTN_V2=1`: pre-dequant f16 scratch + 4-warp occ-2 + Q-in-reg +
