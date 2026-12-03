@@ -29,6 +29,8 @@ get here".
 
 ## Last completed
 
+- 2026-12-03: `lfm3` **cp.async MMA double-buffer** (agent lfm3-beat-llama). extra-id 34034=34034, ids 64/64. pp512 **2478 tok/s** (was 1807). Microbench M=32 103k→154k tok-equiv. BY=128 killed.
+
 - 2026-12-03: `inkling` **leftover nsys CLOSED** (T-20261203-01). Prefill hop return **on the
   critical path**: 48×113.246 MB D2H GPU1 (187 ms) then H2D GPU0 (189 ms), 1% overlap with GPU0
   kernels. CS=16 → InvalidClusterSize. `--cuda-graph-trace=node` breaks graph upload. Cards free.
