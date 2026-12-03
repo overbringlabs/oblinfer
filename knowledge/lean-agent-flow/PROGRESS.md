@@ -29,6 +29,10 @@ get here".
 
 ## Last completed
 
+- 2026-12-03: `inkling` **leftover nsys CLOSED** (T-20261203-01). Prefill hop return **on the
+  critical path**: 48×113.246 MB D2H GPU1 (187 ms) then H2D GPU0 (189 ms), 1% overlap with GPU0
+  kernels. CS=16 → InvalidClusterSize. `--cuda-graph-trace=node` breaks graph upload. Cards free.
+  Sub-batch D2H‖H2D waits on GO.
 - 2026-12-03: `lfm3` **kPrefillM=64** (agent lfm3-beat-llama). extra-id 34034=34034, short 64/64. pp512 **1807 tok/s** (was 1258). MMA still two BX=32 tiles (W twice). llama 14k / 163.
 
 - 2026-12-03: `lfm3` **s8 MMA prefill, kPrefillM=32** (agent lfm3-beat-llama). `mma.sync.m16n8k32.s8` 32×64 tile, K-stage 128. extra-id 34034=34034, ids 64/64. pp512 **1258 tok/s** (was 548). Microbench 103k tok-equiv vs M=8 48k. llama still 14k / 163.
