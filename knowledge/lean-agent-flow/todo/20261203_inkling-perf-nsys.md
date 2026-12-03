@@ -1,8 +1,8 @@
 ---
 id: T-20261203-01
 date: 2026-12-03
-status: parked
-trigger: none — hop-return sub-batch shipped 2026-12-03 (default 8, +5.8% pp @250k)
+status: done
+trigger: none — shipped 2026-12-03: hop sub-batch + compact return + KV 4/8 (2722 → 3336 pp @250k)
 areas: [inkling, serving, gpu]
 question: Does the 113 MB/visit hop return sit on the prefill critical path, and does CS=16 run on the 70-SM pair?
 ---

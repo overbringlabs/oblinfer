@@ -39,7 +39,7 @@ question: What is pending
 
 | **inkling EP verify switch** | ⚪ | FAIL: switch instantiate SIGSEGV (L-20261202-03). Depth 316.3 @250k held. Reopen only with a CUDA graph recipe that instantiates. | `todo/20261202_inkling-ep-verify-switch.md` |
 | **inkling leftover nsys** | ⚪ | CLOSED: hop-return sub-batch default 8, +5.8% pp @250k (2572→2722). CS=16 still dead. | `todo/20261203_inkling-perf-nsys.md` |
-| **inkling pp strikes** | 🟡 | Adversary R-20261203-02: strike 1 KILL, 3 KILL, 2 REWORK (+7–9%). Isaak picks I3 (one constant) vs I1 compaction next. | `reviews/20261203_inkling-pp-strikes-adversarial.md` |
+| **inkling pp strikes** | ✅ | Executed 2026-12-03: compact return +17.4% pp @250k, KV 4/8 +5.6%, combined 2722→3336. ids bitwise for compaction. llama bar 2354 @3072 (engine 1.6×). | `reviews/20261203_inkling-pp-strikes-adversarial.md` |
 
 ## Phase B of the speed push (2026-11-26)
 

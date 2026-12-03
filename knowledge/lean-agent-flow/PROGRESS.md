@@ -29,6 +29,11 @@ get here".
 
 ## Last completed
 
+- 2026-12-03: `inkling` **pp 2722→3336 tok/s @250k** (+22.5%, agent inkling-kv4-compact). Compact
+  64/64 hop return (+17.4%, owned-pair tail only, 4 B count readback, scatter by `pair_dst`) and KV
+  4/8 (+5.6%, GPU0 15.70→15.16 GB). ids bitwise compact 0/1 at 3072 and 250k; `prefill_moe` 0
+  differing words. KV 3/8 vs 4/8 re-rolls ulps after 16 tokens (no-split diverges too — class).
+  llama.cpp IQ4_XS same box: pp3072 **2354**; engine 1.6×. Deep llama rows missing (bench timeout).
 - 2026-12-03: `lfm3` **prefill pp 2673→8258 tok/s** (agent lfm3-beat-llama, `b181793`..`2806609`).
   Bank-conflict pitch, M-tile-major grid, BX 64→128, and pre-quantized activations (each row tile
   had been re-quantizing the same x: A/B 216k→405k tok-equiv). extra-id 34034=34034, short 64/64.

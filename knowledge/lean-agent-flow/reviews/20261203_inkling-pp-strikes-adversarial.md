@@ -38,3 +38,39 @@ one chunk. Do not reuse it.
    (needs duplicate expert residency, 13.8 GB/card — impossible).
 
 I0 (llama.cpp Inkling pp row on the same box) is still the missing bar.
+
+## Executed 2026-12-03 (supra, isolated `ob-ink-ep`; `models/` symlink)
+
+| row | 3072 pp | 250k pp | decode |
+|---|---:|---:|---:|
+| 3/8 KV + full 8-slot return (pre-change) | — | 2722 | 335 |
+| 4/8 KV + full return (`INGINE_HOP_COMPACT=0`) | 3131 | 2841 | 332.5 |
+| 3/8 KV + compact return | 3819–4031 | 3158 | 323 |
+| **4/8 KV + compact return (shipped default)** | **3796–4014** | **3336** | 332 / 278* |
+
+*decode trajectory-dependent: 4/8 vs 3/8 accept 4.10 vs 4.38 tok/verify after the ulp re-roll.
+
+Gains: compact **+17.4% pp @250k**, KV 4/8 **+5.6%**, combined **+22.5%** (2722 → 3336).
+
+Gates:
+- `prefill_moe` compact case: scatter == full merge, **0 differing words**, NVFP4 and MXFP8.
+- End-to-end greedy ids: `INGINE_HOP_COMPACT=0` vs `1` **bitwise identical** at 16 ids/3072 and 32 ids/250k.
+- KV 3/8 vs 4/8 ids agree for 16 tokens, diverge at 64. No-split vs either also diverges, so any KV
+  split re-rolls ulp ties — a pre-existing class, not introduced here.
+- 262k fit: device-0 residency 15.70 → 15.16 GB at 250k (−0.54 GB, as predicted).
+
+## I0 bar (llama.cpp, same box, IQ4_XS 4.25 bpw, `-sm layer`)
+
+| test | llama.cpp | engine |
+|---|---:|---:|
+| pp512 | 2878 ± 178 | — |
+| pp3072 | 2354 ± 9 | 3796–4014 |
+| pp16384 | not obtained (bench exceeded 1200 s) | 4241 |
+| pp32768 | not obtained | 4390 |
+| pp250k | not obtained | 3336 |
+
+Engine is **~1.6–1.7×** llama.cpp pp at 3072 on the same pair, at a different quant (NVFP4) and
+parallel strategy (EP vs layer). The 16k/32k depth rows for llama are still missing.
+
+Parent check on the "4/4 shipped since 0b4804a" correction: false. `0b4804a^:native/src/model/model_data.h:65`
+is `= 3`, and `HEAD` was `= 3` before this change.

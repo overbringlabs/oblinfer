@@ -342,8 +342,12 @@ int main(int argc, char** argv) {
       }
       ingine::model::Sampling greedy;
       greedy.temperature = 0.0f;
+      std::vector<int32_t> gen_ids;  // INGINE_BENCH_IDS=1: the greedy ids, for an exact A/B of a kernel change
       const ingine::model::GenerateStats st =
-          gen->generate(ids, tokens, greedy, {}, [](std::span<const int32_t>) { return true; });
+          gen->generate(ids, tokens, greedy, {}, [&](std::span<const int32_t> t) {
+            gen_ids.insert(gen_ids.end(), t.begin(), t.end());
+            return true;
+          });
       const double prefill_s = double(ids.size()) / st.prefill_seconds;
       const double decode_s =
           st.decode_seconds > 0 && st.generated_tokens > 1 ? (st.generated_tokens - 1) / st.decode_seconds : 0;
@@ -360,6 +364,11 @@ int main(int argc, char** argv) {
         std::printf(", %.2f tokens/verify", double(st.spec_accepted + st.spec_rounds) / st.spec_rounds);
       }
       std::printf(")\n");
+      if (std::getenv("INGINE_BENCH_IDS")) {
+        std::printf("ids:");
+        for (int32_t id : gen_ids) std::printf(" %d", id);
+        std::printf("\n");
+      }
       std::fflush(stdout);
     }
     std::printf("%s}\n", json.c_str());
