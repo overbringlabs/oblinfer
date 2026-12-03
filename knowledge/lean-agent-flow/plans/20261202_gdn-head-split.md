@@ -61,7 +61,22 @@ rows. Ship as default only on bitwise battery; opt-out kept for bisection.
 The attention qgate round (attn layers keep their shape — Q heads already per-card, the qgate
 round is input-split partials over 7168 rows: same trick applies LATER, one layer class at a time).
 
+## STATE 2026-12-03 ~06:3x — HALF 4 DONE, PLAN CLOSED (A ratified, D-20261203-01 banked)
+
+Isaak ruled A: split stays OPT-IN; decision entry + reopen trigger banked (same-family bitwise
+plain/verify pairing, or explicit tie-re-roll acceptance). Half 4 (6b5c8dd): gdn_* size helpers
+single-source ALL flag-shrinkable allocs (acts, batch/chunk scratch, gsnaps/csnaps, checkpoint
+ring); flagged streamhashes UNCHANGED vs anchors post-shrink (k2 e91d700c090ad803, tail
+eec29f86c214d266 — both sides, idle-card re-verified), b-load ids identical default+flag.
+VRAM measured: +100 MiB free/card eager-live (b-load, idle cards); snap/ckpt/scratch classes add
+~387 MiB/card by exact alloc math -> ~0.49 GiB/card, ~0.97 GiB total at spec depth. The plan's
+1.3 GB/card estimate was high — reported as measured, not as promised. Default-path allocs are
+byte-identical to pre-half-4 (helpers return full constants when flag off).
+PLAN STATUS: halves 1-4 complete. Open follow-ons live as decisions-reopen-trigger (above) and
+the b-m3 ship-battery re-anchor that rides a future default flip; nothing else owed.
+
 ## STATE 2026-12-03 ~03:1x — C BATTERY DONE: exposure quantified, verdict = hold opt-in (A)
+
 
 spec_depth x {default, flag} x 4 windows (serving recipe: chunk-64 ingest, chain 4, samepass, margins):
 | window | def gate | flag gate | flag-diverge | min margin DEF (spec/plain) | FLAG (spec/plain) | greedy hash def==flag | flag spec tg |

@@ -65,8 +65,12 @@ get here".
   bug). Half-1's GdnNorm split defect found + fixed (L-20261202-04). MTP has no GDN layer (plan
   note corrected). C battery closed 03:1x (8 rows): greedy streams bitwise-equal across configs at
   every window; flips only at the two documented deep razor slots (def carries 0.037/0.23 there
-  too); shallow <=2.1k fully clean, +7.6..10.4% spec tg, +13.1% pp. Measured verdict: hold opt-in
-  (A), half-4 next — Isaak confirms or overrides (T-20261203-01).
+  too); shallow <=2.1k fully clean, +7.6..10.4% spec tg, +13.1% pp. **Isaak ruled A**
+  (D-20261203-01, todo T-20261203-02 closed): split stays opt-in, ids-exact holds. Half 4 done
+  (6b5c8dd): every state/snap/ckpt/scratch alloc card-sized under the flag, k2/tail streamhash
+  anchors UNMOVED post-shrink (idle-card re-verified), b-load +100 MiB free/card eager-live,
+  ~0.49 GiB/card at spec depth by alloc math (plan's 1.3 GB/card estimate was high — measured
+  reported). PLAN CLOSED.
 
 - 2026-12-03: `inkling` **leftover scouts CLOSED** (R-20261203-01). Decode 316 tok/s is near its
   own ceiling; remaining tg is CS=8 attn grid (+8–15% modelled) and a PDL-capture check. Prefill

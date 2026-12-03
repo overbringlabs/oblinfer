@@ -464,6 +464,15 @@ bool decode_checks(const qwen::TextArena& arena, const char* snapshot) {
     }
     std::printf("INFO decoder init (pass %d): %.1f s\n", pass,
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count());
+    if (pass == 0) {  // VRAM readout with everything eager-live (half-4 report, T-20261203-01)
+      for (int d = 0; d < 2; ++d) {
+        std::size_t fb = 0, tb = 0;
+        cudaSetDevice(d == 0 ? arena.spans[0].cuda_device : arena.spans[1].cuda_device);
+        cudaMemGetInfo(&fb, &tb);
+        std::printf("INFO memfree span %d: %.0f MiB\n", d, double(fb) / 1048576.0);
+      }
+      std::fflush(stdout);
+    }
     std::fflush(stdout);
     std::vector<int> ids;
     int tok = prompt[0];
