@@ -29,6 +29,26 @@ get here".
 
 ## Last completed
 
+- 2026-12-03: `qwen38` **ludicrous pp + tg wave 1 LANDED on supra & turbo** (agent qwen38-ludicrous,
+  plan `plans/20261203_qwen38-ludicrous.md`, commits `a2e87fcf`, `dee24ffa`). Four verified wins:
+  (1) **Pre-staged occ-2 `cp.async`+`ldmatrix` Prefill GEMMs** (`prefill_gemm.{h,cu}`): W4A16 44.8 TF/s,
+  W8A16 45.0 TF/s, FP8 QMMA 85.4 TF/s, NVFP4 TC 152.4 TF/s on single 5060 Ti (~2× on 5070 Ti; 55/55 parity PASS);
+  (2) **`prefill_flash_v2`** (`prefill_flash.{h,cu}`, group=6, 16-tok×1-head/warp, pre-dequant f16 KV scratch,
+  `cp.async` + `ldmatrix.x4/.trans`, f32 & f16 acc; 2.37× over v1 MMA, FP64 oracle ALL PASS);
+  (3) **QGate Output head split + `kChunkRows=512` + `post_sum_bf16` wire + single-launch chunk helpers +
+  trimmed `logits` (-508 MB/card)**: deletes 16 rounds/tok in trunk + 1 in MTP → **256 rounds/tok** (Megatron
+  minimum); zero-Q `fill_cache_batch`;
+  (4) **Vectorized 16-col/lane `batch_gemv` + fused `nvfp4_gate_up_silu_batch` + fused `post_sum_add_rmsnorm_rows`
+  (HIDDEN=5120) + fused `gdn_ab_gates_rows` + 96-block `gdn_step_24_kernel`**.
+  Measured real 116,984-id session on **supra** (2× 5070 Ti, `QWEN38_GDN_SPLIT=1`):
+  - pp @117k: **398 → 1,270 tok/s** (`F16`, 3.19×) / **1,657 tok/s** (`FAST`, 4.16×, vs llama.cpp 1,760);
+  - tg @117k: raw greedy **43.4 → 51.2 tok/s** (+18%, beats llama.cpp spec-on 49.90 raw!), spec k=4 **64.8–72.0 tok/s**
+    (+30–44% vs llama.cpp 49.90); raw @1k **73.3 tok/s** (13.64 ms);
+  - **turbo** (2× 5060 Ti, NVMe `/mnt/nvme/llm/DaisyRose-27B-NVFP4`): pp @8k **655 tok/s**, tg @8k spec **56.3 tok/s**
+    (E=3.67, `ALL PASS`, `first diverge: -1`), raw @1k **29.9 tok/s**.
+  Gates: `model_qwen38_placement`, `kernels_qwen38_prefill_gemm` (55/55), `kernels_qwen38_prefill_flash` (ALL PASS),
+  `model_qwen38_load` (ALL PASS, golden ids bitwise). Next: dual-card CUDA graphs on `step_batch` (+15–25% tg),
+  tensor-core WY GDN (cuts 20.5 s `gdn` → ~4 s, pushing `FAST` pp >2,100 tok/s), serving stop-on-token-1 bug.
 - 2026-12-03: `qwen35moe` **serving cutover + MMA MTP drafter + turbo topology LANDED** (agent
   qwen35moe-serve-cutover, commits `c6518df`, `fabd258`):
   (1) **Tensor-core `kAttnMma` MTP drafter attention** on Q4_0/Q8_0 (`mtp.cu`, BF16 kept on FFMA for 1e-4
