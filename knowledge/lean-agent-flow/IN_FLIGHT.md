@@ -32,8 +32,8 @@ writing: native/src/arch/lfm3/kernels/quant/q8_gemv.cu
          native/tests/model/CMakeLists.txt
          knowledge/lean-agent-flow/plans/20261203_lfm3-beat-llamacpp.md
          knowledge/lean-agent-flow/IN_FLIGHT.md
-next:    PDL killed (+0). q8_gemm M=16 at 80 GB/s (2× 16×gemv wall on gateup). Next: faster gemm then decoder prefill.
-         GPU released. llama-swap empty.
+next:    M=4/8 gemm occupancy, then wire decoder prefill (chunk 8). GPU0 perf, GPU1 ids.
+         llama-swap empty. Desktop on GPU0, do not kill.
 aware:   qwen35moe-defectclose holds supra + qwen35moe/** — foreign.
 gpu-window: turbo GPU0+GPU1, per-run, two cards in parallel
 ```

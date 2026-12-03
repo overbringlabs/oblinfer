@@ -262,8 +262,10 @@ cudaError_t q8_gemm(const Q8GemmArgs& args, cudaStream_t stream) {
   const std::size_t smem =
       std::size_t(args.M) * (std::size_t(args.cols) + std::size_t(nblk) * sizeof(float));
   if (smem > 48 * 1024) {
+    cudaFuncSetAttribute(reinterpret_cast<const void*>(q8_gemm_kernel<4>),
+                         cudaFuncAttributeMaxDynamicSharedMemorySize, 160 * 1024);
     cudaFuncSetAttribute(reinterpret_cast<const void*>(q8_gemm_kernel<8>),
-                         cudaFuncAttributeMaxDynamicSharedMemorySize, 64 * 1024);
+                         cudaFuncAttributeMaxDynamicSharedMemorySize, 160 * 1024);
     cudaFuncSetAttribute(reinterpret_cast<const void*>(q8_gemm_kernel<16>),
                          cudaFuncAttributeMaxDynamicSharedMemorySize, 160 * 1024);
     cudaFuncSetAttribute(reinterpret_cast<const void*>(q8_gemm_kernel<32>),
@@ -271,6 +273,9 @@ cudaError_t q8_gemm(const Q8GemmArgs& args, cudaStream_t stream) {
   }
   const int blocks = (args.rows + kRowsPerBlock - 1) / kRowsPerBlock;
   const dim3 grid(blocks), block(kThreads);
+  if (args.M == 4)
+    return launch_k(q8_gemm_kernel<4>, grid, block, smem, stream, args.w, args.sc, args.x, args.y, args.rows,
+                    args.cols);
   if (args.M == 8)
     return launch_k(q8_gemm_kernel<8>, grid, block, smem, stream, args.w, args.sc, args.x, args.y, args.rows,
                     args.cols);

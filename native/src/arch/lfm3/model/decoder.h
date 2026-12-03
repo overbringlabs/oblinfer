@@ -31,7 +31,8 @@ class Lfm3Decoder {
 
   // Advance one token at the current position (device cell), return argmax id. Eager path.
   std::int32_t step(std::int32_t token);
-  void prefill(const std::vector<std::int32_t>& ids) { for (const auto t : ids) step(t); }
+  // Chunked prefill: q8_gemm (M=8) for projections, shortconv_chunk for conv, token-loop attention.
+  void prefill(const std::vector<std::int32_t>& ids);
 
   // Graph mode: capture the whole step once (after a warm-up step), replay per token.
   void capture();                       // requires >=1 eager step done
@@ -78,6 +79,16 @@ class Lfm3Decoder {
   float* v_base(int slot) const;
   void gemv(const class Entry& e, const float* in, float* out);
   void gemv_group(const Group& g, const float* in, float* out);  // single q8 bundle launch (step 8)
+  void gemm(const Entry& e, const float* x, float* y, int M);
+  void gemm_group(const Group& g, const float* x, float* y, int M);
+  void ensure_prefill();
+  void prefill_chunk(const std::int32_t* toks, int M);
+
+  static constexpr int kPrefillM = 4;  // q8_gemm occupancy peak 332 GB/s at M=4 (M=8 192, M=16 81)
+  void* pws_ = nullptr;
+  float *px_ = nullptr, *pn1_ = nullptr, *ph_ = nullptr, *pq_ = nullptr, *pz_ = nullptr, *py_ = nullptr,
+        *pgu_ = nullptr, *pact_ = nullptr;
+  int* d_toks_ = nullptr;
 };
 
 } // namespace ingine::arch::lfm3

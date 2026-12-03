@@ -69,6 +69,30 @@ void run_model(const char* env, const char* label) {
   auto eager_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / steps;
   std::printf("%s: eager  %.2f ms/tok (%.1f tok/s)\n", label, eager_ms, 1000.0 / eager_ms);
 
+  // prefill vs step-loop ids (32 tokens) + pp512
+  {
+    auto p32 = synth_prompt(32, 7);
+    Lfm3Decoder s1(path, 512), s2(path, 512);
+    s1.set_readback(false);
+    s2.set_readback(false);
+    for (int t : p32) s1.step(t);
+    setenv("LFM3_PREFILL_CHUNK", "1", 1);
+    s2.prefill(p32);
+    unsetenv("LFM3_PREFILL_CHUNK");
+    const int extra1 = s1.step(99);
+    const int extra2 = s2.step(99);
+    std::printf("%s: prefill vs step extra-id %d vs %d (%s)\n", label, extra2, extra1,
+                extra1 == extra2 ? "ok" : "DIFF");
+
+    auto p512 = synth_prompt(512, 9);
+    Lfm3Decoder pp(path, 1024);
+    pp.set_readback(false);
+    t0 = std::chrono::steady_clock::now();
+    pp.prefill(p512);
+    auto pp_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    std::printf("%s: prefill 512  %.1f ms (%.0f tok/s)\n", label, pp_ms, 512.0 * 1000.0 / pp_ms);
+  }
+
   // graph tg at depths: ONE capture per depth so the split-K grid matches the serving window
   // (fixed grids are the graph contract; oversized grids burn replay time on early-out blocks)
   for (const int depth : {400, 8192, 32768}) {

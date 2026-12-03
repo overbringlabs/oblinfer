@@ -46,7 +46,7 @@ nsys, not as 4.4 ms closers on paper.
 | 4 | Hill-climb `q8_gemv` for **cold** streams on sm_120 (occupancy, x in smem, quantize-once as ILP) | `native/src/arch/lfm3/kernels/quant/**` | 3 | DONE — qonce default. w4 killed (lost on 2048-col). e2e 93→121 eager |
 | 5 | Drain tails (PDL) only after gemv GB/s matches llama | lfm3 decoder + gemv | 4 | DONE — LFM3_PDL=1 is +0 (126.1 vs 125.9). Leave opt-in. |
 | 6 | Fold tiny rms/add/swiglu into GEMV epilogue only if nsys says they are ≥10% | lfm3 decoder | 5 | KILL for now (engine tiny = 5% of kernel time) |
-| 7 | T-row prefill driver (pp). Separate slice | lfm3 prefill | 3 | IN FLIGHT — q8_gemm M=16 exists: 80 GB/s, 7.8 ms vs 16×gemv 15 ms on gateup. Next: occupancy (M=8) then wire decoder prefill |
+| 7 | T-row prefill driver (pp). Separate slice | lfm3 prefill | 3 | M=4 gemm **332 GB/s**. prefill_chunk behind LFM3_PREFILL_CHUNK=1 still DIFF vs step-loop (ids 229 vs 34034). Default prefill stays step(). |
 
 ## Step 2–3 numbers (2026-12-03, GPU0, mem 13801 MHz P1)
 
