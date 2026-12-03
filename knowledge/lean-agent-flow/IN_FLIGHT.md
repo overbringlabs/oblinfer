@@ -44,13 +44,14 @@ supra: /home/tisaak/work/ob-lay/native rebuilt from my files (md5-equal, all tar
 
 ```
 ## agent: lfm3-beat-llama   since: 2026-12-03T~now
-writing: native/src/arch/lfm3/kernels/attn/attn.cu
-         native/src/arch/lfm3/kernels/attn/attn.h
+writing: native/src/arch/lfm3/kernels/quant/q8_gemv.cu
+         native/src/arch/lfm3/kernels/quant/q8_gemv.h
          native/src/arch/lfm3/model/decoder.cu
+         native/src/arch/lfm3/model/decoder.h
          knowledge/lean-agent-flow/plans/20261203_lfm3-beat-llamacpp.md
          knowledge/lean-agent-flow/IN_FLIGHT.md
-released: GQA prefill attn 2576→2673 extra-id ok; MMA still 80% of pp
-next:    PP: MMA GB/s (ldmatrix). K=256 killed. TG: qonce 70% of decode nsys. Desktop on GPU0.
+released: preq activations + BX=128 → pp512 8258 (llama 15124, 1.83x). attn 10 ms, MMA 169 GB/s.
+next:    PP: MMA DRAM rate (169 vs 353 GB/s in qonce gemv). TG: qonce 70% of decode. Desktop on GPU0.
 aware:   qwen35moe holds decoder.cu/h + test_qwen35moe_bench.cpp — foreign.
 gpu-window: turbo GPU0+GPU1, per-run, two cards in parallel
 ```
@@ -141,10 +142,20 @@ hop-return sub-batch default 8. 250k 2572→2722 pp. Cards FREE.
 ```
 
 ```
-## agent: inkling-pp-adversary   since: 2026-12-03
-writing: knowledge/lean-agent-flow/IN_FLIGHT.md (own block)
-         knowledge/lean-agent-flow/reviews/ (after three DeepSeek-Flash adversaries land)
-next:    sequential adversaries on pp strikes 1/2/3. Read-only. No GPU. No engine edits.
-aware:   lfm3-beat-llama on turbo GPUs. qwen38/qwen35moe foreign.
+## agent: inkling-pp-adversary   released 2026-12-03
+R-20261203-02 landed. 1 KILL, 3 KILL, 2 REWORK. No GPU, no engine edits.
+```
+
+```
+## agent: inkling-kv4-compact   since: 2026-12-03
+writing: native/src/arch/inkling/model/{model_data.h,prefill.cpp,prefill.h}
+         native/src/arch/inkling/kernels/prefill/{prefill.h,moe.cu,wgemm.cu}
+         native/tests/prefill/{test_moe.cpp,bench_prefill.cu}
+         knowledge/lean-agent-flow/{IN_FLIGHT.md,PROGRESS.md}
+landed:  b64ed49 KV 4/8 + compact hop return; prefill_moe ALL PASS (scatter==merge bitwise).
+next:    GPU rows on supra when free: 3072 + 250k, kv4/8 and compact A/B. BITLOCK failure predates me
+         (reproduced with my files stashed) — not mine to fix.
+gpu:     waiting; qwen35moe bench holds the pair. Per-run flock only.
+aware:   qwen38-gdn-split claims "I3 already 4/4" — HEAD had 3 (verified at 0b4804a); parent check wins.
 ```
 

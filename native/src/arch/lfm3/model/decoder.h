@@ -84,7 +84,7 @@ class Lfm3Decoder {
   void ensure_prefill();
   void prefill_chunk(const std::int32_t* toks, int M);
 
-  static constexpr int kPrefillM = 128;  // 4 chunks @512; MMA tiles of 32, 4× W re-read
+  static constexpr int kPrefillM = 128;  // tiles_m=1 at BX=128: one weight pass per chunk
   void* pws_ = nullptr;
   float *px_ = nullptr, *pn1_ = nullptr, *ph_ = nullptr, *pq_ = nullptr, *pz_ = nullptr, *py_ = nullptr,
         *pgu_ = nullptr, *pact_ = nullptr;
