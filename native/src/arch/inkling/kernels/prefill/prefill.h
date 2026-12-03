@@ -31,6 +31,10 @@ class Gemm {
   Gemm& operator=(const Gemm&) = delete;
   void run(const __nv_bfloat16* A, int lda, const __nv_bfloat16* B, int ldb, void* C, int ldc, bool c_fp32, int M,
            int N, int K, cudaStream_t stream);
+  // cuBLASLt native FP8 E4M3 GEMM (sm_120a, ~3.8x BF16 rate): C[M, N] (bf16, ldc) = Aq[M, K] . Bq[N, K]^T,
+  // FP32 accumulation (FAST_ACCUM=0). Caller scales C by per-row/col scales.
+  void run_fp8(const void* Aq, int lda, const void* Bq, int ldb, __nv_bfloat16* C, int ldc, int M, int N, int K,
+               cudaStream_t stream);
 
  private:
   struct Impl;
@@ -219,6 +223,12 @@ void moe_combine_add_f32(const float* sum0, const float* sum1, int T, __nv_bfloa
 // int32 -> int64 token ids; a negative id (an image token, whose embedding row put_rows replaces) becomes
 // `negative_as`, so the embedding lookup stays inside its table.
 void widen_ids(const int32_t* in, int T, int64_t* out, int32_t negative_as, cudaStream_t stream);
+// Dynamic per-row BF16 -> FP8 E4M3 quantization for native sm_120a FP8 dense GEMMs:
+// xscale[m] = amax_row(m) / 448, xq[m, k] = e4m3(x[m, k] / xscale[m]). K must be a multiple of 8.
+void quant_fp8_rows(const __nv_bfloat16* x, int M, int K, void* xq, float* xscale, cudaStream_t stream);
+// In-place post-scale of FP8 GEMM output: C[m, n] = bf16(C[m, n] * row_scale[m] * col_scale[n]).
+void scale_bf16_rows_cols(__nv_bfloat16* C, int ldc, const float* row_scale, const float* col_scale, int M, int N,
+                          cudaStream_t stream);
 // dst[r] = float(src[r]) for `count` rows of H: precomputed embedding rows (image tokens) over the rows of
 // the embedding block. src bf16 [count, H], dst f32 [count, H].
 void put_rows(const __nv_bfloat16* src, int count, float* dst, cudaStream_t stream);

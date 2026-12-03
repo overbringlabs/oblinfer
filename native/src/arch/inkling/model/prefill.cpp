@@ -107,6 +107,14 @@ HopReturn hop_return_mode() {
   return mode;
 }
 
+bool fp8_dense_prefill() {
+  static const bool on = [] {
+    const char* e = std::getenv("INGINE_PREFILL_FP8_DENSE");
+    return e && e[0] == '1';
+  }();
+  return on;
+}
+
 bool hop_compact() {
   static const bool off = [] {
     const char* e = std::getenv("INGINE_HOP_COMPACT");
@@ -187,8 +195,8 @@ Prefiller::Prefiller(const Weights& w, const Ablation& abl, int max_chunk, cudaS
   gin_ = rel_;
   fpre_ = reinterpret_cast<float*>(down_), gpre_ = fpre_ + C * H;
   wscratch_ = w.dense_fp8 ? bf16(std::max(std::size_t(PROJ_ROWS_FULL) * H, std::size_t(H) * HEADS * HEAD_DIM)) : nullptr;
+  xq_scale_ = w.dense_fp8 ? f32(3 * C) : nullptr;
   ids_ = static_cast<std::int64_t*>(alloc(C * 8));
-  for (auto& b : storage_) b.fill(0);  // e.g. gathered sliding rows past ring + chunk: never keys, kept finite
 
   if (second_ == nullptr) return;
   hop_stream_ = second_->stream;
@@ -447,23 +455,53 @@ void Prefiller::run(State& st, const std::int32_t* tokens, int T, int pos0, floa
 
     // ---- projections (fast.proj_layout): one GEMM for a single input, else per input segment
     const int R = proj_rows(layer.full);
-    const __nv_bfloat16* wp = bf16_rows(layer.wproj);
     const bool single = !layer.full && !msgs;
-    if (single) {
-      gemm_->run(xin_, H, wp, H, proj_, R, false, T, R, H, s);
+    const bool use_fp8 = fp8_dense_prefill() && layer.wproj.fp8() && T >= 64 && (T % 16 == 0);
+    if (use_fp8) {
+      auto* xq = reinterpret_cast<std::uint8_t*>(wscratch_);
+      const auto* wq = static_cast<const std::uint8_t*>(layer.wproj.w.data);
+      const float* ws = f32p(layer.wproj.scale);
+      if (single) {
+        pk::quant_fp8_rows(xin_, T, H, xq, xq_scale_, s);
+        gemm_->run_fp8(xq, H, wq, H, proj_, R, T, R, H, s);
+        pk::scale_bf16_rows_cols(proj_, R, xq_scale_, ws, T, R, s);
+      } else {
+        pk::quant_fp8_rows(xin_, 3 * T, H, xq, xq_scale_, s);
+        struct Part {
+          int begin, end, input;
+        };
+        const Part parts[] = {{SEG_BEGIN[SEG_Q], SEG_BEGIN[SEG_K], 0},
+                              {SEG_BEGIN[SEG_K], SEG_BEGIN[SEG_V], 1},
+                              {SEG_BEGIN[SEG_V], SEG_BEGIN[SEG_K_DYN], 2},
+                              {SEG_BEGIN[SEG_K_DYN], SEG_BEGIN[SEG_V_DYN], 1},
+                              {SEG_BEGIN[SEG_V_DYN], SEG_BEGIN[NUM_SEGS], 2}};
+        for (const Part& part : parts) {
+          if (part.begin >= R) break;
+          const int n = part.end - part.begin;
+          gemm_->run_fp8(xq + std::size_t(part.input) * slab, H, wq + std::size_t(part.begin) * H, H,
+                         proj_ + part.begin, R, T, n, H, s);
+          pk::scale_bf16_rows_cols(proj_ + part.begin, R, xq_scale_ + std::size_t(part.input) * T, ws + part.begin, T,
+                                   n, s);
+        }
+      }
     } else {
-      struct Part {
-        int begin, end, input;
-      };
-      const Part parts[] = {{SEG_BEGIN[SEG_Q], SEG_BEGIN[SEG_K], 0},
-                            {SEG_BEGIN[SEG_K], SEG_BEGIN[SEG_V], 1},
-                            {SEG_BEGIN[SEG_V], SEG_BEGIN[SEG_K_DYN], 2},
-                            {SEG_BEGIN[SEG_K_DYN], SEG_BEGIN[SEG_V_DYN], 1},
-                            {SEG_BEGIN[SEG_V_DYN], SEG_BEGIN[NUM_SEGS], 2}};
-      for (const Part& part : parts) {
-        if (part.begin >= R) break;
-        gemm_->run(xin_ + std::size_t(part.input) * slab, H, wp + std::size_t(part.begin) * H, H, proj_ + part.begin,
-                   R, false, T, part.end - part.begin, H, s);
+      const __nv_bfloat16* wp = bf16_rows(layer.wproj);
+      if (single) {
+        gemm_->run(xin_, H, wp, H, proj_, R, false, T, R, H, s);
+      } else {
+        struct Part {
+          int begin, end, input;
+        };
+        const Part parts[] = {{SEG_BEGIN[SEG_Q], SEG_BEGIN[SEG_K], 0},
+                              {SEG_BEGIN[SEG_K], SEG_BEGIN[SEG_V], 1},
+                              {SEG_BEGIN[SEG_V], SEG_BEGIN[SEG_K_DYN], 2},
+                              {SEG_BEGIN[SEG_K_DYN], SEG_BEGIN[SEG_V_DYN], 1},
+                              {SEG_BEGIN[SEG_V_DYN], SEG_BEGIN[NUM_SEGS], 2}};
+        for (const Part& part : parts) {
+          if (part.begin >= R) break;
+          gemm_->run(xin_ + std::size_t(part.input) * slab, H, wp + std::size_t(part.begin) * H, H, proj_ + part.begin,
+                     R, false, T, part.end - part.begin, H, s);
+        }
       }
     }
 
@@ -520,8 +558,15 @@ void Prefiller::run(State& st, const std::int32_t* tokens, int T, int pos0, floa
     }
 
     // ---- output projection + post-attention conv
-    const __nv_bfloat16* wo = bf16_rows(layer.wo);
-    gemm_->run(attn_out_, HEADS * HEAD_DIM, wo, HEADS * HEAD_DIM, wo_out_, H, false, T, H, HEADS * HEAD_DIM, s);
+    if (fp8_dense_prefill() && layer.wo.fp8() && T >= 64 && (T % 16 == 0)) {
+      auto* xq = reinterpret_cast<std::uint8_t*>(wscratch_);
+      pk::quant_fp8_rows(attn_out_, T, HEADS * HEAD_DIM, xq, xq_scale_, s);
+      gemm_->run_fp8(xq, HEADS * HEAD_DIM, layer.wo.w.data, HEADS * HEAD_DIM, wo_out_, H, T, H, HEADS * HEAD_DIM, s);
+      pk::scale_bf16_rows_cols(wo_out_, H, xq_scale_, f32p(layer.wo.scale), T, H, s);
+    } else {
+      const __nv_bfloat16* wo = bf16_rows(layer.wo);
+      gemm_->run(attn_out_, HEADS * HEAD_DIM, wo, HEADS * HEAD_DIM, wo_out_, H, false, T, H, HEADS * HEAD_DIM, s);
+    }
     pk::static_conv(wo_out_, H, T, H, f32p(layer.attn_conv), st.conv_attn_at(v), y_, s);
     pk::conv_state_update(st.conv_attn_at(v), wo_out_, H, T, H, s);
 

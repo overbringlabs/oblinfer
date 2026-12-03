@@ -496,6 +496,70 @@ __global__ void __launch_bounds__(256) head_kernel(const uint16_t* __restrict__ 
   if (lane == 0) out[v] = tanhf(round_bf16(acc) * (1.f / 30.f)) * 30.f;
 }
 
+// Per-row dynamic BF16 -> FP8 E4M3 quantization: one CTA (256 threads) per row, uint4 (8 bf16) per step.
+__global__ void __launch_bounds__(256) quant_fp8_rows_kernel(const uint16_t* __restrict__ x, int K,
+                                                             uint8_t* __restrict__ xq, float* __restrict__ xscale) {
+  const int m = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+  const uint16_t* row = x + size_t(m) * K;
+  float amax = 0.f;
+  for (int k = tid * 8; k < K; k += 256 * 8) {
+    const uint4 u = *reinterpret_cast<const uint4*>(row + k);
+    const uint32_t w[4] = {u.x, u.y, u.z, u.w};
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      amax = fmaxf(amax, fabsf(bf_lo(w[i])));
+      amax = fmaxf(amax, fabsf(bf_hi(w[i])));
+    }
+  }
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+  __shared__ float sm[8];
+  if (lane == 0) sm[warp] = amax;
+  __syncthreads();
+  if (warp == 0) {
+    amax = lane < 8 ? sm[lane] : 0.f;
+#pragma unroll
+    for (int o = 4; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+    if (lane == 0) {
+      sm[0] = amax > 0.f ? amax * (1.f / 448.f) : 1.f;
+      sm[1] = amax > 0.f ? 448.f / amax : 0.f;
+      xscale[m] = sm[0];
+    }
+  }
+  __syncthreads();
+  const float inv = sm[1];
+  uint8_t* dst = xq + size_t(m) * K;
+  for (int k = tid * 8; k < K; k += 256 * 8) {
+    const uint4 u = *reinterpret_cast<const uint4*>(row + k);
+    const uint32_t w[4] = {u.x, u.y, u.z, u.w};
+    uint2 q;
+    q.x = uint32_t(f2e4m3(bf_lo(w[0]) * inv)) | (uint32_t(f2e4m3(bf_hi(w[0]) * inv)) << 8) |
+          (uint32_t(f2e4m3(bf_lo(w[1]) * inv)) << 16) | (uint32_t(f2e4m3(bf_hi(w[1]) * inv)) << 24);
+    q.y = uint32_t(f2e4m3(bf_lo(w[2]) * inv)) | (uint32_t(f2e4m3(bf_hi(w[2]) * inv)) << 8) |
+          (uint32_t(f2e4m3(bf_lo(w[3]) * inv)) << 16) | (uint32_t(f2e4m3(bf_hi(w[3]) * inv)) << 24);
+    *reinterpret_cast<uint2*>(dst + k) = q;
+  }
+}
+
+// In-place post-scale of FP8 GEMM BF16 output: C[m, n] = bf16(C[m, n] * row_scale[m] * col_scale[n]).
+__global__ void __launch_bounds__(256) scale_bf16_rows_cols_kernel(uint16_t* __restrict__ C, int ldc,
+                                                                   const float* __restrict__ rs,
+                                                                   const float* __restrict__ cs, int M, int N) {
+  const int m = blockIdx.y;
+  const int n = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
+  if (m >= M || n >= N) return;
+  const float r = __ldg(rs + m);
+  uint16_t* p = C + size_t(m) * ldc + n;
+  if (n + 4 <= N) {
+    const uint2 u = *reinterpret_cast<const uint2*>(p);
+    const float4 s = *reinterpret_cast<const float4*>(cs + n);
+    *reinterpret_cast<uint2*>(p) = make_uint2(pack_bf16x2(bf_lo(u.x) * (r * s.x), bf_hi(u.x) * (r * s.y)),
+                                              pack_bf16x2(bf_lo(u.y) * (r * s.z), bf_hi(u.y) * (r * s.w)));
+  } else {
+    for (int j = 0; j < 4 && n + j < N; ++j) p[j] = f2bf_bits(bf2f(p[j]) * (r * __ldg(cs + n + j)));
+  }
+}
+
 }  // namespace
 
 void attn_prep(const AttnPrepParams& p, cudaStream_t stream) {
@@ -559,6 +623,19 @@ void head_logits(const __nv_bfloat16* x, const void* w, const float* scale, int 
   const auto* xs = reinterpret_cast<const uint16_t*>(x);
   if (scale) head_kernel<true><<<(V + 7) / 8, 256, 0, stream>>>(xs, w, scale, V, out);
   else head_kernel<false><<<(V + 7) / 8, 256, 0, stream>>>(xs, w, scale, V, out);
+}
+
+void quant_fp8_rows(const __nv_bfloat16* x, int M, int K, void* xq, float* xscale, cudaStream_t stream) {
+  if (K % 8 != 0) throw std::invalid_argument("quant_fp8_rows: K must be a multiple of 8");
+  quant_fp8_rows_kernel<<<M, 256, 0, stream>>>(reinterpret_cast<const uint16_t*>(x), K, static_cast<uint8_t*>(xq),
+                                               xscale);
+}
+
+void scale_bf16_rows_cols(__nv_bfloat16* C, int ldc, const float* row_scale, const float* col_scale, int M, int N,
+                          cudaStream_t stream) {
+  const dim3 grid(((N + 3) / 4 + 255) / 256, M);
+  scale_bf16_rows_cols_kernel<<<grid, 256, 0, stream>>>(reinterpret_cast<uint16_t*>(C), ldc, row_scale, col_scale, M,
+                                                        N);
 }
 
 }  // namespace ingine::kernels::prefill

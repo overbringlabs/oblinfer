@@ -323,6 +323,54 @@ bool test_gemm(Rng& rng) {
     }
   bool ok = check_close("gemm bf16 out", got_b, ref_b, 4e-3, 1e-5);
   ok &= check_close("gemm fp32 out", got_f, ref_f, 1e-5, 1e-5);
+
+  // Native sm_120a FP8 GEMM (quant_fp8_rows + run_fp8 + scale_bf16_rows_cols) vs FP64 oracle
+  const int FM = 64, FN = 256, FK = 2304;
+  const auto FA = rand_bf16(rng, size_t(FM) * FK, 1.0);
+  std::vector<uint8_t> FBq(size_t(FN) * FK);
+  std::vector<float> FBs(FN);
+  std::vector<double> FBref(size_t(FN) * FK);
+  for (int n = 0; n < FN; ++n) {
+    FBs[n] = float(rng.uniform(0.001, 0.005));
+    for (int k = 0; k < FK; ++k) {
+      FBq[size_t(n) * FK + k] = e4m3_bits(float(rng.normal() * 20));
+      FBref[size_t(n) * FK + k] = double(e4m3_to_float(FBq[size_t(n) * FK + k])) * FBs[n];
+    }
+  }
+  DeviceArray<uint16_t> dFA(FA), dFC(size_t(FM) * FN);
+  DeviceArray<uint8_t> dFAq(size_t(FM) * FK), dFBq(FBq);
+  DeviceArray<float> dFAs(FM), dFBs(FBs);
+  pk::quant_fp8_rows(reinterpret_cast<const __nv_bfloat16*>(dFA.get()), FM, FK, dFAq.get(), dFAs.get(), nullptr);
+  gemm.run_fp8(dFAq.get(), FK, dFBq.get(), FK, reinterpret_cast<__nv_bfloat16*>(dFC.get()), FN, FM, FN, FK, nullptr);
+  pk::scale_bf16_rows_cols(reinterpret_cast<__nv_bfloat16*>(dFC.get()), FN, dFAs.get(), dFBs.get(), FM, FN, nullptr);
+  INGINE_TEST_CUDA(cudaDeviceSynchronize());
+  const auto gfc = dFC.download();
+  const auto gfaq = dFAq.download();
+  const auto gfas = dFAs.download();
+  std::vector<float> got_fp8;
+  std::vector<double> ref_fp8_q, ref_fp8_raw;
+  for (int m = 0; m < FM; ++m)
+    for (int n = 0; n < FN; ++n) {
+      double acc_q = 0, acc_raw = 0;
+      for (int k = 0; k < FK; ++k) {
+        acc_q += double(e4m3_to_float(gfaq[size_t(m) * FK + k])) * double(gfas[m]) * FBref[size_t(n) * FK + k];
+        acc_raw += double(bf16_val(FA[size_t(m) * FK + k])) * FBref[size_t(n) * FK + k];
+      }
+      ref_fp8_q.push_back(acc_q);
+      ref_fp8_raw.push_back(acc_raw);
+      got_fp8.push_back(bf16_val(gfc[size_t(m) * FN + n]));
+    }
+  // Exact math check against quantized-A FP64 oracle (two BF16 roundings: cuBLASLt out + scale -> <= 1 BF16 ULP = 7.8e-3)
+  ok &= check_close("gemm fp8 vs quant-A oracle", got_fp8, ref_fp8_q, 8e-3, 1e-4);
+  double sq_err = 0, sq_ref = 0;
+  for (size_t i = 0; i < got_fp8.size(); ++i) {
+    const double d = double(got_fp8[i]) - ref_fp8_raw[i];
+    sq_err += d * d;
+    sq_ref += ref_fp8_raw[i] * ref_fp8_raw[i];
+  }
+  const double rel_rms = std::sqrt(sq_err / sq_ref);
+  std::printf("%s gemm fp8 e4m3 rel_rms=%.4f\n", rel_rms < 0.05 ? "PASS" : "FAIL", rel_rms);
+  ok &= rel_rms < 0.05;
   return ok;
 }
 
