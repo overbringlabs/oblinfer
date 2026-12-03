@@ -37,4 +37,9 @@ Prefill 3072, nsys `--delay=11 --duration=20`: **2405 tok/s** (nsys tax vs 2568)
 of exactly 113,246,208 B (`T*8*H*2`). D2H 3.90 ms avg on GPU1, H2D 3.93 ms on GPU0, back-to-back.
 The two x8 links run sequentially. Sub-batch so GPU1→host overlaps host→GPU0.
 
-CS=16: abort. Decode graph-trace: abort. Cards released. Logs `/tmp/inkling-nsys/`.
+CS=16: abort. Decode graph-trace: abort.
+
+## Shipped 2026-12-03: hop-return sub-batch (default 8, `INGINE_HOP_PARTS`)
+
+3072 median of 3 process runs: parts=1 **2979** / parts=4 **3151** / parts=8 **3190** tok/s.
+250k: parts=1 **2572** / parts=8 **2722** (+5.8% pp). Decode unchanged (334 vs 335).

@@ -21,6 +21,7 @@
 #include "kernels/prefill/prefill.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -74,6 +75,18 @@ struct BindDevice {
  private:
   int saved = 0;
 };
+
+// Slices of the 64/64 per-slot hop return so GPU1→host D2H overlaps host→GPU0 H2D (two x8 links).
+// nsys 2026-12-03: 48×113 MB ran back-to-back, 1% overlap with GPU0 compute. Default 8; 1 = old path.
+int hop_parts(int T) {
+  static const int forced = [] {
+    const char* e = std::getenv("INGINE_HOP_PARTS");
+    const int v = e ? std::atoi(e) : 0;
+    return v >= 1 && v <= 8 ? v : 0;
+  }();
+  const int n = forced ? forced : 8;
+  return std::max(1, std::min(n, T));
+}
 
 const float* f32p(const Tensor& t) { return static_cast<const float*>(t.data); }
 const __nv_bfloat16* bf16p(const Tensor& t) { return static_cast<const __nv_bfloat16*>(t.data); }
@@ -161,6 +174,7 @@ Prefiller::Prefiller(const Weights& w, const Ablation& abl, int max_chunk, cudaS
     hop_work_ = MappedHostBuffer(4 + std::size_t(tiles_capacity_) * sizeof(int4) + 3 * C * TOP_K * 4);
     const BindDevice bind(second_->device);
     CUDA_CHECK(cudaEventCreateWithFlags(&hop_back_, cudaEventDisableTiming));
+    for (cudaEvent_t& e : hop_part_) CUDA_CHECK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
     hop_hi_.device = second_->device;
     hop_hi_.buffers.emplace_back(C * H * 2);                        // xm
     hop_hi_.buffers.emplace_back(4);                                // tiles_n
@@ -209,6 +223,8 @@ Prefiller::~Prefiller() {
   {
     const BindDevice bind(second_->device);  // the second device's events and storage
     if (hop_back_) (void)cudaEventDestroy(hop_back_);
+    for (cudaEvent_t& e : hop_part_)
+      if (e) (void)cudaEventDestroy(e);
     if (kv_loaded_) (void)cudaEventDestroy(kv_loaded_);
     if (kv_back_) (void)cudaEventDestroy(kv_back_);
     hop_hi_.release();
@@ -582,12 +598,14 @@ void Prefiller::expert_split_hop(const Experts& ex, int T, cudaStream_t stream) 
   // (the tile and expert-sorted pair lists) and xm go over; the second device's per-pair rows come back and
   // moe_rows_merge writes them into this device's, in place. moe_combine then sums the 8 slots in order here,
   // so the chunk is bit-identical to the one-device path. The kernels skip tiles of the other shard.
+  // The 113 MB/visit row return is sliced (default 8) so GPU1→host D2H overlaps host→GPU0 H2D.
   if (second_ == nullptr) throw std::logic_error("expert_split_hop: this Prefiller has no second device");
   const int split = ex.split, there = EXPERTS - split;
   const int fmt = ex.fmt == ExpertFormat::NVFP4 ? 0 : 1;
   const std::size_t xb = std::size_t(T) * H * 2, pb = std::size_t(T) * TOP_K * 4;
   const std::size_t tb = std::size_t(tiles_capacity_) * sizeof(int4);
-  const std::size_t rb = std::size_t(T) * TOP_K * H * 2;
+  const int parts = hop_parts(T);
+  const std::size_t rowb = std::size_t(TOP_K) * H * 2;
   char* work = static_cast<char*>(hop_work_.data());
   char* pair_token = work + 4 + tb;
   char* pair_dst = pair_token + pb;
@@ -621,8 +639,15 @@ void Prefiller::expert_split_hop(const Experts& ex, int T, cudaStream_t stream) 
                              ex.w2_hi.data, ex.w2_scale_hi.data, f32p(ex.w2_factor_hi)};
     pk::moe_gate_up(me1, x1, T, work1, act1, hop_stream_);
     pk::moe_down(me1, act1, T, work1, rows1, hop_stream_);
-    CUDA_CHECK(cudaMemcpyAsync(hop_rows_.data(), rows1, rb, cudaMemcpyDeviceToHost, hop_stream_));
-    CUDA_CHECK(cudaEventRecord(hop_back_, hop_stream_));
+    auto* rows1b = reinterpret_cast<char*>(rows1);
+    auto* hostb = static_cast<char*>(hop_rows_.data());
+    for (int p = 0; p < parts; ++p) {
+      const int t0 = (T * p) / parts, n = (T * (p + 1)) / parts - t0;
+      if (n == 0) continue;
+      CUDA_CHECK(cudaMemcpyAsync(hostb + std::size_t(t0) * rowb, rows1b + std::size_t(t0) * rowb, n * rowb,
+                                 cudaMemcpyDeviceToHost, hop_stream_));
+      CUDA_CHECK(cudaEventRecord(hop_part_[p], hop_stream_));
+    }
   }
   // this device's half runs while the second device's does
   {
@@ -632,8 +657,17 @@ void Prefiller::expert_split_hop(const Experts& ex, int T, cudaStream_t stream) 
     pk::moe_gate_up(me0, xm_, T, work0, act_, stream);
     pk::moe_down(me0, act_, T, work0, down_, stream);
   }
-  CUDA_CHECK(cudaStreamWaitEvent(stream, hop_back_, 0));
-  CUDA_CHECK(cudaMemcpyAsync(hop_rows0_.p, hop_rows_.data(), rb, cudaMemcpyHostToDevice, stream));
+  {
+    auto* hostb = static_cast<char*>(hop_rows_.data());
+    auto* dst = static_cast<char*>(hop_rows0_.p);
+    for (int p = 0; p < parts; ++p) {
+      const int t0 = (T * p) / parts, n = (T * (p + 1)) / parts - t0;
+      if (n == 0) continue;
+      CUDA_CHECK(cudaStreamWaitEvent(stream, hop_part_[p], 0));
+      CUDA_CHECK(cudaMemcpyAsync(dst + std::size_t(t0) * rowb, hostb + std::size_t(t0) * rowb, n * rowb,
+                                 cudaMemcpyHostToDevice, stream));
+    }
+  }
   pk::moe_rows_merge(down_, static_cast<const __nv_bfloat16*>(hop_rows0_.p), idx_, T, split, stream);
   pk::moe_combine(down_, wts_, T, moe_sum_, stream);
 }

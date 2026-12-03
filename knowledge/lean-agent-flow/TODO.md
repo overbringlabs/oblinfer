@@ -39,7 +39,7 @@ question: What is pending
 | **GDN split ship bar (qwen38)** | 🟡 | C DONE: shallow windows bitwise-clean (+7.6..7.8%), deep windows re-roll the existing tie-class (0.003/0.12 vs default's own 0.037/0.23 at the same slots). Measured verdict A (hold opt-in, half 4 next); Isaak confirms or overrides for B. | `todo/20261203_gdn-split-ship-bar.md` |
 
 | **inkling EP verify switch** | ⚪ | FAIL: switch instantiate SIGSEGV (L-20261202-03). Depth 316.3 @250k held. Reopen only with a CUDA graph recipe that instantiates. | `todo/20261202_inkling-ep-verify-switch.md` |
-| **inkling leftover nsys** | ⚪ | MEASURED: hop return exposed (48×113 MB). CS=16 dead. Unpark on GO to code D2H‖H2D sub-batch. | `todo/20261203_inkling-perf-nsys.md` |
+| **inkling leftover nsys** | ⚪ | CLOSED: hop-return sub-batch default 8, +5.8% pp @250k (2572→2722). CS=16 still dead. | `todo/20261203_inkling-perf-nsys.md` |
 
 ## Phase B of the speed push (2026-11-26)
 

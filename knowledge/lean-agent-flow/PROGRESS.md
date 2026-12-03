@@ -29,6 +29,8 @@ get here".
 
 ## Last completed
 
+- 2026-12-03: `inkling` **hop-return sub-batch shipped** (default 8, `INGINE_HOP_PARTS`). 3072
+  median 2979→3190; **250k 2572→2722 tok/s (+5.8% pp)**; decode flat. Isolated `ob-ink-ep` bench.
 - 2026-12-03: `lfm3` **cp.async MMA double-buffer** (agent lfm3-beat-llama). extra-id 34034=34034, ids 64/64. pp512 **2478 tok/s** (was 1807). Microbench M=32 103k→154k tok-equiv. BY=128 killed.
 
 - 2026-12-03: `inkling` **leftover nsys CLOSED** (T-20261203-01). Prefill hop return **on the

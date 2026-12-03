@@ -114,6 +114,9 @@ class Prefiller {
   cudaStream_t hop_stream_ = nullptr;  // the second device's compute stream
   cudaEvent_t hop_ready_ = nullptr;    // recorded on `stream` (device 0), waited on hop_stream_
   cudaEvent_t hop_back_ = nullptr;     // recorded on hop_stream_ (device 1), waited on `stream`
+  // 64/64 hop-return slices (D2H on GPU1 overlapping H2D on GPU0). Created only for a shard.
+  static constexpr int kMaxHopParts = 8;
+  std::array<cudaEvent_t, kMaxHopParts> hop_part_{};
   MappedHostBuffer hop_x_, hop_work_, hop_sum_;  // pinned staging: xm and the work lists out; the rows back
   MappedHostBuffer hop_rows_;  // the 64/64 split's per-slot rows back (sized for the whole chunk)
   DeviceBuffer hop_rows0_;     // ... as they land on this device
