@@ -327,4 +327,115 @@ cudaError_t attn_decode_m(const float* qkv, int q_stride, const float* kc, const
   return cudaGetLastError();
 }
 
+// 8 queries × 4 Q-heads of one GQA group. One KV tile serves all 32 (query, head) pairs.
+__global__ void attn_prefill_mq_kernel(const float* __restrict__ qkv, int q_stride, const float* __restrict__ kc,
+                                       const float* __restrict__ vc, const int* __restrict__ pos_m, int M,
+                                       int ring_size, float* __restrict__ y, int y_stride) {
+  constexpr int kQ = 8;
+  constexpr int kQH = HEADS / KV_HEADS;  // 4
+  constexpr int kTile = 32;
+  constexpr float kScale = 0.08838834764831845f;
+  const int kvb = blockIdx.x;
+  const int q0 = blockIdx.y * kQ;
+  const int warp = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int qi = q0 + warp;
+
+  __shared__ float ksm[kTile * HEAD_DIM];
+  __shared__ float vsm[kTile * HEAD_DIM];
+  __shared__ int tlo_s[kQ];
+  __shared__ int thi_s[kQ];
+
+  float ql[kQH][4];
+  int p = -1;
+  int t_begin = 0;
+  if (qi < M) {
+    p = pos_m[qi];
+    t_begin = ring_size ? (p - ring_size + 1 > 0 ? p - ring_size + 1 : 0) : 0;
+    const float* q = qkv + std::size_t(qi) * q_stride;
+#pragma unroll
+    for (int qh = 0; qh < kQH; ++qh) {
+      const int h = kvb * kQH + qh;
+#pragma unroll
+      for (int j = 0; j < 4; ++j) ql[qh][j] = q[h * HEAD_DIM + lane + j * 32];
+    }
+  }
+  if (lane == 0) {
+    tlo_s[warp] = qi < M ? t_begin : 0x7fffffff;
+    thi_s[warp] = qi < M ? p : -1;
+  }
+  __syncthreads();
+  int t0 = tlo_s[0];
+  int t1 = thi_s[0];
+#pragma unroll
+  for (int i = 1; i < kQ; ++i) {
+    t0 = t0 < tlo_s[i] ? t0 : tlo_s[i];
+    t1 = t1 > thi_s[i] ? t1 : thi_s[i];
+  }
+
+  float mv[kQH], ln[kQH], o[kQH][4];
+#pragma unroll
+  for (int qh = 0; qh < kQH; ++qh) {
+    mv[qh] = -INFINITY;
+    ln[qh] = 0.f;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) o[qh][j] = 0.f;
+  }
+
+  for (int tb = t0; tb <= t1; tb += kTile) {
+    const int n = (t1 + 1 - tb < kTile) ? (t1 + 1 - tb) : kTile;
+    for (int i = threadIdx.x; i < n * HEAD_DIM; i += blockDim.x) {
+      const int tt = i / HEAD_DIM;
+      const int d = i - tt * HEAD_DIM;
+      const int row = ring_size ? ((tb + tt) % ring_size) : (tb + tt);
+      const std::size_t base = (std::size_t(row) * KV_HEADS + kvb) * HEAD_DIM + d;
+      ksm[tt * HEAD_DIM + d] = kc[base];
+      vsm[tt * HEAD_DIM + d] = vc[base];
+    }
+    __syncthreads();
+    if (qi < M) {
+#pragma unroll
+      for (int qh = 0; qh < kQH; ++qh) {
+        for (int tt = 0; tt < n; ++tt) {
+          const int t = tb + tt;
+          if (t < t_begin || t > p) continue;
+          float part = 0.f;
+#pragma unroll
+          for (int j = 0; j < 4; ++j) part += ql[qh][j] * ksm[tt * HEAD_DIM + lane + j * 32];
+          for (int off = 16; off > 0; off >>= 1) part += __shfl_down_sync(0xffffffffu, part, off);
+          const float sc = __shfl_sync(0xffffffffu, part, 0) * kScale;
+          const float m_new = sc > mv[qh] ? sc : mv[qh];
+          const float corr = expf(mv[qh] - m_new);
+          const float w = expf(sc - m_new);
+          ln[qh] = ln[qh] * corr + w;
+          mv[qh] = m_new;
+#pragma unroll
+          for (int j = 0; j < 4; ++j) o[qh][j] = o[qh][j] * corr + w * vsm[tt * HEAD_DIM + lane + j * 32];
+        }
+      }
+    }
+    __syncthreads();
+  }
+
+  if (qi < M) {
+    const float* gate = qkv + std::size_t(qi) * q_stride + G_OFF;
+#pragma unroll
+    for (int qh = 0; qh < kQH; ++qh) {
+      const int h = kvb * kQH + qh;
+      const float g = 1.0f / (1.0f + expf(-gate[h]));
+#pragma unroll
+      for (int j = 0; j < 4; ++j)
+        y[std::size_t(qi) * y_stride + h * HEAD_DIM + lane + j * 32] = (o[qh][j] / ln[qh]) * g;
+    }
+  }
+}
+
+cudaError_t attn_prefill_m(const float* qkv, int q_stride, const float* kc, const float* vc, const int* pos_m,
+                           int M, int ring_size, float* y, int y_stride, cudaStream_t stream) {
+  if (M < 1) return cudaErrorInvalidValue;
+  dim3 grid(KV_HEADS, (M + 7) / 8);
+  attn_prefill_mq_kernel<<<grid, 256, 0, stream>>>(qkv, q_stride, kc, vc, pos_m, M, ring_size, y, y_stride);
+  return cudaGetLastError();
+}
+
 } // namespace ingine::arch::lfm3

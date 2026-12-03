@@ -460,8 +460,8 @@ void Lfm3Decoder::prefill_chunk(const std::int32_t* toks, int M) {
                             swa ? theta_scale_swa() : theta_scale_full(), EPS, d_pos_, M, swa ? SWA_WINDOW : 0,
                             k_base(slot), v_base(slot), s_) != cudaSuccess)
         throw std::runtime_error("lfm3 prefill: rope");
-      if (attn_decode_m(pq_, QKV_ROWS, k_base(slot), v_base(slot), d_pos_, M, swa ? SWA_WINDOW : 0, psm_, psl_,
-                        pso_, maxch_, py_, HIDDEN, s_) != cudaSuccess)
+      if (attn_prefill_m(pq_, QKV_ROWS, k_base(slot), v_base(slot), d_pos_, M, swa ? SWA_WINDOW : 0, py_, HIDDEN,
+                         s_) != cudaSuccess)
         throw std::runtime_error("lfm3 prefill: attn");
       gemm(w_.at(Role::AttnO, l), py_, ph_, M);
     }

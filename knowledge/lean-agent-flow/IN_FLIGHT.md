@@ -35,8 +35,8 @@ writing: native/src/arch/lfm3/kernels/attn/attn.cu
          native/src/arch/lfm3/model/decoder.cu
          knowledge/lean-agent-flow/plans/20261203_lfm3-beat-llamacpp.md
          knowledge/lean-agent-flow/IN_FLIGHT.md
-released: cp.async MMA 1807→2478; kPrefillM=128 →2576, extra-id ok
-next:    PP: 8 queries share one KV smem load (same head). Desktop on GPU0.
+released: GQA prefill attn 2576→2673 extra-id ok; MMA still 80% of pp
+next:    PP: MMA GB/s (ldmatrix). K=256 killed. TG: qonce 70% of decode nsys. Desktop on GPU0.
 aware:   qwen35moe holds decoder.cu/h + test_qwen35moe_bench.cpp — foreign.
 gpu-window: turbo GPU0+GPU1, per-run, two cards in parallel
 ```

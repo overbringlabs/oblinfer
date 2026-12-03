@@ -57,6 +57,8 @@ nsys, not as 4.4 ms closers on paper.
 | 15 | MMA BY=128 × 512 thr | q8_gemv.cu | 13 | KILL. M=32 103k→73k tok-equiv (reg/occupancy). |
 | 16 | cp.async double-buffer W | q8_gemv.cu | 13 | DONE. M=32 103k→154k tok-equiv. extra-id ok, ids 64/64. pp512 **2478 tok/s** (was 1807). |
 | 17 | kPrefillM=128 | decoder.h | 16 | DONE. extra-id ok. pp512 **2576 tok/s** (was 2478). |
+| 18 | Prefill attn: 8 queries × 4 GQA heads share KV tiles | attn.cu | 17 | DONE. extra-id ok. pp512 **2673 tok/s**. nsys: MMA 80% of pp (153 ms), this attn 10 ms. |
+| 19 | MMA K-stage 256 | q8_gemv.cu | 16 | KILL. M=32 154k→112k tok-equiv. |
 
 ## Step 2–3 numbers (2026-12-03, GPU0, mem 13801 MHz P1)
 

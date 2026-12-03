@@ -48,6 +48,9 @@ cudaError_t norm_rope_store_m(float* qkv, int q_stride, const float* qn, const f
 cudaError_t attn_decode_m(const float* qkv, int q_stride, const float* kc, const float* vc, const int* pos_m,
                           int M, int ring_size, float* scratch_m, float* scratch_l, float* scratch_o,
                           int max_chunks, float* y, int y_stride, cudaStream_t stream);
+// Prefill: 8 queries of one head share each KV row in smem. No split-K scratch.
+cudaError_t attn_prefill_m(const float* qkv, int q_stride, const float* kc, const float* vc, const int* pos_m,
+                           int M, int ring_size, float* y, int y_stride, cudaStream_t stream);
 
 inline constexpr int ATTN_CHUNK = 1024;  // positions per split chunk (70-SM fill at depth)
 
