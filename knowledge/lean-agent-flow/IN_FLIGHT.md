@@ -6,6 +6,20 @@ A claim older than ~15 minutes with no matching fresh write is stale — delete 
 This file is a whiteboard, not a ledger.
 
 ```
+## agent: vision-impl   since: 2026-12-04T~now (plan P-20261204-01, order: qwen35moe -> qwen38 -> inkling)
+writing: tools/qwen3vl_vision_oracle.py
+         native/include/ingine/generator.h, native/src/image/**, native/src/text/chat.cpp,
+         native/src/serve/**, native/apps/serve/main.cpp, tools/vision_smoke.py,
+         native/src/vision/qwen3vl/** (new lib), native/CMakeLists.txt, native/tests/**
+         native/src/arch/qwen35moe/** (uploader/decoder/prefill/mtp/generator/model_data),
+         later: native/src/arch/qwen38/**, native/src/arch/inkling/model/vision.*, generator.cpp,
+         runtime-manifest.json (only at Gate 1 green)
+next:    Phase 0 oracle -> Phase 2 shared serving -> Phase 3 qwen3vl lib -> Phase 4 qwen35moe gate
+aware:   qwen35moe-p1-remnant block is stale (2026-12-03); nemotron_h decoder.cu dirty = foreign, untouched.
+gpu-window: supra build+gates per-run via /tmp/gpu-run.sh; turbo for qwen38 later; FIFO.
+```
+
+```
 ## agent: qwen35moe-chunk512-remtest   released 2026-12-03 ~18:30Z
 DONE. Audit item (B) = REAL GAIN. Layer mode: chunk 512 vs 256 -> pp +6.4% @258048 / +16% @32768 (f16),
 +7.4% / +19% (fp8); 512+fp8 = 3264 tok/s @258048 (+10.2% over today's 2962 control). Decode unchanged
@@ -123,7 +137,7 @@ allocate, wait for it to go rather than competing — and never kill it.
 ```
 
 ```
-## agent: nemotron-h-spec-design   since: 2026-12-01T12:46Z (updated 2026-12-02T0xZ)
+## agent: nemotron-h-spec-design   since: 2026-12-01T12:46Z (updated 2026-12-04T01:2xZ)
 writing: knowledge/lean-agent-flow/plans/20261201_nemotron_h-spec-design.md (approved, committed 5678dae)
          + knowledge/lean-agent-flow/plans/20261201_nemotron_h-spec.plan.md (committed 9bdf719)
          + this claim block. No GPU, no benchmarks.
@@ -134,8 +148,10 @@ done:    alignment fix committed 36f357f: generator anchors the draft block on t
          understated drafts by the block width, so prior ingine acceptance ratios are inflated);
          NEMOTRON_H_SPEC_TRACE writes one JSONL line per round; rows carry prompt_source/prompt_comparable.
          Trace analyser committed 44d94fc (spec_trace.py: same-index vs one-ahead offset verdict, --selftest).
-next:    blocked on Isaak's GPU greenlight for one 1k spec row (Task 2 of the plan). Context-window work (Task 3)
-         stays unwritten until that row's acceptance is known.
+next:    GPU row attempted 2026-12-04 on turbo: llama-swap reloaded inkling within seconds of an unload, so the
+         1k spec row OOMs (no fault in our code). Needs a real window. Landed instead: NEMOTRON_H_CHUNK_TIME stage
+         timer (eab005f) and plans/20261204_nemotron_h-pp-tg-levers.md (port map from the three Neon packs;
+         MoE prefill = host-loop per-token GEMV, Mamba prefill = serial per token -> batching buys nothing).
 aware:   qwen35moe, qwen38 and lfm3 blocks are foreign and untouched; llama-swap outranks; GPU dark.
 ```
 
