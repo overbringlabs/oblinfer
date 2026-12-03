@@ -232,6 +232,19 @@ config.yaml descriptions carry informal priors (dspark entry "pp 29/tg 59", maya
 — v2 measures the real cells; priors stay footnotes until measured.
 
 ### I1 compaction design (pre-implementation; sources read: prefill.cpp:565-602, moe.cu:645-651, moe.h:52-58)
+**SUPERSEDED 2026-12-03 ~17:0x — ALREADY SHIPPED BY COLLEAGUE COMMIT b64ed49** ("inkling: KV 4/8
+split; compact 64/64 hop return", 13:58, i.e. while the reviews ran): hop_compact() default ON
+(INGINE_HOP_COMPACT=0 keeps the full return for A/B), moe_rows_scatter returns only the owned-pair
+SUFFIX (rank_base = offs_split from the router's prefix sums; rowb = H*2 per pair). My design note
+re-derived existing code — grep-before-build lesson banked (L-20261203-03, together with the
+mirror-tree build-provenance trap: ob-ink-ep/native/build actually compiles /home/tisaak/work/
+ob-ingine; the engine rows now run from a FRESH build-h4 configured from ob-ink-ep itself).
+Consequence for the table above: the banked 2722/316.3 rows are PRE-b64ed49 (3/8 kv, full return);
+the re-run chain (eng_forced/free/synth + nsys lap, queued, idle-gated) measures the SAME TEXT on
+current head - expected to beat the banked figures; I1's modeled +11-18% and I3's +5-12% become
+measurable uplift against the same bar cells, not open work.
+
+### (archived design note)
 The hop returns the FULL rows1 slab (rowb = TOP_K*H*2 = 8 slots/token) D2H->H2D, but GPU1 only fills
 slots whose expert >= split (merge skips the rest via ebase; rows are laid out in EXPERT-SORTED pair
 order) -> owned pairs form a contiguous SUFFIX of the sorted run. Plan (bitwise by construction:

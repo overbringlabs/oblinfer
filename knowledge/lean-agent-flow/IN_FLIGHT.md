@@ -6,22 +6,28 @@ A claim older than ~15 minutes with no matching fresh write is stale — delete 
 This file is a whiteboard, not a ledger.
 
 ```
-## agent: qwen35moe-p5a   since: 2026-12-03T~14:4xZ (updated after the opcode gate)
-writing: /tmp/fp8mma_probe.cu (supra + local) — standalone P5a opcode gate, no repo file yet
-         next write-set if the gate passes: native/src/arch/qwen35moe/kernels/prefill/prefill_tile.cuh,
-         prefill_gemm.{cu,h}, native/src/arch/qwen35moe/model/placement.cpp,
+## agent: qwen35moe-p5a   since: 2026-12-03T~14:4xZ (updated 15:3xZ — gate PASSED, ladder queued)
+writing: native/src/arch/qwen35moe/kernels/prefill/{prefill_tile.cuh,prefill_gemm.cu,prefill_gemm.h},
+         native/src/arch/qwen35moe/model/{placement.cpp,uploader.cpp,decoder.cu,decoder.h},
          native/tests/kernels/{test_qwen35moe_prefill_gemm.cpp,bench_prefill_gemm.cu},
-         native/tests/model/test_qwen35moe_bench.cpp (only a flag read),
+         native/tests/model/test_qwen35moe_bench.cpp,
          knowledge/lean-agent-flow/{IN_FLIGHT.md,PROGRESS.md (only if ship),
          reviews/20261201_qwen35moe-pp-tg-lever-map.md items #3/#5}
-next:    gate = does QMMA.16832.E4M3.E4M3 hit ~2x the mma-f16 rate on sm_120a? NO -> null result,
-         flag never exists, claim released. YES -> alignment cure (a) in placement.cpp (ep dense slots
-         are raw sums, 4-aligned; span/layer slots already kPlaneAlign=256) -> re-gate capacity +
-         upload -> wire QWEN35MOE_PREFILL_FP8MMA default-OFF behind the FP64 oracle -> pp rows.
-aware:   qwen35moe-p1-remnant holds kernels/attn/{attn_mma.cuh,prefill_flash.cu} — foreign, untouched.
-         lfm3 holds arch/lfm3/**; inkling-kv4 holds arch/inkling/** — foreign.
-gpu-window: ~1 probe run queued behind the inkling bar sweep; pp rows (>=3 x 2 depths) only if the
-         gate passes. Per-run flock via /tmp/gpu-run.sh, never a loop inside the lock.
+done:    OPCODE GATE PASS: QMMA.16832.F32.E4M3.E4M3 assembles for sm_120a (cuobjdump SASS, not emulated),
+         fragment probe exact (lane sum 128, dev 0), raw rate f16 102.0 -> e4m3 204.2 TFLOP/s = 2.00x
+         (e2m1 block-scaled 814 = 8x, so the old "fp4 == f16 tile" row was staging-bound, not opcode-bound).
+         Standalone tile A/B on the real shapes: 1.18-1.31x e4m3-native over f16-expanded.
+         Cure (a) landed: placement.cpp kDenseSlotAlign=16 on the ep dense slots + area rounding, uploader
+         model area rounded; [plan] dense slots worst offset % 16 = 0, placement/capacity exit=0.
+         e4m3 dense path wired behind QWEN35MOE_PREFILL_FP8MMA (default OFF); unaligned plane falls back
+         to the synchronous staging instead of faulting. Oracle bound set from measurement: 5e-2
+         (measured 1.5e-2..2.7e-2 vs mma-f16 1.3e-4), real |x| amax 20.3 -> kFp8ActScale 4.0.
+next:    supra ladder /tmp/p5a_gates.sh queued behind two inkling lock holders: gate re-run, upload,
+         bench TFLOP/s rows, ids parity 4096+16384 both arms, pp rows 32768+258048 x3 off/on, decode +
+         step_batch rows. Verdict + commit when the rows are in; <=4% pp = flag stays off, null recorded.
+aware:   qwen35moe-p1-remnant holds kernels/attn/{attn_mma.cuh,prefill_flash.cu} — foreign, untouched;
+         their pp rows now run on my placement (dense planes 16-aligned) — noted for attribution.
+         lfm3 holds arch/lfm3/**; inkling holds arch/inkling/**. Per-run flock, llama-swap outranks.
 ```
 
 ```
@@ -44,7 +50,12 @@ landed:  P-20261203-01 portfolio + 3 deepseek-flash adversarial reviews (tg/pp/i
          load-bearing rows parent-verified in code (incl. llama.cpp INKLING2 support + the 2x hop
          slot waste + slice-2 bitwise + 398 prod row). ADDENDUM carries corrected verdict tables,
          pinned bars, kill-pool audit, physics ruling (1760 = 63.1 TF/s/card; not lever-reachable).
-next:    awaiting R1/R2/R3 (todo/20261203_beat-llamacpp_priority.md). NO code, NO GPU until ruled.
+landed2: A/yes/yes IN. I0 BAR MEASURED (llama.cpp inkling: pp 1938/1384/1038 @8k/117k/250k, tg
+         17.75 spec-ON vs 41.0 spec-OFF best, inc delta 686 SLOWER than cold; engine beats every
+         cell - both pre-registered thresholds PASS). Surprise: colleague b64ed49 (13:58 today)
+         already shipped I1+I3 while reviews ran (L-20261203-03) - banked engine rows are
+         pre-compaction. Engine same-text rows queued on a FRESH build-h4 (the mirror-tree build
+         provenance trap), chain eng_rows w/ nsys hop lap; then report + next lever (MoE decode GEMV).
 aware:   use workspace-relative paths this session (an absolute-path alias broke mid-run; handle +
          relative resolve fine). inkling EP+KV-split already shipped -> AGENTS.md line is stale
          (flag to owner).
@@ -69,10 +80,13 @@ writing: native/src/arch/lfm3/kernels/quant/q8_gemv.cu
          native/src/arch/lfm3/model/decoder.h
          knowledge/lean-agent-flow/plans/20261203_lfm3-beat-llamacpp.md
          knowledge/lean-agent-flow/IN_FLIGHT.md
-released: preq activations + BX=128 → pp512 8258 (llama 15124, 1.83x). attn 10 ms, MMA 169 GB/s.
-next:    PP: MMA DRAM rate (169 vs 353 GB/s in qonce gemv). TG: qonce 70% of decode. Desktop on GPU0.
-aware:   qwen35moe holds decoder.cu/h + test_qwen35moe_bench.cpp — foreign.
-gpu-window: turbo GPU0+GPU1, per-run, two cards in parallel
+released: pp512 8258→9226-9538 (kPrefillM=512, tiles_m share W via L2). GEMM now ~50 TFLOP/s
+         vs llama's ~52 → GEMM parity. Remaining gap: attn 7.8 ms + ~5 ms tails/gaps.
+next:    BLOCKED on a ruling: fp16 tensor-core flash attention would move attn 7.8→~2 ms but
+         changes QK numerics and so risks the 64/64 ids gate. No lfm3 code dirty.
+aware:   qwen35moe holds decoder.cu/h + test_qwen35moe_bench.cpp — foreign. ncu is
+         permission-blocked on this host (ERR_NVGPUCTRPERM) — no counter profiles available.
+gpu-window: turbo GPU0 (official, desktop) + GPU1 (clean, ~10% faster), per-run, two cards in parallel
 ```
 
 ```
@@ -166,15 +180,8 @@ R-20261203-02 landed. 1 KILL, 3 KILL, 2 REWORK. No GPU, no engine edits.
 ```
 
 ```
-## agent: inkling-kv4-compact   since: 2026-12-03
-writing: native/src/arch/inkling/model/{model_data.h,prefill.cpp,prefill.h}
-         native/src/arch/inkling/kernels/prefill/{prefill.h,moe.cu,wgemm.cu}
-         native/tests/prefill/{test_moe.cpp,bench_prefill.cu}
-         knowledge/lean-agent-flow/{IN_FLIGHT.md,PROGRESS.md}
-landed:  b64ed49 KV 4/8 + compact hop return; prefill_moe ALL PASS (scatter==merge bitwise).
-next:    GPU rows on supra when free: 3072 + 250k, kv4/8 and compact A/B. BITLOCK failure predates me
-         (reproduced with my files stashed) — not mine to fix.
-gpu:     waiting; qwen35moe bench holds the pair. Per-run flock only.
-aware:   qwen38-gdn-split claims "I3 already 4/4" — HEAD had 3 (verified at 0b4804a); parent check wins.
+## agent: inkling-kv4-compact   released 2026-12-03
+Landed b64ed49 + c609372. GPU rows done: 250k 2722→3336 pp (+22.5%), ids bitwise for compaction.
+llama bar pp3072 2354. Cards FREE. BITLOCK red predates this work (reproduced with files stashed).
 ```
 
