@@ -29,6 +29,19 @@ get here".
 
 ## Last completed
 
+- 2026-12-03: `qwen38` **wave 3: wide-chunk `fill_cache_batch` + WY GDN steps 4&5 MMA LANDED** (agent qwen38-ludicrous-w3,
+  plan `plans/20261203_qwen38-ludicrous.md`):
+  (1) **`MtpDrafter::fill_cache_batch` (`mtp.cu`)**: replaced 1024× `n=8` GEMV + 1024 rounds + 16,384 scalar rope/store
+  with wide-chunk `prefill_gemm` + `round_chunk_pair` + `qk_norm_rope_rows` + `prefill_attention_store` borrowing
+  `dec.chunk_[d]` (zero extra VRAM; `QWEN38_FILL_TILE` fallback preserved). Supra 8k `[fill-time]`: **250.1 → 25.4 ms
+  (9.85× faster)**, identical MTP acceptance (`E=3.51`, `e_hits=130`);
+  (2) **WY GDN Steps 4 & 5 (`T*rhs` and `P*U_tilde`) on `gdn_mma_f16` (`batch_gdn.cu`)**: shrunk smem 46.9→40.4 KB,
+  cut barriers 6→5/chunk. 5070 Ti `vh=24, n=512`: **468.1 (scalar) → 312.3 (W2) → 284.2 µs/layer (1.65×)**,
+  `out rel_rms = 4.66e-4`; supra 8k `gdn` bucket **1,036 → 1,020.3 ms**;
+  (3) **End-to-end supra 8k pp+fill**: **3.2 s → 3.0 s (2,731 tok/s w/ fill; 2,814 tok/s pure pp)**, greedy **73.03 tok/s**,
+  spec k=4 **125.10 tok/s**, exact 129-token streamhash `bc1d3fb33de2282b` (`ALL PASS`, `first diverge: -1`).
+  Gates: `kernels_qwen38_gdn_chunk_bits` (5/5 bitwise PASS + `--bench`), `model_qwen38_spec_depth` (ALL PASS).
+
 - 2026-12-03: `qwen38` **ludicrous pp + tg wave 2 LANDED on supra & turbo** (agent qwen38-ludicrous-w2,
   plan `plans/20261203_qwen38-ludicrous.md`). Four verified wins:
   (1) **Tensor-Core WY Chunkwise GDN (`gdn_chunk_wy_kernel` in `batch_gdn.cu`, default ON for `n>=128`, opt-out

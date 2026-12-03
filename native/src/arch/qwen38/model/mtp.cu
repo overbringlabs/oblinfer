@@ -6,6 +6,7 @@
 
 #include "arch/qwen38/kernels/batch/batch_gemv.h"
 #include "arch/qwen38/kernels/attn/rope_norm.h"
+#include "arch/qwen38/kernels/prefill/prefill_gemm.h"
 #include "arch/qwen38/model/decoder.h"
 #include "kernels/dense/dense_ops.h"
 
@@ -288,9 +289,115 @@ bool MtpDrafter::fill_cache_batch(const int* tokens, const float* hidden, int n,
   try {
     // Diagnostic knob: QWEN38_FILL_TILE=1 forces scalar-width tiles, isolating batched-kernel stride
     // effects from the per-row math (localization for the prefill11 plane gate).
+    const char* env_tile = std::getenv("QWEN38_FILL_TILE");
+    if (n >= 32 && !env_tile) {
+      if (!dec.ensure_chunk_scratch(error)) return false;
+      const kernels::PrefillWeight wt =
+          dec.mtp_fp8_ ? kernels::PrefillWeight::Fp8 : kernels::PrefillWeight::Bf16;
+      for (int d = 0; d < 2; ++d) {
+        dec.use(d);
+        auto& c = dec.chunk_[d];
+        const cudaStream_t st = dec.stream(d);
+        if (d == 0) {
+          check(cudaMemcpyAsync(c.ids, tokens, std::size_t(n) * sizeof(int), cudaMemcpyHostToDevice, st),
+                "mtp fill wide ids");
+          check(kernels::embedding_rows(dec.embed_[0], c.ids, c.h, n, S::HIDDEN, st), "mtp fill wide embed");
+          check(kernels::rms_norm_rows(c.h, dec.mtp_.pre_fc_embedding[0], c.h, n, S::HIDDEN, EPS, st),
+                "mtp fill wide pre-norm e");
+        } else {
+          check(kernels::rms_norm_rows(hidden, dec.mtp_.pre_fc_hidden[1], c.h, n, S::HIDDEN, EPS, st),
+                "mtp fill wide pre-norm h");
+        }
+        check(kernels::prefill_stage_f16(c.h, c.a_stage, n, dec.mtp_.fc.span_cols, S::HIDDEN, st),
+              "mtp fill wide stage fc");
+        kernels::PrefillGemmArgs g;
+        g.w = dec.mtp_.fc.w[d];
+        g.scale = dec.mtp_.fc.scale;
+        g.x = c.h;
+        g.y = c.y;
+        g.rows = S::HIDDEN;
+        g.cols = dec.mtp_.fc.span_cols;
+        g.m = n;
+        g.x_stride = S::HIDDEN;
+        g.y_stride = S::HIDDEN;
+        g.type = wt;
+        g.mode = kernels::PrefillGemm::MmaF16;
+        g.a_staged = c.a_stage;
+        check(kernels::prefill_gemm(g, st), "mtp fill wide fc");
+      }
+      dec.round_chunk_pair(dec.chunk_[0].y, dec.chunk_[1].y, n * S::HIDDEN);
+      for (int d = 0; d < 2; ++d) {
+        PerSpan& sp = span_[d];
+        dec.use(d);
+        auto& c = dec.chunk_[d];
+        const cudaStream_t st = dec.stream(d);
+        check(kernels::rms_norm_rows(c.y, t.input_norm[d], c.h2, n, S::HIDDEN, EPS, st), "mtp fill wide norm");
+        const bool shared_stage =
+            (t.k_proj.span_begin[d] == t.v_proj.span_begin[d] && t.k_proj.span_cols == t.v_proj.span_cols);
+        if (shared_stage) {
+          check(kernels::prefill_stage_f16(c.h2 + t.k_proj.span_begin[d], c.a_stage, n, t.k_proj.span_cols, S::HIDDEN,
+                                           st),
+                "mtp fill wide stage kv");
+        }
+        auto run_kv = [&](const Decoder::TpMatmul& m, float* dst, const char* what) {
+          kernels::PrefillGemmArgs g;
+          g.w = m.w[d];
+          g.scale = m.scale;
+          g.x = c.h2 + m.span_begin[d];
+          g.y = dst;
+          g.rows = KVD;
+          g.cols = m.span_cols;
+          g.m = n;
+          g.x_stride = S::HIDDEN;
+          g.y_stride = KVD;
+          g.type = wt;
+          g.mode = kernels::PrefillGemm::MmaF16;
+          if (shared_stage) g.a_staged = c.a_stage;
+          check(kernels::prefill_gemm(g, st), what);
+        };
+        run_kv(t.k_proj, c.kn, "mtp fill wide k");
+        run_kv(t.v_proj, c.vn, "mtp fill wide v");
+        kernels::QkNormRopeRowsArgs rp;
+        rp.q = c.q;
+        rp.k = c.kn;
+        rp.q_weight = t.q_norm[d];
+        rp.k_weight = t.k_norm[d];
+        rp.pos0 = pos;
+        rp.n = n;
+        rp.eps = EPS;
+        rp.q_heads = 0;
+        rp.kv_heads = KVH;
+        check(kernels::qk_norm_rope_rows(rp, st), "mtp fill wide rope");
+        kernels::PrefillAttnArgs fa;
+        fa.q = c.q;
+        fa.k_new = c.kn;
+        fa.v_new = c.vn;
+        fa.k_cache = sp.kv_k;
+        fa.v_cache = sp.kv_v;
+        fa.kv_type_k = attn::KvType::Q8_0;
+        fa.kv_type_v = attn::KvType::Q4_0;
+        fa.out = c.attn;
+        fa.pos0 = pos;
+        fa.n = n;
+        fa.max_pos = max_pos_;
+        fa.kv_heads = KVH;
+        fa.kv_head_base = d * KVH;
+        fa.head_begin = d * (S::HEADS / 2);
+        fa.head_count = S::HEADS / 2;
+        fa.q_stride_heads = S::HEADS / 2;
+        fa.kv_stride_heads = KVH;
+        check(kernels::prefill_attention_store(fa, st), "mtp fill wide store");
+      }
+      for (int d = 0; d < 2; ++d) {
+        dec.use(d);
+        check(cudaStreamSynchronize(dec.stream(d)), "mtp fill wide drain");
+      }
+      dec.use(0);
+      return true;
+    }
     int fill_tile = kMtpFill;
-    if (const char* e = std::getenv("QWEN38_FILL_TILE")) {
-      const int v = std::atoi(e);
+    if (env_tile) {
+      const int v = std::atoi(env_tile);
       if (v >= 1 && v <= kMtpFill) fill_tile = v;
     }
     for (int done = 0; done < n; done += fill_tile) {

@@ -292,12 +292,18 @@ __global__ __launch_bounds__(kThreads, 2) void gdn_chunk_wy_kernel(const GdnStep
     }
   }
 
-  __shared__ __align__(16) __half s_q[C][KP];       // 8704 B
+  __shared__ __align__(16) union {
+    __half q[C][KP];                                // 8704 B
+    struct {
+      __half t_h[C][CP];                            // 2560 B (T = A^-1, [M=32, K=32] row-major)
+      __half rhs_t[C][CP];                          // 2560 B (rhs^T, [N=32, K=32] row-major)
+      __half u_t[C][CP];                            // 2560 B (U_tilde^T, [N=32, K=32] row-major)
+    } mat;                                          // 7680 B <= 8704 B (reused after Barrier 2)
+  } s_q_or_mat;
   __shared__ __align__(16) __half s_k[C][KP];       // 8704 B
   __shared__ __align__(16) __half s_st[C][KP];      // 8704 B (S^T[v_col][k_row])
   __shared__ float s_A[C][C];                       // 4096 B (A -> T = A^-1)
-  __shared__ float s_P[C][C];                       // 4096 B
-  __shared__ float s_u[C][kColGroup];               // 4096 B (U -> U_tilde)
+  __shared__ __align__(16) __half s_P[C][CP];       // 2560 B (P, [M=32, K=32] row-major)
   __shared__ float s_qs[C][kColGroup];              // 4096 B
   __shared__ union {
     float ks[C][kColGroup];                         // 4096 B
@@ -333,12 +339,12 @@ __global__ __launch_bounds__(kThreads, 2) void gdn_chunk_wy_kernel(const GdnStep
         const __half2 q1 = __floats2half2_rn(qv.z * qsc, qv.w * qsc);
         const __half2 k0 = __floats2half2_rn(kv.x * ksc, kv.y * ksc);
         const __half2 k1 = __floats2half2_rn(kv.z * ksc, kv.w * ksc);
-        reinterpret_cast<uint2*>(s_q[row])[lane] =
+        reinterpret_cast<uint2*>(s_q_or_mat.q[row])[lane] =
             make_uint2(*reinterpret_cast<const unsigned*>(&q0), *reinterpret_cast<const unsigned*>(&q1));
         reinterpret_cast<uint2*>(s_k[row])[lane] =
             make_uint2(*reinterpret_cast<const unsigned*>(&k0), *reinterpret_cast<const unsigned*>(&k1));
       } else {
-        reinterpret_cast<uint2*>(s_q[row])[lane] = make_uint2(0, 0);
+        reinterpret_cast<uint2*>(s_q_or_mat.q[row])[lane] = make_uint2(0, 0);
         reinterpret_cast<uint2*>(s_k[row])[lane] = make_uint2(0, 0);
       }
     }
@@ -387,10 +393,10 @@ __global__ __launch_bounds__(kThreads, 2) void gdn_chunk_wy_kernel(const GdnStep
           *reinterpret_cast<const std::uint32_t*>(&s_k[row_lo][kc + 8 + 2 * t]),
           *reinterpret_cast<const std::uint32_t*>(&s_k[row_hi][kc + 8 + 2 * t])};
       const std::uint32_t aq[4] = {
-          *reinterpret_cast<const std::uint32_t*>(&s_q[row_lo][kc + 2 * t]),
-          *reinterpret_cast<const std::uint32_t*>(&s_q[row_hi][kc + 2 * t]),
-          *reinterpret_cast<const std::uint32_t*>(&s_q[row_lo][kc + 8 + 2 * t]),
-          *reinterpret_cast<const std::uint32_t*>(&s_q[row_hi][kc + 8 + 2 * t])};
+          *reinterpret_cast<const std::uint32_t*>(&s_q_or_mat.q[row_lo][kc + 2 * t]),
+          *reinterpret_cast<const std::uint32_t*>(&s_q_or_mat.q[row_hi][kc + 2 * t]),
+          *reinterpret_cast<const std::uint32_t*>(&s_q_or_mat.q[row_lo][kc + 8 + 2 * t]),
+          *reinterpret_cast<const std::uint32_t*>(&s_q_or_mat.q[row_hi][kc + 8 + 2 * t])};
 #pragma unroll
       for (int u = 0; u < 2; ++u) {
         const int col_g = (w_ni0 + u) * 8 + g;
@@ -411,14 +417,14 @@ __global__ __launch_bounds__(kThreads, 2) void gdn_chunk_wy_kernel(const GdnStep
       auto store_ap = [&](int r, int c, float val_a, float val_p) {
         if (c == r) {
           s_A[r][c] = 1.0f;
-          s_P[r][c] = val_p;
+          s_P[r][c] = (r < len) ? __float2half_rn(val_p) : __float2half(0.0f);
         } else if (c < r && r < len) {
           const float dec = expf(s_G[r] - s_G[c]);
           s_A[r][c] = s_beta[r] * dec * val_a;
-          s_P[r][c] = dec * val_p;
+          s_P[r][c] = __float2half_rn(dec * val_p);
         } else {
           s_A[r][c] = 0.0f;
-          s_P[r][c] = 0.0f;
+          s_P[r][c] = __float2half(0.0f);
         }
       };
       store_ap(row_lo, c0, dA[u][0], dP[u][0]);
@@ -436,7 +442,7 @@ __global__ __launch_bounds__(kThreads, 2) void gdn_chunk_wy_kernel(const GdnStep
     }
     __syncthreads();  // Barrier 2
 
-    // 3) Invert unit lower-triangular A -> T (warp 0) in parallel with staging rhs = beta*(V - expG*KS) into s_u.
+    // 3) Invert unit lower-triangular A -> T (warp 0) + stage T_f16, in parallel with staging rhs^T_f16.
     if (warp == 0) {
       const int j = lane;
       for (int r = 1; r < len; ++r) {
@@ -448,46 +454,112 @@ __global__ __launch_bounds__(kThreads, 2) void gdn_chunk_wy_kernel(const GdnStep
         if (j < r) s_A[r][j] = -sum;
         __syncwarp();
       }
+#pragma unroll
+      for (int r = 0; r < C; ++r) s_q_or_mat.mat.t_h[r][j] = __float2half_rn(s_A[r][j]);
     } else {
-      for (int r = warp - 1; r < len; r += 3) {
-        const float v = args.v[(std::size_t(p0 + r) * args.v_heads + h) * kV + v_base + lane];
-        s_u[r][lane] = s_beta[r] * (v - s_expG[r] * s_buf.ks[r][lane]);
+      for (int r = warp - 1; r < C; r += 3) {
+        if (r < len) {
+          const float v = args.v[(std::size_t(p0 + r) * args.v_heads + h) * kV + v_base + lane];
+          s_q_or_mat.mat.rhs_t[lane][r] = __float2half_rn(s_beta[r] * (v - s_expG[r] * s_buf.ks[r][lane]));
+        } else {
+          s_q_or_mat.mat.rhs_t[lane][r] = __float2half(0.0f);
+        }
       }
     }
     __syncthreads();  // Barrier 3
 
-    // 4) Compute U_tilde = T * rhs (4 warps x 8 rows each), store into s_buf.ut (transposed f16) and s_u.
-    // We need a temp per row before overwriting s_u; each thread owns 8 rows of col `lane` in registers!
-    float ut_reg[8];
+    // 4) Tensor-Core GEMM: U_tilde = T * rhs ([32, 32] * [32, 32]), store U_tilde^T and U_dec^T in f16.
+    float dU[2][4] = {{0, 0, 0, 0}, {0, 0, 0, 0}};
 #pragma unroll
-    for (int it = 0; it < 8; ++it) {
-      const int r = warp + it * 4;
-      if (r < len) {
-        float ut = s_u[r][lane];
-        for (int j = 0; j < r; ++j) ut = fmaf(s_A[r][j], s_u[j][lane], ut);
-        ut_reg[it] = ut;
-      } else {
-        ut_reg[it] = 0.0f;
+    for (int kk = 0; kk < 2; ++kk) {
+      const int kc = kk * 16;
+      const std::uint32_t at[4] = {
+          *reinterpret_cast<const std::uint32_t*>(&s_q_or_mat.mat.t_h[row_lo][kc + 2 * t]),
+          *reinterpret_cast<const std::uint32_t*>(&s_q_or_mat.mat.t_h[row_hi][kc + 2 * t]),
+          *reinterpret_cast<const std::uint32_t*>(&s_q_or_mat.mat.t_h[row_lo][kc + 8 + 2 * t]),
+          *reinterpret_cast<const std::uint32_t*>(&s_q_or_mat.mat.t_h[row_hi][kc + 8 + 2 * t])};
+#pragma unroll
+      for (int u = 0; u < 2; ++u) {
+        const int col_g = (w_ni0 + u) * 8 + g;
+        const std::uint32_t br0 = *reinterpret_cast<const std::uint32_t*>(&s_q_or_mat.mat.rhs_t[col_g][kc + 2 * t]);
+        const std::uint32_t br1 = *reinterpret_cast<const std::uint32_t*>(&s_q_or_mat.mat.rhs_t[col_g][kc + 8 + 2 * t]);
+        gdn_mma_f16(dU[u], at, br0, br1);
       }
     }
-    __syncthreads();  // Barrier 4 (safe to overwrite s_u and s_buf.ut now!)
     const float G_last = s_G[len - 1];
+    const float dec_lo = (row_lo < len) ? expf(G_last - s_G[row_lo]) : 0.0f;
+    const float dec_hi = (row_hi < len) ? expf(G_last - s_G[row_hi]) : 0.0f;
+    const __half zero_h = __float2half(0.0f);
 #pragma unroll
-    for (int it = 0; it < 8; ++it) {
-      const int r = warp + it * 4;
-      s_u[r][lane] = ut_reg[it];
-      s_buf.ut[lane][r] = (r < len) ? __float2half_rn(ut_reg[it] * expf(G_last - s_G[r])) : __float2half(0.0f);
+    for (int u = 0; u < 2; ++u) {
+      const int c0 = (w_ni0 + u) * 8 + 2 * t;
+      const int c1 = c0 + 1;
+      if (row_lo < len) {
+        s_q_or_mat.mat.u_t[c0][row_lo] = __float2half_rn(dU[u][0]);
+        s_q_or_mat.mat.u_t[c1][row_lo] = __float2half_rn(dU[u][1]);
+        s_buf.ut[c0][row_lo] = __float2half_rn(dU[u][0] * dec_lo);
+        s_buf.ut[c1][row_lo] = __float2half_rn(dU[u][1] * dec_lo);
+      } else {
+        s_q_or_mat.mat.u_t[c0][row_lo] = zero_h;
+        s_q_or_mat.mat.u_t[c1][row_lo] = zero_h;
+        s_buf.ut[c0][row_lo] = zero_h;
+        s_buf.ut[c1][row_lo] = zero_h;
+      }
+      if (row_hi < len) {
+        s_q_or_mat.mat.u_t[c0][row_hi] = __float2half_rn(dU[u][2]);
+        s_q_or_mat.mat.u_t[c1][row_hi] = __float2half_rn(dU[u][3]);
+        s_buf.ut[c0][row_hi] = __float2half_rn(dU[u][2] * dec_hi);
+        s_buf.ut[c1][row_hi] = __float2half_rn(dU[u][3] * dec_hi);
+      } else {
+        s_q_or_mat.mat.u_t[c0][row_hi] = zero_h;
+        s_q_or_mat.mat.u_t[c1][row_hi] = zero_h;
+        s_buf.ut[c0][row_hi] = zero_h;
+        s_buf.ut[c1][row_hi] = zero_h;
+      }
     }
-    __syncthreads();  // Barrier 5
+    __syncthreads();  // Barrier 4
 
-    // 5) Write outputs O = exp(G)*QS + P*U_tilde AND update S_acc = dec_last*S_acc + K^T*U_dec on Tensor Cores!
+    // 5) Tensor-Core GEMMs: O = exp(G)*QS + P*U_tilde AND S_acc = dec_last*S_acc + K^T*U_dec!
+    float dO[2][4];
+    const float eg_lo = s_expG[row_lo];
+    const float eg_hi = s_expG[row_hi];
 #pragma unroll
-    for (int it = 0; it < 8; ++it) {
-      const int r = warp + it * 4;
-      if (r < len) {
-        float o = s_expG[r] * s_qs[r][lane];
-        for (int j = 0; j <= r; ++j) o = fmaf(s_P[r][j], s_u[j][lane], o);
-        args.out[(std::size_t(p0 + r) * args.v_heads + h) * kV + v_base + lane] = o;
+    for (int u = 0; u < 2; ++u) {
+      const int c0 = (w_ni0 + u) * 8 + 2 * t;
+      const int c1 = c0 + 1;
+      dO[u][0] = eg_lo * s_qs[row_lo][c0];
+      dO[u][1] = eg_lo * s_qs[row_lo][c1];
+      dO[u][2] = eg_hi * s_qs[row_hi][c0];
+      dO[u][3] = eg_hi * s_qs[row_hi][c1];
+    }
+#pragma unroll
+    for (int kk = 0; kk < 2; ++kk) {
+      const int kc = kk * 16;
+      const std::uint32_t ap[4] = {
+          *reinterpret_cast<const std::uint32_t*>(&s_P[row_lo][kc + 2 * t]),
+          *reinterpret_cast<const std::uint32_t*>(&s_P[row_hi][kc + 2 * t]),
+          *reinterpret_cast<const std::uint32_t*>(&s_P[row_lo][kc + 8 + 2 * t]),
+          *reinterpret_cast<const std::uint32_t*>(&s_P[row_hi][kc + 8 + 2 * t])};
+#pragma unroll
+      for (int u = 0; u < 2; ++u) {
+        const int col_g = (w_ni0 + u) * 8 + g;
+        const std::uint32_t bu0 = *reinterpret_cast<const std::uint32_t*>(&s_q_or_mat.mat.u_t[col_g][kc + 2 * t]);
+        const std::uint32_t bu1 = *reinterpret_cast<const std::uint32_t*>(&s_q_or_mat.mat.u_t[col_g][kc + 8 + 2 * t]);
+        gdn_mma_f16(dO[u], ap, bu0, bu1);
+      }
+    }
+#pragma unroll
+    for (int u = 0; u < 2; ++u) {
+      const int c0 = (w_ni0 + u) * 8 + 2 * t;
+      if (row_lo < len) {
+        *reinterpret_cast<float2*>(
+            args.out + (std::size_t(p0 + row_lo) * args.v_heads + h) * kV + v_base + c0) =
+            make_float2(dO[u][0], dO[u][1]);
+      }
+      if (row_hi < len) {
+        *reinterpret_cast<float2*>(
+            args.out + (std::size_t(p0 + row_hi) * args.v_heads + h) * kV + v_base + c0) =
+            make_float2(dO[u][2], dO[u][3]);
       }
     }
     const float dec_last = s_expG[len - 1];
