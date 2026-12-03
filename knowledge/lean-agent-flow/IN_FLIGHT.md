@@ -6,6 +6,18 @@ A claim older than ~15 minutes with no matching fresh write is stale — delete 
 This file is a whiteboard, not a ledger.
 
 ```
+## agent: qwen38-gdn-split   since: 2026-12-03T07:1xZ — BEAT-LLAMACPP EXPLORATION (paper phase)
+writing: knowledge/lean-agent-flow/{IN_FLIGHT.md,PROGRESS.md,TODO.md,plans/20261203_beat-llamacpp_lever-portfolio.md}
+next:    lever inventory -> 3 sequential deepseek/deepseek-flash adversarial reviews (qwen38 tg,
+         qwen38 pp, inkling+strategy) -> ranked portfolio + measurement asks. NO engine code,
+         NO GPU this phase (reviews may request a priced M-batch next).
+aware:   repo real path = /home/tisaak/github/oblinfer (the Ingine alias was removed mid-session -
+         other agents' hardcoded paths may break; subagents get the real path). lfm3-beat-llama
+         live on lfm3/** + their plan file. Operator packaging repos appeared beside us
+         (maya-inkling-mini, inkling-2-mini-abliterated-ingine) - untouched, not ours.
+```
+
+```
 ## agent: qwen35moe-defectclose   released 2026-12-03 ~04:5xZ
 DEFECT B FIXED: the lazy FP32 weight views were filled by a synchronous cudaMemcpy on the legacy stream, which
 orders nothing against the layer split's private non-blocking streams — a process's first ingest could read
@@ -18,12 +30,13 @@ supra: /home/tisaak/work/ob-lay/native rebuilt from my files (md5-equal, all tar
 
 ```
 ## agent: lfm3-beat-llama   since: 2026-12-03T~now
-writing: native/src/arch/lfm3/kernels/quant/q8_gemv.cu
-         native/src/arch/lfm3/model/decoder.h
+writing: native/src/arch/lfm3/kernels/attn/attn.cu
+         native/src/arch/lfm3/kernels/attn/attn.h
+         native/src/arch/lfm3/model/decoder.cu
          knowledge/lean-agent-flow/plans/20261203_lfm3-beat-llamacpp.md
          knowledge/lean-agent-flow/IN_FLIGHT.md
 released: cp.async MMA 1807→2478; kPrefillM=128 →2576, extra-id ok
-next:    PP: attn in prefill_chunk (GEMM no longer the only wall). TG: graph node tax. Desktop on GPU0.
+next:    PP: 8 queries share one KV smem load (same head). Desktop on GPU0.
 aware:   qwen35moe holds decoder.cu/h + test_qwen35moe_bench.cpp — foreign.
 gpu-window: turbo GPU0+GPU1, per-run, two cards in parallel
 ```
