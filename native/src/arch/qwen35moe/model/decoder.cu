@@ -246,6 +246,8 @@ struct SplitRowsArgs {
   int row_count = MOE_INTER;
   int down_begin = 0;
   int down_count = HIDDEN;
+  int h_stride = MOE_INTER;
+  bool fuse_silu = false;
   int n = 0;
 };
 
@@ -505,8 +507,12 @@ __global__ __launch_bounds__(kExpertThreads, 8) void tp_batch_gate_up_kernel(Spl
         if (lane == 0) {
           float* gate = a.gate + std::size_t(t) * a.gate_stride;
           const std::size_t at = std::size_t(k) * std::size_t(a.row_count) + std::size_t(row - a.row_begin);
-          gate[at] = ag;
-          gate[TOP_K * a.row_count + at] = au;
+          if (a.fuse_silu) {
+            gate[at] = (ag / (1.0f + __expf(-ag))) * au;
+          } else {
+            gate[at] = ag;
+            gate[TOP_K * a.row_count + at] = au;
+          }
         }
       }
     }
@@ -569,7 +575,7 @@ __global__ __launch_bounds__(kExpertThreads, 8) void tp_batch_down_rows_kernel(S
         const int t = pair / TOP_K;
         const int k = pair - t * TOP_K;
         const float2* hp = reinterpret_cast<const float2*>(
-            a.h + std::size_t(t) * a.gate_stride + std::size_t(k) * MOE_INTER + a.h_begin + c);
+            a.h + std::size_t(t) * a.gate_stride + std::size_t(k) * a.h_stride + a.h_begin + c);
         float d = 0.0f;
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
@@ -964,6 +970,81 @@ __global__ __launch_bounds__(256) void meg_gdn_ab_gates_kernel(const __nv_bfloat
     const float sp = xv > 20.0f ? xv : __logf(1.0f + __expf(xv));
     g[head] = -__expf(a_log[head]) * sp;
   }
+}
+
+// Batched fused GDN in_proj_a + in_proj_b + gdn_gates for Megatron TP (16 V-heads per card, n rows).
+// Also writes raw `a_out` and `b_out` when non-null (for linear_record_ prefix replay).
+__global__ __launch_bounds__(256) void meg_batch_ab_gates_kernel(
+    const __nv_bfloat16* __restrict__ wa, const __nv_bfloat16* __restrict__ wb, const float* __restrict__ h,
+    const float* __restrict__ dt_bias, const float* __restrict__ a_log, float* __restrict__ a_out,
+    float* __restrict__ b_out, float* __restrict__ beta, float* __restrict__ g, int heads) {
+  const int head = blockIdx.x;
+  const int t = blockIdx.y;
+  const int tid = threadIdx.x;
+  const int base = tid * 8;
+  const float* ht = h + std::size_t(t) * HIDDEN;
+  const float4 x0 = *reinterpret_cast<const float4*>(ht + base);
+  const float4 x1 = *reinterpret_cast<const float4*>(ht + base + 4);
+  const uint4 a4 = *reinterpret_cast<const uint4*>(wa + std::size_t(head) * HIDDEN + base);
+  const uint4 b4 = *reinterpret_cast<const uint4*>(wb + std::size_t(head) * HIDDEN + base);
+  auto dot8 = [&](uint4 w) {
+    const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w.x));
+    const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w.y));
+    const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w.z));
+    const float2 f3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w.w));
+    return f0.x * x0.x + f0.y * x0.y + f1.x * x0.z + f1.y * x0.w + f2.x * x1.x + f2.y * x1.y + f3.x * x1.z +
+           f3.y * x1.w;
+  };
+  float sa = bd::warp_sum(dot8(a4));
+  float sb = bd::warp_sum(dot8(b4));
+  __shared__ float wsa[8], wsb[8];
+  if ((tid & 31) == 0) {
+    wsa[tid >> 5] = sa;
+    wsb[tid >> 5] = sb;
+  }
+  __syncthreads();
+  if (tid == 0) {
+    float ta = 0.0f, tb = 0.0f;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) {
+      ta += wsa[w];
+      tb += wsb[w];
+    }
+    const std::size_t at = std::size_t(t) * heads + head;
+    if (a_out) a_out[at] = ta;
+    if (b_out) b_out[at] = tb;
+    beta[at] = 1.0f / (1.0f + __expf(-tb));
+    const float xv = ta + dt_bias[head];
+    const float sp = xv > 20.0f ? xv : __logf(1.0f + __expf(xv));
+    g[at] = -__expf(a_log[head]) * sp;
+  }
+}
+
+// Adds sigmoid(shared_gate_w . h2[t]) * shared[t] into moe[t] in place, one 256-thread block per row.
+__global__ __launch_bounds__(256) void meg_batch_moe_add_shared_kernel(
+    const __nv_bfloat16* __restrict__ gate_w, const float* __restrict__ h2, const float* __restrict__ shared,
+    float* __restrict__ moe) {
+  const int t = blockIdx.x;
+  const int tid = threadIdx.x;
+  const float* xt = h2 + std::size_t(t) * HIDDEN;
+  float acc = 0.0f;
+  for (int i = tid; i < HIDDEN; i += 256) acc += __bfloat162float(gate_w[i]) * xt[i];
+  acc = bd::warp_sum(acc);
+  __shared__ float ws[8];
+  __shared__ float g_val;
+  if ((tid & 31) == 0) ws[tid >> 5] = acc;
+  __syncthreads();
+  if (tid == 0) {
+    float total = 0.0f;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) total += ws[w];
+    g_val = 1.0f / (1.0f + __expf(-total));
+  }
+  __syncthreads();
+  const float gv = g_val;
+  const float* sh = shared + std::size_t(t) * HIDDEN;
+  float* dst = moe + std::size_t(t) * HIDDEN;
+  for (int i = tid; i < HIDDEN; i += 256) dst[i] += gv * sh[i];
 }
 
 // Fused vectorized NVFP4 shared_gate + shared_up + SiLU*up + sigmoid gate scalar for Megatron TP (256 inter rows).
@@ -1413,6 +1494,40 @@ Decoder::~Decoder() {
     cudaSetDevice(dev0_);
     if (tp_batch_logits_) cudaFree(tp_batch_logits_);
     if (tp_batch_argmax_) cudaFree(tp_batch_argmax_);
+    for (int d = 0; d < 2; ++d) {
+      if (!meg_head_part_val_[d] && !meg_head_tok_[d]) continue;
+      cudaSetDevice(d == 0 ? dev0_ : dev1_);
+      if (meg_head_part_val_[d]) cudaFree(meg_head_part_val_[d]);
+      if (meg_head_part_idx_[d]) cudaFree(meg_head_part_idx_[d]);
+      if (meg_head_tok_[d]) cudaFree(meg_head_tok_[d]);
+      if (meg_head_val_[d]) cudaFree(meg_head_val_[d]);
+      meg_head_part_val_[d] = nullptr;
+      meg_head_part_idx_[d] = nullptr;
+      meg_head_tok_[d] = nullptr;
+      meg_head_val_[d] = nullptr;
+    }
+    cudaSetDevice(dev0_);
+    for (auto& [key, pair] : meg_batch_graphs_) {
+      (void)key;
+      for (int d = 0; d < 2; ++d) {
+        cudaSetDevice(d == 0 ? dev0_ : dev1_);
+        decode_graph_free(&pair[std::size_t(d)]);
+      }
+    }
+    meg_batch_graphs_.clear();
+    if (meg_batch_ids_pin_) {
+      cudaFreeHost(meg_batch_ids_pin_);
+      meg_batch_ids_pin_ = nullptr;
+    }
+    if (meg_batch_tok_pin_) {
+      cudaFreeHost(meg_batch_tok_pin_);
+      meg_batch_tok_pin_ = nullptr;
+    }
+    if (meg_batch_val_pin_) {
+      cudaFreeHost(meg_batch_val_pin_);
+      meg_batch_val_pin_ = nullptr;
+    }
+    cudaSetDevice(dev0_);
   }
   for (auto& [name, buffer] : f32_) {
     (void)name;
@@ -3122,13 +3237,15 @@ void Decoder::record_linear_layer(int span, int slot, int n, const float* qkv, c
   if (!linear_record_) return;
   ensure_linear_record();
   const cudaStream_t st = span == 0 ? s_ : s1_;
+  const int cdim = tp_megatron_ ? (LIN_CONV_DIM / 2) : LIN_CONV_DIM;
+  const int vheads = tp_megatron_ ? (LIN_VALUE_HEADS / 2) : LIN_VALUE_HEADS;
   const std::size_t qkv_off = std::size_t(slot) * kernels::BATCH_MAX * LIN_CONV_DIM;
   const std::size_t gate_off = std::size_t(slot) * kernels::BATCH_MAX * LIN_VALUE_HEADS;
-  check(cudaMemcpyAsync(lin_rec_qkv_[span] + qkv_off, qkv, std::size_t(n) * LIN_CONV_DIM * 4,
+  check(cudaMemcpyAsync(lin_rec_qkv_[span] + qkv_off, qkv, std::size_t(n) * cdim * 4,
                         cudaMemcpyDeviceToDevice, st), "record conv input");
-  check(cudaMemcpyAsync(lin_rec_a_[span] + gate_off, a, std::size_t(n) * LIN_VALUE_HEADS * 4,
+  check(cudaMemcpyAsync(lin_rec_a_[span] + gate_off, a, std::size_t(n) * vheads * 4,
                         cudaMemcpyDeviceToDevice, st), "record in_proj_a");
-  check(cudaMemcpyAsync(lin_rec_b_[span] + gate_off, b, std::size_t(n) * LIN_VALUE_HEADS * 4,
+  check(cudaMemcpyAsync(lin_rec_b_[span] + gate_off, b, std::size_t(n) * vheads * 4,
                         cudaMemcpyDeviceToDevice, st), "record in_proj_b");
 }
 
@@ -3170,12 +3287,15 @@ bool Decoder::replay_linear_prefix(int rows, std::string* error) {
         const float* dt_bias = tp_ ? tp_layers_[l].dt_bias[d] : f32(p + "dt_bias");
         const float* a_log = tp_ ? tp_layers_[l].a_log[d] : f32(p + "A_log");
 
+        const int cdim = tp_megatron_ ? (LIN_CONV_DIM / 2) : LIN_CONV_DIM;
+        const int kheads = tp_megatron_ ? (LIN_KEY_HEADS / 2) : LIN_KEY_HEADS;
+        const int vheads = tp_megatron_ ? (LIN_VALUE_HEADS / 2) : LIN_VALUE_HEADS;
         kernels::ConvStepsArgs conv;
         conv.x = qkv;
         conv.weight = conv_w;
         conv.history = conv_hist;
         conv.y = qkv2;
-        conv.conv_dim = LIN_CONV_DIM;
+        conv.conv_dim = cdim;
         conv.n = rows;
         check(kernels::conv_silu_steps(conv, st), "replay conv");
 
@@ -3186,7 +3306,7 @@ bool Decoder::replay_linear_prefix(int rows, std::string* error) {
         gates.a_log = a_log;
         gates.beta = beta;
         gates.g = g;
-        gates.heads = LIN_VALUE_HEADS;
+        gates.heads = vheads;
         gates.rows = rows;
         check(kernels::gdn_gates_rows(gates, st), "replay gates");
 
@@ -3195,12 +3315,12 @@ bool Decoder::replay_linear_prefix(int rows, std::string* error) {
         gather.q = q_lin;
         gather.k = k_lin;
         gather.v = v_lin;
-        gather.key_heads = LIN_KEY_HEADS;
+        gather.key_heads = kheads;
         gather.key_dim = LIN_KEY_DIM;
-        gather.value_heads = LIN_VALUE_HEADS;
+        gather.value_heads = vheads;
         gather.value_dim = LIN_VALUE_DIM;
         gather.rows = rows;
-        gather.grouped = grouped_qkv_;
+        gather.grouped = tp_megatron_ ? false : grouped_qkv_;
         check(kernels::gather_qkv_rows(gather, st), "replay gather");
 
         kernels::GdnStepsArgs step;
@@ -3211,7 +3331,7 @@ bool Decoder::replay_linear_prefix(int rows, std::string* error) {
         step.g = g;
         step.state = state;
         step.out = gout;
-        step.v_heads = LIN_VALUE_HEADS;
+        step.v_heads = vheads;
         step.n = rows;
         check(kernels::gdn_recurrent_steps(step, st), "replay gdn");
       }
@@ -8385,6 +8505,29 @@ void Decoder::ensure_tp_batch() {
   check(cudaSetDevice(dev0_), "tp batch device");
   tp_batch_logits_ = static_cast<float*>(alloc(std::size_t(n) * VOCAB * 4));
   tp_batch_argmax_ = static_cast<int*>(alloc(std::size_t(n) * 4));
+  if (tp_megatron_) {
+    for (int d = 0; d < 2; ++d) {
+      check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "meg head scratch dev");
+      meg_head_chunks_[d] = quant::nvfp4_argmax_chunks(tp_lm_head_.out_rows[d]);
+      if (meg_head_chunks_[d] <= 0) throw std::runtime_error("meg batch lm_head chunk alignment");
+      meg_head_part_val_[d] =
+          static_cast<float*>(alloc(std::size_t(meg_head_chunks_[d]) * n * sizeof(float)));
+      meg_head_part_idx_[d] =
+          static_cast<int*>(alloc(std::size_t(meg_head_chunks_[d]) * n * sizeof(int)));
+      meg_head_tok_[d] = static_cast<int*>(alloc(std::size_t(n) * sizeof(int)));
+      meg_head_val_[d] = static_cast<float*>(alloc(std::size_t(n) * sizeof(float)));
+    }
+    check(cudaSetDevice(dev0_), "meg head scratch restore");
+    check(cudaHostAlloc(reinterpret_cast<void**>(&meg_batch_ids_pin_),
+                        std::size_t(n) * sizeof(int), cudaHostAllocDefault),
+          "meg batch ids pin");
+    check(cudaHostAlloc(reinterpret_cast<void**>(&meg_batch_tok_pin_),
+                        std::size_t(2 * n) * sizeof(int), cudaHostAllocDefault),
+          "meg batch tok pin");
+    check(cudaHostAlloc(reinterpret_cast<void**>(&meg_batch_val_pin_),
+                        std::size_t(2 * n) * sizeof(float), cudaHostAllocDefault),
+          "meg batch val pin");
+  }
   tp_moe_prof_ = std::getenv("QWEN35MOE_TP_MOE_PROF") != nullptr;
   if (tp_moe_prof_) {
     tp_moe_ev_.resize(std::size_t(kTpMoeStages + 1) * LAYERS);
@@ -8423,6 +8566,38 @@ void Decoder::tp_batch_gemv(int card, const TpMatmul& m, const float* x, int x_s
   a.x_stride = x_stride;
   a.y_stride = y_stride;
   check(kernels::fp8_gemv_batch(a, st), "tp batch matmul");
+}
+
+void Decoder::tp_batch_gemv_local(int card, const TpMatmul& m, const float* x, int x_stride, float* y, int y_stride,
+                                  int n) {
+  const cudaStream_t st = card == 0 ? s_ : s1_;
+  const int rows = m.output ? m.out_rows[card] : m.rows;
+  if (m.nvfp4()) {
+    kernels::Nvfp4GemvBatchArgs a;
+    a.w = m.w[card];
+    a.scales = m.s[card];
+    a.scale = m.scale;
+    a.x = x;
+    a.y = y;
+    a.rows = rows;
+    a.cols = m.span_cols[card];
+    a.n = n;
+    a.x_stride = x_stride;
+    a.y_stride = y_stride;
+    check(kernels::nvfp4_gemv_batch(a, st), "meg batch matmul");
+    return;
+  }
+  kernels::Fp8GemvBatchArgs a;
+  a.w = m.w[card];
+  a.scale = m.scale;
+  a.x = x;
+  a.y = y;
+  a.rows = rows;
+  a.cols = m.span_cols[card];
+  a.n = n;
+  a.x_stride = x_stride;
+  a.y_stride = y_stride;
+  check(kernels::fp8_gemv_batch(a, st), "meg batch matmul");
 }
 
 void Decoder::tp_moe_prof_mark(int stage) {
@@ -9037,7 +9212,765 @@ void Decoder::tp_batch_body(const int* ids, int n, int pos, int* next_tokens) {
   }
 }
 
+void Decoder::meg_batch_linear_layer(int l, int n) {
+  const TpLayer& t = tp_layers_[l];
+  constexpr int kHalfConv = LIN_CONV_DIM / 2;
+  constexpr int kHalfVDim = LIN_VALUE_DIM_TOT / 2;
+  constexpr int kHalfKHeads = LIN_KEY_HEADS / 2;
+  constexpr int kHalfVHeads = LIN_VALUE_HEADS / 2;
+  int lin_slot = 0;
+  for (int i = 0; i < l; ++i) lin_slot += is_full_layer(i) ? 0 : 1;
+
+  float* y[2] = {tb_[0].y, tb_[1].y};
+  for (int d = 0; d < 2; ++d) {
+    check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "meg batch lin dev");
+    const cudaStream_t st = d == 0 ? s_ : s1_;
+    TpBatchActs& a = tb_[d];
+    tp_batch_gemv_local(d, t.in_qkv, a.h, HIDDEN, a.qkv, kHalfConv, n);
+    tp_batch_gemv_local(d, t.in_z, a.h, HIDDEN, a.z, kHalfVDim, n);
+    meg_batch_ab_gates_kernel<<<dim3(kHalfVHeads, n), 256, 0, st>>>(
+        reinterpret_cast<const __nv_bfloat16*>(t.in_a[d]), reinterpret_cast<const __nv_bfloat16*>(t.in_b[d]), a.h,
+        t.dt_bias[d], t.a_log[d], linear_record_ ? a.a : nullptr, linear_record_ ? a.b : nullptr, a.beta, a.g,
+        kHalfVHeads);
+    check(cudaGetLastError(), "meg batch ab gates");
+    record_linear_layer(d, lin_slot, n, a.qkv, a.a, a.b);
+
+    kernels::ConvStepsArgs conv;
+    conv.x = a.qkv;
+    conv.weight = t.conv_w[d];
+    conv.history = acts_[d].conv_state + std::size_t(lin_slot) * (CONV_K - 1) * LIN_CONV_DIM;
+    conv.y = a.qkv2;
+    conv.conv_dim = kHalfConv;
+    conv.n = n;
+    check(kernels::conv_silu_steps(conv, st), "meg batch conv");
+
+    kernels::GatherQkvRowsArgs gather;
+    gather.qkv = a.qkv2;
+    gather.q = a.q_lin;
+    gather.k = a.k_lin;
+    gather.v = a.v_lin;
+    gather.key_heads = kHalfKHeads;
+    gather.key_dim = LIN_KEY_DIM;
+    gather.value_heads = kHalfVHeads;
+    gather.value_dim = LIN_VALUE_DIM;
+    gather.rows = n;
+    gather.grouped = false;
+    check(kernels::gather_qkv_rows(gather, st), "meg batch gather");
+
+    kernels::GdnStepsArgs step;
+    step.q = a.q_lin;
+    step.k = a.k_lin;
+    step.v = a.v_lin;
+    step.beta = a.beta;
+    step.g = a.g;
+    step.state = acts_[d].gdn_state + std::size_t(lin_slot) * LIN_VALUE_HEADS * LIN_KEY_DIM * LIN_VALUE_DIM;
+    step.out = a.gout;
+    step.v_heads = kHalfVHeads;
+    step.n = n;
+    check(kernels::gdn_recurrent_steps(step, st), "meg batch gdn");
+
+    kernels::GatedNormRowsArgs norm;
+    norm.x = a.gout;
+    norm.z = a.z;
+    norm.weight = t.gdn_norm[d];
+    norm.heads = kHalfVHeads;
+    norm.v_dim = LIN_VALUE_DIM;
+    norm.rows = n;
+    norm.eps = EPS;
+    check(kernels::gated_norm_rows(norm, st), "meg batch gated norm");
+
+    tp_batch_gemv_local(d, t.out_proj, a.gout, kHalfVDim, a.y, HIDDEN, n);
+  }
+  tp_batch_round(y, n * HIDDEN);
+}
+
+void Decoder::meg_batch_full_layer(int l, int pos, int n) {
+  const TpLayer& t = tp_layers_[l];
+  constexpr int kPerCard = HEADS / 2;
+  constexpr int kHalfQDim = kPerCard * HEAD_DIM;
+  constexpr int kHalfQProj = 2 * kHalfQDim;
+  constexpr int kHalfKv = HEAD_DIM;
+  const int splits = splits_at(pos + n - 1);
+  const KvBands& bands = kv_bands_[l / FULL_ATTENTION_INTERVAL];
+  float* y[2] = {tb_[0].y, tb_[1].y};
+
+  for (int d = 0; d < 2; ++d) {
+    check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "meg batch full dev");
+    const cudaStream_t st = d == 0 ? s_ : s1_;
+    TpBatchActs& a = tb_[d];
+    const KvBand& band = bands.bands[d];
+
+    tp_batch_gemv_local(d, t.q_proj, a.h, HIDDEN, a.qgate, kHalfQProj, n);
+    tp_batch_gemv_local(d, t.k_proj, a.h, HIDDEN, a.k, kHalfKv, n);
+    tp_batch_gemv_local(d, t.v_proj, a.h, HIDDEN, a.v, kHalfKv, n);
+
+    attn::SplitQGateArgs split;
+    split.qgate = a.qgate;
+    split.q = a.q;
+    split.gate = a.gate;
+    split.heads = n * kPerCard;
+    split.head_dim = HEAD_DIM;
+    check(attn::split_q_gate(split, st), "meg batch split q gate");
+
+    kernels::QkNormRopeRowsArgs rope;
+    rope.q = a.q;
+    rope.k = a.k;
+    rope.q_weight = t.q_norm[d];
+    rope.k_weight = t.k_norm[d];
+    rope.pos0 = pos;
+    rope.n = n;
+    rope.eps = EPS;
+    rope.q_heads = kPerCard;
+    rope.kv_heads = 1;
+    check(kernels::qk_norm_rope_rows(rope, st), "meg batch rope");
+
+    kernels::BatchAttnArgs dec;
+    dec.q = a.q;
+    dec.k_new = a.k;
+    dec.v_new = a.v;
+    dec.k_cache = band.k;
+    dec.v_cache = band.v;
+    dec.kv_type_k = kv_type_k_;
+    dec.kv_type_v = kv_type_v_;
+    dec.out = a.attn;
+    dec.pos0 = pos;
+    dec.max_pos = bands.max_pos;
+    dec.pos_begin = band.pos_begin;
+    dec.cache_rows = band.pos_end - band.pos_begin;
+    dec.kv_heads = 1;
+    dec.kv_head_base = d;
+    dec.head_begin = d * kPerCard;
+    dec.head_count = kPerCard;
+    dec.q_stride_heads = kPerCard;
+    dec.kv_stride_heads = 1;
+    dec.partial = a.partial;
+    dec.splits = splits;
+    dec.n = n;
+    check(kernels::batch_attention_split(dec, st), "meg batch attn split");
+    check(kernels::batch_attention_combine(dec, st), "meg batch attn combine");
+
+    attn::OutputGateArgs gate;
+    gate.x = a.attn;
+    gate.gate = a.gate;
+    gate.count = n * kHalfQDim;
+    check(attn::output_gate(gate, st), "meg batch output gate");
+
+    tp_batch_gemv_local(d, t.o_proj, a.attn, kHalfQDim, a.y, HIDDEN, n);
+  }
+  tp_batch_round(y, n * HIDDEN);
+}
+
+void Decoder::meg_batch_moe(int l, int n) {
+  const TpLayer& t = tp_layers_[l];
+  constexpr int kHalfInter = MOE_INTER / 2;
+  constexpr int kHalfShared = SHARED_INTER / 2;
+  float* moe[2] = {tb_[0].moe, tb_[1].moe};
+
+  for (int d = 0; d < 2; ++d) {
+    check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "meg batch moe dev");
+    const cudaStream_t st = d == 0 ? s_ : s1_;
+    TpBatchActs& a = tb_[d];
+    const TpExpertBlock& b = t.experts[d];
+
+    kernels::BatchRouterArgs router;
+    router.weight = reinterpret_cast<const __nv_bfloat16*>(t.router[d]);
+    router.x = a.h2;
+    router.ids = a.ids;
+    router.weights = a.weights;
+    router.logits = a.router_logits;
+    router.n = n;
+    check(kernels::route_rows(router, st), "meg batch router");
+    if (d == 0) log_route(l, last_pos_ - n + 1, n, a.ids, a.router_logits);
+
+    TpMoePlan plan;
+    plan.unique_ids = a.plan_unique;
+    plan.unique_count = a.plan_count;
+    plan.pair_of = a.plan_pair_of;
+    plan.rows = a.plan_rows;
+    tp_moe_plan_kernel<<<1, kExpertThreads, 0, st>>>(plan, a.ids, n);
+    check(cudaGetLastError(), "meg batch moe plan");
+
+    SplitRowsArgs ea;
+    ea.w_base = b.base;
+    ea.stride = b.stride;
+    ea.gate_w = b.gate_w;
+    ea.up_w = b.up_w;
+    ea.gate_s = b.gate_s;
+    ea.up_s = b.up_s;
+    ea.scale2 = acts_[d].scale2 + std::size_t(l) * EXPERTS * 3;
+    ea.x = a.h2;
+    ea.ids = a.ids;
+    ea.weights = a.weights;
+    ea.gate = tp_bstage_[d][1];
+    ea.x_stride = HIDDEN;
+    ea.gate_stride = TOP_K * kHalfInter;
+    ea.cols = b.gate_cols;
+    ea.row_begin = b.row_begin;
+    ea.row_count = b.row_count;
+    ea.fuse_silu = true;
+    ea.n = n;
+    const int groups = (b.row_count + kGateUpRowsPerBlock - 1) / kGateUpRowsPerBlock;
+    tp_batch_gate_up_kernel<<<n * TOP_K * groups, kExpertThreads, 0, st>>>(ea, plan);
+    check(cudaGetLastError(), "meg batch gate/up");
+
+    SplitRowsArgs da;
+    da.w_base = b.base;
+    da.stride = b.stride;
+    da.down_w = b.down_w;
+    da.down_s = b.down_s;
+    da.scale2 = acts_[d].scale2 + std::size_t(l) * EXPERTS * 3;
+    da.x = a.h2;
+    da.ids = a.ids;
+    da.weights = a.weights;
+    da.h = tp_bstage_[d][1];
+    da.gate_stride = TOP_K * kHalfInter;
+    da.h_begin = 0;
+    da.h_stride = kHalfInter;
+    da.down = a.moe;
+    da.down_stride = HIDDEN;
+    da.down_begin = 0;
+    da.down_count = HIDDEN;
+    da.cols = b.down_cols;
+    da.n = n;
+    tp_batch_down_rows_kernel<<<HIDDEN / kDownRowsPerBlock, kExpertThreads, 0, st>>>(da, plan);
+    check(cudaGetLastError(), "meg batch down");
+
+    // Shared expert column+row split fused with routed partial before the single allreduce.
+    float* sh_gate = tp_bstage_[d][0];
+    float* sh_up = tp_bstage_[d][0] + std::size_t(n) * kHalfShared;
+    tp_batch_gemv_local(d, t.shared_gate, a.h2, HIDDEN, sh_gate, kHalfShared, n);
+    tp_batch_gemv_local(d, t.shared_up, a.h2, HIDDEN, sh_up, kHalfShared, n);
+    tp_silu_rows_kernel<<<dim3((kHalfShared + 255) / 256, n), 256, 0, st>>>(sh_gate, sh_up, kHalfShared, kHalfShared);
+    check(cudaGetLastError(), "meg batch shared silu");
+    tp_batch_gemv_local(d, t.shared_down, sh_gate, kHalfShared, a.shared, HIDDEN, n);
+    meg_batch_moe_add_shared_kernel<<<n, 256, 0, st>>>(t.shared_gate_w[d], a.h2, a.shared, a.moe);
+    check(cudaGetLastError(), "meg batch shared add");
+  }
+  tp_batch_round(moe, n * HIDDEN);
+}
+
+void Decoder::meg_batch_trunk(const int* ids, int n, int pos) {
+  for (int d = 0; d < 2; ++d) {
+    check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "meg batch emb dev");
+    const cudaStream_t st = d == 0 ? s_ : s1_;
+    check(cudaMemcpyAsync(tb_[d].dev_ids, ids, std::size_t(n) * 4, cudaMemcpyHostToDevice, st), "meg batch ids");
+    check(kernels::embedding_rows(tp_embed_[d], tb_[d].dev_ids, tb_[d].x, n, HIDDEN, st), "meg batch emb");
+  }
+  const bool skip_attn = std::getenv("QWEN35MOE_SKIP_ATTN") != nullptr;
+  const bool skip_moe = std::getenv("QWEN35MOE_SKIP_MOE") != nullptr;
+  const std::size_t rows = std::size_t(n) * HIDDEN * 4;
+
+  for (int l = 0; l < LAYERS; ++l) {
+    const TpLayer& t = tp_layers_[l];
+    for (int d = 0; d < 2; ++d) {
+      check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "meg batch norm dev");
+      check(kernels::rms_norm_rows(tb_[d].x, t.input_norm[d], tb_[d].h, n, HIDDEN, EPS, d == 0 ? s_ : s1_),
+            "meg batch input norm");
+    }
+    if (is_full_layer(l) && skip_attn) {
+      for (int d = 0; d < 2; ++d) {
+        check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "meg batch skip attn dev");
+        check(cudaMemsetAsync(tb_[d].y, 0, rows, d == 0 ? s_ : s1_), "meg batch skip attn");
+      }
+    } else if (is_full_layer(l)) {
+      meg_batch_full_layer(l, pos, n);
+    } else {
+      meg_batch_linear_layer(l, n);
+    }
+    for (int d = 0; d < 2; ++d) {
+      check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "meg batch post dev");
+      const cudaStream_t st = d == 0 ? s_ : s1_;
+      check(attn::axpy(tb_[d].x, tb_[d].y, 1.0f, n * HIDDEN, st), "meg batch attn residual");
+      check(kernels::rms_norm_rows(tb_[d].x, t.post_norm[d], tb_[d].h2, n, HIDDEN, EPS, st), "meg batch post norm");
+    }
+    if (!skip_moe) {
+      meg_batch_moe(l, n);
+    } else {
+      for (int d = 0; d < 2; ++d) {
+        check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "meg batch skip moe dev");
+        check(cudaMemsetAsync(tb_[d].moe, 0, rows, d == 0 ? s_ : s1_), "meg batch skip moe");
+      }
+    }
+    for (int d = 0; d < 2; ++d) {
+      check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "meg batch moe res dev");
+      check(attn::axpy(tb_[d].x, tb_[d].moe, 1.0f, n * HIDDEN, d == 0 ? s_ : s1_), "meg batch moe residual");
+    }
+  }
+  for (int d = 0; d < 2; ++d) {
+    check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "meg batch final norm dev");
+    check(kernels::rms_norm_rows(tb_[d].x, tp_final_norm_[d], tb_[d].h, n, HIDDEN, EPS, d == 0 ? s_ : s1_),
+          "meg batch final norm");
+  }
+  check(cudaSetDevice(dev0_), "meg batch final norm restore");
+}
+
+void Decoder::meg_batch_enqueue_card(int d, int n, int pos, cudaStream_t st, DecodeGraphCapture* cap) {
+  const bool skip_attn = std::getenv("QWEN35MOE_SKIP_ATTN") != nullptr;
+  const bool skip_moe = std::getenv("QWEN35MOE_SKIP_MOE") != nullptr;
+  const std::size_t rows_bytes = std::size_t(n) * HIDDEN * 4;
+  const int splits = (n <= 4 && pos >= 4096 && attn_splits_pin_ == 0) ? kernels::kMaxSplits : splits_at(pos + n - 1);
+  TpBatchActs& a = tb_[d];
+  const cudaStream_t saved_s = (d == 0 ? s_ : s1_);
+  if (d == 0) s_ = st;
+  else s1_ = st;
+
+  constexpr int kHalfConv = LIN_CONV_DIM / 2;
+  constexpr int kHalfVDim = LIN_VALUE_DIM_TOT / 2;
+  constexpr int kHalfKHeads = LIN_KEY_HEADS / 2;
+  constexpr int kHalfVHeads = LIN_VALUE_HEADS / 2;
+  constexpr int kPerCard = HEADS / 2;
+  constexpr int kHalfQDim = kPerCard * HEAD_DIM;
+  constexpr int kHalfQProj = 2 * kHalfQDim;
+  constexpr int kHalfKv = HEAD_DIM;
+  constexpr int kHalfInter = MOE_INTER / 2;
+  constexpr int kHalfShared = SHARED_INTER / 2;
+  static constexpr int kSplitCounts[3] = {2, 2, 1};
+
+  const bool fused_ring = !tp_nocoll_ && !skip_attn && !skip_moe;
+  check(kernels::embedding_rows(tp_embed_[d], a.dev_ids, a.x, n, HIDDEN, st), "meg bgraph emb");
+  if (fused_ring) {
+    check(kernels::rms_norm_rows(a.x, tp_layers_[0].input_norm[d], a.h, n, HIDDEN, EPS, st), "meg bgraph in0");
+  }
+  int lin_slot = 0;
+  for (int l = 0; l < LAYERS; ++l) {
+    const TpLayer& t = tp_layers_[l];
+    if (!fused_ring) {
+      check(kernels::rms_norm_rows(a.x, t.input_norm[d], a.h, n, HIDDEN, EPS, st), "meg bgraph in");
+    }
+    if (is_full_layer(l) && skip_attn) {
+      check(cudaMemsetAsync(a.y, 0, rows_bytes, st), "meg bgraph skip attn");
+    } else if (is_full_layer(l)) {
+      const KvBands& bands = kv_bands_[l / FULL_ATTENTION_INTERVAL];
+      const KvBand& band = bands.bands[d];
+      tp_batch_gemv_local(d, t.q_proj, a.h, HIDDEN, a.qgate, kHalfQProj, n);
+      tp_batch_gemv_local(d, t.k_proj, a.h, HIDDEN, a.k, kHalfKv, n);
+      tp_batch_gemv_local(d, t.v_proj, a.h, HIDDEN, a.v, kHalfKv, n);
+      attn::SplitQGateArgs split;
+      split.qgate = a.qgate;
+      split.q = a.q;
+      split.gate = a.gate;
+      split.heads = n * kPerCard;
+      split.head_dim = HEAD_DIM;
+      check(attn::split_q_gate(split, st), "meg bgraph split q gate");
+      kernels::QkNormRopeRowsArgs rope;
+      rope.q = a.q;
+      rope.k = a.k;
+      rope.q_weight = t.q_norm[d];
+      rope.k_weight = t.k_norm[d];
+      rope.pos0 = pos;
+      rope.n = n;
+      rope.eps = EPS;
+      rope.q_heads = kPerCard;
+      rope.kv_heads = 1;
+      if (cap) cap->begin(st);
+      check(kernels::qk_norm_rope_rows(rope, st), "meg bgraph rope");
+      if (cap) cap->end(st, &rope, sizeof(rope), offsetof(kernels::QkNormRopeRowsArgs, pos0), nullptr, 1);
+      kernels::BatchAttnArgs dec;
+      dec.q = a.q;
+      dec.k_new = a.k;
+      dec.v_new = a.v;
+      dec.k_cache = band.k;
+      dec.v_cache = band.v;
+      dec.kv_type_k = kv_type_k_;
+      dec.kv_type_v = kv_type_v_;
+      dec.out = a.attn;
+      dec.pos0 = pos;
+      dec.max_pos = bands.max_pos;
+      dec.pos_begin = band.pos_begin;
+      dec.cache_rows = band.pos_end - band.pos_begin;
+      dec.kv_heads = 1;
+      dec.kv_head_base = d;
+      dec.head_begin = d * kPerCard;
+      dec.head_count = kPerCard;
+      dec.q_stride_heads = kPerCard;
+      dec.kv_stride_heads = 1;
+      dec.partial = a.partial;
+      dec.splits = splits;
+      dec.n = n;
+      if (cap) cap->begin(st);
+      check(kernels::batch_attention_split(dec, st), "meg bgraph attn split");
+      if (cap) cap->end(st, &dec, sizeof(dec), offsetof(kernels::BatchAttnArgs, pos0), kSplitCounts, 3);
+      check(kernels::batch_attention_combine(dec, st), "meg bgraph attn combine");
+      attn::OutputGateArgs gate;
+      gate.x = a.attn;
+      gate.gate = a.gate;
+      gate.count = n * kHalfQDim;
+      check(attn::output_gate(gate, st), "meg bgraph output gate");
+      tp_batch_gemv_local(d, t.o_proj, a.attn, kHalfQDim, a.y, HIDDEN, n);
+    } else {
+      tp_batch_gemv_local(d, t.in_qkv, a.h, HIDDEN, a.qkv, kHalfConv, n);
+      tp_batch_gemv_local(d, t.in_z, a.h, HIDDEN, a.z, kHalfVDim, n);
+      meg_batch_ab_gates_kernel<<<dim3(kHalfVHeads, n), 256, 0, st>>>(
+          reinterpret_cast<const __nv_bfloat16*>(t.in_a[d]), reinterpret_cast<const __nv_bfloat16*>(t.in_b[d]), a.h,
+          t.dt_bias[d], t.a_log[d], linear_record_ ? a.a : nullptr, linear_record_ ? a.b : nullptr, a.beta, a.g,
+          kHalfVHeads);
+      check(cudaGetLastError(), "meg bgraph ab gates");
+      record_linear_layer(d, lin_slot, n, a.qkv, a.a, a.b);
+      kernels::ConvStepsArgs conv;
+      conv.x = a.qkv;
+      conv.weight = t.conv_w[d];
+      conv.history = acts_[d].conv_state + std::size_t(lin_slot) * (CONV_K - 1) * LIN_CONV_DIM;
+      conv.y = a.qkv2;
+      conv.conv_dim = kHalfConv;
+      conv.n = n;
+      check(kernels::conv_silu_steps(conv, st), "meg bgraph conv");
+      kernels::GatherQkvRowsArgs gather;
+      gather.qkv = a.qkv2;
+      gather.q = a.q_lin;
+      gather.k = a.k_lin;
+      gather.v = a.v_lin;
+      gather.key_heads = kHalfKHeads;
+      gather.key_dim = LIN_KEY_DIM;
+      gather.value_heads = kHalfVHeads;
+      gather.value_dim = LIN_VALUE_DIM;
+      gather.rows = n;
+      gather.grouped = false;
+      check(kernels::gather_qkv_rows(gather, st), "meg bgraph gather");
+      kernels::GdnStepsArgs step;
+      step.q = a.q_lin;
+      step.k = a.k_lin;
+      step.v = a.v_lin;
+      step.beta = a.beta;
+      step.g = a.g;
+      step.state = acts_[d].gdn_state + std::size_t(lin_slot) * LIN_VALUE_HEADS * LIN_KEY_DIM * LIN_VALUE_DIM;
+      step.out = a.gout;
+      step.v_heads = kHalfVHeads;
+      step.n = n;
+      check(kernels::gdn_recurrent_steps(step, st), "meg bgraph gdn");
+      kernels::GatedNormRowsArgs norm;
+      norm.x = a.gout;
+      norm.z = a.z;
+      norm.weight = t.gdn_norm[d];
+      norm.heads = kHalfVHeads;
+      norm.v_dim = LIN_VALUE_DIM;
+      norm.rows = n;
+      norm.eps = EPS;
+      check(kernels::gated_norm_rows(norm, st), "meg bgraph gated norm");
+      tp_batch_gemv_local(d, t.out_proj, a.gout, kHalfVDim, a.y, HIDDEN, n);
+      ++lin_slot;
+    }
+    if (fused_ring) {
+      check(tp_ring_.post_sum_add_rmsnorm_rows(d, 0, a.y, a.x, t.post_norm[d], a.h2, n, EPS, st),
+            "meg bgraph attn fused ring");
+    } else {
+      if (!tp_nocoll_) check(tp_ring_.post_sum(d, 0, a.y, a.y, n * HIDDEN, st), "meg bgraph attn sum");
+      check(attn::axpy(a.x, a.y, 1.0f, n * HIDDEN, st), "meg bgraph attn res");
+      check(kernels::rms_norm_rows(a.x, t.post_norm[d], a.h2, n, HIDDEN, EPS, st), "meg bgraph post norm");
+    }
+    if (!skip_moe) {
+      const TpExpertBlock& b = t.experts[d];
+      kernels::BatchRouterArgs router;
+      router.weight = reinterpret_cast<const __nv_bfloat16*>(t.router[d]);
+      router.x = a.h2;
+      router.ids = a.ids;
+      router.weights = a.weights;
+      router.logits = a.router_logits;
+      router.n = n;
+      check(kernels::route_rows(router, st), "meg bgraph router");
+      TpMoePlan plan;
+      plan.unique_ids = a.plan_unique;
+      plan.unique_count = a.plan_count;
+      plan.pair_of = a.plan_pair_of;
+      plan.rows = a.plan_rows;
+      tp_moe_plan_kernel<<<1, kExpertThreads, 0, st>>>(plan, a.ids, n);
+      check(cudaGetLastError(), "meg bgraph moe plan");
+      SplitRowsArgs ea;
+      ea.w_base = b.base;
+      ea.stride = b.stride;
+      ea.gate_w = b.gate_w;
+      ea.up_w = b.up_w;
+      ea.gate_s = b.gate_s;
+      ea.up_s = b.up_s;
+      ea.scale2 = acts_[d].scale2 + std::size_t(l) * EXPERTS * 3;
+      ea.x = a.h2;
+      ea.ids = a.ids;
+      ea.weights = a.weights;
+      ea.gate = tp_bstage_[d][1];
+      ea.x_stride = HIDDEN;
+      ea.gate_stride = TOP_K * kHalfInter;
+      ea.cols = b.gate_cols;
+      ea.row_begin = b.row_begin;
+      ea.row_count = b.row_count;
+      ea.fuse_silu = true;
+      ea.n = n;
+      const int groups = (b.row_count + kGateUpRowsPerBlock - 1) / kGateUpRowsPerBlock;
+      tp_batch_gate_up_kernel<<<n * TOP_K * groups, kExpertThreads, 0, st>>>(ea, plan);
+      check(cudaGetLastError(), "meg bgraph gate/up");
+      SplitRowsArgs da;
+      da.w_base = b.base;
+      da.stride = b.stride;
+      da.down_w = b.down_w;
+      da.down_s = b.down_s;
+      da.scale2 = acts_[d].scale2 + std::size_t(l) * EXPERTS * 3;
+      da.x = a.h2;
+      da.ids = a.ids;
+      da.weights = a.weights;
+      da.h = tp_bstage_[d][1];
+      da.gate_stride = TOP_K * kHalfInter;
+      da.h_begin = 0;
+      da.h_stride = kHalfInter;
+      da.down = a.moe;
+      da.down_stride = HIDDEN;
+      da.down_begin = 0;
+      da.down_count = HIDDEN;
+      da.cols = b.down_cols;
+      da.n = n;
+      tp_batch_down_rows_kernel<<<HIDDEN / kDownRowsPerBlock, kExpertThreads, 0, st>>>(da, plan);
+      check(cudaGetLastError(), "meg bgraph down");
+      float* sh_gate = tp_bstage_[d][0];
+      float* sh_up = tp_bstage_[d][0] + std::size_t(n) * kHalfShared;
+      tp_batch_gemv_local(d, t.shared_gate, a.h2, HIDDEN, sh_gate, kHalfShared, n);
+      tp_batch_gemv_local(d, t.shared_up, a.h2, HIDDEN, sh_up, kHalfShared, n);
+      tp_silu_rows_kernel<<<dim3((kHalfShared + 255) / 256, n), 256, 0, st>>>(sh_gate, sh_up, kHalfShared, kHalfShared);
+      check(cudaGetLastError(), "meg bgraph shared silu");
+      tp_batch_gemv_local(d, t.shared_down, sh_gate, kHalfShared, a.shared, HIDDEN, n);
+      meg_batch_moe_add_shared_kernel<<<n, 256, 0, st>>>(t.shared_gate_w[d], a.h2, a.shared, a.moe);
+      check(cudaGetLastError(), "meg bgraph shared add");
+      if (fused_ring) {
+        const float* next_norm = (l + 1 < LAYERS) ? tp_layers_[l + 1].input_norm[d] : tp_final_norm_[d];
+        check(tp_ring_.post_sum_add_rmsnorm_rows(d, 0, a.moe, a.x, next_norm, a.h, n, EPS, st),
+              "meg bgraph moe fused ring");
+      } else if (!tp_nocoll_) {
+        check(tp_ring_.post_sum(d, 0, a.moe, a.moe, n * HIDDEN, st), "meg bgraph moe sum");
+      }
+    } else {
+      check(cudaMemsetAsync(a.moe, 0, rows_bytes, st), "meg bgraph skip moe");
+    }
+    if (!fused_ring) {
+      check(attn::axpy(a.x, a.moe, 1.0f, n * HIDDEN, st), "meg bgraph moe res");
+    }
+  }
+  if (!fused_ring) {
+    check(kernels::rms_norm_rows(a.x, tp_final_norm_[d], a.h, n, HIDDEN, EPS, st), "meg bgraph final norm");
+  }
+  quant::Nvfp4ArgmaxArgs head;
+  head.w = tp_lm_head_.w[d];
+  head.scales = tp_lm_head_.s[d];
+  head.scale = tp_lm_head_.scale;
+  head.x = a.h;
+  head.rows = tp_lm_head_.out_rows[d];
+  head.cols = HIDDEN;
+  head.n = n;
+  head.chunks = meg_head_chunks_[d];
+  head.part_val = meg_head_part_val_[d];
+  head.part_idx = meg_head_part_idx_[d];
+  head.tokens = meg_head_tok_[d];
+  head.token_vals = meg_head_val_[d];
+  check(quant::nvfp4_gemv_argmax(head, st), "meg bgraph lm_head");
+  check(cudaMemcpyAsync(meg_batch_tok_pin_ + d * kernels::BATCH_MAX, meg_head_tok_[d],
+                        std::size_t(n) * sizeof(int), cudaMemcpyDeviceToHost, st),
+        "meg bgraph tok d2h");
+  check(cudaMemcpyAsync(meg_batch_val_pin_ + d * kernels::BATCH_MAX, meg_head_val_[d],
+                        std::size_t(n) * sizeof(float), cudaMemcpyDeviceToHost, st),
+        "meg bgraph val d2h");
+  if (d == 0) s_ = saved_s;
+  else s1_ = saved_s;
+}
+
+std::array<DecodeGraph, 2>* Decoder::meg_batch_graph_for(int n, int pos) {
+  if (!meg_use_graph_ || tp_nocoll_ || batch_logits_kept_ || route_log_on_) return nullptr;
+  if (linear_record_) ensure_linear_record();
+  const int splits = (n <= 4 && pos >= 4096 && attn_splits_pin_ == 0) ? kernels::kMaxSplits : splits_at(pos + n - 1);
+  const int key = (splits << 5) | (n << 1) | (linear_record_ ? 1 : 0);
+  auto it = meg_batch_graphs_.find(key);
+  if (it != meg_batch_graphs_.end()) return &it->second;
+  try {
+    for (int d = 0; d < 2; ++d) {
+      check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "meg bgraph init dev");
+      if (!meg_cap_[d]) check(cudaStreamCreateWithFlags(&meg_cap_[d], cudaStreamNonBlocking), "meg bgraph stream");
+    }
+    std::array<DecodeGraph, 2>& pair = meg_batch_graphs_[key];
+    for (int d = 0; d < 2; ++d) {
+      DecodeGraph& g = pair[std::size_t(d)];
+      check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "meg bgraph cap dev");
+      DecodeGraphCapture capture;
+      check(cudaStreamBeginCapture(meg_cap_[d], cudaStreamCaptureModeThreadLocal), "meg bgraph begin");
+      try {
+        meg_batch_enqueue_card(d, n, pos, meg_cap_[d], &capture);
+        check(cudaStreamEndCapture(meg_cap_[d], &g.graph), "meg bgraph end");
+      } catch (...) {
+        cudaGraph_t discard = nullptr;
+        if (cudaStreamEndCapture(meg_cap_[d], &discard) == cudaSuccess && discard) cudaGraphDestroy(discard);
+        throw;
+      }
+      g.pos_nodes = capture.take_pos_nodes();
+      check(cudaGraphInstantiate(&g.exec, g.graph, 0), "meg bgraph instantiate");
+      g.splits = splits;
+      g.stream = meg_cap_[d];
+      g.stats.pos_nodes = int(g.pos_nodes.size());
+      check(cudaGraphUpload(g.exec, meg_cap_[d]), "meg bgraph upload");
+    }
+    check(cudaSetDevice(dev0_), "meg bgraph restore");
+    return &pair;
+  } catch (const std::exception& e) {
+    for (int d = 0; d < 2; ++d) {
+      cudaSetDevice(d == 0 ? dev0_ : dev1_);
+      decode_graph_free(&meg_batch_graphs_[key][std::size_t(d)]);
+    }
+    meg_batch_graphs_.erase(key);
+    cudaSetDevice(dev0_);
+    std::fprintf(stderr, "[qwen35moe] megatron batch graph off for n=%d: %s\n", n, e.what());
+    std::fflush(stderr);
+    return nullptr;
+  }
+}
+
+bool Decoder::meg_batch_graph_run(std::array<DecodeGraph, 2>* pair, const int* ids, int n, int pos, int* next_tokens,
+                                  std::string* error) {
+  try {
+    std::memcpy(meg_batch_ids_pin_, ids, std::size_t(n) * sizeof(int));
+    for (int d = 0; d < 2; ++d) {
+      DecodeGraph& g = (*pair)[std::size_t(d)];
+      check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "meg brun dev");
+      for (auto& node : g.pos_nodes) {
+        std::memcpy(node.bytes.data() + node.offset, &pos, sizeof(pos));
+        void* kp[4] = {node.bytes.data(), nullptr, nullptr, nullptr};
+        for (std::size_t k = 0; k < node.extra.size() && k + 1 < 4; ++k) kp[k + 1] = node.extra[k];
+        cudaKernelNodeParams p = node.params;
+        p.kernelParams = kp;
+        p.extra = nullptr;
+        check(cudaGraphExecKernelNodeSetParams(g.exec, node.node, &p), "meg brun patch pos");
+      }
+      check(cudaMemcpyAsync(tb_[d].dev_ids, meg_batch_ids_pin_, std::size_t(n) * sizeof(int), cudaMemcpyHostToDevice,
+                            meg_cap_[d]),
+            "meg brun ids");
+    }
+    check(cudaSetDevice(dev0_), "meg brun launch 0");
+    check(cudaGraphLaunch((*pair)[0].exec, meg_cap_[0]), "meg brun launch 0");
+    check(cudaSetDevice(dev1_), "meg brun launch 1");
+    check(cudaGraphLaunch((*pair)[1].exec, meg_cap_[1]), "meg brun launch 1");
+    check(cudaStreamSynchronize(meg_cap_[1]), "meg brun sync 1");
+    check(cudaSetDevice(dev0_), "meg brun sync 0");
+    check(cudaStreamSynchronize(meg_cap_[0]), "meg brun sync 0");
+    const int r0 = tp_lm_head_.out_rows[0];
+    for (int t = 0; t < n; ++t) {
+      const float v0 = meg_batch_val_pin_[t];
+      const float v1 = meg_batch_val_pin_[kernels::BATCH_MAX + t];
+      next_tokens[t] = (v1 > v0) ? (r0 + meg_batch_tok_pin_[kernels::BATCH_MAX + t]) : meg_batch_tok_pin_[t];
+    }
+    return true;
+  } catch (const std::exception& e) {
+    if (error) *error = e.what();
+    return false;
+  }
+}
+
+void Decoder::meg_batch_body(const int* ids, int n, int pos, int* next_tokens) {
+  if (auto* pair = meg_batch_graph_for(n, pos)) {
+    std::string why;
+    if (meg_batch_graph_run(pair, ids, n, pos, next_tokens, &why)) return;
+    throw std::runtime_error("megatron batch graph replay: " + why);
+  }
+  meg_batch_trunk(ids, n, pos);
+  const int r0 = tp_lm_head_.out_rows[0];
+  const int r1 = tp_lm_head_.out_rows[1];
+  if (!batch_logits_kept_) {
+    for (int d = 0; d < 2; ++d) {
+      check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "meg batch head dev");
+      const cudaStream_t st = d == 0 ? s_ : s1_;
+      quant::Nvfp4ArgmaxArgs head;
+      head.w = tp_lm_head_.w[d];
+      head.scales = tp_lm_head_.s[d];
+      head.scale = tp_lm_head_.scale;
+      head.x = tb_[d].h;
+      head.rows = tp_lm_head_.out_rows[d];
+      head.cols = HIDDEN;
+      head.n = n;
+      head.chunks = meg_head_chunks_[d];
+      head.part_val = meg_head_part_val_[d];
+      head.part_idx = meg_head_part_idx_[d];
+      head.tokens = meg_head_tok_[d];
+      head.token_vals = meg_head_val_[d];
+      check(quant::nvfp4_gemv_argmax(head, st), "meg batch lm_head argmax");
+    }
+    int idx[2][kernels::BATCH_MAX];
+    float val[2][kernels::BATCH_MAX];
+    for (int d = 0; d < 2; ++d) {
+      check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "meg batch head read dev");
+      const cudaStream_t st = d == 0 ? s_ : s1_;
+      check(cudaMemcpyAsync(idx[d], meg_head_tok_[d], std::size_t(n) * sizeof(int), cudaMemcpyDeviceToHost, st),
+            "meg batch idx d2h");
+      check(cudaMemcpyAsync(val[d], meg_head_val_[d], std::size_t(n) * sizeof(float), cudaMemcpyDeviceToHost, st),
+            "meg batch val d2h");
+    }
+    for (int d = 0; d < 2; ++d) {
+      check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "meg batch head sync dev");
+      check(cudaStreamSynchronize(d == 0 ? s_ : s1_), "meg batch head sync");
+    }
+    check(cudaSetDevice(dev0_), "meg batch head restore");
+    for (int t = 0; t < n; ++t) {
+      next_tokens[t] = (val[1][t] > val[0][t]) ? (r0 + idx[1][t]) : idx[0][t];
+    }
+    return;
+  }
+  // Full logits requested (QWEN35MOE_BATCH_LOGITS=1): compute both halves and pack into batch_logits_host_.
+  if (chunk_head_rows_ < n) {
+    check(cudaSetDevice(dev0_), "meg batch logits dev0");
+    if (chunk_head_) cudaFree(chunk_head_);
+    chunk_head_ = static_cast<float*>(alloc(std::size_t(n) * r0 * 4));
+    chunk_head_rows_ = n;
+  }
+  if (chunk_head_1_rows_ < n) {
+    check(cudaSetDevice(dev1_), "meg batch logits dev1");
+    if (chunk_head_1_) cudaFree(chunk_head_1_);
+    chunk_head_1_ = static_cast<float*>(alloc(std::size_t(n) * r1 * 4));
+    chunk_head_1_rows_ = n;
+  }
+  for (int d = 0; d < 2; ++d) {
+    check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "meg batch full head dev");
+    const cudaStream_t st = d == 0 ? s_ : s1_;
+    const int nr = d == 0 ? r0 : r1;
+    kernels::Nvfp4GemvBatchArgs head;
+    head.w = tp_lm_head_.w[d];
+    head.scales = tp_lm_head_.s[d];
+    head.scale = tp_lm_head_.scale;
+    head.x = tb_[d].h;
+    head.y = d == 0 ? chunk_head_ : chunk_head_1_;
+    head.rows = nr;
+    head.cols = HIDDEN;
+    head.n = n;
+    head.x_stride = HIDDEN;
+    head.y_stride = nr;
+    check(kernels::nvfp4_gemv_batch(head, st), "meg batch full head");
+  }
+  for (int t = 0; t < n; ++t) {
+    check(cudaSetDevice(dev0_), "meg batch logits d2h 0");
+    check(cudaMemcpyAsync(batch_logits_host_.data() + std::size_t(t) * VOCAB, chunk_head_ + std::size_t(t) * r0,
+                          std::size_t(r0) * 4, cudaMemcpyDeviceToHost, s_),
+          "meg batch logits d2h 0");
+    check(cudaSetDevice(dev1_), "meg batch logits d2h 1");
+    check(cudaMemcpyAsync(batch_logits_host_.data() + std::size_t(t) * VOCAB + r0,
+                          chunk_head_1_ + std::size_t(t) * r1, std::size_t(r1) * 4, cudaMemcpyDeviceToHost, s1_),
+          "meg batch logits d2h 1");
+  }
+  check(cudaSetDevice(dev0_), "meg batch logits sync 0");
+  check(cudaStreamSynchronize(s_), "meg batch logits sync 0");
+  check(cudaSetDevice(dev1_), "meg batch logits sync 1");
+  check(cudaStreamSynchronize(s1_), "meg batch logits sync 1");
+  check(cudaSetDevice(dev0_), "meg batch logits restore");
+  read_back(batch_residual_host_.data(), tb_[0].x, std::size_t(n) * HIDDEN * 4);
+  for (int t = 0; t < n; ++t) {
+    const float* row = batch_logits_host_.data() + std::size_t(t) * VOCAB;
+    int best = 0;
+    float best_v = row[0];
+    for (int i = 1; i < VOCAB; ++i) {
+      if (row[i] > best_v) {
+        best_v = row[i];
+        best = i;
+      }
+    }
+    next_tokens[t] = best;
+  }
+}
+
 void Decoder::tp_step_batch(const int* ids, int n, int pos, int* next_tokens) {
+  if (tp_megatron_) {
+    ensure_tp_batch();
+    s_ = nullptr;
+    cap_ = nullptr;
+    meg_batch_body(ids, n, pos, next_tokens);
+    return;
+  }
   if (tp_output_) {
     if (!tp_batch_serial_reported_) {
       std::fprintf(stderr, "[qwen35moe] tp verify: the output-axis layout runs n single steps\n");

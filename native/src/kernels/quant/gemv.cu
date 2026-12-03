@@ -219,7 +219,8 @@ __global__ __launch_bounds__(kArgmaxThreads) void nvfp4_gemv_argmax_kernel(Nvfp4
 // One block a row over the chunks' candidates: the block is the grid's x and `chunks` is under 2k, so this is
 // a few microseconds against the weight pass.
 __global__ __launch_bounds__(kCombineThreads) void nvfp4_argmax_combine_kernel(const float* val, const int* idx,
-                                                                              int chunks, int n, int* tokens) {
+                                                                              int chunks, int n, int* tokens,
+                                                                              float* token_vals) {
   const int t = blockIdx.x;
   const int lane = threadIdx.x & 31;
   __shared__ float warp_values[kCombineThreads / 32];
@@ -245,6 +246,7 @@ __global__ __launch_bounds__(kCombineThreads) void nvfp4_argmax_combine_kernel(c
     int top_i = warp_indices[0];
     for (int w = 1; w < kCombineThreads / 32; ++w) take_best(warp_values[w], warp_indices[w], &top, &top_i);
     tokens[t] = top_i;
+    if (token_vals) token_vals[t] = top;
   }
 }
 
@@ -342,7 +344,7 @@ cudaError_t nvfp4_gemv_argmax(const Nvfp4ArgmaxArgs& args, cudaStream_t stream) 
   cudaError_t status = cudaGetLastError();
   if (status != cudaSuccess) return status;
   nvfp4_argmax_combine_kernel<<<args.n, kCombineThreads, 0, stream>>>(args.part_val, args.part_idx, chunks, args.n,
-                                                                    args.tokens);
+                                                                    args.tokens, args.token_vals);
   return cudaGetLastError();
 }
 

@@ -396,6 +396,16 @@ class Decoder {
   void tp_batch_linear_layer(int l, int n);
   void tp_batch_full_layer(int l, int pos, int n);
   void tp_batch_moe(int l, int n);
+  void tp_batch_gemv_local(int card, const TpMatmul& m, const float* x, int x_stride, float* y, int y_stride, int n);
+  void meg_batch_linear_layer(int l, int n);
+  void meg_batch_full_layer(int l, int pos, int n);
+  void meg_batch_moe(int l, int n);
+  void meg_batch_trunk(const int* ids, int n, int pos);
+  void meg_batch_body(const int* ids, int n, int pos, int* next_tokens);
+  void meg_batch_enqueue_card(int d, int n, int pos, cudaStream_t st, DecodeGraphCapture* cap);
+  std::array<DecodeGraph, 2>* meg_batch_graph_for(int n, int pos);
+  bool meg_batch_graph_run(std::array<DecodeGraph, 2>* pair, const int* ids, int n, int pos, int* next_tokens,
+                           std::string* error);
   // One projection's n-row plane into `y`: rows and columns are the tensor's, `x_stride` is the row length of
   // the activation (a span reads a column slice of a wider row) and `y_stride` the row length of the output.
   void tp_batch_gemv(int card, const TpMatmul& m, const float* x, int x_stride, float* y, int y_stride, int n);
@@ -1098,6 +1108,15 @@ class Decoder {
   std::size_t down_tile_smem_ = 0;
   float* tp_batch_logits_ = nullptr;  // card 0, [BATCH_MAX, VOCAB]
   int* tp_batch_argmax_ = nullptr;    // card 0, [BATCH_MAX]
+  float* meg_head_part_val_[2] = {nullptr, nullptr};
+  int* meg_head_part_idx_[2] = {nullptr, nullptr};
+  int* meg_head_tok_[2] = {nullptr, nullptr};
+  float* meg_head_val_[2] = {nullptr, nullptr};
+  int meg_head_chunks_[2] = {0, 0};
+  std::unordered_map<int, std::array<DecodeGraph, 2>> meg_batch_graphs_;
+  int* meg_batch_ids_pin_ = nullptr;   // [BATCH_MAX] pinned host ids
+  int* meg_batch_tok_pin_ = nullptr;   // [2 * BATCH_MAX] pinned host winning ids per card
+  float* meg_batch_val_pin_ = nullptr; // [2 * BATCH_MAX] pinned host winning vals per card
   bool tp_batch_ready_ = false;
   bool tp_batch_serial_reported_ = false;
   // QWEN35MOE_TP_MOE_PROF=1: card 0's event pairs inside tp_batch_moe, accumulated over a step's layers and

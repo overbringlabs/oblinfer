@@ -398,6 +398,51 @@ __global__ __launch_bounds__(kRingThreads) void exchange_sum_add_rmsnorm_kernel(
   exchange_release_peer(slot);
 }
 
+// Batched fused allreduce + residual add + RMSNorm over n_rows of 2048 floats (1 block of 1024 threads).
+__global__ __launch_bounds__(kRingThreads) void exchange_sum_add_rmsnorm_rows_kernel(
+    ExchangeSlot slot, const float* __restrict__ partial, float* __restrict__ x, const float* __restrict__ norm_w,
+    float* __restrict__ norm_out, int n_rows, float eps) {
+  const int tid = threadIdx.x;
+  const int idx = tid * 2;
+  exchange_acquire(slot);
+  for (int t = 0; t < n_rows; ++t) {
+    const std::size_t off = std::size_t(t) * 2048 + idx;
+    const float2 p2 = *reinterpret_cast<const float2*>(partial + off);
+    __stwt(reinterpret_cast<float2*>(slot.own + off), p2);
+  }
+  exchange_publish(slot);
+  exchange_wait_peer(slot);
+  const float2 w2 = *reinterpret_cast<const float2*>(norm_w + idx);
+  __shared__ float warp_sums[kRingThreads / 32];
+  __shared__ float inv_rms;
+  for (int t = 0; t < n_rows; ++t) {
+    const std::size_t off = std::size_t(t) * 2048 + idx;
+    const float2 p2 = *reinterpret_cast<const float2*>(partial + off);
+    const float2 peer2 = __ldcv(reinterpret_cast<const float2*>(slot.peer + off));
+    const float2 x2 = *reinterpret_cast<const float2*>(x + off);
+    const float v0 = x2.x + (p2.x + peer2.x);
+    const float v1 = x2.y + (p2.y + peer2.y);
+    *reinterpret_cast<float2*>(x + off) = make_float2(v0, v1);
+
+    float sq = v0 * v0 + v1 * v1;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) sq += __shfl_down_sync(0xffffffffu, sq, o);
+    if ((tid & 31) == 0) warp_sums[tid >> 5] = sq;
+    __syncthreads();
+    if (tid == 0) {
+      float total = 0.0f;
+#pragma unroll
+      for (int w = 0; w < kRingThreads / 32; ++w) total += warp_sums[w];
+      inv_rms = rsqrtf(total / 2048.0f + eps);
+    }
+    __syncthreads();
+    const float s = inv_rms;
+    *reinterpret_cast<float2*>(norm_out + off) = make_float2(v0 * s * w2.x, v1 * s * w2.y);
+    __syncthreads();
+  }
+  exchange_release_peer(slot);
+}
+
 __global__ __launch_bounds__(kRingThreads) void exchange_gather_kernel(ExchangeSlot slot,
                                                                        const float* __restrict__ own,
                                                                        int own_begin, int own_count,
@@ -784,6 +829,17 @@ cudaError_t ExchangeRing::post_sum_add_rmsnorm(int card, int slot, const float* 
   if (status != cudaSuccess) return status;
   if (n > cols_) return cudaErrorInvalidValue;
   exchange_sum_add_rmsnorm_kernel<<<1, kRingThreads, 0, stream>>>(view(card, slot), partial, x, norm_w, norm_out, eps);
+  return cudaGetLastError();
+}
+
+cudaError_t ExchangeRing::post_sum_add_rmsnorm_rows(int card, int slot, const float* partial, float* x,
+                                                    const float* norm_w, float* norm_out, int n_rows, float eps,
+                                                    cudaStream_t stream) {
+  if (!partial || !x || !norm_w || !norm_out || n_rows < 1 || n_rows * 2048 > cols_) return cudaErrorInvalidValue;
+  cudaError_t status = check_target(card, slot);
+  if (status != cudaSuccess) return status;
+  exchange_sum_add_rmsnorm_rows_kernel<<<1, kRingThreads, 0, stream>>>(view(card, slot), partial, x, norm_w, norm_out,
+                                                                       n_rows, eps);
   return cudaGetLastError();
 }
 

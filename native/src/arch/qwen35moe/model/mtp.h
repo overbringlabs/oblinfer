@@ -61,6 +61,13 @@ struct MtpTrunkHead {
   const std::uint8_t* head_w = nullptr;         // lm_head NVFP4 weight, [VOCAB, HIDDEN / 2] e2m1 pairs
   const std::uint8_t* head_scales = nullptr;    // lm_head NVFP4 block scales, [VOCAB, HIDDEN / 16] e4m3
   float head_scale = 1.0f;                      // lm_head weight_scale_2
+  // Optional second-card vocab split (used by tp-megatron): card 0 owns rows [0, head_rows),
+  // peer_device owns rows [head_rows, head_rows + peer_head_rows). Zero means full VOCAB on card 0.
+  int head_rows = 0;
+  int peer_device = -1;
+  const std::uint8_t* peer_head_w = nullptr;
+  const std::uint8_t* peer_head_scales = nullptr;
+  int peer_head_rows = 0;
 };
 
 // Device time of one draft, split the way the VRAM and bandwidth budget needs it: the dense projections, the
@@ -263,6 +270,25 @@ class MtpDrafter {
   const std::uint8_t* head_w_ = nullptr;
   const std::uint8_t* head_scales_ = nullptr;
   float head_scale_ = 1.0f;
+  int head_rows_ = VOCAB;
+  int peer_device_ = -1;
+  const std::uint8_t* peer_head_w_ = nullptr;
+  const std::uint8_t* peer_head_scales_ = nullptr;
+  int peer_head_rows_ = 0;
+  cudaStream_t peer_stream_ = nullptr;
+  cudaEvent_t head_x_ready_ = nullptr;
+  float* peer_x_ = nullptr;
+  float* peer_part_val_ = nullptr;
+  int* peer_part_idx_ = nullptr;
+  int peer_argmax_chunks_ = 0;
+  int* peer_tokens_ = nullptr;
+  float* peer_token_vals_ = nullptr;
+  float* peer_logits_ = nullptr;
+  float* head_token_vals_ = nullptr;
+  float* head_x_pin_ = nullptr;
+  int* head_idx_pin_ = nullptr;   // [2 * kMtpChainMax]
+  float* head_val_pin_ = nullptr; // [2 * kMtpChainMax]
+  bool run_head_argmax(const float* x_dev, int n, float* logits_out, int* tokens_dev_out, std::string* error);
 
   int device_ = -1;
   int max_pos_ = 0;
@@ -383,6 +409,8 @@ struct SpecStats {
   double draft_ema = 0.0;       // ms per candidate
   double rollback_ema = 0.0;    // ms per rollback
   double plain_ema = 0.0;       // ms per plain token
+  std::array<double, kMtpChainMax> alpha_ema{};  // recency-weighted acceptance rate per candidate index
+  int consecutive_plain = 0;                     // plain steps since last verify round (prevents adaptive starvation)
 
   // alpha_i, the acceptance rate of candidate i + 1, from the samples the run has.
   double alpha(int index) const {
@@ -406,7 +434,9 @@ inline void ema(double* slot, double value, double weight) {
 // the optimistic side of the estimate, and the first rounds at `default_drafts` are what sample the indices.
 inline double alpha_hat(const SpecStats& s, int index) {
   for (int i = index; i >= 0; --i) {
-    if (s.candidate_samples[std::size_t(i)] > 0) return s.alpha(i);
+    if (s.candidate_samples[std::size_t(i)] > 0) {
+      return s.alpha_ema[std::size_t(i)] > 0.0 ? s.alpha_ema[std::size_t(i)] : s.alpha(i);
+    }
   }
   return 0.0;
 }
@@ -416,9 +446,14 @@ inline int choose_drafts(const SpecStats& s, const SpecOptions& o, int kmax) {
   if (!o.adaptive || s.rounds < o.warmup_rounds || s.plain_ema <= 0.0) {
     return std::min(o.default_drafts, kmax);
   }
-  double slope = 0.45 * s.plain_ema;  // ms of one extra verify row, until a width has been measured
+  // Periodic re-probe prevents permanent starvation if early prose drove alpha down before structured/code text.
+  constexpr int kReprobeEvery = 8;
+  if (s.consecutive_plain >= kReprobeEvery) {
+    return std::min(std::max(1, std::min(2, o.default_drafts)), kmax);
+  }
+  double slope = 0.25 * s.plain_ema;  // ms of one extra verify row, until a warmed width has been measured
   for (int n = kernels::BATCH_MAX; n >= 2; --n) {
-    if (s.verify_seen[std::size_t(n)]) {
+    if (s.verify_seen[std::size_t(n)] >= 2) {
       slope = std::max(0.0, (s.verify_ema[std::size_t(n)] - s.plain_ema) / double(n - 1));
       break;
     }
@@ -434,7 +469,7 @@ inline int choose_drafts(const SpecStats& s, const SpecOptions& o, int kmax) {
     expected += run;                            // E(k) = 1 + a1 + a1a2 + ... + a1..ak
     const double reject = 1.0 - stay;
     const double n = double(k + 1);
-    const double verify = s.verify_seen[std::size_t(k + 1)]
+    const double verify = s.verify_seen[std::size_t(k + 1)] >= 2
                               ? s.verify_ema[std::size_t(k + 1)]
                               : s.plain_ema + (n - 1.0) * slope;
     const double cost = verify + k * s.draft_ema + reject * s.rollback_ema;
@@ -508,6 +543,7 @@ inline bool spec_generate(Decoder* decoder, MtpDrafter* drafter, const SpecOptio
       const double dt = ms(t0);
       st.plain_ms += dt;
       ++st.plain_steps;
+      ++st.consecutive_plain;
       spec_detail::ema(&st.plain_ema, dt, 0.5);
       out->push_back(next);
       ++st.tokens;
@@ -545,11 +581,12 @@ inline bool spec_generate(Decoder* decoder, MtpDrafter* drafter, const SpecOptio
     st.verify_rows += k + 1;
 
     // The candidate statistics feed the next round's rule, so they are recorded before it runs.
+    // Call 1 for a verify width may include one-time CUDA graph capture; call 2 overwrites it with pure replay.
     const double seen = verify_ms + ckpt_ms;
-    st.verify_ema[std::size_t(k + 1)] = st.verify_seen[std::size_t(k + 1)]
-                                            ? 0.5 * st.verify_ema[std::size_t(k + 1)] + 0.5 * seen
-                                            : seen;
-    st.verify_seen[std::size_t(k + 1)] = 1;
+    const int count = int(st.verify_seen[std::size_t(k + 1)]);
+    st.verify_ema[std::size_t(k + 1)] =
+        count < 2 ? seen : (0.5 * st.verify_ema[std::size_t(k + 1)] + 0.5 * seen);
+    if (count < 2) st.verify_seen[std::size_t(k + 1)] = char(count + 1);
 
     int accepted = 0;
     while (accepted < k && cand[std::size_t(accepted)] == next[std::size_t(accepted)]) ++accepted;
@@ -559,7 +596,13 @@ inline bool spec_generate(Decoder* decoder, MtpDrafter* drafter, const SpecOptio
       if (i > accepted) break;  // candidate i + 1 is only sampled when the earlier ones were accepted
       ++st.candidate_samples[std::size_t(i)];
       if (i < accepted) ++st.candidate_hits[std::size_t(i)];
+      const double hit = i < accepted ? 1.0 : 0.0;
+      st.alpha_ema[std::size_t(i)] = st.candidate_samples[std::size_t(i)] == 1
+                                         ? hit
+                                         : 0.85 * st.alpha_ema[std::size_t(i)] + 0.15 * hit;
     }
+    st.consecutive_plain = 0;
+    (void)0;
 
     // ---- emit: the accepted candidates, then the trunk's own token after them ----
     for (int i = 0; i < accepted && out->size() < target; ++i) {

@@ -64,6 +64,10 @@ struct BatchAttnArgs {
   int kv_head_base = 0;
   int head_begin = 0;
   int head_count = ATTN_HEADS;
+  // Row strides of q/out and k_new/v_new in heads. Defaults match the full-card layout [n, 16, 256] and
+  // [n, 2, 256]; Megatron TP passes compact per-card buffers [n, 8, 256] and [n, 1, 256].
+  int q_stride_heads = ATTN_HEADS;
+  int kv_stride_heads = ATTN_KV_HEADS;
   BatchSplitState* partial = nullptr;  // [head_count, splits]; required (this path is always split-K)
   int splits = 1;
   int n = 0;                       // 1..BATCH_MAX
@@ -104,6 +108,8 @@ struct QkNormRopeRowsArgs {
   int pos0 = 0;
   int n = 0;
   float eps = 1e-6f;
+  int q_heads = ATTN_HEADS;
+  int kv_heads = ATTN_KV_HEADS;
 };
 cudaError_t qk_norm_rope_rows(const QkNormRopeRowsArgs& args, cudaStream_t stream);
 

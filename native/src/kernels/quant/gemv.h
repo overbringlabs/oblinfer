@@ -67,6 +67,7 @@ struct Nvfp4ArgmaxArgs {
   float* part_val = nullptr;             // [chunks, n] scratch
   int* part_idx = nullptr;               // [chunks, n] scratch
   int* tokens = nullptr;                 // [n] device ids
+  float* token_vals = nullptr;           // optional [n] winning logit values alongside tokens (for vocab-split argmax)
 };
 
 // The block width one call will use, so a caller can size part_val / part_idx before it launches.

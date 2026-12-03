@@ -484,6 +484,24 @@ qwen::MtpTrunkHead trunk_head_of(const qwen::TextArena& arena) {
   head.head_w = static_cast<const std::uint8_t*>(arena_tensor(arena, "lm_head.weight"));
   head.head_scales = static_cast<const std::uint8_t*>(arena_tensor(arena, "lm_head.weight_scale"));
   head.head_scale = arena_scalar(arena, "lm_head.weight_scale_2");
+  if (arena.mode == qwen::PlacementMode::TensorParallelMegatron && arena.spans.size() >= 2) {
+    for (const qwen::PlacedTensor& t : arena.placed) {
+      if (t.name == "lm_head.weight") {
+        const int rows = int(t.bytes / (qwen::HIDDEN / 2));
+        if (t.span == 0) {
+          head.head_rows = rows;
+        } else if (t.span == 1) {
+          head.peer_device = arena.spans[1].cuda_device;
+          head.peer_head_w =
+              static_cast<const std::uint8_t*>(arena.spans[1].device) + t.offset;
+          head.peer_head_rows = rows;
+        }
+      } else if (t.name == "lm_head.weight_scale" && t.span == 1) {
+        head.peer_head_scales =
+            static_cast<const std::uint8_t*>(arena.spans[1].device) + t.offset;
+      }
+    }
+  }
   return head;
 }
 
@@ -507,8 +525,11 @@ bool ingest_with_drafter(qwen::Decoder& decoder, qwen::MtpDrafter& drafter, cons
   };
   const auto t0 = std::chrono::steady_clock::now();
   double filled = 0.0;
-  for (int start = 0; start < depth; start += qwen::kPrefillChunk) {
-    const int rows = std::min<int>(qwen::kPrefillChunk, depth - start);
+  const char* chunk_env = std::getenv("QWEN35MOE_PREFILL_CHUNK");
+  const int chunk_w = chunk_env ? std::max(1, std::min<int>(qwen::Decoder::kPrefillRows, std::atoi(chunk_env)))
+                                : qwen::kPrefillChunk;
+  for (int start = 0; start < depth; start += chunk_w) {
+    const int rows = std::min<int>(chunk_w, depth - start);
     const bool last_chunk = start + rows >= depth;
     const int head_row = rows - 1;
     std::vector<float> logits(last_chunk ? qwen::VOCAB : 0);

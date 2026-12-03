@@ -3,6 +3,9 @@
 #include <cmath>
 #include <cstddef>
 #include <vector>
+#include <cstdlib>
+
+#include "arch/qwen35moe/kernels/attn/attn_mma.cuh"
 
 namespace ingine::arch::qwen35moe::kernels {
 namespace {
@@ -272,8 +275,9 @@ template <KvType TYPE>
 __global__ __launch_bounds__(kDim) void batch_kv_store_kernel(const BatchAttnArgs args, int side) {
   const int t = blockIdx.x / args.kv_heads;
   const int h_slot = blockIdx.x % args.kv_heads;
-  const int h = args.kv_head_base + h_slot;
-  const float* in = (side == 0 ? args.k_new : args.v_new) + std::size_t(t) * kNewRow + h * kDim;
+  const int h = args.kv_stride_heads == args.kv_heads ? h_slot : (args.kv_head_base + h_slot);
+  const float* in =
+      (side == 0 ? args.k_new : args.v_new) + (std::size_t(t) * args.kv_stride_heads + h) * kDim;
   void* dst = side == 0 ? args.k_cache : args.v_cache;
   const int pos = args.pos0 + t;
   if (pos < args.pos_begin || pos >= args.pos_begin + args.cache_rows) return;
@@ -382,7 +386,8 @@ __global__ __launch_bounds__(kDim, 2) void batch_verify_kernel(const BatchAttnAr
   const int tq = dead ? args.n - 1 : t;  // a dead stream reads a live query so no load leaves the block
 #pragma unroll
   for (int hh = 0; hh < PAIR; ++hh) {
-    const float* qp = args.q + (std::size_t(tq) * ATTN_HEADS + h0 + hh) * kDim + d0;
+    const int qh = args.q_stride_heads == args.head_count ? (h_local + hh) : (h0 + hh);
+    const float* qp = args.q + (std::size_t(tq) * args.q_stride_heads + qh) * kDim + d0;
 #pragma unroll
     for (int j = 0; j < kLaneDims; ++j) s.q[hh][j] = qp[j];
     s.m[hh] = -INFINITY;
@@ -550,7 +555,8 @@ __global__ __launch_bounds__(kDim) void batch_combine_kernel(const BatchAttnArgs
       acc += double(base[s].acc[t * kDim + d]) * double(exp_fast(base[s].m[t] - s_max));
     }
   }
-  args.out[(std::size_t(t) * ATTN_HEADS + h) * kDim + d] = float(acc / double(s_total));
+  const int oh = args.q_stride_heads == args.head_count ? h_local : h;
+  args.out[(std::size_t(t) * args.q_stride_heads + oh) * kDim + d] = float(acc / double(s_total));
 }
 
 // One band's merge of its own columns, written as a state instead of a normalised output, so the host can join
@@ -597,9 +603,9 @@ __global__ __launch_bounds__(kDim) void batch_band_states_kernel(const BatchAttn
 __global__ __launch_bounds__(ATTN_HEAD_DIM) void qk_norm_rope_rows_kernel(const QkNormRopeRowsArgs args) {
   const int t = blockIdx.y;
   const int h = blockIdx.x;
-  const bool is_q = h < ATTN_HEADS;
-  float* x = is_q ? args.q + (std::size_t(t) * ATTN_HEADS + h) * ATTN_HEAD_DIM
-                  : args.k + (std::size_t(t) * ATTN_KV_HEADS + (h - ATTN_HEADS)) * ATTN_HEAD_DIM;
+  const bool is_q = h < args.q_heads;
+  float* x = is_q ? args.q + (std::size_t(t) * args.q_heads + h) * ATTN_HEAD_DIM
+                  : args.k + (std::size_t(t) * args.kv_heads + (h - args.q_heads)) * ATTN_HEAD_DIM;
   const float* weight = is_q ? args.q_weight : args.k_weight;
   const int d = threadIdx.x;
 
@@ -688,6 +694,251 @@ int head_pairing(const BatchAttnArgs& args) {
 
 }  // namespace
 
+// ---- tensor-core verify attention (8 Q heads x NT queries per block, single KV stream) ----
+//
+// The FFMA verify kernel streams the KV cache once per (head-pair, query-pair): at n=4 on 8 heads that is
+// 4 * 2 = 8 full cache passes (12 ms at 258k). Packing the entire 8-head KV group into m16n8k16's N=8 and
+// looping NT=2..4 verify queries over the same staged K/V tile in shared memory cuts 258k KV bandwidth by 8x
+// (one cache pass for n<=4, two for n=5..8). Q lives in registers (4 uint32/query/lane), so smem stays 38 KB.
+constexpr int kMmaHeads = ATTN_HEADS / ATTN_KV_HEADS;  // 8
+constexpr int kMmaWarpDims = kDim / kWarps;            // 32
+constexpr int kMmaKStep = kMmaWarpDims / 16;           // 2
+constexpr int kMmaNFrag = kMmaWarpDims / 16;           // 2
+constexpr int kMmaPitchP = kMmaHeads + 8;              // 16
+
+template <KvType TK, KvType TV, int NT>
+__global__ __launch_bounds__(kDim, 2) void batch_verify_mma_kernel(const BatchAttnArgs args) {
+  const int q_tiles = (args.n + NT - 1) / NT;
+  const int grp_idx = int(blockIdx.x) / q_tiles;
+  const int qt = int(blockIdx.x) % q_tiles;
+  const int q_base = qt * NT;
+  const int h_local_base = grp_idx * kMmaHeads;
+  const int h0 = args.head_begin + h_local_base;
+  const int kh = h0 / kMmaHeads - args.kv_head_base;
+  const int split = int(blockIdx.y);
+
+  const int warp = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int g = lane >> 2;
+  const int t = lane & 3;
+
+  const int count = args.pos0 + args.n;
+  const int per_split = (count + args.splits - 1) / args.splits;
+  const int begin = split * per_split;
+  const int end = min(count, begin + per_split);
+  const int lo = max(begin, args.pos_begin);
+  const int hi = min(end, args.pos_begin + args.cache_rows);
+  const int col_end = args.col_end < 0 ? args.splits : args.col_end;
+
+  if (split < args.col_begin || split >= col_end || begin >= end || lo >= hi) {
+#pragma unroll
+    for (int j = 0; j < kMmaHeads; ++j) {
+      BatchSplitState& st = args.partial[std::size_t(h_local_base + j) * args.splits + split];
+#pragma unroll
+      for (int qi = 0; qi < NT; ++qi) {
+        const int tq = q_base + qi;
+        if (tq >= args.n) continue;
+        st.acc[tq * kDim + threadIdx.x] = 0.0f;
+        if (threadIdx.x == 0) {
+          st.m[tq] = -INFINITY;
+          st.l[tq] = 0.0f;
+        }
+      }
+    }
+    return;
+  }
+
+  const std::uint64_t cache_values = std::uint64_t(args.cache_rows) * args.kv_heads * kDim;
+  constexpr float kScoreScale = 0.0625f;  // 1 / sqrt(256), exact power of two
+
+  // Stage this warp's 32 Q dims for all NT queries directly into MMA B-fragment registers (zero s_q smem).
+  std::uint32_t q_b[NT][kMmaKStep][2];
+  const int qh = args.q_stride_heads == args.head_count ? (h_local_base + g) : (h0 + g);
+#pragma unroll
+  for (int qi = 0; qi < NT; ++qi) {
+    const int tq = q_base + qi;
+    if (tq < args.n) {
+      const float* qp = args.q + (std::size_t(tq) * args.q_stride_heads + qh) * kDim + warp * kMmaWarpDims;
+#pragma unroll
+      for (int kk = 0; kk < kMmaKStep; ++kk) {
+        const int off = kk * 16;
+        q_b[qi][kk][0] = attn_mma::pack2(qp[off + 2 * t], qp[off + 2 * t + 1], kScoreScale);
+        q_b[qi][kk][1] = attn_mma::pack2(qp[off + 8 + 2 * t], qp[off + 8 + 2 * t + 1], kScoreScale);
+      }
+    } else {
+#pragma unroll
+      for (int kk = 0; kk < kMmaKStep; ++kk) {
+        q_b[qi][kk][0] = 0u;
+        q_b[qi][kk][1] = 0u;
+      }
+    }
+  }
+
+  // Single-buffered K/V + batched s_part/s_pb keeps smem at 33.8 KB for NT=4 (2 blocks/SM) while hoisting
+  // K and V fragment loads outside the query loop and collapsing 3*NT barriers down to 3 per 16-pos tile.
+  __shared__ __align__(16) __half s_k[attn_mma::kTileK][attn_mma::kPitch];
+  __shared__ __align__(16) __half s_v[attn_mma::kTileK][attn_mma::kPitch];
+  __shared__ __align__(16) __half s_pb[NT][kMmaHeads][kMmaPitchP];
+  __shared__ float s_part[NT][kWarps][attn_mma::kTileK][kMmaHeads];
+
+  float m[NT][2], l[NT][2];
+  float acc[NT][kMmaNFrag][4];
+#pragma unroll
+  for (int qi = 0; qi < NT; ++qi) {
+    m[qi][0] = m[qi][1] = -INFINITY;
+    l[qi][0] = l[qi][1] = 0.0f;
+#pragma unroll
+    for (int j = 0; j < kMmaNFrag; ++j)
+#pragma unroll
+      for (int c = 0; c < 4; ++c) acc[qi][j][c] = 0.0f;
+  }
+
+  for (int base = lo; base < hi; base += attn_mma::kTileK) {
+#pragma unroll
+    for (int u = 0; u < attn_mma::kTileK / kWarps; ++u) {
+      const int slot = warp * (attn_mma::kTileK / kWarps) + u;
+      const int p = base + slot;
+      const int row = min(p, hi - 1) - args.pos_begin;
+      attn_mma::stage_position<TK, TV>(args.k_cache, args.v_cache, cache_values, args.kv_heads, kh, row, lane,
+                                       &s_k[slot][0], &s_v[slot][0]);
+    }
+    __syncthreads();
+
+    // Score MMAs: load K fragment ONCE per k-step and reuse across all NT queries.
+    float d[NT][4];
+#pragma unroll
+    for (int qi = 0; qi < NT; ++qi) d[qi][0] = d[qi][1] = d[qi][2] = d[qi][3] = 0.0f;
+#pragma unroll
+    for (int kk = 0; kk < kMmaKStep; ++kk) {
+      const int k0 = warp * kMmaWarpDims + kk * 16;
+      std::uint32_t ak[4];
+      ak[0] = *reinterpret_cast<const std::uint32_t*>(&s_k[g][k0 + 2 * t]);
+      ak[1] = *reinterpret_cast<const std::uint32_t*>(&s_k[g + 8][k0 + 2 * t]);
+      ak[2] = *reinterpret_cast<const std::uint32_t*>(&s_k[g][k0 + 8 + 2 * t]);
+      ak[3] = *reinterpret_cast<const std::uint32_t*>(&s_k[g + 8][k0 + 8 + 2 * t]);
+#pragma unroll
+      for (int qi = 0; qi < NT; ++qi) attn_mma::mma_m16n8k16(d[qi], ak, q_b[qi][kk]);
+    }
+#pragma unroll
+    for (int qi = 0; qi < NT; ++qi) {
+      s_part[qi][warp][g][2 * t] = d[qi][0];
+      s_part[qi][warp][g][2 * t + 1] = d[qi][1];
+      s_part[qi][warp][g + 8][2 * t] = d[qi][2];
+      s_part[qi][warp][g + 8][2 * t + 1] = d[qi][3];
+    }
+    __syncthreads();
+
+    // Online softmax for all NT queries in one pass.
+#pragma unroll
+    for (int qi = 0; qi < NT; ++qi) {
+      const int tq = q_base + qi;
+      const bool live_q = tq < args.n;
+      const int max_pos_q = args.pos0 + tq;
+      float px[2][2];
+#pragma unroll
+      for (int c = 0; c < 2; ++c) {
+        float v0 = 0.0f, v1 = 0.0f;
+#pragma unroll
+        for (int w = 0; w < kWarps; ++w) {
+          v0 += s_part[qi][w][g][2 * t + c];
+          v1 += s_part[qi][w][g + 8][2 * t + c];
+        }
+        const bool ok0 = live_q && (base + g < hi) && (base + g <= max_pos_q);
+        const bool ok1 = live_q && (base + g + 8 < hi) && (base + g + 8 <= max_pos_q);
+        v0 = ok0 ? v0 : -INFINITY;
+        v1 = ok1 ? v1 : -INFINITY;
+        float local = fmaxf(v0, v1);
+        for (int off = 4; off <= 16; off <<= 1) local = fmaxf(local, __shfl_xor_sync(0xffffffffu, local, off));
+        const float mn = fmaxf(m[qi][c], local);
+        const float corr = (mn == m[qi][c]) ? 1.0f : attn_mma::exp_weight(m[qi][c] - mn);
+        const float x0 = ok0 ? attn_mma::exp_weight(v0 - mn) : 0.0f;
+        const float x1 = ok1 ? attn_mma::exp_weight(v1 - mn) : 0.0f;
+        float sum = x0 + x1;
+        for (int off = 4; off <= 16; off <<= 1) sum += __shfl_xor_sync(0xffffffffu, sum, off);
+        l[qi][c] = fmaf(l[qi][c], corr, sum);
+        m[qi][c] = mn;
+        px[c][0] = x0;
+        px[c][1] = x1;
+        if (corr != 1.0f) {
+#pragma unroll
+          for (int j = 0; j < kMmaNFrag; ++j) {
+            acc[qi][j][c] *= corr;
+            acc[qi][j][2 + c] *= corr;
+          }
+        }
+      }
+      s_pb[qi][2 * t][g] = __float2half(px[0][0]);
+      s_pb[qi][2 * t + 1][g] = __float2half(px[1][0]);
+      s_pb[qi][2 * t][g + 8] = __float2half(px[0][1]);
+      s_pb[qi][2 * t + 1][g + 8] = __float2half(px[1][1]);
+    }
+    __syncthreads();
+
+    // Value MMAs: load transposed V fragment ONCE per output tile and reuse across all NT queries.
+    std::uint32_t bp[NT][2];
+#pragma unroll
+    for (int qi = 0; qi < NT; ++qi) {
+      bp[qi][0] = *reinterpret_cast<const std::uint32_t*>(&s_pb[qi][g][2 * t]);
+      bp[qi][1] = *reinterpret_cast<const std::uint32_t*>(&s_pb[qi][g][8 + 2 * t]);
+    }
+#pragma unroll
+    for (int j = 0; j < kMmaNFrag; ++j) {
+      const int d0 = warp * kMmaWarpDims + 16 * j + g;
+      const __half* const v = &s_v[0][d0];
+      const std::uint32_t av[4] = {
+          attn_mma::half2_at(v + 2 * t * attn_mma::kPitch, attn_mma::kPitch),
+          attn_mma::half2_at(v + 2 * t * attn_mma::kPitch + 8, attn_mma::kPitch),
+          attn_mma::half2_at(v + (8 + 2 * t) * attn_mma::kPitch, attn_mma::kPitch),
+          attn_mma::half2_at(v + (8 + 2 * t) * attn_mma::kPitch + 8, attn_mma::kPitch)};
+#pragma unroll
+      for (int qi = 0; qi < NT; ++qi) attn_mma::mma_m16n8k16(acc[qi][j], av, bp[qi]);
+    }
+    __syncthreads();
+  }
+
+#pragma unroll
+  for (int qi = 0; qi < NT; ++qi) {
+    const int tq = q_base + qi;
+    if (tq >= args.n) continue;
+#pragma unroll
+    for (int j = 0; j < kMmaNFrag; ++j) {
+#pragma unroll
+      for (int r = 0; r < 2; ++r) {
+        const int dim = warp * kMmaWarpDims + 16 * j + g + 8 * r;
+#pragma unroll
+        for (int c = 0; c < 2; ++c) {
+          const int hl = h_local_base + 2 * t + c;
+          args.partial[std::size_t(hl) * args.splits + split].acc[tq * kDim + dim] = acc[qi][j][2 * r + c];
+        }
+      }
+    }
+    if (warp == 0) {
+#pragma unroll
+      for (int c = 0; c < 2; ++c) {
+        const int hl = h_local_base + 2 * t + c;
+        BatchSplitState& st = args.partial[std::size_t(hl) * args.splits + split];
+        st.m[tq] = m[qi][c];
+        st.l[tq] = l[qi][c];
+      }
+    }
+  }
+}
+
+template <KvType TK, KvType TV>
+cudaError_t launch_verify_mma(const BatchAttnArgs& args, cudaStream_t stream) {
+  const int groups = args.head_count / kMmaHeads;
+  if (args.n == 2) {
+    batch_verify_mma_kernel<TK, TV, 2><<<dim3(groups, args.splits, 1), kDim, 0, stream>>>(args);
+  } else if (args.n == 3 || args.n == 5 || args.n == 6) {
+    const int q_tiles = (args.n + 2) / 3;
+    batch_verify_mma_kernel<TK, TV, 3><<<dim3(groups * q_tiles, args.splits, 1), kDim, 0, stream>>>(args);
+  } else {
+    const int q_tiles = (args.n + 3) / 4;
+    batch_verify_mma_kernel<TK, TV, 4><<<dim3(groups * q_tiles, args.splits, 1), kDim, 0, stream>>>(args);
+  }
+  return cudaGetLastError();
+}
+
 namespace {
 
 // The store plus the verify kernel: what one card does for the columns it owns.
@@ -705,13 +956,30 @@ cudaError_t split_and_store(const BatchAttnArgs& args, cudaStream_t stream) {
   cudaError_t err = cudaGetLastError();
   if (err != cudaSuccess) return err;
 
+  const KvType tk = args.kv_type_k;
+  const KvType tv = args.kv_type_v;
+  const bool use_mma = args.n >= 2 && (args.head_begin % kMmaHeads == 0) && (args.head_count % kMmaHeads == 0) &&
+                       std::getenv("QWEN35MOE_BATCH_ATTN_FFMA") == nullptr;
+  if (use_mma) {
+    if (tk == KvType::Bf16) {
+      if (tv == KvType::Bf16) return launch_verify_mma<KvType::Bf16, KvType::Bf16>(args, stream);
+      if (tv == KvType::Q8_0) return launch_verify_mma<KvType::Bf16, KvType::Q8_0>(args, stream);
+      return launch_verify_mma<KvType::Bf16, KvType::Q4_0>(args, stream);
+    }
+    if (tk == KvType::Q8_0) {
+      if (tv == KvType::Bf16) return launch_verify_mma<KvType::Q8_0, KvType::Bf16>(args, stream);
+      if (tv == KvType::Q8_0) return launch_verify_mma<KvType::Q8_0, KvType::Q8_0>(args, stream);
+      return launch_verify_mma<KvType::Q8_0, KvType::Q4_0>(args, stream);
+    }
+    if (tv == KvType::Bf16) return launch_verify_mma<KvType::Q4_0, KvType::Bf16>(args, stream);
+    if (tv == KvType::Q8_0) return launch_verify_mma<KvType::Q4_0, KvType::Q8_0>(args, stream);
+    return launch_verify_mma<KvType::Q4_0, KvType::Q4_0>(args, stream);
+  }
   const int pairing = head_pairing(args);
   const int pairs = args.n > 1 ? (args.n + kStreams - 1) / kStreams : 1;  // query pairs per verify step
   // Pairs innermost on x (the kernel divides by the same count): co-residency, not L2 distance, decides
   // whether a column is streamed once per pair or once per block group.
   const dim3 grid((args.head_count / pairing) * pairs, args.splits, 1);
-  const KvType tk = args.kv_type_k;
-  const KvType tv = args.kv_type_v;
   if (tk == KvType::Bf16) {
     if (tv == KvType::Bf16) INGINE_BATCH_VERIFY_PAIR(KvType::Bf16, KvType::Bf16);
     else if (tv == KvType::Q8_0) INGINE_BATCH_VERIFY_PAIR(KvType::Bf16, KvType::Q8_0);
@@ -763,7 +1031,8 @@ cudaError_t batch_attention(const BatchAttnArgs& in, cudaStream_t stream) {
 cudaError_t qk_norm_rope_rows(const QkNormRopeRowsArgs& args, cudaStream_t stream) {
   if (!args.q || !args.k || !args.q_weight || !args.k_weight) return cudaErrorInvalidValue;
   if (args.n < 1 || args.n > BATCH_MAX) return cudaErrorInvalidValue;
-  const dim3 grid(ATTN_HEADS + ATTN_KV_HEADS, args.n);
+  if (args.q_heads < 1 || args.kv_heads < 1) return cudaErrorInvalidValue;
+  const dim3 grid(args.q_heads + args.kv_heads, args.n);
   qk_norm_rope_rows_kernel<<<grid, ATTN_HEAD_DIM, 0, stream>>>(args);
   return cudaGetLastError();
 }

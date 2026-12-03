@@ -314,6 +314,9 @@ class ExchangeRing {
   // Requires n == 2048 (single 1024-thread block, 2 floats/thread); kills two downstream kernel launches per round.
   cudaError_t post_sum_add_rmsnorm(int card, int slot, const float* partial, float* x, const float* norm_w,
                                    float* norm_out, int n, float eps, cudaStream_t stream);
+  // Batched fused allreduce + residual add + RMSNorm over n rows of 2048 floats (1..8 verify rows).
+  cudaError_t post_sum_add_rmsnorm_rows(int card, int slot, const float* partial, float* x, const float* norm_w,
+                                        float* norm_out, int n_rows, float eps, cudaStream_t stream);
   cudaError_t post_gather(int card, int slot, const float* own, const GatherShape& shape, float* out,
                           cudaStream_t stream);
   // The same round for a payload that is `groups` intervals of `stride` floats: this card holds [groups] blocks of
