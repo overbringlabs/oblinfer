@@ -82,6 +82,15 @@ def main():
     print(f"model {card['id']}, context {card.get('max_model_len')}, input {card.get('input_modalities')}")
     check("image" in card.get("input_modalities", []), "the model card lists image input")
     server = Server(args.base_url, card["id"])
+    # Inkling spells its placeholder 200054 (special-token brackets); Qwen3.5/3.6/3.8 checkpoints
+    # render -im_end pairs.
+    mid = card["id"].lower()
+    lb = "<" + "|"
+    rb = "|" + ">"
+    if any(m in mid for m in ("qwen", "daisyrose", "ornith")):
+        placeholder = f"{lb}vision_start{rb}{lb}vision_end{rb}"
+    else:
+        placeholder = f"{lb}unused_200054{rb}"
     colour = "What colour is this image? Answer with one word."
 
     status, answer, usage, _ = server.chat([{"role": "user", "content": [image("solid_red_40x40.png"), text(colour)]}])
@@ -135,7 +144,7 @@ def main():
     # rejected requests
     for content, needle in (([{"type": "image_url", "image_url": {"url": "https://example.com/cat.png"}}], "data: uris"),
                             ([{"type": "image_url", "image_url": {"url": "data:image/png;base64,aGVsbG8="}}], "png, jpeg, webp"),
-                            ([text("a <|unused_200054|> b"), image("solid_red_40x40.png")], "placeholder")):
+                            ([text(f"a {placeholder} b"), image("solid_red_40x40.png")], "placeholder")):
         status, message, _, _ = server.chat([{"role": "user", "content": content}])
         check(status == 400 and needle in message.lower(), f"rejected with 400: {message[:90]!r}")
 

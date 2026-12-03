@@ -130,24 +130,28 @@ void expand_images(const std::vector<ImagePart>& parts, const ImageOptions& opti
   }
   // The template renders exactly one placeholder per image part, in order. More placeholders than images
   // means message text spells the placeholder token, and no pairing of the two is right.
-  const auto placeholders = std::count(ids.begin(), ids.end(), model::IMAGE_PLACEHOLDER_ID);
+  const int32_t placeholder = options.spec.placeholder_token_id;
+  const auto placeholders = std::count(ids.begin(), ids.end(), placeholder);
   if (placeholders != std::ptrdiff_t(parts.size())) {
-    throw BadRequest("message text must not contain the image placeholder token <|unused_200054|> in a request "
-                     "with images",
+    throw BadRequest("message text must not contain the image placeholder token " +
+                         options.spec.placeholder_token_name + " in a request with images",
                      "messages");
   }
+  const image::ResizeSpec rspec{options.spec.tile_size, options.spec.max_tokens_cap, options.spec.min_pixels,
+                                options.spec.max_pixels,
+                                options.spec.resize_mode == model::ImageResizeMode::Qwen3SmartBicubic};
   std::vector<image::Image> decoded;
   decoded.reserve(parts.size());
   int64_t total = 0;
   for (const ImagePart& part : parts) {
     try {
       if (part.uri) {
-        decoded.push_back(image::decode_data_uri(*part.uri, options.limits));
+        decoded.push_back(image::decode_data_uri(*part.uri, options.limits, rspec));
       } else {
         const std::string bytes = image::decode_base64(*part.base64);
         decoded.push_back(image::decode(
             std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(bytes.data()), bytes.size()),
-            options.limits));
+            options.limits, rspec));
       }
     } catch (const image::Error& e) {
       throw BadRequest(part.where + ": " + e.what(), "messages");
@@ -163,7 +167,7 @@ void expand_images(const std::vector<ImagePart>& parts, const ImageOptions& opti
   expanded.reserve(ids.size() + std::size_t(total));
   std::size_t next = 0;
   for (const int32_t id : ids) {
-    if (id != model::IMAGE_PLACEHOLDER_ID) {
+    if (id != placeholder) {
       expanded.push_back(id);
       continue;
     }
@@ -172,6 +176,8 @@ void expand_images(const std::vector<ImagePart>& parts, const ImageOptions& opti
     entry.pos = int(expanded.size());
     entry.height = img.height;
     entry.width = img.width;
+    entry.grid_rows = img.rows();
+    entry.grid_cols = img.cols();
     const int tokens = img.tokens();
     for (int k = 0; k < tokens; ++k) expanded.push_back(image::token_id(img.hash, k));
     entry.rgb = std::make_shared<const std::vector<std::uint8_t>>(std::move(img.rgb));

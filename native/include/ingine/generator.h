@@ -47,19 +47,39 @@ struct Sampling {
   std::span<const int32_t> forced;
 };
 
-// The token whose embedding an image token replaces (<|unused_200054|>, the chat template's image placeholder).
+// The token whose embedding an image token replaces (Inkling `<|unused_200054|>`, Qwen3.5/3.8 `
+// 248056`): the chat template's image placeholder.
 inline constexpr std::int32_t IMAGE_PLACEHOLDER_ID = 200054;
 
+// How the serving layer prepares pixels for the tower.
+enum class ImageResizeMode {
+  InklingTileArea,    // area-average downscale only, TILE=40, right/bottom pad inside the ViT
+  Qwen3SmartBicubic,  // HF Qwen3 smart_resize (factor = tile, bicubic, exact multiples of tile, no pad)
+};
+
+// The vision front end a generator expects: placeholder identity, tile geometry and pixel budgets.
+// Defaults describe Inkling-2; generators for other models override `Generator::image_spec()`.
+struct ImageSpec {
+  std::int32_t placeholder_token_id = IMAGE_PLACEHOLDER_ID;
+  std::string placeholder_token_name = "<|unused_200054|>";
+  int tile_size = 40;            // pixels per side of one image token (patch * spatial merge)
+  int max_tokens_cap = 10609;    // the model's largest image (103 x 103 tiles)
+  std::int64_t min_pixels = 0;   // 0: no lower bound; Qwen3: 65536
+  std::int64_t max_pixels = 0;   // 0: only the token cap binds; Qwen3: 16777216
+  ImageResizeMode resize_mode = ImageResizeMode::InklingTileArea;
+};
+
 // One image of a prompt. The chat template marks an image with one placeholder token; the prompt holds
-// tokens() ids in its place, one per 40x40-pixel tile in raster order, whose embeddings the vision tower
+// tokens() ids in its place, one per tile in raster order, whose embeddings the vision tower
 // computes from the pixels. These ids are negative (never a vocabulary id) and a function of the image
 // content and the tile index (image::token_id), so prompts compare equal exactly when their images do.
 struct PromptImage {
   int pos = 0;                                           // prompt position of the image's first token
   int height = 0, width = 0;                             // pixels
   std::shared_ptr<const std::vector<std::uint8_t>> rgb;  // [height, width, 3]
-  [[nodiscard]] int rows() const { return (height + 39) / 40; }
-  [[nodiscard]] int cols() const { return (width + 39) / 40; }
+  int grid_rows = 0, grid_cols = 0;  // the tower's tile grid; 0 = legacy ceil(h / 40) x ceil(w / 40)
+  [[nodiscard]] int rows() const { return grid_rows > 0 ? grid_rows : (height + 39) / 40; }
+  [[nodiscard]] int cols() const { return grid_cols > 0 ? grid_cols : (width + 39) / 40; }
   [[nodiscard]] int tokens() const { return rows() * cols(); }
 };
 
@@ -181,6 +201,8 @@ class Generator {
     return generate(prompt.ids, max_new_tokens, sampling, stop_ids, on_tokens);
   }
   virtual bool supports_images() const { return false; }
+  // The placeholder identity, tile geometry and pixel budgets `generate(const Prompt& ...)` expects.
+  virtual ImageSpec image_spec() const { return {}; }
 };
 
 std::unique_ptr<Generator> make_generator(const RuntimeOptions& options);  // the model (ingine_model)

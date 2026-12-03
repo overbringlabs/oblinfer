@@ -174,6 +174,8 @@ ChatServer::ChatServer(model::Generator& generator, const text::ChatFormat& fmt,
       image_options_([&] {
         ImageOptions images = options.images;
         images.enabled = images.enabled && generator.supports_images();
+        images.spec = generator.image_spec();
+        images.limits.max_tokens = std::min(images.limits.max_tokens, images.spec.max_tokens_cap);
         return images;
       }()),
       created_(std::time(nullptr)),

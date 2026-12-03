@@ -264,6 +264,79 @@ void test_identity() {
   CHECK(red.hash != blue.hash && red.hash == image::hash_pixels(40, 40, red.rgb));
 }
 
+void test_smart_resize() {
+  // Reference values: transformers Qwen2VLImageProcessorPil.smart_resize with factor 32,
+  // min_pixels 65536, max_pixels 16777216 (Python round() = half-to-even, like nearbyint).
+  const std::int64_t MINP = 65536, MAXP = 16777216;
+  CHECK(image::smart_resize_qwen3(10, 10, 32, MINP, MAXP) == std::pair(256, 256));
+  CHECK(image::smart_resize_qwen3(100, 200, 32, MINP, MAXP) == std::pair(192, 384));
+  CHECK(image::smart_resize_qwen3(40, 40, 32, MINP, MAXP) == std::pair(256, 256));
+  CHECK(image::smart_resize_qwen3(5000, 4000, 32, MINP, MAXP) == std::pair(4576, 3648));
+  CHECK(image::smart_resize_qwen3(48, 48, 32, MINP, MAXP) == std::pair(256, 256));   // 1.5 -> 2 (even)
+  CHECK(image::smart_resize_qwen3(80, 80, 32, MINP, MAXP) == std::pair(256, 256));   // 2.5 -> 2 (even)
+  CHECK(image::smart_resize_qwen3(112, 112, 32, MINP, MAXP) == std::pair(256, 256)); // 3.5 -> 4, then min-pixels
+  CHECK(image::smart_resize_qwen3(32, 32, 32, MINP, MAXP) == std::pair(256, 256));
+  CHECK(image::smart_resize_qwen3(224, 224, 32, MINP, MAXP) == std::pair(256, 256)); // 50176 px < min_pixels
+  CHECK(image::smart_resize_qwen3(80, 320, 32, MINP, MAXP) == std::pair(128, 512));
+  CHECK(image::smart_resize_qwen3(1720, 1720, 32, MINP, MAXP) == std::pair(1728, 1728));
+  // A cap below min_pixels binds through max_pixels: 300/4.6875 = 64 px exactly.
+  CHECK(image::smart_resize_qwen3(300, 300, 32, MINP, 4096) == std::pair(64, 64));
+}
+
+void test_bicubic() {
+  // A solid color survives any resample.
+  std::vector<std::uint8_t> red(std::size_t(100) * 60 * 3);
+  for (std::size_t i = 0; i < red.size(); i += 3) {
+    red[i] = 255;
+    red[i + 2] = 40;
+  }
+  const auto up = image::resize_bicubic(red, 100, 60, 137, 91);
+  CHECK(up.size() == std::size_t(137) * 91 * 3);
+  for (std::size_t i = 0; i < up.size(); i += 3)
+    CHECK(std::abs(int(up[i]) - 255) <= 1 && up[i + 1] == 0 && std::abs(int(up[i + 2]) - 40) <= 1);
+  const auto down = image::resize_bicubic(red, 100, 60, 40, 24);
+  CHECK(down.size() == std::size_t(40) * 24 * 3);
+  bool exact = true;
+  for (std::size_t i = 0; i < down.size(); ++i) exact = exact && down[i] == red[i];
+  CHECK(exact);  // constant source: every tap weights to the same value
+
+  // Against the checkpoint processor's own resample: the oracle dumped rgb_text_128x512 as the torch
+  // bicubic (Keys a=-0.75, antialiased) smart_resize of the fixture. Skipped without the oracle.
+  const char* env_oracle = std::getenv("QWEN3VL_ORACLE_DIR");
+  const fs::path ref_bin = env_oracle ? fs::path(env_oracle) / "rgb_text_128x512.u8.bin" : fs::path();
+  if (env_oracle && !fs::exists(ref_bin)) {
+    std::fprintf(stderr, "image test: no oracle at %s, skipping torch comparison\n", ref_bin.string().c_str());
+    env_oracle = nullptr;
+  }
+  if (!env_oracle) return;
+  const fs::path oracle(env_oracle);
+  const image::Limits lim;
+  image::ResizeSpec spec;
+  spec.tile = 32;
+  spec.max_tokens_cap = 16384;
+  spec.min_pixels = 65536;
+  spec.max_pixels = 16777216;
+  spec.smart_bicubic = true;
+  // End-to-end: the served pipeline's pixels must be the oracle's torch-bicubic smart_resize output
+  // (320x80 -> 128x512; grids match).
+  const image::Image img = image::decode(read_file(kGolden / "fixtures" / "text_inkling42_320x80.png"), lim, spec);
+  CHECK(img.height == 128 && img.width == 512 && img.rows() == 4 && img.cols() == 16 && img.tokens() == 64);
+  const std::vector<std::uint8_t> ref = read_file(fs::path(oracle) / "rgb_text_128x512.u8.bin");
+  CHECK(ref.size() == img.rgb.size());
+  int max_diff = 0, over_one = 0;
+  double sq = 0;
+  for (std::size_t i = 0; i < std::min(ref.size(), img.rgb.size()); ++i) {
+    const int d = std::abs(int(ref[i]) - int(img.rgb[i]));
+    max_diff = std::max(max_diff, d);
+    over_one += d > 1;
+    sq += double(d) * d;
+  }
+  std::printf("  smart path vs torch bicubic: max diff %d, >1: %d, rms %.4f\n", max_diff, over_one,
+              std::sqrt(sq / double(std::max<std::size_t>(1, std::min(ref.size(), img.rgb.size())))));
+  CHECK(max_diff <= 1);  // float32 accumulation order only
+  CHECK(over_one == 0);
+}
+
 }  // namespace
 
 int main() {
@@ -275,6 +348,8 @@ int main() {
   test_reference_pixels();
   test_webp();
   test_identity();
+  test_smart_resize();
+  test_bicubic();
   if (failures) {
     std::fprintf(stderr, "%d check(s) failed\n", failures);
     return 1;

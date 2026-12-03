@@ -142,8 +142,11 @@ int main(int argc, char** argv) {
   ap.option("--top-k", "", "top_k of requests that omit it, 0 = off (default: generation_config.json, else 0)",
             &top_k);
   ap.parse(argc, argv);
-  if (image_max_tokens < 1 || image_max_tokens > ingine::image::MAX_TOKENS || max_images < 0 || max_image_tokens < 0) {
-    std::cerr << "ingine-serve: error: --image-max-tokens must be in [1, " << ingine::image::MAX_TOKENS
+  // Per-model ceilings come from Generator::image_spec() once the generator exists; this is the
+  // architecture-independent bound (Qwen3.5/3.8 allow 16384 tokens, Inkling 10609).
+  constexpr int kImageTokensCeiling = 16384;
+  if (image_max_tokens < 1 || image_max_tokens > kImageTokensCeiling || max_images < 0 || max_image_tokens < 0) {
+    std::cerr << "oblinfer: error: --image-max-tokens must be in [1, " << kImageTokensCeiling
               << "] and --max-images, --max-image-tokens at least 0\n";
     return 2;
   }
@@ -258,6 +261,11 @@ int main(int argc, char** argv) {
         options.loopcd.plausibility = float(loopcd_plausibility);
       }
       generator = ingine::model::make_generator(options);
+      if (image_max_tokens > generator->image_spec().max_tokens_cap) {
+        std::cerr << "oblinfer: error: this model takes at most " << generator->image_spec().max_tokens_cap
+                  << " tokens per image (--image-max-tokens " << image_max_tokens << ")\n";
+        return 1;
+      }
 #else
       log.critical("--engine: this oblinfer was built without ingine_model (src/model)");
       return 1;

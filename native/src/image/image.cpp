@@ -186,7 +186,7 @@ std::int32_t token_id(std::uint64_t hash, int k) {
   return std::int32_t(-1 - std::int64_t(v));
 }
 
-Image decode(std::span<const std::uint8_t> bytes, const Limits& limits) {
+Image decode(std::span<const std::uint8_t> bytes, const Limits& limits, const ResizeSpec& spec) {
   if (bytes.empty()) throw Error("image is empty");
   if (bytes.size() > std::size_t(0x7FFFFFFF)) throw Error("image is too large");
   Raw raw = is_webp(bytes) ? decode_webp(bytes, limits) : decode_stb(bytes, limits);
@@ -214,8 +214,23 @@ Image decode(std::span<const std::uint8_t> bytes, const Limits& limits) {
   }
   raw.pixels.reset();
 
-  const auto [out_height, out_width] = fit(height, width, std::clamp(limits.max_tokens, 1, MAX_TOKENS));
-  if (out_height != height || out_width != width) rgb = reduce(rgb, height, width, out_height, out_width);
+  const int cap = std::clamp(limits.max_tokens, 1, spec.max_tokens_cap);
+  int out_height = height, out_width = width;
+  if (spec.smart_bicubic) {
+    if (std::max(height, width) > 200 * std::min(height, width))
+      throw Error("image aspect ratio must be smaller than 200");
+    // HF smart_resize: multiples of the tile within [min_pixels, max_pixels], bicubic resample (the
+    // token cap converts to pixels through the tile area).
+    const std::int64_t pixel_cap = std::int64_t(cap) * spec.tile * spec.tile;
+    const std::int64_t max_pixels = std::min(spec.max_pixels > 0 ? spec.max_pixels : INT64_MAX, pixel_cap);
+    const std::int64_t min_pixels = std::min(spec.min_pixels, max_pixels);
+    std::tie(out_height, out_width) = smart_resize_qwen3(height, width, spec.tile, min_pixels, max_pixels);
+    if (out_height != height || out_width != width) rgb = resize_bicubic(rgb, height, width, out_height, out_width);
+  } else {
+    std::tie(out_height, out_width) = fit(height, width, cap);
+    if (out_height != height || out_width != width) rgb = reduce(rgb, height, width, out_height, out_width);
+  }
+  image.tile = spec.tile;
   image.width = out_width;
   image.height = out_height;
   image.rgb = std::move(rgb);
@@ -223,7 +238,7 @@ Image decode(std::span<const std::uint8_t> bytes, const Limits& limits) {
   return image;
 }
 
-Image decode_data_uri(std::string_view uri, const Limits& limits) {
+Image decode_data_uri(std::string_view uri, const Limits& limits, const ResizeSpec& spec) {
   if (!starts_with_nocase(uri, "data:")) throw Error("only data: URIs are supported for images");
   const std::size_t comma = uri.find(',');
   if (comma == std::string_view::npos) throw Error("image data: URI has no data");
@@ -233,7 +248,8 @@ Image decode_data_uri(std::string_view uri, const Limits& limits) {
     throw Error("image data: URI must be base64-encoded (data:image/png;base64,...)");
   }
   const std::string bytes = decode_base64(uri.substr(comma + 1));
-  return decode(std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(bytes.data()), bytes.size()), limits);
+  return decode(std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(bytes.data()), bytes.size()), limits,
+                spec);
 }
 
 }  // namespace ingine::image

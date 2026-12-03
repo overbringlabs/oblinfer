@@ -27,12 +27,14 @@ struct BadRequest : std::runtime_error {
   int status;
 };
 
-// Image input of chat requests.
+// Image input of chat requests. `spec` is the generator's ImageSpec (placeholder identity, tile,
+// pixel budgets); the defaults describe Inkling-2.
 struct ImageOptions {
   bool enabled = true;          // false: requests with images are rejected (no vision tower)
   image::Limits limits;         // per image: token limit (larger images are reduced) and source size limits
   int max_images = 16;          // per request
   int max_total_tokens = 32768;  // image tokens per request
+  model::ImageSpec spec;        // placeholder token id/name, tile size, smart-resize mode
 };
 
 struct ChatRequest {
