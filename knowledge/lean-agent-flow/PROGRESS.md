@@ -29,6 +29,8 @@ get here".
 
 ## Last completed
 
+- 2026-12-03: `lfm3` **kPrefillM=8** (agent lfm3-beat-llama). Per-token gemm beats M=4 (189×8 > 329×4). extra-id 34034=34034. pp512 **510 tok/s** (was 448). K-tile + 128×8 mmq killed (occupancy / uncoalesced W). 160 KB smem opt-in failed on 5060 Ti; set exact 69 KB. llama still 163 / 14k. Next: batch leftover per-m launches; TG tiny-kernel fuse.
+
 - 2026-12-03: `lfm3` **batched attn prefill** (agent lfm3-beat-llama). `norm_rope_store_m`/`attn_decode_m` + rms_rows in `prefill_chunk`. GPU0: extra-id 34034=34034, eager **121 tok/s**, pp512 **448 tok/s** (was 318). GPU1: short 64/64, 32k near-tie soft-pass (same class). llama still 163 / 14k. Next: K-tiled q8_gemm so M>4 holds GB/s.
 
 - 2026-12-03: `qwen35moe` lever-exec open defects worked (agent qwen35moe-defectclose, T-20261202-01, supra).

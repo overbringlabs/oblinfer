@@ -30,15 +30,14 @@ todo item 2. Nothing of mine left dirty in native/src/arch/qwen35moe/**. GPU rel
 
 ```
 ## agent: lfm3-beat-llama   since: 2026-12-03T~now
-writing: native/src/arch/lfm3/kernels/quant/q8_gemv.cu
-         native/src/arch/lfm3/kernels/quant/q8_gemv.h
-         native/tests/model/test_lfm3_gemv_perf.cpp
+writing: native/src/arch/lfm3/model/decoder.cu
+         native/src/arch/lfm3/kernels/attn/attn.cu
          knowledge/lean-agent-flow/plans/20261203_lfm3-beat-llamacpp.md
          knowledge/lean-agent-flow/IN_FLIGHT.md
-released: attn.cu/h + decoder prefill_chunk batched attn (pp512 318→448, extra-id ok, ids 64/64)
-next:    PP: K-tiled q8_gemm (BX tile, no full-x smem) so M=16/32/64 holds GB/s; then bump kPrefillM.
-         TG: launch-drain after gemm microbench. llama-swap empty. Desktop on GPU0, do not kill.
-aware:   qwen35moe-defectclose holds supra + qwen35moe/** — foreign. Do not touch test_qwen35moe_bench.cpp.
+released: kPrefillM=8 (pp512 448→510, extra-id ok); k-tile/mmq killed
+next:    PP: batch remaining per-m add/swiglu/emb in prefill_chunk. TG: fuse tiny rms/add, leave gemv alone.
+         llama-swap empty. Desktop on GPU0, do not kill.
+aware:   qwen35moe holds decoder.cu/h + test_qwen35moe_bench.cpp — foreign. New lesson file foreign.
 gpu-window: turbo GPU0+GPU1, per-run, two cards in parallel
 ```
 

@@ -47,7 +47,8 @@ nsys, not as 4.4 ms closers on paper.
 | 5 | Drain tails (PDL) only after gemv GB/s matches llama | lfm3 decoder + gemv | 4 | DONE — LFM3_PDL=1 is +0 (126.1 vs 125.9). Leave opt-in. |
 | 6 | Fold tiny rms/add/swiglu into GEMV epilogue only if nsys says they are ≥10% | lfm3 decoder | 5 | KILL for now (engine tiny = 5% of kernel time) |
 | 7 | T-row prefill driver (pp). Separate slice | lfm3 prefill | 3 | DONE: packed groups + batched attn/rms. extra-id 34034=34034, ids 64/64. pp512 **448 tok/s** (was 318). M=4 gemm still occupancy-capped (M=8 192, M=16 81). |
-| 8 | K-tiled q8_gemm (BX output tile, x streamed per 32-block chunk) | `q8_gemv.cu` | 7 | IN PROGRESS — full-x smem is why M>4 dies. Target: M=32/64 at ≥250 GB/s, then bump kPrefillM. |
+| 8 | K-tiled / 128×8 mmq | `q8_gemv.cu` | 7 | KILL — acc[BX] occupancy still dies; mmq uncoalesced W 102 GB/s. Wrong metric was GB/s: M=8 @189 GB/s is faster per token than M=4 @329. |
+| 9 | kPrefillM=8 on the old full-x-smem gemm | decoder.h + smem opt-in | 7 | DONE. extra-id ok. pp512 **510 tok/s** (was 448). FfnDown 69 KB needed opt-in (160 KB setAttribute failed on 5060 Ti ~99 KB cap). |
 
 ## Step 2–3 numbers (2026-12-03, GPU0, mem 13801 MHz P1)
 

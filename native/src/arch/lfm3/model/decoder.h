@@ -84,7 +84,7 @@ class Lfm3Decoder {
   void ensure_prefill();
   void prefill_chunk(const std::int32_t* toks, int M);
 
-  static constexpr int kPrefillM = 4;  // q8_gemm occupancy peak 332 GB/s at M=4 (M=8 192, M=16 81)
+  static constexpr int kPrefillM = 8;  // per-token gemm: M=8 @192 GB/s beats M=4 @332; M=16 @81 loses
   void* pws_ = nullptr;
   float *px_ = nullptr, *pn1_ = nullptr, *ph_ = nullptr, *pq_ = nullptr, *pz_ = nullptr, *py_ = nullptr,
         *pgu_ = nullptr, *pact_ = nullptr;

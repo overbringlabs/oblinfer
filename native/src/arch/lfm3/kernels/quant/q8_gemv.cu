@@ -283,30 +283,38 @@ cudaError_t q8_gemm(const Q8GemmArgs& args, cudaStream_t stream) {
   const int nblk = args.cols / 32;
   const std::size_t smem =
       std::size_t(args.M) * (std::size_t(args.cols) + std::size_t(nblk) * sizeof(float));
-  if (smem > 48 * 1024) {
-    cudaFuncSetAttribute(reinterpret_cast<const void*>(q8_gemm_kernel<4>),
-                         cudaFuncAttributeMaxDynamicSharedMemorySize, 160 * 1024);
-    cudaFuncSetAttribute(reinterpret_cast<const void*>(q8_gemm_kernel<8>),
-                         cudaFuncAttributeMaxDynamicSharedMemorySize, 160 * 1024);
-    cudaFuncSetAttribute(reinterpret_cast<const void*>(q8_gemm_kernel<16>),
-                         cudaFuncAttributeMaxDynamicSharedMemorySize, 160 * 1024);
-    cudaFuncSetAttribute(reinterpret_cast<const void*>(q8_gemm_kernel<32>),
-                         cudaFuncAttributeMaxDynamicSharedMemorySize, 160 * 1024);
-  }
+  // 5060 Ti opt-in cap is ~99 KB; 160 KB setAttribute fails silent and the 69 KB FfnDown launch then IA.
+  const int want = int((smem + 1023) & ~std::size_t(1023));
+  auto opt_in = [want, smem](const void* k) -> cudaError_t {
+    if (smem <= 48 * 1024) return cudaSuccess;
+    return cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, want);
+  };
   const int blocks = (args.rows + kRowsPerBlock - 1) / kRowsPerBlock;
   const dim3 grid(blocks), block(kThreads);
-  if (args.M == 4)
+  if (args.M == 4) {
+    const cudaError_t a = opt_in(reinterpret_cast<const void*>(q8_gemm_kernel<4>));
+    if (a != cudaSuccess) return a;
     return launch_k(q8_gemm_kernel<4>, grid, block, smem, stream, args.w, args.sc, args.x, args.y, args.rows,
                     args.cols);
-  if (args.M == 8)
+  }
+  if (args.M == 8) {
+    const cudaError_t a = opt_in(reinterpret_cast<const void*>(q8_gemm_kernel<8>));
+    if (a != cudaSuccess) return a;
     return launch_k(q8_gemm_kernel<8>, grid, block, smem, stream, args.w, args.sc, args.x, args.y, args.rows,
                     args.cols);
-  if (args.M == 16)
+  }
+  if (args.M == 16) {
+    const cudaError_t a = opt_in(reinterpret_cast<const void*>(q8_gemm_kernel<16>));
+    if (a != cudaSuccess) return a;
     return launch_k(q8_gemm_kernel<16>, grid, block, smem, stream, args.w, args.sc, args.x, args.y, args.rows,
                     args.cols);
-  if (args.M == 32)
+  }
+  if (args.M == 32) {
+    const cudaError_t a = opt_in(reinterpret_cast<const void*>(q8_gemm_kernel<32>));
+    if (a != cudaSuccess) return a;
     return launch_k(q8_gemm_kernel<32>, grid, block, smem, stream, args.w, args.sc, args.x, args.y, args.rows,
                     args.cols);
+  }
   return cudaErrorInvalidValue;
 }
 
