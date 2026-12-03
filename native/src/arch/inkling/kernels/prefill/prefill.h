@@ -141,6 +141,11 @@ void gate_inputs(const GateRows& rows, int G, int T, __nv_bfloat16* gin, cudaStr
 // products of the BF16 down projection).
 void gate_apply(const float* h, const float* msg, const float* f, const float* g, const float* norm_w, int T,
                 __nv_bfloat16* out, cudaStream_t stream);
+// Fused rank-64 forget/gain projection + gate_apply: computes f = g16 . forget16^T and g = g16 . gain16^T
+// on the fly via mma.m16n8k16 without materializing fpre/gpre in DRAM.
+void gate_apply_fused(const float* h, const float* msg, const __nv_bfloat16* g16, const __nv_bfloat16* forget16,
+                      const __nv_bfloat16* gain16, const float* norm_w, int T, __nv_bfloat16* out,
+                      cudaStream_t stream);
 
 // ------------------------------------------------------------------------------------------------- MoE
 

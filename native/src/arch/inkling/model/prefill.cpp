@@ -379,12 +379,9 @@ void Prefiller::run(State& st, const std::int32_t* tokens, int T, int pos0, floa
     for (int g = 0; g < G; ++g) {
       const __nv_bfloat16* gd = bf16p(down) + std::size_t(g) * GATE_RANK * 2 * H;
       gemm_->run(gin_ + std::size_t(g) * T * 2 * H, 2 * H, gd, 2 * H, g16_, GATE_RANK, false, T, GATE_RANK, 2 * H, s);
-      gemm_->run(g16_, GATE_RANK, bf16p(forget16) + std::size_t(g) * H * GATE_RANK, GATE_RANK, fpre_, H, true, T, H,
-                 GATE_RANK, s);
-      gemm_->run(g16_, GATE_RANK, bf16p(gain16) + std::size_t(g) * H * GATE_RANK, GATE_RANK, gpre_, H, true, T, H,
-                 GATE_RANK, s);
-      pk::gate_apply(rows_.h[g], rows_.msg[g], fpre_, gpre_, norm_w + std::size_t(g) * H, T, out + std::size_t(g) * slab,
-                     s);
+      pk::gate_apply_fused(rows_.h[g], rows_.msg[g], g16_, bf16p(forget16) + std::size_t(g) * H * GATE_RANK,
+                           bf16p(gain16) + std::size_t(g) * H * GATE_RANK, norm_w + std::size_t(g) * H, T,
+                           out + std::size_t(g) * slab, s);
     }
   };
 
@@ -931,7 +928,7 @@ void Prefiller::full_attn_split(State& st, const Layer& layer, pk::AttnPrepParam
   pk::attn_prep(ap, stream);
   pk::conv_state_update(st.conv_k_at(v), proj_ + SEG_BEGIN[SEG_K], R, T, here * HEAD_DIM, stream);
   pk::conv_state_update(st.conv_v_at(v), proj_ + SEG_BEGIN[SEG_V], R, T, here * HEAD_DIM, stream);
-  pk::rel_logits(rel16_, f32p(layer.rel_proj), T, rel_, stream);
+  pk::rel_logits(rel16_, f32p(layer.rel_proj), T, rel_, stream, 0, here * 3);
   pk::attention(at, stream);
   CUDA_CHECK(cudaStreamWaitEvent(stream, kv_back_, 0));
   CUDA_CHECK(cudaMemcpy2DAsync(attn_out_ + std::size_t(q0) * HEAD_DIM, std::size_t(HEADS) * HEAD_DIM * 2, back,

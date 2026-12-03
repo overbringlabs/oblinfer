@@ -226,6 +226,38 @@ bool test_gates(Rng& rng, int T) {
   }
   bool ok = check_close("gate_inputs", got_i, ref_i, 4e-3, 1e-6);
   ok &= check_close("gate_apply", got_o, ref_o, 4e-3, 1e-6);
+
+  // gate_apply_fused vs FP64 oracle
+  const auto g16 = rand_bf16(rng, size_t(T) * 64, 0.5);
+  const auto fg16 = rand_bf16(rng, size_t(H) * 64, 0.2);
+  const auto gn16 = rand_bf16(rng, size_t(H) * 64, 0.2);
+  DeviceArray<uint16_t> dg16(g16), dfg16(fg16), dgn16(gn16), out_fused(size_t(T) * H);
+  pk::gate_apply_fused(dh[1].get(), dm[1].get(), reinterpret_cast<const __nv_bfloat16*>(dg16.get()),
+                       reinterpret_cast<const __nv_bfloat16*>(dfg16.get()),
+                       reinterpret_cast<const __nv_bfloat16*>(dgn16.get()), dnw.get(), T,
+                       reinterpret_cast<__nv_bfloat16*>(out_fused.get()), nullptr);
+  INGINE_TEST_CUDA(cudaDeviceSynchronize());
+  const auto gof = out_fused.download();
+  std::vector<float> got_of;
+  std::vector<double> ref_of;
+  for (int t = 0; t < T; ++t) {
+    std::vector<double> y(H);
+    double ss = 0;
+    for (int c = 0; c < H; ++c) {
+      double fv = 0, gv = 0;
+      for (int k = 0; k < 64; ++k) {
+        const double xk = bf16_val(g16[size_t(t) * 64 + k]);
+        fv += xk * bf16_val(fg16[size_t(c) * 64 + k]);
+        gv += xk * bf16_val(gn16[size_t(c) * 64 + k]);
+      }
+      const size_t i = size_t(t) * H + c;
+      y[c] = (1 - std::tanh(fv)) * h[1][i] + std::tanh(gv) * m[1][i];
+      ss += y[c] * y[c];
+    }
+    const double r = 1 / std::sqrt(ss / H + 1e-6);
+    for (int c = 0; c < H; ++c) ref_of.push_back(y[c] * r * nw[c]), got_of.push_back(bf16_val(gof[size_t(t) * H + c]));
+  }
+  ok &= check_close("gate_apply_fused", got_of, ref_of, 4e-3, 1e-5);
   return ok;
 }
 

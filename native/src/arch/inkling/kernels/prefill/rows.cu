@@ -150,33 +150,76 @@ __global__ void __launch_bounds__(256) attn_prep_kernel(const AttnPrepParams p) 
   }
 }
 
-// ---- rel_logits: 1024 distances x 4 per thread, rel_proj columns in registers; a CTA covers 8 heads of `tpb`
-// consecutive tokens (grid: token groups x 3 head groups, enough CTAs for small chunks)
-
-__global__ void __launch_bounds__(256) rel_logits_kernel(const uint16_t* __restrict__ rel,
-                                                         const float* __restrict__ rel_proj, int T, int tpb,
-                                                         uint16_t* __restrict__ out, int head0, int head1) {
-  const int d = threadIdx.x * 4;
-  float rp[kRel][4];
+// ---- rel_logits: BF16 MMA [T*heads, 16] x [16, 1024] -> [T*heads, 1024].
+// Each CTA (8 warps) holds rel_proj[16, 1024] in registers (128 cols = 16 n8 tiles per warp) and streams
+// `rpb` (token, head) rows in 16-row groups through 16 mma.m16n8k16 instructions + coalesced uint4 stores.
+__global__ void __launch_bounds__(256, 2) rel_logits_kernel(const uint16_t* __restrict__ rel,
+                                                            const float* __restrict__ rel_proj, int T, int head0,
+                                                            int heads, int rpb, uint16_t* __restrict__ out) {
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  const int g = lane >> 2, c = lane & 3;
+  const int d0 = warp * 128;
+  // Load this warp's 128 columns of rel_proj[16, 1024] (rounded to BF16) into B fragments once.
+  unsigned bf[16][2];
 #pragma unroll
-  for (int j = 0; j < kRel; ++j) {
-    const float4 v = *reinterpret_cast<const float4*>(rel_proj + j * kRelExtent + d);
-    rp[j][0] = round_bf16(v.x), rp[j][1] = round_bf16(v.y), rp[j][2] = round_bf16(v.z), rp[j][3] = round_bf16(v.w);
+  for (int nt = 0; nt < 16; ++nt) {
+    const int col = d0 + nt * 8 + g;
+    const float r0 = __ldg(rel_proj + (2 * c) * kRelExtent + col);
+    const float r1 = __ldg(rel_proj + (2 * c + 1) * kRelExtent + col);
+    const float r2 = __ldg(rel_proj + (2 * c + 8) * kRelExtent + col);
+    const float r3 = __ldg(rel_proj + (2 * c + 9) * kRelExtent + col);
+    bf[nt][0] = pack_bf16x2(r0, r1);
+    bf[nt][1] = pack_bf16x2(r2, r3);
   }
-  const int h0 = head0 + blockIdx.y * 8, h1 = min(h0 + 8, head1);
-  const int t1 = min(T, (blockIdx.x + 1) * tpb);
-  for (int t = blockIdx.x * tpb; t < t1; ++t) {
-    for (int h = h0; h < h1; ++h) {
-      const uint16_t* r = rel + (size_t(t) * kHeads + h) * kRel;
-      float acc[4] = {0.f, 0.f, 0.f, 0.f};
-#pragma unroll
-      for (int j = 0; j < kRel; ++j) {
-        const float x = bf2f(__ldg(r + j));
-#pragma unroll
-        for (int q = 0; q < 4; ++q) acc[q] = fmaf(x, rp[j][q], acc[q]);
-      }
-      store_bf16x4(out + (size_t(t) * kHeads + h) * kRelExtent + d, acc);
+
+  __shared__ uint16_t a_smem[16][16];
+  __shared__ uint16_t out_smem[8][16][32];  // 8 KB: 4 nt (32 cols) x 16 rows per warp for coalesced uint4 stores
+
+  const int total = T * heads;
+  const int r_begin = blockIdx.x * rpb;
+  const int r_end = min(total, r_begin + rpb);
+  for (int r0 = r_begin; r0 < r_end; r0 += 16) {
+    const int nr = min(16, r_end - r0);
+    // 32 threads load 16 rows x 16 bf16 (two uint4 per row = 32 bytes/row)
+    if (tid < 32) {
+      const int rr = tid >> 1, half = tid & 1;
+      const int r = r0 + (rr < nr ? rr : 0);
+      const int t = r / heads, h = head0 + r % heads;
+      *reinterpret_cast<uint4*>(&a_smem[rr][half * 8]) =
+          __ldg(reinterpret_cast<const uint4*>(rel + (size_t(t) * kHeads + h) * kRel + half * 8));
     }
+    __syncthreads();
+    const unsigned a[4] = {
+        *reinterpret_cast<const unsigned*>(&a_smem[g][2 * c]),
+        *reinterpret_cast<const unsigned*>(&a_smem[g + 8][2 * c]),
+        *reinterpret_cast<const unsigned*>(&a_smem[g][2 * c + 8]),
+        *reinterpret_cast<const unsigned*>(&a_smem[g + 8][2 * c + 8]),
+    };
+#pragma unroll
+    for (int grp = 0; grp < 4; ++grp) {
+#pragma unroll
+      for (int s = 0; s < 4; ++s) {
+        const int nt = grp * 4 + s;
+        float acc[4] = {0.f, 0.f, 0.f, 0.f};
+        mma_bf16(acc, a, bf[nt][0], bf[nt][1]);
+        *reinterpret_cast<uint32_t*>(&out_smem[warp][g][s * 8 + 2 * c]) = pack_bf16x2(acc[0], acc[1]);
+        *reinterpret_cast<uint32_t*>(&out_smem[warp][g + 8][s * 8 + 2 * c]) = pack_bf16x2(acc[2], acc[3]);
+      }
+      __syncwarp();
+      // 32 lanes store 16 rows x 32 bf16 = 64 uint4 (2 uint4 per lane: row = lane>>2 + {0,8}, chunk = lane&3)
+      const int col0 = d0 + grp * 32 + (lane & 3) * 8;
+#pragma unroll
+      for (int h2 = 0; h2 < 2; ++h2) {
+        const int rr = (lane >> 2) + h2 * 8;
+        if (rr < nr) {
+          const int r = r0 + rr;
+          const int t = r / heads, h = head0 + r % heads;
+          *reinterpret_cast<uint4*>(out + (size_t(t) * kHeads + h) * kRelExtent + col0) =
+              *reinterpret_cast<const uint4*>(&out_smem[warp][rr][(lane & 3) * 8]);
+        }
+      }
+    }
+    __syncthreads();
   }
 }
 
@@ -271,6 +314,127 @@ __global__ void __launch_bounds__(ROW_T) gate_apply_kernel(const float* __restri
   store_bf16x4(out + off, {y[0] * r * w4.x, y[1] * r * w4.y, y[2] * r * w4.z, y[3] * r * w4.w});
 }
 
+// Fused gate_apply + rank-64 forget/gain projections (8 tokens per CTA, 8 warps x 18 channel tiles = 2304).
+// Swaps A/B in mma.m16n8k16: A = 16 weight rows [16, 64] (L2-resident), B = 8 tokens of g16 [8, 64] (1 KB smem).
+__global__ void __launch_bounds__(256, 2)
+    gate_apply_fused_kernel(const float* __restrict__ h, const float* __restrict__ msg,
+                            const uint16_t* __restrict__ g16, const uint16_t* __restrict__ forget16,
+                            const uint16_t* __restrict__ gain16, const float* __restrict__ norm_w, int T,
+                            uint16_t* __restrict__ out) {
+  constexpr int K_RANK = 64;
+  constexpr int TILES_PER_WARP = H / (8 * 16);  // 18
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  const int g = lane >> 2, t = lane & 3;
+  const int t0 = blockIdx.x * 8;
+
+  __shared__ uint16_t gs[8][K_RANK];
+  __shared__ float red[8][8];
+  __shared__ uint16_t out_s[8][8][16];
+
+  // Load g16[t0..t0+7, 0..63]: 64 uint4 loads (8 per token)
+  if (tid < 64) {
+    const int row = tid >> 3, ch = tid & 7;
+    const int tok = min(t0 + row, T - 1);
+    *reinterpret_cast<uint4*>(&gs[row][ch * 8]) =
+        __ldg(reinterpret_cast<const uint4*>(g16 + size_t(tok) * K_RANK + ch * 8));
+  }
+  __syncthreads();
+
+  // Load B fragments for the 8 tokens once (shared across all 18 tiles and both forget16 and gain16).
+  // Lane (g, t) owns k = 8*t + {0..7} (first 32) and 32 + 8*t + {0..7} (second 32) for token g.
+  unsigned bf[4][2];
+  const uint4 gb0 = *reinterpret_cast<const uint4*>(&gs[g][8 * t]);
+  const uint4 gb1 = *reinterpret_cast<const uint4*>(&gs[g][32 + 8 * t]);
+  bf[0][0] = gb0.x; bf[0][1] = gb0.y;
+  bf[1][0] = gb0.z; bf[1][1] = gb0.w;
+  bf[2][0] = gb1.x; bf[2][1] = gb1.y;
+  bf[3][0] = gb1.z; bf[3][1] = gb1.w;
+
+  const int tok0 = min(t0 + 2 * t, T - 1);
+  const int tok1 = min(t0 + 2 * t + 1, T - 1);
+
+  float yv[TILES_PER_WARP][4];
+  float ss0 = 0.f, ss1 = 0.f;
+
+  auto matmul_tile = [&](const uint16_t* w, int c0, float (&acc)[4]) {
+    acc[0] = acc[1] = acc[2] = acc[3] = 0.f;
+    const uint4 r0 = __ldg(reinterpret_cast<const uint4*>(w + size_t(c0 + g) * K_RANK + 8 * t));
+    const uint4 r1 = __ldg(reinterpret_cast<const uint4*>(w + size_t(c0 + g) * K_RANK + 32 + 8 * t));
+    const uint4 r2 = __ldg(reinterpret_cast<const uint4*>(w + size_t(c0 + g + 8) * K_RANK + 8 * t));
+    const uint4 r3 = __ldg(reinterpret_cast<const uint4*>(w + size_t(c0 + g + 8) * K_RANK + 32 + 8 * t));
+    const unsigned a0[4] = {r0.x, r2.x, r0.y, r2.y};
+    const unsigned a1[4] = {r0.z, r2.z, r0.w, r2.w};
+    const unsigned a2[4] = {r1.x, r3.x, r1.y, r3.y};
+    const unsigned a3[4] = {r1.z, r3.z, r1.w, r3.w};
+    mma_bf16(acc, a0, bf[0][0], bf[0][1]);
+    mma_bf16(acc, a1, bf[1][0], bf[1][1]);
+    mma_bf16(acc, a2, bf[2][0], bf[2][1]);
+    mma_bf16(acc, a3, bf[3][0], bf[3][1]);
+  };
+
+#pragma unroll 1
+  for (int step = 0; step < TILES_PER_WARP; ++step) {
+    const int c0 = (step * 8 + warp) * 16;
+    float fv[4], gv[4];
+    matmul_tile(forget16, c0, fv);
+    matmul_tile(gain16, c0, gv);
+    const float h0 = h[size_t(tok0) * H + c0 + g];
+    const float h1 = h[size_t(tok1) * H + c0 + g];
+    const float h2 = h[size_t(tok0) * H + c0 + g + 8];
+    const float h3 = h[size_t(tok1) * H + c0 + g + 8];
+    const float m0 = msg[size_t(tok0) * H + c0 + g];
+    const float m1 = msg[size_t(tok1) * H + c0 + g];
+    const float m2 = msg[size_t(tok0) * H + c0 + g + 8];
+    const float m3 = msg[size_t(tok1) * H + c0 + g + 8];
+    yv[step][0] = __fadd_rn(__fmul_rn(__fsub_rn(1.f, tanhf(fv[0])), h0), __fmul_rn(tanhf(gv[0]), m0));
+    yv[step][1] = __fadd_rn(__fmul_rn(__fsub_rn(1.f, tanhf(fv[1])), h1), __fmul_rn(tanhf(gv[1]), m1));
+    yv[step][2] = __fadd_rn(__fmul_rn(__fsub_rn(1.f, tanhf(fv[2])), h2), __fmul_rn(tanhf(gv[2]), m2));
+    yv[step][3] = __fadd_rn(__fmul_rn(__fsub_rn(1.f, tanhf(fv[3])), h3), __fmul_rn(tanhf(gv[3]), m3));
+    ss0 += yv[step][0] * yv[step][0] + yv[step][2] * yv[step][2];
+    ss1 += yv[step][1] * yv[step][1] + yv[step][3] * yv[step][3];
+  }
+
+  // Reduce ss0/ss1 across g = 0..7 (same t -> lanes differing by 4, 8, 16)
+  ss0 += __shfl_xor_sync(0xffffffffu, ss0, 16);
+  ss0 += __shfl_xor_sync(0xffffffffu, ss0, 8);
+  ss0 += __shfl_xor_sync(0xffffffffu, ss0, 4);
+  ss1 += __shfl_xor_sync(0xffffffffu, ss1, 16);
+  ss1 += __shfl_xor_sync(0xffffffffu, ss1, 8);
+  ss1 += __shfl_xor_sync(0xffffffffu, ss1, 4);
+  if (g == 0) {
+    red[warp][2 * t] = ss0;
+    red[warp][2 * t + 1] = ss1;
+  }
+  __syncthreads();
+  float tot0 = 0.f, tot1 = 0.f;
+#pragma unroll
+  for (int w = 0; w < 8; ++w) {
+    tot0 += red[w][2 * t];
+    tot1 += red[w][2 * t + 1];
+  }
+  const float r0 = rsqrtf(tot0 * (1.f / H) + kEps);
+  const float r1 = rsqrtf(tot1 * (1.f / H) + kEps);
+
+#pragma unroll 1
+  for (int step = 0; step < TILES_PER_WARP; ++step) {
+    const int c0 = (step * 8 + warp) * 16;
+    const float nw0 = __ldg(norm_w + c0 + g);
+    const float nw1 = __ldg(norm_w + c0 + g + 8);
+    out_s[warp][2 * t][g] = f2bf_bits(yv[step][0] * r0 * nw0);
+    out_s[warp][2 * t + 1][g] = f2bf_bits(yv[step][1] * r1 * nw0);
+    out_s[warp][2 * t][g + 8] = f2bf_bits(yv[step][2] * r0 * nw1);
+    out_s[warp][2 * t + 1][g + 8] = f2bf_bits(yv[step][3] * r1 * nw1);
+    __syncwarp();
+    // 32 lanes write 8 tokens x 16 bf16 = 32 uint2 (4 lanes per token = 32 contiguous bytes)
+    const int row = lane >> 2, ch = (lane & 3) * 4;
+    if (t0 + row < T) {
+      *reinterpret_cast<uint2*>(out + size_t(t0 + row) * H + c0 + ch) =
+          *reinterpret_cast<const uint2*>(&out_s[warp][row][ch]);
+    }
+    __syncwarp();
+  }
+}
+
 // ---- misc
 
 __global__ void widen_kernel(const int32_t* __restrict__ in, int T, int64_t* __restrict__ out, int32_t negative_as) {
@@ -346,10 +510,10 @@ void attn_prep(const AttnPrepParams& p, cudaStream_t stream) {
 void rel_logits(const __nv_bfloat16* rel, const float* rel_proj, int T, __nv_bfloat16* out, cudaStream_t stream,
                 int head0, int heads) {
   if (heads < 1 || head0 < 0 || head0 + heads > kHeads) throw std::invalid_argument("rel_logits: head range");
-  const int tpb = std::min(16, std::max(1, T / 128));
-  rel_logits_kernel<<<dim3((T + tpb - 1) / tpb, (heads + 7) / 8), 256, 0, stream>>>(
-      reinterpret_cast<const uint16_t*>(rel), rel_proj, T, tpb, reinterpret_cast<uint16_t*>(out), head0,
-      head0 + heads);
+  const int total = T * heads;
+  const int rpb = total >= 4096 ? 128 : (total >= 512 ? 32 : 16);
+  rel_logits_kernel<<<(total + rpb - 1) / rpb, 256, 0, stream>>>(
+      reinterpret_cast<const uint16_t*>(rel), rel_proj, T, head0, heads, rpb, reinterpret_cast<uint16_t*>(out));
 }
 
 void static_conv(const __nv_bfloat16* x, int ld, int T, int C, const float* w, const float* state, float* out,
@@ -369,6 +533,14 @@ void gate_inputs(const GateRows& rows, int G, int T, __nv_bfloat16* gin, cudaStr
 void gate_apply(const float* h, const float* msg, const float* f, const float* g, const float* norm_w, int T,
                 __nv_bfloat16* out, cudaStream_t stream) {
   gate_apply_kernel<<<T, ROW_T, 0, stream>>>(h, msg, f, g, norm_w, reinterpret_cast<uint16_t*>(out));
+}
+
+void gate_apply_fused(const float* h, const float* msg, const __nv_bfloat16* g16, const __nv_bfloat16* forget16,
+                      const __nv_bfloat16* gain16, const float* norm_w, int T, __nv_bfloat16* out,
+                      cudaStream_t stream) {
+  gate_apply_fused_kernel<<<(T + 7) / 8, 256, 0, stream>>>(
+      h, msg, reinterpret_cast<const uint16_t*>(g16), reinterpret_cast<const uint16_t*>(forget16),
+      reinterpret_cast<const uint16_t*>(gain16), norm_w, T, reinterpret_cast<uint16_t*>(out));
 }
 
 void widen_ids(const int32_t* in, int T, int64_t* out, int32_t negative_as, cudaStream_t stream) {
