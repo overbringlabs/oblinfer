@@ -200,19 +200,44 @@ int main() {
     std::printf("  gemm numeric M=%d %dx%d maxrel %.2e  y0 %.5f cpu %.5f\n", M, rows, cols, worst, y[0], yc[0]);
     CHECK(worst < 2e-3);
 
+    // Pre-quantized activation path (llama quantize_q8_1 shape): same math, x quantized once.
+    std::int8_t* qx = nullptr;
+    float* qdx = nullptr;
+    cudaMalloc(&qx, std::size_t(M) * cols);
+    cudaMalloc(&qdx, std::size_t(M) * (cols / 32) * 4);
+
     cudaEvent_t s, e;
     cudaEventCreate(&s);
     cudaEventCreate(&e);
-    cudaEventRecord(s);
-    for (int i = 0; i < iters; ++i) CHECK(q8_gemm(g, 0) == cudaSuccess);
-    cudaEventRecord(e);
-    CHECK(cudaEventSynchronize(e) == cudaSuccess);
-    float ms = 0;
-    cudaEventElapsedTime(&ms, s, e);
-    const double gbs = (double(w.size()) * iters / 1e9) / (ms / 1e3);
-    const double tok_s = double(M) * iters / (ms / 1e3);
-    std::printf("  gemm M=%d %dx%d  %.2f ms / %d  %.1f GB/s  %.0f tok/s-equiv\n", M, rows, cols, ms, iters, gbs,
-                tok_s);
+    for (int pre = 0; pre < 2; ++pre) {
+      Q8GemmArgs gg = g;
+      if (pre) {
+        gg.qx = qx;
+        gg.qdx = qdx;
+      }
+      cudaEventRecord(s);
+      for (int i = 0; i < iters; ++i) CHECK(q8_gemm(gg, 0) == cudaSuccess);
+      cudaEventRecord(e);
+      CHECK(cudaEventSynchronize(e) == cudaSuccess);
+      float ms = 0;
+      cudaEventElapsedTime(&ms, s, e);
+      const double gbs = (double(w.size()) * iters / 1e9) / (ms / 1e3);
+      const double tok_s = double(M) * iters / (ms / 1e3);
+      std::printf("  gemm M=%d %dx%d %s %.2f ms / %d  %.1f GB/s  %.0f tok/s-equiv\n", M, rows, cols,
+                  pre ? "preq" : "inkern", ms, iters, gbs, tok_s);
+      if (pre) {
+        cudaMemcpy(y.data(), dy, y.size() * 4, cudaMemcpyDeviceToHost);
+        double w2 = 0;
+        for (std::size_t i = 0; i < y.size(); ++i) {
+          const double den = std::max(1e-6, std::fabs(double(yc[i])));
+          w2 = std::max(w2, std::fabs(double(y[i]) - double(yc[i])) / den);
+        }
+        std::printf("  gemm preq numeric M=%d maxrel %.2e\n", M, w2);
+        CHECK(w2 < 2e-3);
+      }
+    }
+    cudaFree(qx);
+    cudaFree(qdx);
 
     Q8GemvArgs v;
     v.w = dw;
@@ -230,6 +255,7 @@ int main() {
       }
     cudaEventRecord(e);
     CHECK(cudaEventSynchronize(e) == cudaSuccess);
+    float ms = 0.f;
     cudaEventElapsedTime(&ms, s, e);
     const double gbs_v = (double(w.size()) * M * iters / 1e9) / (ms / 1e3);
     std::printf("  gemv x%d %dx%d  %.2f ms / %d  %.1f GB/s (W reread M times)\n", M, rows, cols, ms, iters, gbs_v);

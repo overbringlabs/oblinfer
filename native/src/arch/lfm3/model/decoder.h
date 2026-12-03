@@ -91,6 +91,9 @@ class Lfm3Decoder {
   int* d_toks_ = nullptr;
   int* d_pos_ = nullptr;
   float *psm_ = nullptr, *psl_ = nullptr, *pso_ = nullptr;
+  // Pre-quantized activations for the prefill GEMMs: qx [kPrefillM][FFN] int8, qdx [kPrefillM][FFN/32].
+  std::int8_t* pqx_ = nullptr;
+  float* pqdx_ = nullptr;
 };
 
 } // namespace ingine::arch::lfm3

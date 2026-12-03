@@ -336,6 +336,8 @@ void Lfm3Decoder::gemm(const Entry& e, const float* x, float* y, int M) {
   a.sc = static_cast<const std::uint16_t*>(e.scales);
   a.x = x;
   a.y = y;
+  a.qx = pqx_;
+  a.qdx = pqdx_;
   a.rows = e.rows;
   a.cols = e.cols;
   a.M = M;
@@ -352,6 +354,8 @@ void Lfm3Decoder::gemm_group(const Group& g, const float* x, float* y, int M) {
   a.sc = static_cast<const std::uint16_t*>(g.scales);
   a.x = x;
   a.y = y;
+  a.qx = pqx_;
+  a.qdx = pqdx_;
   a.rows = g.rows;
   a.cols = g.cols;
   a.M = M;
@@ -392,6 +396,9 @@ void Lfm3Decoder::ensure_prefill() {
     throw std::runtime_error("lfm3 prefill: toks");
   if (cudaMalloc(&d_pos_, kPrefillM * sizeof(int)) != cudaSuccess)
     throw std::runtime_error("lfm3 prefill: pos");
+  if (cudaMalloc(&pqx_, std::size_t(kPrefillM) * FFN) != cudaSuccess ||
+      cudaMalloc(&pqdx_, std::size_t(kPrefillM) * (FFN / 32) * 4) != cudaSuccess)
+    throw std::runtime_error("lfm3 prefill: quant scratch");
   const std::size_t cells = std::size_t(kPrefillM) * HEADS * maxch_;
   if (cudaMalloc(&psm_, cells * 4) != cudaSuccess || cudaMalloc(&psl_, cells * 4) != cudaSuccess ||
       cudaMalloc(&pso_, cells * HEAD_DIM * 4) != cudaSuccess)

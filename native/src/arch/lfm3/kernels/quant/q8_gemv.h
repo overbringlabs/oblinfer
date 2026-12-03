@@ -34,15 +34,22 @@ void q8_gemv_cpu(const Q8GemvArgs& args);  // same semantics, fp64 sum-of-exact-
 // Prefill GEMM: y[m, row] = W[row] · x[m], m < M. x is [M, cols], y is [M, rows], both row-major.
 // M=4/8: full-x smem (e2e default 8). M=1..128 otherwise: s8 m16n8k32 MMA tiles of 16x64.
 // Same q8_1 numerics as q8_gemv.
+// qx/qdx: optional pre-quantized activation buffers ([M, cols] int8 + [M, cols/32] f32; the
+// GEMM quantizes x into them once, then every row tile reads them). Without them each tile
+// redoes the same M x cols quantization, which is what made the prefill MMA latency bound.
 struct Q8GemmArgs {
   const std::int8_t* w = nullptr;
   const std::uint16_t* sc = nullptr;
   const float* x = nullptr;  // [M, cols]
   float* y = nullptr;        // [M, rows]
+  std::int8_t* qx = nullptr;   // [M, cols]   working buffer (written then read)
+  float* qdx = nullptr;        // [M, cols/32]
   int rows = 0;
   int cols = 0;
   int M = 0;
 };
+
+
 cudaError_t q8_gemm(const Q8GemmArgs& args, cudaStream_t stream);
 void q8_gemm_cpu(const Q8GemmArgs& args);
 

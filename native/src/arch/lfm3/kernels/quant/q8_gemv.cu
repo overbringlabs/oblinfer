@@ -258,7 +258,7 @@ __global__ void q8_gemm_kernel(const std::int8_t* __restrict__ w, const std::uin
 // Tile kMmaBX tokens x 64 rows, K staged 128. Double-buffered cp.async W.
 // BX=64 halves W amplification but costs occupancy: measured worse (M=64 174k vs 217k
 // tok-equiv), so the inner loop is issue-bound, not DRAM-bound.
-constexpr int kMmaBX = 64;
+constexpr int kMmaBX = 128;
 constexpr int kMmaBY = 64;
 constexpr int kMmaK32 = 4;
 constexpr int kMmaMt = kMmaBX / 16;  // 16-token M tiles per block (one ldmatrix.x4 A each)
@@ -296,8 +296,27 @@ __device__ __forceinline__ void ldm_b(unsigned (&r)[2], const void* tile) {
                : "l"(p));
 }
 
+// One thread per 32-column block: q8_1(x) into qx/dx. llama's quantize_q8_1 equivalent.
+__global__ void q8_quantize_rows_kernel(const float* __restrict__ x, std::int8_t* __restrict__ qx,
+                                        float* __restrict__ qdx, int total, int nblk) {
+  const int gid = blockIdx.x * blockDim.x + threadIdx.x;
+  if (gid >= total) return;
+  const int m = gid / nblk;
+  const int b = gid - m * nblk;
+  int q[8];
+  float dx = 0.f;
+  quant_x_block(x + std::size_t(m) * nblk * 32 + b * 32, q, dx);
+  int* dst = reinterpret_cast<int*>(qx + (std::size_t(m) * nblk + b) * 32);
+#pragma unroll
+  for (int k = 0; k < 8; ++k) dst[k] = q[k];
+  qdx[gid] = dx;
+}
+
+// PREQ: activations already quantized in global (qx/qdx); no divide-heavy work per row tile.
+template <bool PREQ>
 __global__ void q8_gemm_mma(const std::int8_t* __restrict__ w, const std::uint16_t* __restrict__ sc,
-                            const float* __restrict__ x, float* __restrict__ y, int rows, int cols, int M) {
+                            const float* __restrict__ x, const std::int8_t* __restrict__ gqx,
+                            const float* __restrict__ gdx, float* __restrict__ y, int rows, int cols, int M) {
   constexpr int kK = kMmaK32 * 32;
   // Row pitch kK+16: unpadded, every row of a fragment lands on the same 4 bank groups
   // (row stride 128 B = 32 banks) → 8-way conflicts. +16 B rotates by 4 banks per row.
@@ -336,17 +355,26 @@ __global__ void q8_gemm_mma(const std::int8_t* __restrict__ w, const std::uint16
     for (int i = tid; i < kMmaBX * ns; i += blockDim.x) {
       const int m = i / ns;
       const int s = i - m * ns;
-      int q[8];
-      float dx = 0.f;
       if (m0 + m < M) {
-        quant_x_block(x + std::size_t(m0 + m) * cols + (c0 + s) * 32, q, dx);
+        if constexpr (PREQ) {
+          const std::int8_t* src = gqx + std::size_t(m0 + m) * cols + (c0 + s) * 32;
+          cp16(xq + m * kPitch + s * 32, src);
+          cp16(xq + m * kPitch + s * 32 + 16, src + 16);
+          dxs[s * kMmaBX + m] = gdx[std::size_t(m0 + m) * nblk + c0 + s];
+        } else {
+          int q[8];
+          float dx = 0.f;
+          quant_x_block(x + std::size_t(m0 + m) * cols + (c0 + s) * 32, q, dx);
+          dxs[s * kMmaBX + m] = dx;
+#pragma unroll
+          for (int k = 0; k < 8; ++k) reinterpret_cast<int*>(xq + m * kPitch + s * 32)[k] = q[k];
+        }
       } else {
+        int* z = reinterpret_cast<int*>(xq + m * kPitch + s * 32);
 #pragma unroll
-        for (int k = 0; k < 8; ++k) q[k] = 0;
+        for (int k = 0; k < 8; ++k) z[k] = 0;
+        dxs[s * kMmaBX + m] = 0.f;
       }
-      dxs[s * kMmaBX + m] = dx;
-#pragma unroll
-      for (int k = 0; k < 8; ++k) reinterpret_cast<int*>(xq + m * kPitch + s * 32)[k] = q[k];
     }
     const int r = tid % kMmaBY;
     const int s = tid / kMmaBY;
@@ -434,16 +462,33 @@ cudaError_t launch_gemm_mma(const Q8GemmArgs& args, cudaStream_t stream) {
   constexpr int kWq = kMmaBY * kPitch;
   constexpr int kDws = kMmaK32 * kMmaBY;
   const std::size_t smem = 2 * (kXq + kDxs * sizeof(float) + kWq + kDws * sizeof(float));
-  if (smem > 48 * 1024) {
-    const cudaError_t a = cudaFuncSetAttribute(reinterpret_cast<const void*>(q8_gemm_mma),
-                                               cudaFuncAttributeMaxDynamicSharedMemorySize, int(smem));
-    if (a != cudaSuccess) return a;
-  }
+  auto opt_in = [smem](const void* k) -> cudaError_t {
+    if (smem <= 48 * 1024) return cudaSuccess;
+    return cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, int(smem));
+  };
   const int tiles_n = (args.rows + kMmaBY - 1) / kMmaBY;
   const int tiles_m = (args.M + kMmaBX - 1) / kMmaBX;
-  return launch_k(q8_gemm_mma, dim3(tiles_m, tiles_n), dim3(kThreads), smem, stream, args.w, args.sc, args.x,
+  const dim3 grid(tiles_m, tiles_n), block(kThreads);
+  if (args.qx && args.qdx) {
+    constexpr int kQThreads = 256;
+    const int nblk_ = args.cols / 32;
+    const int total = args.M * nblk_;
+    q8_quantize_rows_kernel<<<(total + kQThreads - 1) / kQThreads, kQThreads, 0, stream>>>(
+        args.x, args.qx, args.qdx, total, nblk_);
+    const cudaError_t q = cudaGetLastError();
+    if (q != cudaSuccess) return q;
+    const cudaError_t a = opt_in(reinterpret_cast<const void*>(q8_gemm_mma<true>));
+    if (a != cudaSuccess) return a;
+    return launch_k(q8_gemm_mma<true>, grid, block, smem, stream, args.w, args.sc, args.x, args.qx, args.qdx,
+                    args.y, args.rows, args.cols, args.M);
+  }
+  const cudaError_t a = opt_in(reinterpret_cast<const void*>(q8_gemm_mma<false>));
+  if (a != cudaSuccess) return a;
+  return launch_k(q8_gemm_mma<false>, grid, block, smem, stream, args.w, args.sc, args.x, nullptr, nullptr,
                   args.y, args.rows, args.cols, args.M);
 }
+
+
 
 }  // namespace
 
