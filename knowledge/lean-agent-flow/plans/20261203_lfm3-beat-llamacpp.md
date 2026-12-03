@@ -65,7 +65,7 @@ nsys, not as 4.4 ms closers on paper.
 
 | test | llama | engine | gap |
 |---|---:|---:|---:|
-| pp512 | **15124 ± 2196** | 8258 | 1.83× |
+| pp512 | **15124 ± 2196** | 9226–9538 | 1.6× |
 | pp2048 | **17020 ± 997** | (not yet run) | — |
 
 Traffic identity found 2026-12-03: total pp weight traffic = (tokens / BX) × model_bytes,
@@ -78,6 +78,8 @@ non-volatile MMA asm (neutral).
 | 21 | MMA BX 32→64→128 | q8_gemv.cu | 20 | BX=64 WON (pp512 3534→4068, gated 3778). BX=128 KILL (3080, acc[32]). |
 | 22 | ldmatrix A/B, grid M-tile-major, non-volatile MMA | q8_gemv.cu | 20 | DONE. ldmatrix neutral, grid +5%, asm volatile neutral. |
 | 23 | Pre-quantize activations once per GEMM (llama `quantize_q8_1`) | q8_gemv.cu + decoder | 21 | DONE. Every row tile was re-quantizing the same x (32 divides/thread/stage). A/B: M=64 216k→405k tok-equiv. extra-id ok, ids 64/64. pp512 **6995 tok/s** (was 3778). |
+| 24 | MMA BX=128 with pre-quantized x | q8_gemv.cu | 23 | DONE (it lost at step 21 under in-kernel quantization). tiles_m=1 at kPrefillM=128. extra-id ok, ids 64/64. pp512 **8258 tok/s**. |
+| 25 | kPrefillM=512 (whole prompt, one chunk) | decoder.h | 24 | DONE. tiles_m=4 launch adjacent, so the 4 M-tiles share W through L2 — the only way to beat the tokens/BX traffic identity without acc[64]. extra-id ok, ids 64/64. pp512 **9226–9538 tok/s**. |
 
 Engine pp is ~11.6 TOPS effective; llama's 15.1k tok/s implies ≥52 TOPS on the same card,
 so the remaining pp gap is MMA inner-loop efficiency, not DRAM.

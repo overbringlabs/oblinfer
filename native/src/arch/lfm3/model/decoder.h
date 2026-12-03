@@ -84,7 +84,7 @@ class Lfm3Decoder {
   void ensure_prefill();
   void prefill_chunk(const std::int32_t* toks, int M);
 
-  static constexpr int kPrefillM = 128;  // tiles_m=1 at BX=128: one weight pass per chunk
+  static constexpr int kPrefillM = 512;  // whole 512 prompt in one chunk; tiles_m=4 share W via L2
   void* pws_ = nullptr;
   float *px_ = nullptr, *pn1_ = nullptr, *ph_ = nullptr, *pq_ = nullptr, *pz_ = nullptr, *py_ = nullptr,
         *pgu_ = nullptr, *pact_ = nullptr;

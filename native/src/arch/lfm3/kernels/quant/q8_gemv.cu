@@ -517,7 +517,7 @@ cudaError_t q8_gemv(const Q8GemvArgs& args, cudaStream_t stream) {
 
 cudaError_t q8_gemm(const Q8GemmArgs& args, cudaStream_t stream) {
   if (!args.w || !args.sc || !args.x || !args.y || args.rows <= 0 || args.cols <= 0 || args.cols % 32 ||
-      args.M <= 0 || args.M > 128) {
+      args.M <= 0 || args.M > 512) {
     return cudaErrorInvalidValue;
   }
   // M>8: s8 MMA. M=4/8 stay the full-x-smem kernels (e2e default kPrefillM=8).
