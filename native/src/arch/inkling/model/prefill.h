@@ -52,15 +52,15 @@ class Prefiller {
   // the runtime's State has kv_heads_hi > 0 (RuntimeOptions::kv_split), i.e. the second device holds
   // KV_SPLIT_SECOND_HEADS of the 8 full-attention KV heads, which this Prefiller writes and attends there.
   Prefiller(const Weights& w, const Ablation& abl, int max_chunk, cudaStream_t stream,
-            const DeviceContext* second = nullptr, bool kv_split = false);
+            const DeviceContext* second = nullptr, bool kv_split = false, const LoopCdOptions& loopcd = {});
   ~Prefiller();
   Prefiller(const Prefiller&) = delete;
   Prefiller& operator=(const Prefiller&) = delete;
 
   // Tokens with a negative id must be covered by `rows` (their embedding is the image placeholder's otherwise).
-  void run(State& state, const std::int32_t* tokens, int T, int pos0, float* logits, Tensor* taps,
-           std::span<const EmbedRows> rows = {});
-
+  // `loopcd_in_answer`: for LoopCD-Logits answer_only gating, whether the last token of this chunk ends in an answer block.
+  void run(State& state, const std::int32_t* tokens, int T, int pos0, float* logits, Tensor* taps = nullptr,
+           std::span<const EmbedRows> rows = {}, bool loopcd_in_answer = true);
   int max_chunk() const { return max_chunk_; }
   std::size_t device_bytes() const;  // scratch held by this object on this device
 
@@ -78,11 +78,15 @@ class Prefiller {
   // heads [0, kv_heads); the second device writes its cache shard's rows and attends its own heads against
   // them, and its query-head rows come back into attn_out.
   void full_attn_split(State& st, const Layer& layer, kernels::prefill::AttnPrepParams& ap,
-                       kernels::prefill::AttnParams& at, int T, int pos0, int v, cudaStream_t stream);
+                       kernels::prefill::AttnParams& at, int T, int pos0, int v, cudaStream_t stream,
+                       bool ref_coda = false);
   void layer_weights_second();  // the split's per-layer slices, uploaded once at construction
 
   const Weights& w_;
   const Ablation& abl_;
+  LoopCdOptions loopcd_;
+  DeviceBuffer ref_logits_;  // [UNPADDED_VOCAB] fp32, allocated only with LoopCD-Logits
+  DeviceBuffer loopcd_ans_flag_;  // [1] int32, allocated only with LoopCD-Logits
   int max_chunk_;
   cudaStream_t stream_;
   std::unique_ptr<kernels::prefill::Gemm> gemm_;

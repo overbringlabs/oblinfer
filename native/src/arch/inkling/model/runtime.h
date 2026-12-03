@@ -57,9 +57,9 @@ Layer load_layer(const std::filesystem::path& model_dir, int l, bool dense_fp8, 
 Ablation load_ablation(const std::filesystem::path& path);  // empty path: Ablation.none()
 // `second`/`heads_second`: the KV-head split (options.kv_split), which keeps heads_second of the 8
 // full-attention KV heads' caches on the second device; no second device or 0: the one-device layout.
-State make_state(int max_ctx, bool kv_fp8, const DeviceContext* second = nullptr, int heads_second = 0);
-Buffers make_buffers(int m);
-
+State make_state(int max_ctx, bool kv_fp8, const DeviceContext* second = nullptr, int heads_second = 0,
+                 bool loopcd_logits = false);
+Buffers make_buffers(int m, bool loopcd_logits = false);
 // model.State.reset: ring_pos = -1, conv states = 0, length = 0 (caches keep their contents).
 void reset_state(State& state, cudaStream_t stream);
 
@@ -78,7 +78,8 @@ class Decoder {
   // every expert there runs moe_up and moe_down's expert pass on it and hops the per-slot rows back
   // (expert_hop below); a 64/64 split runs both devices' halves and merges the rows here (expert_split_hop).
   Decoder(const Weights& w, const Ablation& abl, State& st, bool pdl = true,
-          const DeviceContext* second = nullptr);
+          const DeviceContext* second = nullptr, const LoopCdOptions& loopcd = {},
+          std::int32_t* loopcd_answer_state = nullptr);
   ~Decoder();
   Decoder(const Decoder&) = delete;
   Decoder& operator=(const Decoder&) = delete;
@@ -107,11 +108,12 @@ class Decoder {
   void full_attn_split(const Layer& layer, Buffers& b, int m, int v, kernels::attn::DecodeArgs a0,
                        cudaStream_t stream);
   // The second device's halves (`capture_` is kHopChildren): begin/end a capture on hop_stream_, which the
-  // caller bound to that device, and keep the graph under (width, visit).
+  // caller bound to that device, and keep the graph under (width, visit). Slots 0..47 are main visits, 48..53
+  // are LoopCD-Logits reference coda visits.
+  static constexpr int kChildSlots = NUM_VISITS + NUM_CODA_VISITS;
   cudaGraph_t capture_child(const std::function<void()>& body);
-  void keep_child(std::map<int, std::array<cudaGraph_t, NUM_VISITS>>& slot, int m, int v, cudaGraph_t graph);
-  cudaGraph_t child_at(const std::map<int, std::array<cudaGraph_t, NUM_VISITS>>& slot, int m, int v) const;
-  // Step capture (kStep): adds `child` to the graph being captured on `stream` after everything enqueued so
+  void keep_child(std::map<int, std::array<cudaGraph_t, kChildSlots>>& slot, int m, int v, cudaGraph_t graph);
+  cudaGraph_t child_at(const std::map<int, std::array<cudaGraph_t, kChildSlots>>& slot, int m, int v) const;
   // far, and leaves the stream beside it; join_child makes what follows depend on the child too.
   cudaGraphNode_t fork_child(cudaStream_t stream, cudaGraph_t child);
   static void join_child(cudaStream_t stream, cudaGraphNode_t node);
@@ -137,9 +139,11 @@ class Decoder {
   // The second device's captured halves, by call width and visit (Capture above). A full visit can have both
   // an expert half and a KV-head half; the step graph holds each as a child node.
   Capture capture_ = Capture::kNone;
-  std::map<int, std::array<cudaGraph_t, NUM_VISITS>> hop_child_;
-  std::map<int, std::array<cudaGraph_t, NUM_VISITS>> kv_child_;
-  // KV-head split (allocated only with options.kv_split; nothing here exists without it)
+  std::map<int, std::array<cudaGraph_t, kChildSlots>> hop_child_;
+  std::map<int, std::array<cudaGraph_t, kChildSlots>> kv_child_;
+  LoopCdOptions loopcd_;
+  std::int32_t* loopcd_answer_state_ = nullptr;  // device [1] running answer-block state (owned by Runtime)
+  DeviceBuffer loopcd_row_answer_;               // device [8] per-row answer flags for guide_logits
   struct SplitLayer {
     const float* q_scale = nullptr;  // full [24, 128] copy, indexed by the absolute head
     const float* r_scale = nullptr;  // full [24, 16]
@@ -277,8 +281,8 @@ class Runtime {
   void record_step(int m, cudaStream_t stream);
   void record_save_verify(int m, cudaStream_t stream);
   void record_rollback(int m, const std::int32_t* accepted, cudaStream_t stream);
+  void set_loopcd_answer(bool in_answer);
   std::int64_t* tokens() { return static_cast<std::int64_t*>(token_.p); }  // the shared int64 [8] input tokens
-
  private:
   void open_second_device();
   void init();
@@ -296,7 +300,7 @@ class Runtime {
   Ablation ablation_;
   State state_;
   std::unique_ptr<Decoder> decoder_;
-  DeviceBuffer pos_, token_;
+  DeviceBuffer pos_, token_, loopcd_answer_;
   std::map<int, Buffers> buffers_;
   std::map<int, bool> history_;
   std::map<int, cudaGraphExec_t> graphs_;

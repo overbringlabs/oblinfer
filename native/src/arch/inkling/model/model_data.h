@@ -58,7 +58,10 @@ struct Visit {
 inline constexpr int NUM_VISITS = 48;
 inline constexpr int NUM_FULL_VISITS = 8;
 inline constexpr int NUM_SLIDING_VISITS = NUM_VISITS - NUM_FULL_VISITS;
-
+// LoopCD-Logits reference coda (layers 18..23): 5 sliding + 1 full visit (layer 23).
+inline constexpr int NUM_CODA_VISITS = LAYERS - LOOP_END;  // 6
+inline constexpr int NUM_CODA_SLIDING = NUM_CODA_VISITS - 1;  // 5
+inline constexpr int NUM_CODA_FULL = 1;
 // --kv-split: the last KV_SPLIT_SECOND_HEADS of the 8 full-attention KV heads live on the second device,
 // the rest on the primary one (make_state with heads_second = 0 is the one-device layout). Sliding
 // attention always stays on the primary device.
@@ -292,6 +295,15 @@ struct State {
   Tensor conv_attn, conv_mlp; // fp32 [48, 3, H]
   int length = 0;             // tokens in the context (host copy; decode steps do not advance it)
 
+  // Optional LoopCD-Logits reference coda state (allocated only when loopcd.mode == Logits).
+  bool has_ref_coda = false;
+  Tensor ref_k_ring, ref_v_ring;        // bf16 [5, 1024, 8, 128]
+  Tensor ref_ring_pos;                  // int64 [5, 1024]
+  Tensor ref_k_full, ref_v_full;        // bf16 or fp8 [1, max_ctx, kv_heads, 128]
+  Tensor ref_k_full_hi, ref_v_full_hi;  // bf16 or fp8 [1, max_ctx, kv_heads_hi, 128]
+  Tensor ref_conv_k, ref_conv_v;        // fp32 [6, 3, 1024]
+  Tensor ref_conv_attn, ref_conv_mlp;   // fp32 [6, 3, H]
+
   std::vector<DeviceBuffer> storage;
 
   // per-visit views
@@ -306,6 +318,14 @@ struct State {
   float* conv_v_at(int v) const { return ptr<float>(conv_v) + std::size_t(v) * 3 * KV_DIM; }
   float* conv_attn_at(int v) const { return ptr<float>(conv_attn) + std::size_t(v) * 3 * HIDDEN; }
   float* conv_mlp_at(int v) const { return ptr<float>(conv_mlp) + std::size_t(v) * 3 * HIDDEN; }
+
+  Tensor ref_k_ring_at(int r) const;
+  Tensor ref_v_ring_at(int r) const;
+  std::int64_t* ref_ring_pos_at(int r) const;
+  float* ref_conv_k_at(int c) const { return ptr<float>(ref_conv_k) + std::size_t(c) * 3 * KV_DIM; }
+  float* ref_conv_v_at(int c) const { return ptr<float>(ref_conv_v) + std::size_t(c) * 3 * KV_DIM; }
+  float* ref_conv_attn_at(int c) const { return ptr<float>(ref_conv_attn) + std::size_t(c) * 3 * HIDDEN; }
+  float* ref_conv_mlp_at(int c) const { return ptr<float>(ref_conv_mlp) + std::size_t(c) * 3 * HIDDEN; }
 };
 
 // ----------------------------------------------------------------------------------------------- buffers
@@ -331,14 +351,13 @@ struct Buffers {
   Tensor act;                       // bf16 [m, 8, I]
   Tensor xf;                        // bf16 [1, m, H]
   Tensor logits;                    // fp32 [m, UNPADDED_VOCAB]
+  Tensor ref_logits;                // fp32 [m, UNPADDED_VOCAB] (allocated only with LoopCD-Logits)
   Tensor taps;                      // bf16 [m, 4, H]: partial block entering TAP_VISITS + final normed hidden
   // convolution inputs of each row per visit, for rolling back rejected rows (history = true)
   Tensor hist_attn, hist_mlp;       // fp32 [48, m, H]
   Tensor hist_k, hist_v;            // fp32 [48, m, 1024]
 
   std::vector<DeviceBuffer> storage;
-
-  // fast.Buffers.blocks: completed blocks visible to layer l's attention read in pass p
   std::vector<const float*> blocks(int l, int p) const;
 };
 

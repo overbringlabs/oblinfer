@@ -24,7 +24,8 @@ ingine_add_test(NAME model_residency SOURCES test_residency.cpp LIBS ingine_mode
 # the prompt is prefilled one token per decode step (two model loads, ~16.5 GB across both cards;
 # INGINE_RESIDENCY_TEST=1)
 ingine_add_test(NAME model_ep_spec SOURCES test_ep_spec.cpp LIBS ingine_model GPU MODEL TIMEOUT 1800)
-# full-model parity against the Python engine's goldens (tools/goldens_model.py); ~20 GB of GPU memory
+# LoopCD kernels (FP64 oracle) + optional real-model parity (INGINE_LOOPCD_MODEL_TEST=1)
+ingine_add_test(NAME model_loopcd SOURCES test_loopcd.cpp LIBS ingine_model GPU TIMEOUT 600)
 if(TARGET ingine-validate)
   set(_validate ingine-validate --model-dir ${INGINE_TEST_MODEL_DIR} --golden ${PROJECT_SOURCE_DIR}/tests/golden/model)
   add_test(NAME model_parity COMMAND ${_validate})

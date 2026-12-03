@@ -19,6 +19,7 @@
 #include "ingine/generator.h"
 #include "kernels/dense/dense.h"
 #include "kernels/prefill/prefill.h"
+#include "model/model_kernels.h"
 
 #include <algorithm>
 #include <cstdlib>
@@ -107,18 +108,25 @@ HopReturn hop_return_mode() {
   return mode;
 }
 
+// Native sm_120a FP8 E4M3 dense GEMM (wproj/wo) for prefill chunks (T >= 64, T % 16 == 0).
+// Quality-gated on Inkling-2-Mini (1024-tok multi-slice PPL -1.05%, mean KL 1.86e-2, 96.7% top-1, 100% top-5).
+// Default ON; set INGINE_PREFILL_FP8_DENSE=0 to force BF16 dequant+GEMM.
 bool fp8_dense_prefill() {
   static const bool on = [] {
     const char* e = std::getenv("INGINE_PREFILL_FP8_DENSE");
-    return e && e[0] == '1';
+    return !(e && e[0] == '0');
   }();
   return on;
 }
 
+// Native sm_120a NVFP4 mxf4nvf4 m16n8k64 MoE wgemm + pre-quantized 3.55x smaller xm hop (T >= 32).
+// Quality-gated on Inkling-2-Mini (1024-tok multi-slice PPL -1.28%, mean KL 2.31e-2, 96.2% top-1, 100% top-5;
+// combined with FP8 dense: PPL -1.01%, mean KL 3.21e-2, 96.7% top-1, 99.9% top-5, identical DSpark acceptance).
+// Default ON; set INGINE_PREFILL_NVFP4_MOE=0 to force BF16 dequant+MMA.
 bool nvfp4_moe_prefill() {
   static const bool on = [] {
     const char* e = std::getenv("INGINE_PREFILL_NVFP4_MOE");
-    return e && e[0] == '1';
+    return !(e && e[0] == '0');
   }();
   return on;
 }
@@ -147,9 +155,14 @@ std::vector<const float*> blocks_of(int l, int p, const float* B0, const float* 
 }  // namespace
 
 Prefiller::Prefiller(const Weights& w, const Ablation& abl, int max_chunk, cudaStream_t stream,
-                     const DeviceContext* second, bool kv_split)
-    : w_(w), abl_(abl), max_chunk_(max_chunk), stream_(stream), gemm_(std::make_unique<pk::Gemm>()),
+                     const DeviceContext* second, bool kv_split, const LoopCdOptions& loopcd)
+    : w_(w), abl_(abl), loopcd_(loopcd), max_chunk_(max_chunk), stream_(stream), gemm_(std::make_unique<pk::Gemm>()),
       second_(second), kv_split_(kv_split) {
+  if (loopcd_.active() && loopcd_.mode == LoopCdMode::Logits) {
+    ref_logits_ = DeviceBuffer(std::size_t(UNPADDED_VOCAB) * sizeof(float));
+    loopcd_ans_flag_ = DeviceBuffer(sizeof(std::int32_t));
+    loopcd_ans_flag_.fill(1);
+  }
   if (max_chunk < 1) throw std::invalid_argument("Prefiller: max_chunk must be positive");
   if (kv_split_ && second_ == nullptr)
     throw std::invalid_argument("Prefiller: the KV-head split needs the second device");
@@ -354,7 +367,7 @@ const float* const* Prefiller::block_table(const std::vector<const float*>& bloc
 }
 
 void Prefiller::run(State& st, const std::int32_t* tokens, int T, int pos0, float* logits, Tensor* taps,
-                    std::span<const EmbedRows> rows) {
+                    std::span<const EmbedRows> rows, bool loopcd_in_answer) {
   if (T < 1 || T > max_chunk_) throw std::invalid_argument("Prefiller::run: T outside 1..max_chunk");
   if ((st.kv_heads_hi != 0) != kv_split_)
     throw std::logic_error("Prefiller::run: the state's KV-head split does not match this Prefiller's");
@@ -449,6 +462,15 @@ void Prefiller::run(State& st, const std::int32_t* tokens, int T, int pos0, floa
       mix({B2_[p - 1]}, src_base, src_write, r_prev, w_prev, i == 0 ? E_[p - 1] : nullptr,
           f32p(w.message_queries) + std::size_t(i) * 4 * H, 4, nullptr, nullptr, msgs_);
       if (i == 0) write = nullptr;
+    }
+    // ---- LoopCD-Hidden: extrapolate B2[2] and E[2] away from reference pass before entering coda (layer 18)
+    if (l == LOOP_END && loopcd_.active() && loopcd_.mode == LoopCdMode::Hidden) {
+      const int ref_p = loopcd_.reference_pass - 1;
+      loopcd_guide_hidden(B2_[2], B2_[ref_p], E_[2], E_[ref_p], base, write, abl_.active ? r_prev : nullptr,
+                          abl_.active && abl_.detect ? r_prev + std::size_t(NUM_VISITS) * H : nullptr,
+                          abl_.active ? w_prev : nullptr, loopcd_.omega, T, s);
+      base = E_[2];
+      write = nullptr;
     }
     // ---- attention read(s)
     const float* queries = layer.attn_query.data ? f32p(layer.attn_query) : nullptr;
@@ -684,6 +706,206 @@ void Prefiller::run(State& st, const std::int32_t* tokens, int T, int pos0, floa
     CUDA_CHECK(cudaMemcpy2DAsync(tap_out + std::size_t(NUM_TAPS - 1) * H, std::size_t(NUM_TAPS) * H * 2, xf_,
                                  std::size_t(H) * 2, std::size_t(H) * 2, T, cudaMemcpyDeviceToDevice, s));
   pk::head_logits(xf_ + std::size_t(T - 1) * H, w.unembed.w.data, f32p(w.unembed.scale), UNPADDED_VOCAB, logits, s);
+
+  // ---- LoopCD-Logits: run reference coda (layers 18..23) into st.ref_* and contrast last-row logits
+  if (loopcd_.active() && loopcd_.mode == LoopCdMode::Logits) {
+    const int ref_p = loopcd_.reference_pass - 1;
+    const std::vector<const float*> ref_blocks_18 = {B0_, B1_, B2_[ref_p]};
+    const std::vector<const float*> ref_blocks_rest = {B0_, B1_, B2_[ref_p], E_[ref_p]};
+    for (int c = 0; c < NUM_CODA_VISITS; ++c) {
+      const int l = LOOP_END + c;
+      const int orig_v = (NUM_VISITS - NUM_CODA_VISITS) + c;  // 42..47
+      const Layer& layer = w.layers[l];
+      const bool boundary = l % BLOCK == 0;
+      const std::vector<const float*>& blocks = c == 0 ? ref_blocks_18 : ref_blocks_rest;
+      float* hid = c == 0 ? E_[ref_p] : hid_;
+      const float* base = c == 0 ? E_[ref_p] : part_;
+      const float* write = c == 0 ? nullptr : y2_;
+      const int pv = orig_v - 1;
+      const float* r_prev = mlp_dirs + std::size_t(pv) * H;
+      const float* w_prev = mlp_w + 4 * std::size_t(pv);
+      const float* queries = layer.attn_query.data ? f32p(layer.attn_query) : nullptr;
+      const int nq = layer.attn_query.data ? layer.attn_query.ne[1] : 1;
+      mix(blocks, base, write, r_prev, w_prev, hid != base ? hid : nullptr, queries, nq, f32p(layer.attn_norm_mix),
+          xin_, nullptr);
+      const int R = proj_rows(layer.full);
+      const bool single = !layer.full;
+      const bool use_fp8 = fp8_dense_prefill() && layer.wproj.fp8() && T >= 64 && (T % 16 == 0);
+      if (use_fp8) {
+        auto* xq = reinterpret_cast<std::uint8_t*>(wscratch_);
+        const auto* wq = static_cast<const std::uint8_t*>(layer.wproj.w.data);
+        const float* ws = f32p(layer.wproj.scale);
+        if (single) {
+          pk::quant_fp8_rows(xin_, T, H, xq, xq_scale_, s);
+          gemm_->run_fp8(xq, H, wq, H, proj_, R, T, R, H, s);
+          pk::scale_bf16_rows_cols(proj_, R, xq_scale_, ws, T, R, s);
+        } else {
+          pk::quant_fp8_rows(xin_, 3 * T, H, xq, xq_scale_, s);
+          struct Part { int begin, end, input; };
+          const Part parts[] = {{SEG_BEGIN[SEG_Q], SEG_BEGIN[SEG_K], 0}, {SEG_BEGIN[SEG_K], SEG_BEGIN[SEG_V], 1},
+                                {SEG_BEGIN[SEG_V], SEG_BEGIN[SEG_K_DYN], 2},
+                                {SEG_BEGIN[SEG_K_DYN], SEG_BEGIN[SEG_V_DYN], 1},
+                                {SEG_BEGIN[SEG_V_DYN], SEG_BEGIN[NUM_SEGS], 2}};
+          for (const Part& part : parts) {
+            if (part.begin >= R) break;
+            const int n = part.end - part.begin;
+            gemm_->run_fp8(xq + std::size_t(part.input) * slab, H, wq + std::size_t(part.begin) * H, H,
+                           proj_ + part.begin, R, T, n, H, s);
+            pk::scale_bf16_rows_cols(proj_ + part.begin, R, xq_scale_ + std::size_t(part.input) * T, ws + part.begin, T,
+                                     n, s);
+          }
+        }
+      } else {
+        const __nv_bfloat16* wp = bf16_rows(layer.wproj);
+        if (single) {
+          gemm_->run(xin_, H, wp, H, proj_, R, false, T, R, H, s);
+        } else {
+          struct Part { int begin, end, input; };
+          const Part parts[] = {{SEG_BEGIN[SEG_Q], SEG_BEGIN[SEG_K], 0}, {SEG_BEGIN[SEG_K], SEG_BEGIN[SEG_V], 1},
+                                {SEG_BEGIN[SEG_V], SEG_BEGIN[SEG_K_DYN], 2},
+                                {SEG_BEGIN[SEG_K_DYN], SEG_BEGIN[SEG_V_DYN], 1},
+                                {SEG_BEGIN[SEG_V_DYN], SEG_BEGIN[NUM_SEGS], 2}};
+          for (const Part& part : parts) {
+            if (part.begin >= R) break;
+            gemm_->run(xin_ + std::size_t(part.input) * slab, H, wp + std::size_t(part.begin) * H, H,
+                       proj_ + part.begin, R, false, T, part.end - part.begin, H, s);
+          }
+        }
+      }
+      pk::AttnPrepParams ap;
+      ap.proj = proj_, ap.ld = R, ap.T = T, ap.pos0 = pos0, ap.full = layer.full;
+      ap.q_scale = f32p(layer.q_scale), ap.r_scale = f32p(layer.r_scale);
+      ap.k_w = f32p(layer.full ? layer.k_static : layer.k_conv);
+      ap.v_w = f32p(layer.full ? layer.v_static : layer.v_conv);
+      ap.conv_k = st.ref_conv_k_at(c), ap.conv_v = st.ref_conv_v_at(c);
+      ap.q = q_, ap.rel = rel16_;
+      const int kv = layer.full ? st.kv_heads : KV_HEADS;
+      ap.head_count = kv, ap.cache_heads = kv;
+      pk::AttnParams at;
+      at.q = q_, at.T = T, at.pos0 = pos0, at.rel = rel_, at.proj = proj_, at.ld = R, at.out = attn_out_;
+      at.head_count = kv, at.cache_heads = kv;
+      if (layer.full) {
+        const std::size_t es = st.kv_fp8 ? 1 : 2, off = std::size_t(pos0) * kv * HEAD_DIM * es;
+        void *kc = st.ref_k_full.data, *vc = st.ref_v_full.data;
+        ap.k_out = static_cast<char*>(kc) + off, ap.v_out = static_cast<char*>(vc) + off, ap.out_fp8 = st.kv_fp8;
+        at.k = kc, at.v = vc, at.kv_fp8 = st.kv_fp8, at.kpos = nullptr, at.bounds = nullptr, at.L = pos0 + T;
+        at.window = 0;
+        if (st.kv_heads_hi != 0) {
+          full_attn_split(st, layer, ap, at, T, pos0, c, s, /*ref_coda=*/true);
+        } else {
+          pk::attn_prep(ap, s);
+          pk::conv_state_update(st.ref_conv_k_at(c), proj_ + SEG_BEGIN[SEG_K], R, T, KV_DIM, s);
+          pk::conv_state_update(st.ref_conv_v_at(c), proj_ + SEG_BEGIN[SEG_V], R, T, KV_DIM, s);
+          pk::rel_logits(rel16_, f32p(layer.rel_proj), T, rel_, s);
+          pk::attention(at, s);
+        }
+      } else {
+        auto* k_ring = static_cast<__nv_bfloat16*>(st.ref_k_ring_at(c).data);
+        auto* v_ring = static_cast<__nv_bfloat16*>(st.ref_v_ring_at(c).data);
+        std::int64_t* ring_pos = st.ref_ring_pos_at(c);
+        pk::ring_gather(k_ring, v_ring, ring_pos, pos0, T, krows_, vrows_, kpos_, kpos_rows_, s);
+        ap.k_out = krows_ + std::size_t(WINDOW) * KV_DIM, ap.v_out = vrows_ + std::size_t(WINDOW) * KV_DIM;
+        ap.out_fp8 = false;
+        pk::attn_prep(ap, s);
+        pk::ring_update(krows_, vrows_, pos0, T, k_ring, v_ring, ring_pos, s);
+        pk::key_tile_bounds(kpos_, WINDOW + T, bounds_, s);
+        at.k = krows_, at.v = vrows_, at.kv_fp8 = false, at.kpos = kpos_, at.bounds = bounds_, at.L = WINDOW + T;
+        at.window = WINDOW;
+        pk::conv_state_update(st.ref_conv_k_at(c), proj_ + SEG_BEGIN[SEG_K], R, T, KV_DIM, s);
+        pk::conv_state_update(st.ref_conv_v_at(c), proj_ + SEG_BEGIN[SEG_V], R, T, KV_DIM, s);
+        pk::rel_logits(rel16_, f32p(layer.rel_proj), T, rel_, s);
+        pk::attention(at, s);
+      }
+      if (fp8_dense_prefill() && layer.wo.fp8() && T >= 64 && (T % 16 == 0)) {
+        auto* xq = reinterpret_cast<std::uint8_t*>(wscratch_);
+        pk::quant_fp8_rows(attn_out_, T, HEADS * HEAD_DIM, xq, xq_scale_, s);
+        gemm_->run_fp8(xq, HEADS * HEAD_DIM, layer.wo.w.data, HEADS * HEAD_DIM, wo_out_, H, T, H, HEADS * HEAD_DIM, s);
+        pk::scale_bf16_rows_cols(wo_out_, H, xq_scale_, f32p(layer.wo.scale), T, H, s);
+      } else {
+        const __nv_bfloat16* wo = bf16_rows(layer.wo);
+        gemm_->run(attn_out_, HEADS * HEAD_DIM, wo, HEADS * HEAD_DIM, wo_out_, H, false, T, H, HEADS * HEAD_DIM, s);
+      }
+      pk::static_conv(wo_out_, H, T, H, f32p(layer.attn_conv), st.ref_conv_attn_at(c), y_, s);
+      pk::conv_state_update(st.ref_conv_attn_at(c), wo_out_, H, T, H, s);
+      mix(ref_blocks_rest, boundary ? nullptr : hid, y_, attn_dirs + std::size_t(orig_v) * H,
+          attn_w + 4 * std::size_t(orig_v), part_, f32p(layer.mlp_query), 1, f32p(layer.mlp_norm1), xm_, nullptr);
+      const Experts& ex = layer.experts;
+      const bool shard = ex.split != 0 && ex.split != EXPERTS;
+      const bool use_fp4 = nvfp4_moe_prefill() && ex.fmt == ExpertFormat::NVFP4 && T >= 32;
+      if (use_fp4) pk::moe_quant_nvfp4(xm_, T, H, {xm_fp4_c_, xm_fp4_s_}, s);
+      if (shard) {
+        CUDA_CHECK(cudaEventRecord(hop_ready_, s));
+        CUDA_CHECK(cudaStreamWaitEvent(hop_copy_stream_, hop_ready_, 0));
+        CUDA_CHECK(cudaStreamWaitEvent(hop_copy_stream_, hop_x_done_, 0));
+        auto* xm_host = static_cast<char*>(hop_x_.data());
+        if (use_fp4) {
+          const std::size_t cb = std::size_t(T) * (H / 2), sb = std::size_t(T) * (H / 16);
+          CUDA_CHECK(cudaMemcpyAsync(xm_host, xm_fp4_c_, cb, cudaMemcpyDeviceToHost, hop_copy_stream_));
+          CUDA_CHECK(cudaMemcpyAsync(xm_host + cb, xm_fp4_s_, sb, cudaMemcpyDeviceToHost, hop_copy_stream_));
+          CUDA_CHECK(cudaEventRecord(hop_xm_part_[0], hop_copy_stream_));
+          const BindDevice bind(second_->device);
+          auto* x1 = static_cast<char*>(hop_hi_.buffers[0].p);
+          CUDA_CHECK(cudaStreamWaitEvent(hop_stream_, hop_xm_part_[0], 0));
+          CUDA_CHECK(cudaMemcpyAsync(x1, xm_host, cb + sb, cudaMemcpyHostToDevice, hop_stream_));
+          CUDA_CHECK(cudaEventRecord(hop_x_done_, hop_stream_));
+        } else {
+          const int xparts = std::min(kXmParts, T);
+          const std::size_t rowb = std::size_t(H) * 2;
+          auto* xm_src = reinterpret_cast<const char*>(xm_);
+          for (int q = 0; q < xparts; ++q) {
+            const int r0 = (T * q) / xparts, rn = (T * (q + 1)) / xparts - r0;
+            CUDA_CHECK(cudaMemcpyAsync(xm_host + std::size_t(r0) * rowb, xm_src + std::size_t(r0) * rowb,
+                                       std::size_t(rn) * rowb, cudaMemcpyDeviceToHost, hop_copy_stream_));
+            CUDA_CHECK(cudaEventRecord(hop_xm_part_[q], hop_copy_stream_));
+          }
+          {
+            const BindDevice bind(second_->device);
+            auto* x1 = static_cast<char*>(hop_hi_.buffers[0].p);
+            for (int q = 0; q < xparts; ++q) {
+              const int r0 = (T * q) / xparts, rn = (T * (q + 1)) / xparts - r0;
+              CUDA_CHECK(cudaStreamWaitEvent(hop_stream_, hop_xm_part_[q], 0));
+              CUDA_CHECK(cudaMemcpyAsync(x1 + std::size_t(r0) * rowb, xm_host + std::size_t(r0) * rowb,
+                                         std::size_t(rn) * rowb, cudaMemcpyHostToDevice, hop_stream_));
+            }
+            CUDA_CHECK(cudaEventRecord(hop_x_done_, hop_stream_));
+          }
+        }
+      }
+      gemm_->run(xm_, H, bf16p(layer.router_bf16), H, router_logits_, EXPERTS, true, T, EXPERTS, H, s);
+      CUDA_CHECK(cudaMemsetAsync(counts_, 0, EXPERTS * sizeof(int), s));
+      pk::moe_topk(router_logits_, f32p(layer.router_bias), T, idx_, wts_, counts_, s);
+      const pk::MoeWork work{counts_, tiles_n_, tiles_, pair_token_, pair_dst_,
+                             shard ? static_cast<int*>(owned_n_.p) : nullptr};
+      pk::moe_route(idx_, T, work, shard ? ex.split : 0, s);
+      if (ex.split == 0) expert_hop(ex, T, s);
+      else if (shard) expert_split_hop(ex, T, s);
+      else {
+        const pk::MoeExperts me{ex.fmt == ExpertFormat::NVFP4 ? 0 : 1, 0, EXPERTS, ex.w13.data, ex.w13_scale.data,
+                                f32p(ex.w13_factor), ex.w2.data, ex.w2_scale.data, f32p(ex.w2_factor)};
+        if (use_fp4) {
+          const pk::Nvfp4Act xm_fp4{xm_fp4_c_, xm_fp4_s_}, act_fp4{act_fp4_c_, act_fp4_s_};
+          pk::moe_gate_up(me, xm_, T, work, act_, s, &xm_fp4);
+          pk::moe_quant_nvfp4(act_, T * TOP_K, INTER, act_fp4, s);
+          pk::moe_down(me, act_, T, work, down_, s, -1, &act_fp4);
+        } else {
+          pk::moe_gate_up(me, xm_, T, work, act_, s);
+          pk::moe_down(me, act_, T, work, down_, s);
+        }
+        pk::moe_combine(down_, wts_, T, moe_sum_, s);
+      }
+      pk::static_conv(moe_sum_, H, T, H, f32p(layer.mlp_conv), st.ref_conv_mlp_at(c), y2_, s);
+      pk::conv_state_update(st.ref_conv_mlp_at(c), moe_sum_, H, T, H, s);
+    }
+    mix(ref_blocks_rest, part_, y2_, mlp_dirs + std::size_t(NUM_VISITS - 1) * H,
+        mlp_w + 4 * std::size_t(NUM_VISITS - 1), nullptr, f32p(w.final_query), 1, f32p(w.final_norm), xf_, nullptr);
+    pk::head_logits(xf_ + std::size_t(T - 1) * H, w.unembed.w.data, f32p(w.unembed.scale), UNPADDED_VOCAB,
+                    static_cast<float*>(ref_logits_.p), s);
+    const std::int32_t ans = loopcd_in_answer ? 1 : 0;
+    CUDA_CHECK(cudaMemcpyAsync(loopcd_ans_flag_.p, &ans, sizeof(ans), cudaMemcpyHostToDevice, s));
+    loopcd_guide_logits(logits, static_cast<const float*>(ref_logits_.p), 1, UNPADDED_VOCAB, loopcd_.omega,
+                        loopcd_.omega_max, loopcd_.adaptive, loopcd_.plausibility, loopcd_.answer_only,
+                        static_cast<const std::int32_t*>(loopcd_ans_flag_.p), s);
+  }
   CUDA_CHECK(cudaGetLastError());
   st.length = pos0 + T;
 }
@@ -935,7 +1157,7 @@ void Prefiller::expert_split_hop(const Experts& ex, int T, cudaStream_t stream) 
 }
 
 void Prefiller::full_attn_split(State& st, const Layer& layer, pk::AttnPrepParams& ap, pk::AttnParams& at, int T,
-                                int pos0, int v, cudaStream_t stream) {
+                                int pos0, int v, cudaStream_t stream, bool ref_coda) {
   // One full-attention visit over both devices (Decoder::full_attn_split's protocol): this device runs KV
   // heads [0, here) against its cache shard, the second device [here, 8) against its own, each launch the
   // unchanged kernel — per KV head it owns Q/K/V completely, so merging is the disjoint query-head output
@@ -948,7 +1170,11 @@ void Prefiller::full_attn_split(State& st, const Layer& layer, pk::AttnPrepParam
   const std::size_t CC = std::size_t(there) * HEAD_DIM;  // channels of the shard's cache / conv rows
   const int q0 = here * 3;                                // its first query head
   const int R = PROJ_ROWS_FULL;
-  const int fi = FULL_INDEX[v];
+  const int fi = ref_coda ? 0 : FULL_INDEX[v];
+  float* ck_state = ref_coda ? st.ref_conv_k_at(v) : st.conv_k_at(v);
+  float* cv_state = ref_coda ? st.ref_conv_v_at(v) : st.conv_v_at(v);
+  void* k_hi_base = ref_coda ? st.ref_k_full_hi.data : st.k_full_hi_at(fi).data;
+  void* v_hi_base = ref_coda ? st.ref_v_full_hi.data : st.v_full_hi_at(fi).data;
   const std::size_t es = st.kv_fp8 ? 1 : 2;
   char* in = static_cast<char*>(kv_in_.data());
   char* back = static_cast<char*>(kv_out_.data());
@@ -969,10 +1195,10 @@ void Prefiller::full_attn_split(State& st, const Layer& layer, pk::AttnPrepParam
     CUDA_CHECK(cudaMemcpy2DAsync(in + offs[i], std::size_t(kVkSlices[i].len) * 2, proj_ + kVkSlices[i].col,
                                  std::size_t(R) * 2, std::size_t(kVkSlices[i].len) * 2, T, cudaMemcpyDeviceToHost,
                                  stream));
-  CUDA_CHECK(cudaMemcpy2DAsync(conv_host, CC * 4, st.conv_k_at(v) + here * HEAD_DIM, std::size_t(KV_DIM) * 4,
+  CUDA_CHECK(cudaMemcpy2DAsync(conv_host, CC * 4, ck_state + here * HEAD_DIM, std::size_t(KV_DIM) * 4,
                                CC * 4, CONV_K - 1, cudaMemcpyDeviceToHost, stream));
   CUDA_CHECK(cudaMemcpy2DAsync(conv_host + std::size_t(CONV_K - 1) * CC, CC * 4,
-                               st.conv_v_at(v) + here * HEAD_DIM, std::size_t(KV_DIM) * 4, CC * 4, CONV_K - 1,
+                               cv_state + here * HEAD_DIM, std::size_t(KV_DIM) * 4, CC * 4, CONV_K - 1,
                                cudaMemcpyDeviceToHost, stream));
   CUDA_CHECK(cudaEventRecord(kv_ready_, stream));
 
@@ -995,8 +1221,8 @@ void Prefiller::full_attn_split(State& st, const Layer& layer, pk::AttnPrepParam
 
     const KvLayer& wl = kv_layer_[layer.idx];
     const std::size_t koff = std::size_t(pos0) * CC * es;
-    void* kc1 = static_cast<char*>(st.k_full_hi_at(fi).data) + koff;
-    void* vc1 = static_cast<char*>(st.v_full_hi_at(fi).data) + koff;
+    void* kc1 = static_cast<char*>(k_hi_base) + koff;
+    void* vc1 = static_cast<char*>(v_hi_base) + koff;
     pk::AttnPrepParams a1 = ap;
     a1.proj = reinterpret_cast<const __nv_bfloat16*>(proj1), a1.ld = R;
     a1.q_scale = wl.q_scale, a1.r_scale = wl.r_scale;
@@ -1010,7 +1236,7 @@ void Prefiller::full_attn_split(State& st, const Layer& layer, pk::AttnPrepParam
 
     pk::AttnParams b1 = at;
     b1.q = q1, b1.rel = rel_1, b1.proj = a1.proj, b1.ld = R, b1.out = out1;
-    b1.k = st.k_full_hi_at(fi).data, b1.v = st.v_full_hi_at(fi).data;
+    b1.k = k_hi_base, b1.v = v_hi_base;
     b1.head_begin = here, b1.head_count = there, b1.cache_heads = there;
     pk::attention(b1, hop_stream_);
     pk::conv_state_update(conv1, a1.proj + SEG_BEGIN[SEG_K] + here * HEAD_DIM, R, T, int(CC), hop_stream_);
@@ -1029,17 +1255,17 @@ void Prefiller::full_attn_split(State& st, const Layer& layer, pk::AttnPrepParam
 
   // this device's heads run while the second device's do
   pk::attn_prep(ap, stream);
-  pk::conv_state_update(st.conv_k_at(v), proj_ + SEG_BEGIN[SEG_K], R, T, here * HEAD_DIM, stream);
-  pk::conv_state_update(st.conv_v_at(v), proj_ + SEG_BEGIN[SEG_V], R, T, here * HEAD_DIM, stream);
+  pk::conv_state_update(ck_state, proj_ + SEG_BEGIN[SEG_K], R, T, here * HEAD_DIM, stream);
+  pk::conv_state_update(cv_state, proj_ + SEG_BEGIN[SEG_V], R, T, here * HEAD_DIM, stream);
   pk::rel_logits(rel16_, f32p(layer.rel_proj), T, rel_, stream, 0, here * 3);
   pk::attention(at, stream);
   CUDA_CHECK(cudaStreamWaitEvent(stream, kv_back_, 0));
   CUDA_CHECK(cudaMemcpy2DAsync(attn_out_ + std::size_t(q0) * HEAD_DIM, std::size_t(HEADS) * HEAD_DIM * 2, back,
                                std::size_t(kVkQ) * HEAD_DIM * 2, std::size_t(kVkQ) * HEAD_DIM * 2, T,
                                cudaMemcpyHostToDevice, stream));
-  CUDA_CHECK(cudaMemcpy2DAsync(st.conv_k_at(v) + here * HEAD_DIM, std::size_t(KV_DIM) * 4, conv_back, CC * 4, CC * 4,
+  CUDA_CHECK(cudaMemcpy2DAsync(ck_state + here * HEAD_DIM, std::size_t(KV_DIM) * 4, conv_back, CC * 4, CC * 4,
                                CONV_K - 1, cudaMemcpyHostToDevice, stream));
-  CUDA_CHECK(cudaMemcpy2DAsync(st.conv_v_at(v) + here * HEAD_DIM, std::size_t(KV_DIM) * 4,
+  CUDA_CHECK(cudaMemcpy2DAsync(cv_state + here * HEAD_DIM, std::size_t(KV_DIM) * 4,
                                conv_back + std::size_t(CONV_K - 1) * CC, CC * 4, CC * 4, CONV_K - 1,
                                cudaMemcpyHostToDevice, stream));
   CUDA_CHECK(cudaEventRecord(kv_consumed_, stream));

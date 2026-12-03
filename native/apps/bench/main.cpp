@@ -144,7 +144,9 @@ int main(int argc, char** argv) {
   std::string remote_layers;
   bool dense_fp8 = false, kv_fp8 = false, spec = false;
   double spec_threshold = 0.8, temperature = 0.0;
-
+  std::string loopcd_mode = "off";
+  double loopcd_omega = 0.5, loopcd_plausibility = 0.0;
+  int loopcd_ref_pass = 1;
   ingine::serve::ArgParser ap("ingine-bench",
                               "End-to-end ingine speed: prefill tokens/s and greedy decode tokens/s for one request.");
   ap.option("--model-dir", "", "", &model_dir);
@@ -175,6 +177,12 @@ int main(int argc, char** argv) {
   ap.flag("--spec", "DSpark speculative decoding", &spec);
   ap.option("--spec-threshold", "", "verify the leading drafts whose draft probability exceeds this (0 = always all 7)",
             &spec_threshold);
+  ap.option("--loopcd", "{off,hidden,logits,recommended}",
+            "LoopCD contrastive decoding across loop passes (recommended = logits+adaptive+answer_only, matching caveling-2-mini)",
+            &loopcd_mode, {"off", "hidden", "logits", "recommended"});
+  ap.option("--loopcd-omega", "", "LoopCD guidance strength (omega / omega_max, default 0.5)", &loopcd_omega);
+  ap.option("--loopcd-ref-pass", "", "LoopCD 1-based reference loop pass (1 or 2, default 1)", &loopcd_ref_pass);
+  ap.option("--loopcd-plausibility", "", "LoopCD-Logits plausibility cutoff in (0, 1) (0 = off)", &loopcd_plausibility);
   ap.option("--temperature", "", "", &temperature);
   ap.option("--long-prompt", "",
             "fill a synthetic prompt of N tokens, then time --tokens of greedy decode at that depth (skips chat/code)",
@@ -262,6 +270,19 @@ int main(int argc, char** argv) {
     for (int l = remote_lo; l >= 0 && l <= remote_hi; ++l) options.expert_residency.split[l] = 0;
     if (expert_split) options.expert_residency.split.fill(std::int16_t(expert_split));
     options.kv_split = kv_split;
+    if (loopcd_mode == "recommended") {
+      options.loopcd = ingine::model::LoopCdOptions::recommended();
+      options.loopcd.omega = float(loopcd_omega);
+      options.loopcd.omega_max = float(loopcd_omega);
+      options.loopcd.reference_pass = loopcd_ref_pass;
+      options.loopcd.plausibility = float(loopcd_plausibility);
+    } else if (loopcd_mode == "hidden" || loopcd_mode == "logits") {
+      options.loopcd.mode = loopcd_mode == "hidden" ? ingine::model::LoopCdMode::Hidden : ingine::model::LoopCdMode::Logits;
+      options.loopcd.omega = float(loopcd_omega);
+      options.loopcd.omega_max = float(loopcd_omega);
+      options.loopcd.reference_pass = loopcd_ref_pass;
+      options.loopcd.plausibility = float(loopcd_plausibility);
+    }
     auto gen = ingine::model::make_generator(options);
     const double load_s = std::chrono::duration<double>(Clock::now() - t0).count();
     size_t free1 = 0;

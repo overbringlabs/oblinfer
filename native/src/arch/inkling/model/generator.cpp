@@ -71,7 +71,7 @@ class EngineGenerator final : public Generator {
     // The Prefiller is the prompt path on every topology: with the second device open it hops a remote layer's
     // grouped expert GEMM and, under the KV-head split, that device's 3 full-attention heads.
     prefiller_ = std::make_unique<Prefiller>(rt_.weights(), rt_.ablation(), options.prefill_chunk, rt_.stream(),
-                                             rt_.second_device(), rt_.state().kv_heads_hi != 0);
+                                             rt_.second_device(), rt_.state().kv_heads_hi != 0, options.loopcd);
     if (options.spec) {
       drafter_ = std::make_unique<Drafter>(options.model_dir, rt_.weights(), options.max_ctx, rt_.stream());
       drafter_->capture();
@@ -226,6 +226,9 @@ class EngineGenerator final : public Generator {
     auto launch = [&](int position) { sample_for(rt_.run_step(1), position + 1); };
     auto is_stop = [&](std::int32_t tok) { return std::find(stop_ids.begin(), stop_ids.end(), tok) != stop_ids.end(); };
 
+    if (options_.loopcd.active() && options_.loopcd.mode == LoopCdMode::Logits && options_.loopcd.answer_only) {
+      rt_.set_loopcd_answer(loopcd_in_answer(tokens_in_state_.data(), tokens_in_state_.size()));
+    }
     sample_for(static_cast<const float*>(logits_.p), n);
     if (max_new_tokens > 1) launch(n);
     std::int32_t token = rt_.chain_token(n);
@@ -338,8 +341,9 @@ class EngineGenerator final : public Generator {
                                  cudaMemcpyHostToDevice, stream));
       Tensor taps;
       if (drafter_) taps = rm(taps_.p, DType::BF16, {T, NUM_TAPS, HIDDEN});
+      const bool end_in_ans = loopcd_in_answer(ids.data(), s + std::size_t(T));
       prefiller_->run(st, static_cast<const std::int32_t*>(chunk_tokens_.p), T, int(s), static_cast<float*>(logits_.p),
-                      drafter_ ? &taps : nullptr, rows);
+                      drafter_ ? &taps : nullptr, rows, end_in_ans);
       if (drafter_) {
         drafter_->note_tokens(ids.subspan(s, std::size_t(T)));  // the prompt's tokens join the drafter's shortlist
         drafter_->commit(taps, int(s));

@@ -80,8 +80,14 @@ struct BindDevice {
 
 }  // namespace
 
-Decoder::Decoder(const Weights& w, const Ablation& abl, State& st, bool pdl, const DeviceContext* second)
-    : w_(w), abl_(abl), st_(st), pdl_(pdl), attn_ws_(attn::workspace_bytes(8)), second_(second) {
+Decoder::Decoder(const Weights& w, const Ablation& abl, State& st, bool pdl, const DeviceContext* second,
+                 const LoopCdOptions& loopcd, std::int32_t* loopcd_answer_state)
+    : w_(w), abl_(abl), st_(st), pdl_(pdl), attn_ws_(attn::workspace_bytes(8)), second_(second), loopcd_(loopcd),
+      loopcd_answer_state_(loopcd_answer_state) {
+  if (loopcd_.active() && loopcd_.mode == LoopCdMode::Logits) {
+    loopcd_row_answer_ = DeviceBuffer(std::size_t(kHopMaxM) * sizeof(std::int32_t));
+    loopcd_row_answer_.fill(1);
+  }
   attn_ws_.fill(0);  // zeroed once; the kernel resets its counter itself
   segments_[0] = upload_ints(proj_layout(false, true));
   segments_[1] = upload_ints(proj_layout(false, false));
@@ -212,14 +218,14 @@ cudaGraph_t Decoder::capture_child(const std::function<void()>& body) {
   return graph;
 }
 
-void Decoder::keep_child(std::map<int, std::array<cudaGraph_t, NUM_VISITS>>& slot, int m, int v,
+void Decoder::keep_child(std::map<int, std::array<cudaGraph_t, kChildSlots>>& slot, int m, int v,
                          cudaGraph_t graph) {
   cudaGraph_t& held = slot[m][v];
   if (held) cudaGraphDestroy(held);
   held = graph;
 }
 
-cudaGraph_t Decoder::child_at(const std::map<int, std::array<cudaGraph_t, NUM_VISITS>>& slot, int m, int v) const {
+cudaGraph_t Decoder::child_at(const std::map<int, std::array<cudaGraph_t, kChildSlots>>& slot, int m, int v) const {
   auto it = slot.find(m);
   if (it == slot.end() || it->second[v] == nullptr)
     throw std::logic_error("decode capture: no second-device graph for width " + std::to_string(m) + ", visit " +
@@ -325,6 +331,16 @@ void Decoder::decode(Buffers& b, const std::int64_t* pos, bool history, cudaStre
                            i == 0 ? f32m(b.E[p - 1]) : nullptr, &mq, nullptr, nullptr, f32m(b.msgs));
       if (i == 0) write = nullptr;  // pass p-1's last write went into E[p-1]; layer 6 restarts from B1
     }
+    // ---- LoopCD-Hidden: extrapolate B2[2] and E[2] away from reference pass before entering coda (layer 18)
+    if (l == LOOP_END && loopcd_.active() && loopcd_.mode == LoopCdMode::Hidden) {
+      const int ref_p = loopcd_.reference_pass - 1;
+      loopcd_guide_hidden(f32m(b.B2[2]), f32p(b.B2[ref_p]), f32m(b.E[2]), f32p(b.E[ref_p]), base, write,
+                          abl.active ? r_prev : nullptr,
+                          abl.active && abl.detect ? r_prev + std::size_t(NUM_VISITS) * H : nullptr,
+                          abl.active ? w_prev : nullptr, loopcd_.omega, m, stream);
+      base = f32p(b.E[2]);
+      write = nullptr;
+    }
     // ---- attention read(s); at a tap visit the same launch writes b.taps[:, tap] = bf16(hid)
     const Tensor* queries = layer.attn_query.data ? &layer.attn_query : nullptr;
     float* partial_out = hid != base ? hid : nullptr;
@@ -339,7 +355,7 @@ void Decoder::decode(Buffers& b, const std::int64_t* pos, bool history, cudaStre
     }
     if (msgs) dense::mix_pair(ap, msg_mix, pdl, stream);
     else dense::mix(ap, pdl, stream);
-    if (msgs)  // sliding layers mix one query: all three gates read b.mixf[0]
+    if (msgs)
       dense::message_gates(f32p(b.mixf), !layer.full, f32p(b.msgs), 3, m,
                            static_cast<const __nv_bfloat16*>(layer.qkv_gate_down.data), layer.qkv_gate_forget16.data,
                            layer.qkv_gate_gain16.data, false, f32p(layer.attn_norm3), bf16m(b.xin), nullptr, pdl,
@@ -445,6 +461,109 @@ void Decoder::decode(Buffers& b, const std::int64_t* pos, bool history, cudaStre
   fp.out_copy_stride = std::int64_t(NUM_TAPS) * H;
   dense::mix(fp, pdl, stream);
   dense::head(bf16m(b.xf), m, matrix(w.unembed), f32m(b.logits), pdl, stream);
+
+  // ---- LoopCD-Logits: run coda layers 18..23 on reference pass's state into st.ref_*, then contrast logits
+  if (loopcd_.active() && loopcd_.mode == LoopCdMode::Logits) {
+    const int ref_p = loopcd_.reference_pass - 1;
+    const std::vector<const float*> ref_blocks_18 = {f32p(b.B0), f32p(b.B1), f32p(b.B2[ref_p])};
+    const std::vector<const float*> ref_blocks_rest = {f32p(b.B0), f32p(b.B1), f32p(b.B2[ref_p]), f32p(b.E[ref_p])};
+    for (int c = 0; c < NUM_CODA_VISITS; ++c) {
+      const int l = LOOP_END + c;
+      const int orig_v = (NUM_VISITS - NUM_CODA_VISITS) + c;  // 42..47 (ablation + weights index)
+      const int slot_v = NUM_VISITS + c;                       // 48..53 (child graph slot)
+      const Layer& layer = w.layers[l];
+      const bool boundary = l % BLOCK == 0;
+      const std::vector<const float*>& blocks = c == 0 ? ref_blocks_18 : ref_blocks_rest;
+      float* hid = c == 0 ? f32m(b.E[ref_p]) : f32m(b.hid);
+      const float* base = c == 0 ? f32p(b.E[ref_p]) : f32p(b.part);
+      const float* write = c == 0 ? nullptr : f32p(b.y2);
+      const int pv = orig_v - 1;
+      const float* r_prev = mlp_dirs + std::size_t(pv) * H;
+      const float* w_prev = mlp_w + 4 * std::size_t(pv);
+      const Tensor* queries = layer.attn_query.data ? &layer.attn_query : nullptr;
+      dense::MixParams ap = mix_params(blocks, base, write, r_prev, w_prev, hid != base ? hid : nullptr, queries,
+                                       f32p(layer.attn_norm_mix), bf16m(b.xin), nullptr);
+      dense::mix(ap, pdl, stream);
+      const DeviceBuffer& seg = layer.full ? full_segments_ : segments_[0];
+      const Tensor& proj_out = layer.full ? b.proj_full : b.proj_sliding;
+      dense::proj(bf16m(b.xin), m, matrix(layer.wproj), static_cast<const int*>(seg.p), num_segs(layer.full),
+                  f32m(proj_out), pdl, stream);
+      attn::DecodeArgs a;
+      a.proj = f32p(proj_out);
+      a.M = m;
+      a.q_scale = f32p(layer.q_scale);
+      a.r_scale = f32p(layer.r_scale);
+      a.rel_proj = f32p(layer.rel_proj);
+      a.conv_k_state = st.ref_conv_k_at(c);
+      a.conv_v_state = st.ref_conv_v_at(c);
+      a.pos = pos;
+      a.workspace = attn_ws_.p;
+      a.workspace_size = attn_ws_.bytes;
+      a.out = bf16m(b.attn_out);
+      if (layer.full) {
+        a.k_conv = f32p(layer.k_static);
+        a.v_conv = f32p(layer.v_static);
+        a.k_cache = st.ref_k_full.data;
+        a.v_cache = st.ref_v_full.data;
+        a.cache_fp8 = st.kv_fp8;
+        a.cache_rows = st.max_ctx;
+        a.kpos = nullptr;
+        a.window = 0;
+        a.log_scaling = true;
+        a.head_begin = 0;
+        a.head_count = st.kv_heads;
+        a.cache_heads = st.kv_heads;
+        a.out_head0 = 0;
+        a.out_stride = HEADS * HEAD_DIM;
+      } else {
+        a.k_conv = f32p(layer.k_conv);
+        a.v_conv = f32p(layer.v_conv);
+        a.k_cache = st.ref_k_ring_at(c).data;
+        a.v_cache = st.ref_v_ring_at(c).data;
+        a.cache_fp8 = false;
+        a.cache_rows = WINDOW;
+        a.kpos = st.ref_ring_pos_at(c);
+        a.window = WINDOW;
+        a.log_scaling = false;
+      }
+      if (layer.full && kv_split_) full_attn_split(layer, b, m, slot_v, a, stream);
+      else attn::attn_decode(a, stream);
+      dense::proj_conv(bf16m(b.attn_out), m, matrix(layer.wo), f32p(layer.attn_conv), st.ref_conv_attn_at(c),
+                       f32m(b.y), nullptr, pdl, stream);
+      dense::MixParams mp = mix_params(ref_blocks_rest, boundary ? nullptr : hid, f32p(b.y),
+                                       attn_dirs + std::size_t(orig_v) * H, attn_w + 4 * std::size_t(orig_v),
+                                       f32m(b.part), &layer.mlp_query, f32p(layer.mlp_norm1), bf16m(b.xm), nullptr);
+      dense::mix(mp, pdl, stream);
+      dense::router(bf16m(b.xm), m, layer.router_bf16.data, false, f32p(layer.router_bias),
+                    static_cast<int*>(b.idx.data), f32m(b.wts), pdl, stream);
+      const Experts& ex = layer.experts;
+      const moe::Format fmt = ex.fmt == ExpertFormat::NVFP4 ? moe::Format::NVFP4 : moe::Format::MXFP8;
+      if (ex.split == 0) {
+        expert_hop(ex, b, m, slot_v, f32p(layer.mlp_conv), st.ref_conv_mlp_at(c), nullptr, stream);
+      } else if (ex.split != EXPERTS) {
+        expert_split_hop(ex, b, m, slot_v, f32p(layer.mlp_conv), st.ref_conv_mlp_at(c), nullptr, stream);
+      } else {
+        moe::moe_up(bf16m(b.xm), m, static_cast<const int*>(b.idx.data), ex.w13.data, ex.w13_scale.data,
+                    f32p(ex.w13_factor), fmt, bf16m(b.act), pdl, stream);
+        moe::moe_down(bf16m(b.act), m, static_cast<const int*>(b.idx.data), f32p(b.wts), ex.w2.data, ex.w2_scale.data,
+                      f32p(ex.w2_factor), fmt, f32p(layer.mlp_conv), st.ref_conv_mlp_at(c), f32m(b.y2), nullptr, pdl,
+                      stream);
+      }
+    }
+    dense::MixParams rfp = mix_params(ref_blocks_rest, f32p(b.part), f32p(b.y2),
+                                      mlp_dirs + std::size_t(NUM_VISITS - 1) * H,
+                                      mlp_w + 4 * std::size_t(NUM_VISITS - 1), nullptr, &w.final_query,
+                                      f32p(final_norm1), bf16m(b.xf), nullptr);
+    dense::mix(rfp, pdl, stream);
+    dense::head(bf16m(b.xf), m, matrix(w.unembed), f32m(b.ref_logits), pdl, stream);
+    if (loopcd_.answer_only) {
+      loopcd_answer_flags(static_cast<const std::int64_t*>(b.token.data), m, loopcd_answer_state_,
+                          static_cast<std::int32_t*>(loopcd_row_answer_.p), stream);
+    }
+    loopcd_guide_logits(f32m(b.logits), f32p(b.ref_logits), m, UNPADDED_VOCAB, loopcd_.omega, loopcd_.omega_max,
+                        loopcd_.adaptive, loopcd_.plausibility, loopcd_.answer_only,
+                        static_cast<const std::int32_t*>(loopcd_row_answer_.p), stream);
+  }
 }
 
 void Decoder::expert_hop(const Experts& ex, Buffers& b, int m, int v, const float* conv_w, float* conv_state,
@@ -617,10 +736,12 @@ void Decoder::full_attn_split(const Layer& layer, Buffers& b, int m, int v, attn
   for (const Slice& s : slices)
     CUDA_CHECK(cudaMemcpy2DAsync(in + s.col, std::size_t(R) * 4, proj + s.col, std::size_t(R) * 4,
                                  std::size_t(s.len) * 4, m, cudaMemcpyDeviceToHost, stream));
-  CUDA_CHECK(cudaMemcpy2DAsync(conv, std::size_t(CC) * 4, st_.conv_k_at(v) + here * HEAD_DIM,
+  float* ck_state = v >= NUM_VISITS ? st_.ref_conv_k_at(v - NUM_VISITS) : st_.conv_k_at(v);
+  float* cv_state = v >= NUM_VISITS ? st_.ref_conv_v_at(v - NUM_VISITS) : st_.conv_v_at(v);
+  CUDA_CHECK(cudaMemcpy2DAsync(conv, std::size_t(CC) * 4, ck_state + here * HEAD_DIM,
                                std::size_t(KV_DIM) * 4, std::size_t(CC) * 4, K, cudaMemcpyDeviceToHost, stream));
   CUDA_CHECK(cudaMemcpy2DAsync(conv + std::size_t(K) * CC, std::size_t(CC) * 4,
-                               st_.conv_v_at(v) + here * HEAD_DIM, std::size_t(KV_DIM) * 4, std::size_t(CC) * 4, K,
+                               cv_state + here * HEAD_DIM, std::size_t(KV_DIM) * 4, std::size_t(CC) * 4, K,
                                cudaMemcpyDeviceToHost, stream));
   CUDA_CHECK(cudaMemcpyAsync(pos_host, a0.pos, sizeof(std::int64_t), cudaMemcpyDeviceToHost, stream));
   if (!kv_.weights_ready) {  // immutable per-layer slices, once: q/r scales, rel_proj, static conv rows
@@ -670,13 +791,12 @@ void Decoder::full_attn_split(const Layer& layer, Buffers& b, int m, int v, attn
     a1.v_conv = wl.v_w;
     a1.conv_k_state = static_cast<float*>(kv_.conv);
     a1.conv_v_state = static_cast<float*>(kv_.conv) + std::size_t(K) * CC;
-    a1.k_cache = st_.k_full_hi_at(FULL_INDEX[v]).data;
-    a1.v_cache = st_.v_full_hi_at(FULL_INDEX[v]).data;
+    a1.k_cache = v >= NUM_VISITS ? st_.ref_k_full_hi.data : st_.k_full_hi_at(FULL_INDEX[v]).data;
+    a1.v_cache = v >= NUM_VISITS ? st_.ref_v_full_hi.data : st_.v_full_hi_at(FULL_INDEX[v]).data;
     a1.cache_fp8 = st_.kv_fp8;
     a1.cache_rows = st_.max_ctx;
     a1.kpos = nullptr;
     a1.pos = static_cast<const std::int64_t*>(kv_.pos);
-    a1.window = 0;
     a1.log_scaling = true;
     a1.workspace = kv_.ws;
     a1.workspace_size = kv_.ws_bytes;
@@ -736,9 +856,9 @@ void Decoder::full_attn_split(const Layer& layer, Buffers& b, int m, int v, attn
   CUDA_CHECK(cudaMemcpy2DAsync(bf16m(b.attn_out) + q_begin * HEAD_DIM, std::size_t(HEADS) * HEAD_DIM * 2, out_host,
                                std::size_t(q_count) * HEAD_DIM * 2, std::size_t(q_count) * HEAD_DIM * 2, m,
                                cudaMemcpyHostToDevice, stream));
-  CUDA_CHECK(cudaMemcpy2DAsync(st_.conv_k_at(v) + here * HEAD_DIM, std::size_t(KV_DIM) * 4, out_conv,
+  CUDA_CHECK(cudaMemcpy2DAsync(ck_state + here * HEAD_DIM, std::size_t(KV_DIM) * 4, out_conv,
                                std::size_t(CC) * 4, std::size_t(CC) * 4, K, cudaMemcpyHostToDevice, stream));
-  CUDA_CHECK(cudaMemcpy2DAsync(st_.conv_v_at(v) + here * HEAD_DIM, std::size_t(KV_DIM) * 4,
+  CUDA_CHECK(cudaMemcpy2DAsync(cv_state + here * HEAD_DIM, std::size_t(KV_DIM) * 4,
                                out_conv + std::size_t(K) * CC, std::size_t(CC) * 4, std::size_t(CC) * 4, K,
                                cudaMemcpyHostToDevice, stream));
   if (capture_ == Capture::kNone) CUDA_CHECK(cudaEventRecord(kv_.consumed, stream));

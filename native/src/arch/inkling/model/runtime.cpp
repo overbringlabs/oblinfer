@@ -124,9 +124,23 @@ void Runtime::init() {
       throw std::invalid_argument("kv split: every expert layer on the second device leaves no room for 3/8 of the "
                                   "full-attention KV there; move some layers back (--remote-layers 0-19)");
   }
+  const LoopCdOptions& lc = options.loopcd;
+  const bool lc_logits = lc.active() && lc.mode == LoopCdMode::Logits;
+  if (lc.active()) {
+    if (lc.reference_pass < 1 || lc.reference_pass >= PASSES)
+      throw std::invalid_argument("loopcd: reference_pass must be in 1.." + std::to_string(PASSES - 1));
+    if (lc.omega < 0.f || lc.omega_max < 0.f) throw std::invalid_argument("loopcd: omega must be >= 0");
+    if (lc.plausibility < 0.f || lc.plausibility >= 1.f)
+      throw std::invalid_argument("loopcd: plausibility must be in [0, 1)");
+    if (lc_logits && options.spec)
+      throw std::invalid_argument("loopcd logits/recommended is not compatible with --spec (use --loopcd hidden with --spec, or omit --spec)");
+  }
   state_ = make_state(options.max_ctx, options.kv_fp8, options.kv_split ? second_device_.get() : nullptr,
-                      options.kv_split ? KV_SPLIT_SECOND_HEADS : 0);
-  decoder_ = std::make_unique<Decoder>(weights_, ablation_, state_, true, second_device_.get());
+                      options.kv_split ? KV_SPLIT_SECOND_HEADS : 0, lc_logits);
+  loopcd_answer_ = DeviceBuffer(sizeof(std::int32_t));
+  loopcd_answer_.fill(0);
+  decoder_ = std::make_unique<Decoder>(weights_, ablation_, state_, true, second_device_.get(), lc,
+                                       static_cast<std::int32_t*>(loopcd_answer_.p));
   pos_ = DeviceBuffer(sizeof(std::int64_t));
   pos_.fill(0);
   token_ = DeviceBuffer(kMaxWidth * sizeof(std::int64_t));
@@ -143,11 +157,11 @@ void Runtime::init() {
     undo_[i].pos = c.take<std::int64_t>(NUM_SLIDING_VISITS);
   }
 
-  buffers_.emplace(1, make_buffers(1));
+  buffers_.emplace(1, make_buffers(1, lc_logits));
   history_[1] = false;
   if (options.spec) {
     for (int w : kVerifyWidths) {
-      buffers_.emplace(w, make_buffers(w));
+      buffers_.emplace(w, make_buffers(w, lc_logits));
       history_[w] = true;
       verify_widths_.push_back(w);
     }
@@ -307,11 +321,20 @@ std::int32_t Runtime::chain_token(int position) {
 }
 
 void Runtime::chain_undo(int position) { model::chain_undo(state_ptrs(), undo_[position & 1], position, stream_); }
+void Runtime::set_loopcd_answer(bool in_answer) {
+  const std::int32_t v = in_answer ? 1 : 0;
+  CUDA_CHECK(cudaMemcpyAsync(loopcd_answer_.p, &v, sizeof(v), cudaMemcpyHostToDevice, stream_));
+}
 
 Runtime::Snapshot Runtime::snapshot() {
   Snapshot s;
   for (const Tensor* t : {&state_.ring_pos, &state_.conv_k, &state_.conv_v, &state_.conv_attn, &state_.conv_mlp})
     s.tensors.push_back(device_copy(*t, stream_));
+  if (state_.has_ref_coda) {
+    for (const Tensor* t :
+         {&state_.ref_ring_pos, &state_.ref_conv_k, &state_.ref_conv_v, &state_.ref_conv_attn, &state_.ref_conv_mlp})
+      s.tensors.push_back(device_copy(*t, stream_));
+  }
   return s;
 }
 
@@ -319,8 +342,14 @@ void Runtime::restore(const Snapshot& snap) {
   const Tensor* ts[5] = {&state_.ring_pos, &state_.conv_k, &state_.conv_v, &state_.conv_attn, &state_.conv_mlp};
   for (int i = 0; i < 5; ++i)
     CUDA_CHECK(cudaMemcpyAsync(ts[i]->data, snap.tensors[i].p, ts[i]->bytes(), cudaMemcpyDeviceToDevice, stream_));
+  if (state_.has_ref_coda) {
+    const Tensor* rts[5] = {&state_.ref_ring_pos, &state_.ref_conv_k, &state_.ref_conv_v, &state_.ref_conv_attn,
+                            &state_.ref_conv_mlp};
+    for (int i = 0; i < 5; ++i)
+      CUDA_CHECK(
+          cudaMemcpyAsync(rts[i]->data, snap.tensors[5 + i].p, rts[i]->bytes(), cudaMemcpyDeviceToDevice, stream_));
+  }
 }
-
 namespace {
 // the state tensors a prompt checkpoint holds, in checkpoint order
 std::array<const Tensor*, 7> checkpoint_tensors(const State& st) {

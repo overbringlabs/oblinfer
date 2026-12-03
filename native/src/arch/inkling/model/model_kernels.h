@@ -106,4 +106,24 @@ struct VerifyRecord {
 void verify_publish(const std::int32_t* m, const std::int32_t* accepted, const std::int32_t* next,
                     const std::int64_t* token, VerifyRecord* rec, cudaStream_t stream);
 
+// LoopCD-Hidden before layer 18 (v == 42): computes e_new = part + ablate(y2), extrapolates both
+// b2_final <- b2_final + omega*(b2_final - b2_ref) and e_final <- e_new + omega*(e_new - e_ref).
+void loopcd_guide_hidden(float* b2_final, const float* b2_ref, float* e_final, const float* e_ref,
+                         const float* part, const float* y2, const float* abl_r, const float* abl_d,
+                         const float* abl_w, float omega, int rows, cudaStream_t stream);
+
+// LoopCD-Logits: z' = z + w*(z - r) in-place on logits[rows, vocab].
+// Matches caveman-so/caveling-2-mini modeling_caveling_loopcd.py (fixed or adaptive omega, optional
+// plausibility restriction, optional answer_only gating + control token preservation [199998..200057]).
+void loopcd_guide_logits(float* logits, const float* ref_logits, int rows, int vocab, float omega, float omega_max,
+                         bool adaptive, float plausibility, bool answer_only, const std::int32_t* row_answer,
+                         cudaStream_t stream);
+
+// Updates per-row answer-block flags on device from *answer_state (0/1) and m input tokens (INKLING2_MARKERS),
+// and writes the post-step state back into *answer_state (CUDA-graph safe for pipelined width-1 decode).
+void loopcd_answer_flags(const std::int64_t* tokens, int m, std::int32_t* answer_state,
+                         std::int32_t* out_flags, cudaStream_t stream);
+// Host helper: whether the next token after `tokens` lies inside an answer/tool block (INKLING2_MARKERS).
+bool loopcd_in_answer(const std::int32_t* tokens, std::size_t n);
+
 }  // namespace ingine::model

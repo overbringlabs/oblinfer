@@ -330,4 +330,196 @@ void verify_publish(const std::int32_t* m, const std::int32_t* accepted, const s
   CUDA_CHECK(cudaGetLastError());
 }
 
+
+// ---- LoopCD kernels (matching caveman-so/caveling-2-mini modeling_caveling_loopcd.py) ----
+
+__global__ void __launch_bounds__(192)
+    loopcd_guide_hidden_kernel(float* __restrict__ b2_final, const float* __restrict__ b2_ref,
+                               float* __restrict__ e_final, const float* __restrict__ e_ref,
+                               const float* __restrict__ part, const float* __restrict__ y2,
+                               const float* __restrict__ abl_r, const float* __restrict__ abl_d,
+                               const float* __restrict__ abl_w, float omega) {
+  constexpr int T = 192;
+  const int row = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+  const std::size_t off = std::size_t(row) * HIDDEN;
+  float4 y[3];
+#pragma unroll
+  for (int u = 0; u < 3; ++u) y[u] = reinterpret_cast<const float4*>(y2 + off)[tid + u * T];
+
+  float c = 0.f;
+  if (abl_r) {
+    float dot_r = 0.f, dot_d = 0.f;
+#pragma unroll
+    for (int u = 0; u < 3; ++u) {
+      const int idx = tid + u * T;
+      const float4 r4 = reinterpret_cast<const float4*>(abl_r)[idx];
+      dot_r += y[u].x * r4.x + y[u].y * r4.y + y[u].z * r4.z + y[u].w * r4.w;
+      if (abl_d) {
+        const float4 d4 = reinterpret_cast<const float4*>(abl_d)[idx];
+        dot_d += y[u].x * d4.x + y[u].y * d4.y + y[u].z * d4.z + y[u].w * d4.w;
+      }
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+      dot_r += __shfl_xor_sync(0xffffffffu, dot_r, o);
+      if (abl_d) dot_d += __shfl_xor_sync(0xffffffffu, dot_d, o);
+    }
+    __shared__ float sr[6], sd[6];
+    if (lane == 0) {
+      sr[warp] = dot_r;
+      if (abl_d) sd[warp] = dot_d;
+    }
+    __syncthreads();
+    float tr = 0.f, td = 0.f;
+#pragma unroll
+    for (int w = 0; w < 6; ++w) {
+      tr += sr[w];
+      if (abl_d) td += sd[w];
+    }
+    const float4 ap = __ldg(reinterpret_cast<const float4*>(abl_w));
+    c = (!abl_d || td > ap.w) ? ap.x * fmaxf(tr - ap.y, ap.z) : 0.f;
+  }
+
+#pragma unroll
+  for (int u = 0; u < 3; ++u) {
+    const int idx = tid + u * T;
+    if (abl_r && c != 0.f) {
+      const float4 r4 = reinterpret_cast<const float4*>(abl_r)[idx];
+      y[u] = make_float4(y[u].x - c * r4.x, y[u].y - c * r4.y, y[u].z - c * r4.z, y[u].w - c * r4.w);
+    }
+    const float4 p4 = reinterpret_cast<const float4*>(part + off)[idx];
+    const float4 er = reinterpret_cast<const float4*>(e_ref + off)[idx];
+    const float4 en = make_float4(p4.x + y[u].x, p4.y + y[u].y, p4.z + y[u].z, p4.w + y[u].w);
+    reinterpret_cast<float4*>(e_final + off)[idx] =
+        make_float4(en.x + omega * (en.x - er.x), en.y + omega * (en.y - er.y), en.z + omega * (en.z - er.z),
+                    en.w + omega * (en.w - er.w));
+    const float4 bf = reinterpret_cast<const float4*>(b2_final + off)[idx];
+    const float4 br = reinterpret_cast<const float4*>(b2_ref + off)[idx];
+    reinterpret_cast<float4*>(b2_final + off)[idx] =
+        make_float4(bf.x + omega * (bf.x - br.x), bf.y + omega * (bf.y - br.y), bf.z + omega * (bf.z - br.z),
+                    bf.w + omega * (bf.w - br.w));
+  }
+}
+
+__global__ void __launch_bounds__(256)
+    loopcd_guide_logits_kernel(float* __restrict__ logits, const float* __restrict__ ref_logits, int vocab,
+                               float omega, float omega_max, bool adaptive, float plausibility, bool answer_only,
+                               const std::int32_t* __restrict__ row_answer) {
+  const int row = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+  if (answer_only && row_answer && row_answer[row] == 0) return;
+  float* z = logits + std::size_t(row) * vocab;
+  const float* r = ref_logits + std::size_t(row) * vocab;
+
+  float w = omega;
+  float max_z = -3.4028234e38f;
+  if (adaptive || plausibility > 0.f) {
+    float t1 = -3.4028234e38f, t2 = -3.4028234e38f;
+    for (int v = tid; v < vocab; v += 256) {
+      const float x = z[v];
+      if (x > t1) {
+        t2 = t1;
+        t1 = x;
+      } else if (x > t2) {
+        t2 = x;
+      }
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+      const float o1 = __shfl_xor_sync(0xffffffffu, t1, o);
+      const float o2 = __shfl_xor_sync(0xffffffffu, t2, o);
+      if (o1 > t1) {
+        t2 = fmaxf(t1, o2);
+        t1 = o1;
+      } else {
+        t2 = fmaxf(t2, o1);
+      }
+    }
+    __shared__ float st1[8], st2[8], ssum[8];
+    if (lane == 0) st1[warp] = t1, st2[warp] = t2;
+    __syncthreads();
+    if (warp == 0) {
+      float b1 = -3.4028234e38f, b2 = -3.4028234e38f;
+      for (int i = 0; i < 8; ++i) {
+        if (st1[i] > b1) {
+          b2 = fmaxf(b1, st2[i]);
+          b1 = st1[i];
+        } else {
+          b2 = fmaxf(b2, st1[i]);
+        }
+      }
+      if (lane == 0) st1[0] = b1, st2[0] = b2;
+    }
+    __syncthreads();
+    max_z = st1[0];
+    const float second_z = st2[0];
+    if (adaptive) {
+      float sum = 0.f;
+      for (int v = tid; v < vocab; v += 256) sum += expf(z[v] - max_z);
+#pragma unroll
+      for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+      if (lane == 0) ssum[warp] = sum;
+      __syncthreads();
+      float tot = 0.f;
+      for (int i = 0; i < 8; ++i) tot += ssum[i];
+      const float p1 = 1.f / tot;
+      const float p2 = expf(second_z - max_z) / tot;
+      w = omega_max * (1.f - (p1 - p2));
+    }
+  }
+  const float cut = plausibility > 0.f ? max_z + logf(plausibility) : -3.4028234e38f;
+  for (int v = tid; v < vocab; v += 256) {
+    if (answer_only && v >= 199998 && v <= 200057) continue;
+    const float f = z[v];
+    if (plausibility > 0.f && f < cut) {
+      z[v] = -3.4028234e38f;
+    } else {
+      z[v] = f + w * (f - r[v]);
+    }
+  }
+}
+
+__device__ __host__ inline int loopcd_marker_kind(std::int64_t tok) {
+  if (tok == 200004 || tok == 200049 || tok == 200057 || tok == 200024) return 1;
+  if ((tok >= 200000 && tok <= 200003) || tok == 200008 || tok == 200010 || tok == 200006 || tok == 199999) return 0;
+  return -1;
+}
+
+__global__ void loopcd_answer_flags_kernel(const long long* __restrict__ tokens, int m,
+                                           std::int32_t* __restrict__ answer_state,
+                                           std::int32_t* __restrict__ out_flags) {
+  int st = answer_state ? *answer_state : 0;
+  for (int i = 0; i < m; ++i) {
+    const int k = loopcd_marker_kind(tokens[i]);
+    if (k >= 0) st = k;
+    out_flags[i] = st;
+  }
+  if (answer_state) *answer_state = st;
+}
+
+void loopcd_guide_hidden(float* b2_final, const float* b2_ref, float* e_final, const float* e_ref,
+                         const float* part, const float* y2, const float* abl_r, const float* abl_d,
+                         const float* abl_w, float omega, int rows, cudaStream_t stream) {
+  loopcd_guide_hidden_kernel<<<rows, 192, 0, stream>>>(b2_final, b2_ref, e_final, e_ref, part, y2, abl_r, abl_d, abl_w,
+                                                       omega);
+}
+
+void loopcd_guide_logits(float* logits, const float* ref_logits, int rows, int vocab, float omega, float omega_max,
+                         bool adaptive, float plausibility, bool answer_only, const std::int32_t* row_answer,
+                         cudaStream_t stream) {
+  loopcd_guide_logits_kernel<<<rows, 256, 0, stream>>>(logits, ref_logits, vocab, omega, omega_max, adaptive,
+                                                       plausibility, answer_only, row_answer);
+}
+
+void loopcd_answer_flags(const std::int64_t* tokens, int m, std::int32_t* answer_state,
+                         std::int32_t* out_flags, cudaStream_t stream) {
+  loopcd_answer_flags_kernel<<<1, 1, 0, stream>>>(reinterpret_cast<const long long*>(tokens), m, answer_state,
+                                                  out_flags);
+}
+bool loopcd_in_answer(const std::int32_t* tokens, std::size_t n) {
+  for (std::size_t i = n; i > 0; --i) {
+    const int k = loopcd_marker_kind(tokens[i - 1]);
+    if (k >= 0) return k == 1;
+  }
+  return false;
+}
 }  // namespace ingine::model

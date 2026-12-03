@@ -74,6 +74,9 @@ int main(int argc, char** argv) {
   bool engine = false, fake = false, dense_fp8 = false, kv_fp8 = false, spec = false, no_vision = false;
   int image_max_tokens = 4096, max_images = 16, max_image_tokens = 32768;
   double spec_threshold = 0.8, fake_delay = 0.02;
+  std::string loopcd_mode = "off";
+  double loopcd_omega = 0.5, loopcd_plausibility = 0.0;
+  int loopcd_ref_pass = 1;
   // sampling defaults; negative: from generation_config.json
   double temperature = -1, top_p = -1;
   int top_k = -1;
@@ -111,9 +114,14 @@ int main(int argc, char** argv) {
           &kv_fp8);
   ap.option("--spec-threshold", "", "verify the leading drafts whose draft probability exceeds this (0 = always all 7)",
             &spec_threshold);
+  ap.option("--loopcd", "{off,hidden,logits,recommended}",
+            "LoopCD contrastive decoding across loop passes (recommended = logits+adaptive+answer_only, matching caveling-2-mini)",
+            &loopcd_mode, {"off", "hidden", "logits", "recommended"});
+  ap.option("--loopcd-omega", "", "LoopCD guidance strength (omega / omega_max, default 0.5)", &loopcd_omega);
+  ap.option("--loopcd-ref-pass", "", "LoopCD 1-based reference loop pass (1 or 2, default 1)", &loopcd_ref_pass);
+  ap.option("--loopcd-plausibility", "", "LoopCD-Logits plausibility cutoff in (0, 1) (0 = off)", &loopcd_plausibility);
   ap.option("--park-mb", "",
-            "device memory (MiB) for conversations displaced by another one, released when memory runs short, "
-            "0 = off (default: min(3072, free memory after start-up - 4096))",
+            "device memory (MiB) for conversations displaced by another one, released when memory runs short",
             &park_mb);
   ap.flag("--no-vision", "text only: do not load the vision tower (saves 0.6 GB) and reject requests with images",
           &no_vision);
@@ -236,6 +244,19 @@ int main(int argc, char** argv) {
       for (int l = remote_lo; l >= 0 && l <= remote_hi; ++l) options.expert_residency.split[l] = 0;
       if (expert_split) options.expert_residency.split.fill(std::int16_t(expert_split));
       options.kv_split = kv_split;
+      if (loopcd_mode == "recommended") {
+        options.loopcd = ingine::model::LoopCdOptions::recommended();
+        options.loopcd.omega = float(loopcd_omega);
+        options.loopcd.omega_max = float(loopcd_omega);
+        options.loopcd.reference_pass = loopcd_ref_pass;
+        options.loopcd.plausibility = float(loopcd_plausibility);
+      } else if (loopcd_mode == "hidden" || loopcd_mode == "logits") {
+        options.loopcd.mode = loopcd_mode == "hidden" ? ingine::model::LoopCdMode::Hidden : ingine::model::LoopCdMode::Logits;
+        options.loopcd.omega = float(loopcd_omega);
+        options.loopcd.omega_max = float(loopcd_omega);
+        options.loopcd.reference_pass = loopcd_ref_pass;
+        options.loopcd.plausibility = float(loopcd_plausibility);
+      }
       generator = ingine::model::make_generator(options);
 #else
       log.critical("--engine: this ingine-serve was built without ingine_model (src/model)");

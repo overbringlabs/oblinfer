@@ -45,8 +45,17 @@ Tensor State::v_full_hi_at(int full) const {
   return rm(ptr<char>(v_full_hi) + std::size_t(full) * max_ctx * kv_heads_hi * HEAD_DIM * es, v_full_hi.dtype,
             {max_ctx, kv_heads_hi, HEAD_DIM});
 }
+Tensor State::ref_k_ring_at(int r) const {
+  return rm(ptr<char>(ref_k_ring) + std::size_t(r) * WINDOW * KV_DIM * 2, DType::BF16, {WINDOW, KV_HEADS, HEAD_DIM});
+}
+Tensor State::ref_v_ring_at(int r) const {
+  return rm(ptr<char>(ref_v_ring) + std::size_t(r) * WINDOW * KV_DIM * 2, DType::BF16, {WINDOW, KV_HEADS, HEAD_DIM});
+}
+std::int64_t* State::ref_ring_pos_at(int r) const {
+  return ptr<std::int64_t>(ref_ring_pos) + std::size_t(r) * WINDOW;
+}
 
-State make_state(int max_ctx, bool kv_fp8, const DeviceContext* second, int heads_second) {
+State make_state(int max_ctx, bool kv_fp8, const DeviceContext* second, int heads_second, bool loopcd_logits) {
   // the attention kernel keeps positions in int32 and caps full caches at 2^30 rows
   if (max_ctx < 1 || max_ctx > (1 << 30)) throw std::invalid_argument("max_ctx must be in 1..2^30");
   if (heads_second < 0 || heads_second >= KV_HEADS) throw std::invalid_argument("heads_second must be in 0..7");
@@ -56,6 +65,7 @@ State make_state(int max_ctx, bool kv_fp8, const DeviceContext* second, int head
   st.kv_fp8 = kv_fp8;
   st.kv_heads = KV_HEADS - heads_second;
   st.kv_heads_hi = heads_second;
+  st.has_ref_coda = loopcd_logits;
   const DType full = kv_fp8 ? DType::FP8_E4M3FN : DType::BF16;
   st.k_ring = zeros(st.storage, DType::BF16, {NUM_SLIDING_VISITS, WINDOW, KV_HEADS, HEAD_DIM});
   st.v_ring = zeros(st.storage, DType::BF16, {NUM_SLIDING_VISITS, WINDOW, KV_HEADS, HEAD_DIM});
@@ -67,8 +77,19 @@ State make_state(int max_ctx, bool kv_fp8, const DeviceContext* second, int head
   st.conv_v = zeros(st.storage, DType::FP32, {NUM_VISITS, CONV_K - 1, KV_DIM});
   st.conv_attn = zeros(st.storage, DType::FP32, {NUM_VISITS, CONV_K - 1, HIDDEN});
   st.conv_mlp = zeros(st.storage, DType::FP32, {NUM_VISITS, CONV_K - 1, HIDDEN});
+  if (loopcd_logits) {
+    st.ref_k_ring = zeros(st.storage, DType::BF16, {NUM_CODA_SLIDING, WINDOW, KV_HEADS, HEAD_DIM});
+    st.ref_v_ring = zeros(st.storage, DType::BF16, {NUM_CODA_SLIDING, WINDOW, KV_HEADS, HEAD_DIM});
+    st.ref_ring_pos = zeros(st.storage, DType::I64, {NUM_CODA_SLIDING, WINDOW});
+    CUDA_CHECK(cudaMemset(st.ref_ring_pos.data, 0xff, st.storage.back().bytes));  // -1
+    st.ref_k_full = zeros(st.storage, full, {NUM_CODA_FULL, max_ctx, st.kv_heads, HEAD_DIM});
+    st.ref_v_full = zeros(st.storage, full, {NUM_CODA_FULL, max_ctx, st.kv_heads, HEAD_DIM});
+    st.ref_conv_k = zeros(st.storage, DType::FP32, {NUM_CODA_VISITS, CONV_K - 1, KV_DIM});
+    st.ref_conv_v = zeros(st.storage, DType::FP32, {NUM_CODA_VISITS, CONV_K - 1, KV_DIM});
+    st.ref_conv_attn = zeros(st.storage, DType::FP32, {NUM_CODA_VISITS, CONV_K - 1, HIDDEN});
+    st.ref_conv_mlp = zeros(st.storage, DType::FP32, {NUM_CODA_VISITS, CONV_K - 1, HIDDEN});
+  }
   if (heads_second > 0) {
-    // the shard is allocated (and freed, SecondStorage::release) on the second device
     int saved = 0;
     CUDA_CHECK(cudaGetDevice(&saved));
     try {
@@ -80,6 +101,10 @@ State make_state(int max_ctx, bool kv_fp8, const DeviceContext* second, int head
     st.storage_hi.device = second->device;
     st.k_full_hi = zeros(st.storage_hi.buffers, full, {NUM_FULL_VISITS, max_ctx, heads_second, HEAD_DIM});
     st.v_full_hi = zeros(st.storage_hi.buffers, full, {NUM_FULL_VISITS, max_ctx, heads_second, HEAD_DIM});
+    if (loopcd_logits) {
+      st.ref_k_full_hi = zeros(st.storage_hi.buffers, full, {NUM_CODA_FULL, max_ctx, heads_second, HEAD_DIM});
+      st.ref_v_full_hi = zeros(st.storage_hi.buffers, full, {NUM_CODA_FULL, max_ctx, heads_second, HEAD_DIM});
+    }
     CUDA_CHECK(cudaSetDevice(saved));
   }
   st.length = 0;
@@ -90,10 +115,15 @@ void reset_state(State& st, cudaStream_t stream) {
   CUDA_CHECK(cudaMemsetAsync(st.ring_pos.data, 0xff, st.ring_pos.bytes(), stream));
   for (Tensor* t : {&st.conv_k, &st.conv_v, &st.conv_attn, &st.conv_mlp})
     CUDA_CHECK(cudaMemsetAsync(t->data, 0, t->bytes(), stream));
+  if (st.has_ref_coda) {
+    CUDA_CHECK(cudaMemsetAsync(st.ref_ring_pos.data, 0xff, st.ref_ring_pos.bytes(), stream));
+    for (Tensor* t : {&st.ref_conv_k, &st.ref_conv_v, &st.ref_conv_attn, &st.ref_conv_mlp})
+      CUDA_CHECK(cudaMemsetAsync(t->data, 0, t->bytes(), stream));
+  }
   st.length = 0;
 }
 
-Buffers make_buffers(int m) {
+Buffers make_buffers(int m, bool loopcd_logits) {
   if (m < 1 || m > 8) throw std::invalid_argument("call width must be in 1..8");
   Buffers b;
   b.m = m;
@@ -123,6 +153,7 @@ Buffers make_buffers(int m) {
   b.act = zeros(s, DType::BF16, {m, TOP_K, INTER});
   b.xf = zeros(s, DType::BF16, {1, m, H});
   b.logits = zeros(s, DType::FP32, {m, UNPADDED_VOCAB});
+  if (loopcd_logits) b.ref_logits = zeros(s, DType::FP32, {m, UNPADDED_VOCAB});
   b.taps = zeros(s, DType::BF16, {m, NUM_TAPS, H});
   b.hist_attn = zeros(s, DType::FP32, {NUM_VISITS, m, H});
   b.hist_mlp = zeros(s, DType::FP32, {NUM_VISITS, m, H});

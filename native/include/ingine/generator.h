@@ -104,6 +104,30 @@ struct GenerateStats {
   int image_tokens = 0, images_encoded = 0;
   double vision_seconds = 0;
 };
+enum class LoopCdMode : int { Off = 0, Hidden = 1, Logits = 2 };
+
+// LoopCD (training-free contrastive decoding between an earlier loop pass and the final pass,
+// matching caveman-so/caveling-2-mini modeling_caveling_loopcd.py).
+struct LoopCdOptions {
+  LoopCdMode mode = LoopCdMode::Off;
+  float omega = 0.5f;          // fixed guidance strength (hidden or non-adaptive logits)
+  float omega_max = 0.5f;      // adaptive ceiling: omega_max * (1 - (p_top1 - p_top2))
+  bool adaptive = false;       // logits mode only
+  bool answer_only = false;    // logits mode only: guide only inside answer/tool blocks, never control tokens
+  int reference_pass = 1;      // 1-based reference pass in [1, PASSES - 1]
+  float plausibility = 0.f;    // logits mode only: >0 in (0, 1) masks tokens with p < plausibility * p_max
+  bool active() const { return mode != LoopCdMode::Off && (omega > 0.f || (adaptive && omega_max > 0.f)); }
+  static LoopCdOptions recommended() {
+    LoopCdOptions o;
+    o.mode = LoopCdMode::Logits;
+    o.omega = 0.5f;
+    o.omega_max = 0.5f;
+    o.adaptive = true;
+    o.answer_only = true;
+    o.reference_pass = 1;
+    return o;
+  }
+};
 
 struct RuntimeOptions {
   std::filesystem::path model_dir, ablation;  // empty ablation: original model
@@ -134,8 +158,8 @@ struct RuntimeOptions {
   // second device (the rest stay here), so the full-visit KV bytes stream over both DRAM buses. Write both shards:
   // the chunked prefill and the decode step. Needs second_gpu and a table that puts some experts on the second
   // device (a split visit hops, so it cannot be a captured step); not with every layer's experts there (VRAM:
-  // use a layer range or the 64/64 split).
   bool kv_split = false;
+  LoopCdOptions loopcd;
 };
 
 class Generator {

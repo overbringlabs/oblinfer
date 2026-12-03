@@ -35,3 +35,7 @@ if(TARGET ingine_model AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/profile_prefill_mo
   ingine_add_test(NAME prefill_profile SOURCES profile_prefill_model.cpp LIBS ingine_model nlohmann_json::nlohmann_json
                   GPU MODEL LABELS bench TIMEOUT 900)
 endif()
+if(TARGET ingine_model AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/test_prefill_quality.cpp)
+  ingine_add_test(NAME prefill_quality SOURCES test_prefill_quality.cpp LIBS ingine_model ingine_text GPU MODEL LABELS bench
+                  TIMEOUT 900)
+endif()

@@ -29,6 +29,12 @@ get here".
 
 ## Last completed
 
+- 2026-12-03: `inkling` **Next-Tier Blackwell (`sm_120a`) prefill + LoopCD LANDED & quality-gated to default ON** (agent inkling-next-tier, plan `plans/20261203_inkling-ludicrous.md`, commits `5498b8c`, `fa9cde5`, + LoopCD & default flip):
+  (1) **Native `sm_120a` FP8 E4M3 dense GEMM (`wproj`/`wo`) + NVFP4 `mxf4nvf4` `m16n8k64` MoE `wgemm` + 3.55× smaller `xm` PCIe hop**:
+  - **supra** (2× RTX 5070 Ti, EP64+KV-split+DSpark): 8k **7,128 pp / 290.3 tg** (3.37 tok/v); 32k **5,746 → 7,833 pp** (+36.3% over Wave 1, +78.4% over 4,390 baseline) / **184.2 tg** (1.87 tok/v, identical); 250k **4,125 → 5,045 pp** (+22.3% / +52.6% over 3,306; full 250k in 49.9s);
+  - **turbo** (2× RTX 5060 Ti, GPU1+GPU0 EP64+KV-split+DSpark): 8k **2,726 → 3,621 pp** (+32.8% / +95.5% over 1,852) / **141.8 tg** (3.12 vs 3.12 tok/v);
+  (2) **Real-model quality gate (`prefill_quality`, 1,024 post-prefill decode tokens across 2 slices of `ctx117k_same.txt` + 32 direct prefill checkpoints)**: `FP8_DENSE` PPL -1.05% / KL 1.86e-2 / 96.7% top-1 / 100% top-5; `NVFP4_MOE` PPL -1.28% / KL 2.31e-2 / 96.2% top-1 / 100% top-5; `BOTH` PPL **-1.01%** / KL **3.21e-2** / **96.7%** top-1 / **99.9%** top-5. Flipped **default ON** (`INGINE_PREFILL_FP8_DENSE=0`, `INGINE_PREFILL_NVFP4_MOE=0` opt-out);
+  (3) **LoopCD (`--loopcd off|hidden|logits|recommended`, `--loopcd-omega`, `--loopcd-ref-pass`, `--loopcd-plausibility`)** matching `caveman-so/caveling-2-mini` in both `ingine-bench` and `ingine-serve`, dual-GPU EP+KV-split + CUDA-graph captured: `hidden --spec` **7,828 pp / 197.2 tg** @32k supra (0% pp overhead); `recommended` **6,958 pp / 114.3 tg** @32k supra. Gates: `prefill_moe`, `prefill_rows`, `prefill_attention`, `kernels_moe`, `model_loopcd` (7 FP64 kernel oracles + full-model parity), `compute-sanitizer --tool memcheck` (0 errors on T=256 default-ON + `--loopcd recommended` and `--loopcd hidden --spec`) ALL PASS.
 - 2026-12-03: `qwen38` **ludicrous pp + tg wave 1 LANDED on supra & turbo** (agent qwen38-ludicrous,
   plan `plans/20261203_qwen38-ludicrous.md`, commits `a2e87fcf`, `dee24ffa`). Four verified wins:
   (1) **Pre-staged occ-2 `cp.async`+`ldmatrix` Prefill GEMMs** (`prefill_gemm.{h,cu}`): W4A16 44.8 TF/s,
