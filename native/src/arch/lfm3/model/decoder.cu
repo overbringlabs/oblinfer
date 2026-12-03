@@ -37,15 +37,38 @@ __global__ void emb_gather_kernel(const std::int8_t* __restrict__ w, const std::
   out[d] = s * float(w[std::size_t(t) * HIDDEN + d]);
 }
 
+__global__ void emb_gather_m_kernel(const std::int8_t* __restrict__ w, const std::uint16_t* __restrict__ sc,
+                                    const int* toks, float* __restrict__ out) {
+  const int m = blockIdx.y;
+  const int d = blockIdx.x * 256 + threadIdx.x;
+  const int t = toks[m];
+  const float s = __half2float(*reinterpret_cast<const __half*>(&sc[std::size_t(t) * (HIDDEN / 32) + d / 32]));
+  out[std::size_t(m) * HIDDEN + d] = s * float(w[std::size_t(t) * HIDDEN + d]);
+}
+
 __global__ void add_kernel(float* __restrict__ x, const float* __restrict__ y) {
   const int d = blockIdx.x * 256 + threadIdx.x;
   x[d] += y[d];
+}
+
+__global__ void add_rows_kernel(float* __restrict__ x, const float* __restrict__ y) {
+  const int m = blockIdx.y;
+  const int d = blockIdx.x * 256 + threadIdx.x;
+  x[std::size_t(m) * HIDDEN + d] += y[std::size_t(m) * HIDDEN + d];
 }
 
 // silu(g) * u  — silu on the GATE branch (llama.cpp LLM_FFN_PAR; step-6 findings)
 __global__ void swiglu_kernel(const float* __restrict__ g, const float* __restrict__ u, float* __restrict__ a) {
   const int i = blockIdx.x * 256 + threadIdx.x;
   a[i] = (g[i] / (1.0f + expf(-g[i]))) * u[i];
+}
+
+__global__ void swiglu_rows_kernel(const float* __restrict__ gu, float* __restrict__ act) {
+  const int m = blockIdx.y;
+  const int i = blockIdx.x * 256 + threadIdx.x;
+  const float g = gu[std::size_t(m) * 2 * FFN + i];
+  const float u = gu[std::size_t(m) * 2 * FFN + FFN + i];
+  act[std::size_t(m) * FFN + i] = (g / (1.0f + expf(-g))) * u;
 }
 
 __global__ void rms_rows_kernel(const float* __restrict__ x, const float* __restrict__ weight, float* __restrict__ y,
@@ -396,12 +419,10 @@ void Lfm3Decoder::prefill_chunk(const std::int32_t* toks, int M) {
   const Entry& emb = w_.at(Role::TokEmb);
   int ht[kPrefillM];
   for (int m = 0; m < M; ++m) ht[m] = toks[m];
-  for (int m = 0; m < M; ++m) {
-    cudaMemcpyAsync(d_ctl_, ht + m, sizeof(int), cudaMemcpyHostToDevice, s_);
-    emb_gather_kernel<<<HIDDEN / 256, 256, 0, s_>>>(static_cast<const std::int8_t*>(emb.data),
-                                                    static_cast<const std::uint16_t*>(emb.scales), d_ctl_,
-                                                    px_ + std::size_t(m) * HIDDEN);
-  }
+  cudaMemcpyAsync(d_toks_, ht, M * sizeof(int), cudaMemcpyHostToDevice, s_);
+  emb_gather_m_kernel<<<dim3(HIDDEN / 256, M), 256, 0, s_>>>(static_cast<const std::int8_t*>(emb.data),
+                                                            static_cast<const std::uint16_t*>(emb.scales), d_toks_,
+                                                            px_);
 
   int conv_slot = 0;
   for (int l = 0; l < LAYERS; ++l) {
@@ -446,8 +467,7 @@ void Lfm3Decoder::prefill_chunk(const std::int32_t* toks, int M) {
     }
     rms_rows_kernel<<<M, 256, 0, s_>>>(ph_, static_cast<const float*>(w_.at(Role::PostAttnNorm, l).data), pn1_,
                                        HIDDEN, EPS);
-    for (int m = 0; m < M; ++m)
-      add_kernel<<<HIDDEN / 256, 256, 0, s_>>>(px_ + std::size_t(m) * HIDDEN, pn1_ + std::size_t(m) * HIDDEN);
+    add_rows_kernel<<<dim3(HIDDEN / 256, M), 256, 0, s_>>>(px_, pn1_);
     rms_rows_kernel<<<M, 256, 0, s_>>>(px_, static_cast<const float*>(w_.at(Role::FfnNorm, l).data), pn1_,
                                        HIDDEN, EPS);
     {
@@ -460,17 +480,11 @@ void Lfm3Decoder::prefill_chunk(const std::int32_t* toks, int M) {
         }
       }
     }
-    for (int m = 0; m < M; ++m)
-      swiglu_kernel<<<FFN / 256, 256, 0, s_>>>(pgu_ + std::size_t(m) * 2 * FFN,
-                                               pgu_ + std::size_t(m) * 2 * FFN + FFN,
-                                               pact_ + std::size_t(m) * FFN);
+    swiglu_rows_kernel<<<dim3(FFN / 256, M), 256, 0, s_>>>(pgu_, pact_);
     gemm(w_.at(Role::FfnDown, l), pact_, ph_, M);
-    for (int m = 0; m < M; ++m) {
-      kernels::dense::rms_norm(ph_ + std::size_t(m) * HIDDEN,
-                               static_cast<const float*>(w_.at(Role::PostFfnNorm, l).data),
-                               pn1_ + std::size_t(m) * HIDDEN, HIDDEN, EPS, s_);
-      add_kernel<<<HIDDEN / 256, 256, 0, s_>>>(px_ + std::size_t(m) * HIDDEN, pn1_ + std::size_t(m) * HIDDEN);
-    }
+    rms_rows_kernel<<<M, 256, 0, s_>>>(ph_, static_cast<const float*>(w_.at(Role::PostFfnNorm, l).data), pn1_,
+                                       HIDDEN, EPS);
+    add_rows_kernel<<<dim3(HIDDEN / 256, M), 256, 0, s_>>>(px_, pn1_);
   }
   pos_ += M;
   sync_or_throw("prefill_chunk", s_);

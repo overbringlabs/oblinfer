@@ -49,6 +49,7 @@ nsys, not as 4.4 ms closers on paper.
 | 7 | T-row prefill driver (pp). Separate slice | lfm3 prefill | 3 | DONE: packed groups + batched attn/rms. extra-id 34034=34034, ids 64/64. pp512 **448 tok/s** (was 318). M=4 gemm still occupancy-capped (M=8 192, M=16 81). |
 | 8 | K-tiled / 128×8 mmq | `q8_gemv.cu` | 7 | KILL — acc[BX] occupancy still dies; mmq uncoalesced W 102 GB/s. Wrong metric was GB/s: M=8 @189 GB/s is faster per token than M=4 @329. |
 | 9 | kPrefillM=8 on the old full-x-smem gemm | decoder.h + smem opt-in | 7 | DONE. extra-id ok. pp512 **510 tok/s** (was 448). FfnDown 69 KB needed opt-in (160 KB setAttribute failed on 5060 Ti ~99 KB cap). |
+| 10 | Batch leftover per-m add/swiglu/emb/rms | decoder.cu | 9 | DONE. extra-id ok, ids 64/64. pp512 **548 tok/s** (was 510). |
 
 ## Step 2–3 numbers (2026-12-03, GPU0, mem 13801 MHz P1)
 
