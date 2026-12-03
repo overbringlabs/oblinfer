@@ -127,6 +127,43 @@ fills the device:
 
 ids: short 64/64, 32k near-tie soft-pass (margin 1.13 vs 1.29 before). Gate green.
 
+Then: 16-byte (`int4`) weight loads in the decode GEMV — bit-identical, 163.1→164.8 GPU1.
+Then: 16 rows/block (512 threads) for contiguous 32 KB streams — **neutral** (164.9 vs 164.8),
+reverted. The decode GEMM is at a hard 345 GB/s with this kernel shape; llama sits at ~369-400.
+
+**Owner ruling 2026-12-03:** the target is Q8_0 on a **single GPU** — this is the lightweight
+ultra-fast subagent model. No NVFP4, no second card, no layer pipelining (a two-card layer split
+cannot speed one sequence; llama's own 2-card run confirms it: pp 14663 / tg 180.8, *worse* than
+its single-card 15124 / 199.8).
+
+## Exact accounting, 2026-12-03 (supersedes my earlier "gaps" and "GEMM parity" claims)
+
+Both were wrong. llama's **entire** 512-token prefill is 33.9 ms (15124 tok/s); our GEMM alone is
+35.6 ms, so our GEMM is *slower* than llama's whole prefill, and the profile shows **no launch
+gaps** at all — the prefill kernels sum to 48.9 ms against a 49.0 ms wall.
+
+Prefill 512, GPU1, nsys:
+
+| part | ours | llama (implied) | ratio |
+|---|---:|---:|---:|
+| GEMM (`q8_gemm_mma`) | 35.6 ms | ~32.4 | 1.10× |
+| prefill attention | 7.85 ms | ~1 | **~8×** |
+| swiglu (silu `expf`) | 1.83 ms | fused | |
+| quantize activations | 1.41 ms | | |
+| add / rms / shortconv / rope | 2.2 ms | ~1 | |
+| **total** | **48.9 ms** | **33.9 ms** | 1.44× |
+
+Decode, per token, GPU1 (`nsys`, 265 tokens): `q8_gemv_qonce` **4.706 ms at 392 GB/s** (better than
+llama's implied 369), `attn_split` 0.367 (11 launches at 33 µs), `rms_norm` 0.353 (97 launches at
+3.6 µs), add/rope/swiglu/conv/argmax/emb 0.104; GPU sum 5.55 ms, wall 6.08 ms vs llama 5.005.
+So decode loses 0.55 ms to little kernels and 0.2 to launch, with the GEMM already ahead.
+
+**Both attention kernels are the same wall**: a warp-wide fp32 dot plus a 5-shuffle reduction per
+KV position reaches ~8.6% of FP32 peak (prefill 0.75 TMAC/s of 8.7). The o-accumulator needs few
+dims per lane while the dot wants many, so the scalar layout cannot be fixed by reshaping alone.
+Tried and reverted: 4-position flash blocks (pp 10456 → 9576, *slower*, and it reorders the
+softmax so prefill numerics move).
+
 ## pp option A (tensor-core attention): quality probe, 2026-12-03
 
 `LFM3_ATTN_F16=1` rounds stored prefill Q/K to the fp16 grid — exactly the values an
