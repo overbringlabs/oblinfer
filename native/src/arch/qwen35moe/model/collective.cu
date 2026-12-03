@@ -1,6 +1,7 @@
 #include "arch/qwen35moe/model/collective.h"
 
 #include <cuda_runtime.h>
+#include <cuda_bf16.h>
 
 #include <algorithm>
 #include <cstdio>
@@ -310,6 +311,90 @@ __global__ __launch_bounds__(kRingThreads) void exchange_sum_kernel(ExchangeSlot
   exchange_publish(slot);
   exchange_wait_peer(slot);
   add_peer(slot.peer, acc, n);
+  exchange_release_peer(slot);
+}
+
+// Half-width bf16 wire allreduce: packs 8 floats -> uint4 (16 B of bf16) write-through to mapped host memory,
+// waits for peer, loads uint4 cache-bypassing, unpacks to fp32 and accumulates into `acc`.
+__global__ __launch_bounds__(kRingThreads) void exchange_sum_bf16_kernel(ExchangeSlot slot,
+                                                                         const float* __restrict__ partial,
+                                                                         float* __restrict__ acc, int n) {
+  exchange_acquire(slot);
+  auto* const own_bf = reinterpret_cast<__nv_bfloat16*>(slot.own);
+  const auto* const peer_bf = reinterpret_cast<const __nv_bfloat16*>(slot.peer);
+  const int stride8 = gridDim.x * blockDim.x * 8;
+  const int vec8 = n & ~7;
+  for (int i = (blockIdx.x * blockDim.x + threadIdx.x) * 8; i < vec8; i += stride8) {
+    const float4 a = *reinterpret_cast<const float4*>(partial + i);
+    const float4 b = *reinterpret_cast<const float4*>(partial + i + 4);
+    const __nv_bfloat162 h0 = __floats2bfloat162_rn(a.x, a.y);
+    const __nv_bfloat162 h1 = __floats2bfloat162_rn(a.z, a.w);
+    const __nv_bfloat162 h2 = __floats2bfloat162_rn(b.x, b.y);
+    const __nv_bfloat162 h3 = __floats2bfloat162_rn(b.z, b.w);
+    const uint4 pkt = make_uint4(*reinterpret_cast<const unsigned int*>(&h0),
+                                 *reinterpret_cast<const unsigned int*>(&h1),
+                                 *reinterpret_cast<const unsigned int*>(&h2),
+                                 *reinterpret_cast<const unsigned int*>(&h3));
+    __stwt(reinterpret_cast<uint4*>(own_bf + i), pkt);
+  }
+  for (int i = vec8 + blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) {
+    const unsigned short bits = __bfloat16_as_ushort(__float2bfloat16(partial[i]));
+    __stwt(reinterpret_cast<unsigned short*>(own_bf + i), bits);
+  }
+  exchange_publish(slot);
+  exchange_wait_peer(slot);
+  for (int i = (blockIdx.x * blockDim.x + threadIdx.x) * 8; i < vec8; i += stride8) {
+    const uint4 pkt = __ldcv(reinterpret_cast<const uint4*>(peer_bf + i));
+    const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&pkt.x));
+    const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&pkt.y));
+    const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&pkt.z));
+    const float2 f3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&pkt.w));
+    const float4 a = *reinterpret_cast<const float4*>(acc + i);
+    const float4 b = *reinterpret_cast<const float4*>(acc + i + 4);
+    *reinterpret_cast<float4*>(acc + i) = make_float4(a.x + f0.x, a.y + f0.y, a.z + f1.x, a.w + f1.y);
+    *reinterpret_cast<float4*>(acc + i + 4) = make_float4(b.x + f2.x, b.y + f2.y, b.z + f3.x, b.w + f3.y);
+  }
+  for (int i = vec8 + blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) {
+    const unsigned short bits = __ldcv(reinterpret_cast<const unsigned short*>(peer_bf + i));
+    acc[i] += __bfloat162float(__ushort_as_bfloat16(bits));
+  }
+  exchange_release_peer(slot);
+}
+
+// Fused allreduce + residual add + RMSNorm for HIDDEN=2048 (1 block of 1024 threads, 2 floats per thread).
+__global__ __launch_bounds__(kRingThreads) void exchange_sum_add_rmsnorm_kernel(
+    ExchangeSlot slot, const float* __restrict__ partial, float* __restrict__ x, const float* __restrict__ norm_w,
+    float* __restrict__ norm_out, float eps) {
+  const int tid = threadIdx.x;
+  const int idx = tid * 2;
+  const float2 p2 = *reinterpret_cast<const float2*>(partial + idx);
+  exchange_acquire(slot);
+  __stwt(reinterpret_cast<float2*>(slot.own + idx), p2);
+  exchange_publish(slot);
+  exchange_wait_peer(slot);
+  const float2 peer2 = __ldcv(reinterpret_cast<const float2*>(slot.peer + idx));
+  const float2 x2 = *reinterpret_cast<const float2*>(x + idx);
+  const float v0 = x2.x + (p2.x + peer2.x);
+  const float v1 = x2.y + (p2.y + peer2.y);
+  *reinterpret_cast<float2*>(x + idx) = make_float2(v0, v1);
+
+  float sq = v0 * v0 + v1 * v1;
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) sq += __shfl_down_sync(0xffffffffu, sq, off);
+  __shared__ float warp_sums[kRingThreads / 32];
+  __shared__ float inv;
+  if ((tid & 31) == 0) warp_sums[tid >> 5] = sq;
+  __syncthreads();
+  if (tid < 32) {
+    float sum = warp_sums[tid];
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, off);
+    if (tid == 0) inv = rsqrtf(sum / 2048.0f + eps);
+  }
+  __syncthreads();
+  const float s = inv;
+  const float2 w2 = *reinterpret_cast<const float2*>(norm_w + idx);
+  *reinterpret_cast<float2*>(norm_out + idx) = make_float2(v0 * s * w2.x, v1 * s * w2.y);
   exchange_release_peer(slot);
 }
 
@@ -678,6 +763,27 @@ cudaError_t ExchangeRing::post_sum(int card, int slot, const float* partial, flo
     return cudaGetLastError();
   }
   exchange_sum_kernel<<<ring_blocks(n), kRingThreads, 0, stream>>>(view(card, slot), partial, acc, n);
+  return cudaGetLastError();
+}
+
+cudaError_t ExchangeRing::post_sum_bf16(int card, int slot, const float* partial, float* acc, int n,
+                                        cudaStream_t stream) {
+  if (!partial || !acc) return cudaErrorInvalidValue;
+  cudaError_t status = check_target(card, slot);
+  if (status != cudaSuccess) return status;
+  if (n < 1 || n > cols_) return cudaErrorInvalidValue;
+  exchange_sum_bf16_kernel<<<ring_blocks(n), kRingThreads, 0, stream>>>(view(card, slot), partial, acc, n);
+  return cudaGetLastError();
+}
+
+cudaError_t ExchangeRing::post_sum_add_rmsnorm(int card, int slot, const float* partial, float* x,
+                                               const float* norm_w, float* norm_out, int n, float eps,
+                                               cudaStream_t stream) {
+  if (!partial || !x || !norm_w || !norm_out || n != 2048) return cudaErrorInvalidValue;
+  cudaError_t status = check_target(card, slot);
+  if (status != cudaSuccess) return status;
+  if (n > cols_) return cudaErrorInvalidValue;
+  exchange_sum_add_rmsnorm_kernel<<<1, kRingThreads, 0, stream>>>(view(card, slot), partial, x, norm_w, norm_out, eps);
   return cudaGetLastError();
 }
 

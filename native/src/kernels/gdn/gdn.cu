@@ -82,6 +82,57 @@ __global__ __launch_bounds__(kBlock) void gdn_step_kernel(GdnStepArgs args) {
   args.out[h * GDN_V_DIM + d] = o;
 }
 
+// High-occupancy 64-block variant for v_heads=16 (k_heads=8): 4 blocks per V-head (32 threads/block), each warp
+// owns 32 of the 128 V-dims so 64 blocks saturate 70-SM GPUs instead of 16 blocks idling 77% of the SMs.
+__global__ __launch_bounds__(32, 8) void gdn_step_16_kernel(GdnStepArgs args) {
+  const int h = blockIdx.x;
+  const int kh = h >> 1;
+  const int lane = threadIdx.x;
+  const int d = blockIdx.y * 32 + lane;
+
+  // Compute l2 norms of q and k (128 dims across 32 lanes = 4 dims/lane) with warp shuffles only.
+  const float4* qp = reinterpret_cast<const float4*>(args.q + std::size_t(kh) * GDN_K_DIM);
+  const float4* kp = reinterpret_cast<const float4*>(args.k + std::size_t(kh) * GDN_K_DIM);
+  const float4 qv = qp[lane];
+  const float4 kv = kp[lane];
+  float qn = qv.x * qv.x + qv.y * qv.y + qv.z * qv.z + qv.w * qv.w;
+  float kn = kv.x * kv.x + kv.y * kv.y + kv.z * kv.z + kv.w * kv.w;
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    qn += __shfl_xor_sync(0xffffffffu, qn, off);
+    kn += __shfl_xor_sync(0xffffffffu, kn, off);
+  }
+  const float q_inv = rsqrtf(qn + 1e-6f) * kQScale;
+  const float k_inv = rsqrtf(kn + 1e-6f);
+  __shared__ float q_hat[GDN_K_DIM];
+  __shared__ float k_hat[GDN_K_DIM];
+  reinterpret_cast<float4*>(q_hat)[lane] = make_float4(qv.x * q_inv, qv.y * q_inv, qv.z * q_inv, qv.w * q_inv);
+  reinterpret_cast<float4*>(k_hat)[lane] = make_float4(kv.x * k_inv, kv.y * k_inv, kv.z * k_inv, kv.w * k_inv);
+  __syncwarp();
+
+  const float decay = expf(args.g[h]);
+  const float beta = args.beta[h];
+  float* s_col = args.state + std::size_t(h) * GDN_K_DIM * GDN_V_DIM + d;
+  const float v = args.v[h * GDN_V_DIM + d];
+
+  float kv_mem = 0.0f;
+#pragma unroll 4
+  for (int i = 0; i < GDN_K_DIM; ++i) {
+    const float s = s_col[std::size_t(i) * GDN_V_DIM] * decay;
+    s_col[std::size_t(i) * GDN_V_DIM] = s;
+    kv_mem += s * k_hat[i];
+  }
+  const float delta = (v - kv_mem) * beta;
+  float o = 0.0f;
+#pragma unroll 4
+  for (int i = 0; i < GDN_K_DIM; ++i) {
+    const float s = s_col[std::size_t(i) * GDN_V_DIM] + k_hat[i] * delta;
+    s_col[std::size_t(i) * GDN_V_DIM] = s;
+    o += s * q_hat[i];
+  }
+  args.out[h * GDN_V_DIM + d] = o;
+}
+
 }  // namespace
 
 cudaError_t gdn_recurrent_step(const GdnStepArgs& args, cudaStream_t stream) {
@@ -90,7 +141,7 @@ cudaError_t gdn_recurrent_step(const GdnStepArgs& args, cudaStream_t stream) {
     case 32: gdn_step_kernel<32><<<32, kBlock, 0, stream>>>(args); break;
     // GDN head split: a card owns 24 v-heads + 8 k-heads (qwen38, 3:1) or 16 v-heads + 8 k-heads (qwen35moe, 2:1).
     case 24: gdn_step_kernel<24, 8><<<24, kBlock, 0, stream>>>(args); break;
-    case 16: gdn_step_kernel<16, 8><<<16, kBlock, 0, stream>>>(args); break;
+    case 16: gdn_step_16_kernel<<<dim3(16, 4), 32, 0, stream>>>(args); break;
     default: return cudaErrorInvalidValue;
   }
   return cudaGetLastError();

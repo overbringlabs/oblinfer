@@ -99,6 +99,7 @@ struct SplitExpertArgs {
   int down_begin = 0;
   int down_count = HIDDEN;
   int h_stride = MOE_INTER;
+  bool fuse_silu = false;
 };
 
 constexpr int kExpertThreads = 128;
@@ -170,8 +171,12 @@ __global__ __launch_bounds__(kExpertThreads, 6) void split_gate_up_kernel(SplitE
     const int row = rowg + r;
     if (row < a.row_begin + a.row_count && lane == 0) {
       const std::size_t at = std::size_t(k) * std::size_t(a.row_count) + std::size_t(row - a.row_begin);
-      a.gate[at] = ag;
-      a.up[at] = au;
+      if (a.fuse_silu) {
+        a.gate[at] = (ag / (1.0f + __expf(-ag))) * au;
+      } else {
+        a.gate[at] = ag;
+        a.up[at] = au;
+      }
     }
   }
 }
@@ -917,6 +922,131 @@ __global__ __launch_bounds__(kernels::ATTN_HEAD_DIM) void megatron_rope_chunk_ke
   }
 }
 
+// Fused GDN in_proj_a + in_proj_b + gdn_gates for Megatron TP (16 V-heads per card).
+__global__ __launch_bounds__(256) void meg_gdn_ab_gates_kernel(const __nv_bfloat16* __restrict__ wa,
+                                                               const __nv_bfloat16* __restrict__ wb,
+                                                               const float* __restrict__ h,
+                                                               const float* __restrict__ dt_bias,
+                                                               const float* __restrict__ a_log,
+                                                               float* __restrict__ beta, float* __restrict__ g) {
+  const int head = blockIdx.x;
+  const int tid = threadIdx.x;
+  const int base = tid * 8;
+  const float4 x0 = *reinterpret_cast<const float4*>(h + base);
+  const float4 x1 = *reinterpret_cast<const float4*>(h + base + 4);
+  const uint4 a4 = *reinterpret_cast<const uint4*>(wa + std::size_t(head) * HIDDEN + base);
+  const uint4 b4 = *reinterpret_cast<const uint4*>(wb + std::size_t(head) * HIDDEN + base);
+  auto dot8 = [&](uint4 w) {
+    const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w.x));
+    const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w.y));
+    const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w.z));
+    const float2 f3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w.w));
+    return f0.x * x0.x + f0.y * x0.y + f1.x * x0.z + f1.y * x0.w + f2.x * x1.x + f2.y * x1.y + f3.x * x1.z +
+           f3.y * x1.w;
+  };
+  float sa = bd::warp_sum(dot8(a4));
+  float sb = bd::warp_sum(dot8(b4));
+  __shared__ float wsa[8], wsb[8];
+  if ((tid & 31) == 0) {
+    wsa[tid >> 5] = sa;
+    wsb[tid >> 5] = sb;
+  }
+  __syncthreads();
+  if (tid == 0) {
+    float ta = 0.0f, tb = 0.0f;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) {
+      ta += wsa[w];
+      tb += wsb[w];
+    }
+    beta[head] = 1.0f / (1.0f + __expf(-tb));
+    const float xv = ta + dt_bias[head];
+    const float sp = xv > 20.0f ? xv : __logf(1.0f + __expf(xv));
+    g[head] = -__expf(a_log[head]) * sp;
+  }
+}
+
+// Fused vectorized NVFP4 shared_gate + shared_up + SiLU*up + sigmoid gate scalar for Megatron TP (256 inter rows).
+__global__ __launch_bounds__(128) void meg_shared_gate_up_kernel(
+    const std::uint8_t* __restrict__ gw, const std::uint8_t* __restrict__ gs, float gs2,
+    const std::uint8_t* __restrict__ uw, const std::uint8_t* __restrict__ us, float us2,
+    const __nv_bfloat16* __restrict__ gate_w, const float* __restrict__ x, float* __restrict__ sh,
+    float* __restrict__ gate_scalar_out) {
+  INGINE_BATCH_E2M1_TABLE(s_lut, 128);
+  (void)lut;
+  const int lane = threadIdx.x & 31;
+  if (blockIdx.x == 64) {
+    float acc = 0.0f;
+    for (int i = threadIdx.x; i < HIDDEN; i += 128) acc += __bfloat162float(gate_w[i]) * x[i];
+    acc = bd::warp_sum(acc);
+    __shared__ float sp[4];
+    if (lane == 0) sp[threadIdx.x >> 5] = acc;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+      const float tot = sp[0] + sp[1] + sp[2] + sp[3];
+      gate_scalar_out[0] = 1.0f / (1.0f + __expf(-tot));
+    }
+    return;
+  }
+  const int row = blockIdx.x * 4 + (threadIdx.x >> 5);
+  const std::uint8_t* gwr = gw + std::size_t(row) * (HIDDEN / 2);
+  const std::uint8_t* uwr = uw + std::size_t(row) * (HIDDEN / 2);
+  const std::uint16_t* gsr = reinterpret_cast<const std::uint16_t*>(gs) + std::size_t(row) * (HIDDEN / 32);
+  const std::uint16_t* usr = reinterpret_cast<const std::uint16_t*>(us) + std::size_t(row) * (HIDDEN / 32);
+  float ag = 0.0f, au = 0.0f;
+#pragma unroll
+  for (int step = 0; step < HIDDEN / 256; ++step) {
+    const int c = step * 256 + lane * 8;
+    const float2* xp = reinterpret_cast<const float2*>(x + c);
+    const std::uint32_t gc = *reinterpret_cast<const std::uint32_t*>(gwr + c / 2);
+    const std::uint32_t uc = *reinterpret_cast<const std::uint32_t*>(uwr + c / 2);
+    const float2 gsc = bd::e4m3x2_decode(gsr[c / 32]);
+    const float2 usc = bd::e4m3x2_decode(usr[c / 32]);
+    std::uint32_t gv[4], uv[4];
+    bd::deq4w(gc, lut, gv);
+    bd::deq4w(uc, lut, uv);
+    float pg = 0.0f, pu = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const float2 gvv = bd::halves(gv[i]);
+      const float2 uvv = bd::halves(uv[i]);
+      pg += gvv.x * xp[i].x + gvv.y * xp[i].y;
+      pu += uvv.x * xp[i].x + uvv.y * xp[i].y;
+    }
+    ag += pg * ((c / 16) & 1 ? gsc.y : gsc.x);
+    au += pu * ((c / 16) & 1 ? usc.y : usc.x);
+  }
+  ag = bd::warp_sum(ag) * gs2;
+  au = bd::warp_sum(au) * us2;
+  if (lane == 0) sh[row] = (ag / (1.0f + __expf(-ag))) * au;
+}
+
+// Fused vectorized NVFP4 shared_down (2048 x 256) * gate_scalar + add in-place into moe[2048].
+__global__ __launch_bounds__(128) void meg_shared_down_add_kernel(
+    const std::uint8_t* __restrict__ dw, const std::uint8_t* __restrict__ ds, float ds2,
+    const float* __restrict__ sh, const float* __restrict__ gate_scalar, float* __restrict__ moe) {
+  INGINE_BATCH_E2M1_TABLE(s_lut, 128);
+  (void)lut;
+  const int lane = threadIdx.x & 31;
+  const int row = blockIdx.x * 4 + (threadIdx.x >> 5);
+  const int c = lane * 8;
+  const std::uint8_t* dwr = dw + std::size_t(row) * (256 / 2);
+  const std::uint16_t* dsr = reinterpret_cast<const std::uint16_t*>(ds) + std::size_t(row) * (256 / 32);
+  const float2* hp = reinterpret_cast<const float2*>(sh + c);
+  const std::uint32_t dc = *reinterpret_cast<const std::uint32_t*>(dwr + c / 2);
+  const float2 dsc = bd::e4m3x2_decode(dsr[c / 32]);
+  std::uint32_t dv[4];
+  bd::deq4w(dc, lut, dv);
+  float p = 0.0f;
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const float2 dvv = bd::halves(dv[i]);
+    p += dvv.x * hp[i].x + dvv.y * hp[i].y;
+  }
+  const float acc = bd::warp_sum(p * ((c / 16) & 1 ? dsc.y : dsc.x)) * ds2;
+  if (lane == 0) moe[row] += acc * gate_scalar[0];
+}
+
 // The router over a chunk. The first version gave one warp one expert and one block eight experts over an
 // eight-row tile; every warp in the block re-read the same eight activation rows, and every expert-group block
 // re-read them again, so a layer moved ~512 MB of activation traffic (L2 bound at ~2.6 TB/s) for a 1 MB matrix:
@@ -1308,6 +1438,30 @@ Decoder::~Decoder() {
     cudaSetDevice(d == 0 ? dev0_ : dev1_);
     cudaFree(meg_experts_[d]);
     meg_experts_[d] = nullptr;
+  }
+  cudaSetDevice(dev0_);
+  for (auto& [splits, pair] : meg_graphs_) {
+    (void)splits;
+    for (int d = 0; d < 2; ++d) {
+      cudaSetDevice(d == 0 ? dev0_ : dev1_);
+      decode_graph_free(&pair[std::size_t(d)]);
+    }
+  }
+  meg_graphs_.clear();
+  for (int d = 0; d < 2; ++d) {
+    cudaSetDevice(d == 0 ? dev0_ : dev1_);
+    if (meg_cap_[d]) {
+      cudaStreamDestroy(meg_cap_[d]);
+      meg_cap_[d] = nullptr;
+    }
+    if (meg_token_dev_[d]) {
+      cudaFree(meg_token_dev_[d]);
+      meg_token_dev_[d] = nullptr;
+    }
+    if (meg_pos_dev_[d]) {
+      cudaFree(meg_pos_dev_[d]);
+      meg_pos_dev_[d] = nullptr;
+    }
   }
   cudaSetDevice(dev0_);
   if (dev1_ != dev0_) {
@@ -1863,6 +2017,10 @@ bool Decoder::init(const TextArena& arena, int max_pos, std::string* error) {
       tp_output_ = arena.mode == PlacementMode::TensorParallelOutput;
       tp_experts_output_ = experts_on_output_axis(arena.mode);
       tp_nocoll_ = std::getenv("QWEN35MOE_TP_NOCOLL") != nullptr;
+      const char* bw_env = std::getenv("QWEN35MOE_TP_BF16_WIRE");
+      tp_bf16_wire_ = !(bw_env && std::string(bw_env) == "0");
+      const char* g_env = std::getenv("QWEN35MOE_GRAPH");
+      meg_use_graph_ = tp_megatron_ && !(g_env && std::string(g_env) == "0");
       build_tp_tables();
       std::fprintf(stderr, "[qwen35moe] tp: %s layout, ring %d floats a round, one stream per card\n",
                    tp_megatron_ ? "megatron (80 rounds)" : (tp_output_ ? "output-axis" : "input-axis"),
@@ -6516,7 +6674,19 @@ bool Decoder::step(int token, int pos, int* next_token, std::string* error) {
       check(cudaSetDevice(dev0_), "drain restore");
     }
     check(cudaSetDevice(dev0_), "set device 0");
-    if (DecodeGraph* graph = graph_for(pos)) {
+    bool meg_graphed = false;
+    if (tp_megatron_) {
+      if (std::array<DecodeGraph, 2>* pair = meg_graph_for(pos)) {
+        std::string why;
+        if (!meg_graph_run(pair, token, pos, &why)) throw std::runtime_error("meg graph replay: " + why);
+        meg_graphed = true;
+      } else {
+        s_ = nullptr;
+        cap_ = nullptr;
+        tp_body(token, pos);
+        primed_ = true;
+      }
+    } else if (DecodeGraph* graph = graph_for(pos)) {
       std::string why;
       // The replay goes to the capture stream, so the readback below has to follow it there rather than on the
       // legacy stream, which shares no ordering with it.
@@ -6551,34 +6721,38 @@ bool Decoder::step(int token, int pos, int* next_token, std::string* error) {
     if (tp_megatron_) {
       const int r0 = tp_lm_head_.out_rows[0];
       const int r1 = tp_lm_head_.out_rows[1];
-      for (int d = 0; d < 2; ++d) {
-        check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "meg argmax dev");
-        check(dense::argmax(acts_[d].logits, d == 0 ? r0 : r1, acts_[d].argmax, acts_[d].argmax_val,
-                            d == 0 ? s_ : s1_),
-              "meg argmax");
+      const cudaStream_t st0 = meg_graphed ? meg_cap_[0] : s_;
+      const cudaStream_t st1 = meg_graphed ? meg_cap_[1] : s1_;
+      if (!meg_graphed) {
+        for (int d = 0; d < 2; ++d) {
+          check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "meg argmax dev");
+          check(dense::argmax(acts_[d].logits, d == 0 ? r0 : r1, acts_[d].argmax, acts_[d].argmax_val,
+                              d == 0 ? st0 : st1),
+                "meg argmax");
+        }
       }
       int idx[2] = {0, 0};
       float val[2] = {-INFINITY, -INFINITY};
       const bool skip_logits = std::getenv("QWEN35MOE_NO_LOGITS_COPY") != nullptr;
       check(cudaSetDevice(dev0_), "meg read0");
-      check(cudaMemcpyAsync(&idx[0], acts_[0].argmax, 4, cudaMemcpyDeviceToHost, s_), "meg idx0");
-      check(cudaMemcpyAsync(&val[0], acts_[0].argmax_val, 4, cudaMemcpyDeviceToHost, s_), "meg val0");
+      check(cudaMemcpyAsync(&idx[0], acts_[0].argmax, 4, cudaMemcpyDeviceToHost, st0), "meg idx0");
+      check(cudaMemcpyAsync(&val[0], acts_[0].argmax_val, 4, cudaMemcpyDeviceToHost, st0), "meg val0");
       if (!skip_logits) {
-        check(cudaMemcpyAsync(logits_host_.data(), acts_[0].logits, std::size_t(r0) * 4, cudaMemcpyDeviceToHost, s_),
+        check(cudaMemcpyAsync(logits_host_.data(), acts_[0].logits, std::size_t(r0) * 4, cudaMemcpyDeviceToHost, st0),
               "meg logits0");
       }
       check(cudaSetDevice(dev1_), "meg read1");
-      check(cudaMemcpyAsync(&idx[1], acts_[1].argmax, 4, cudaMemcpyDeviceToHost, s1_), "meg idx1");
-      check(cudaMemcpyAsync(&val[1], acts_[1].argmax_val, 4, cudaMemcpyDeviceToHost, s1_), "meg val1");
+      check(cudaMemcpyAsync(&idx[1], acts_[1].argmax, 4, cudaMemcpyDeviceToHost, st1), "meg idx1");
+      check(cudaMemcpyAsync(&val[1], acts_[1].argmax_val, 4, cudaMemcpyDeviceToHost, st1), "meg val1");
       if (!skip_logits) {
         check(cudaMemcpyAsync(logits_host_.data() + r0, acts_[1].logits, std::size_t(r1) * 4, cudaMemcpyDeviceToHost,
-                              s1_),
+                              st1),
               "meg logits1");
       }
       check(cudaSetDevice(dev0_), "meg sync0");
-      check(cudaStreamSynchronize(s_), "meg sync0");
+      check(cudaStreamSynchronize(st0), "meg sync0");
       check(cudaSetDevice(dev1_), "meg sync1");
-      check(cudaStreamSynchronize(s1_), "meg sync1");
+      check(cudaStreamSynchronize(st1), "meg sync1");
       check(cudaSetDevice(dev0_), "meg restore");
       index = (val[1] > val[0]) ? (r0 + idx[1]) : idx[0];
     } else {
@@ -7017,7 +7191,12 @@ void Decoder::tp_gemv(int card, const TpMatmul& m, const float* x, float* y, int
 
 void Decoder::tp_gemv_local(int card, const TpMatmul& m, const float* x, float* y, cudaStream_t st) {
   const int rows = m.output ? m.out_rows[card] : m.rows;
+  const int cols = m.span_cols[card];
   if (m.nvfp4()) {
+    if (rows % 8 == 0 && cols % 256 == 0) {
+      check(kernels::nvfp4_gemv_batch({m.w[card], m.s[card], m.scale, x, y, rows, cols, 1}, st), "meg nvfp4");
+      return;
+    }
     quant::Nvfp4GemvArgs g;
     g.w = m.w[card];
     g.scales = m.s[card];
@@ -7025,8 +7204,12 @@ void Decoder::tp_gemv_local(int card, const TpMatmul& m, const float* x, float* 
     g.x = x;
     g.y = y;
     g.rows = rows;
-    g.cols = m.span_cols[card];
+    g.cols = cols;
     check(quant::nvfp4_gemv(g, st), "meg matmul");
+    return;
+  }
+  if (rows % 8 == 0 && cols % 256 == 0) {
+    check(kernels::fp8_gemv_batch({m.w[card], m.scale, x, y, rows, cols, 1}, st), "meg fp8");
     return;
   }
   quant::Fp8GemvArgs g;
@@ -7035,7 +7218,7 @@ void Decoder::tp_gemv_local(int card, const TpMatmul& m, const float* x, float* 
   g.x = x;
   g.y = y;
   g.rows = rows;
-  g.cols = m.span_cols[card];
+  g.cols = cols;
   check(quant::fp8_gemv(g, st), "meg matmul");
 }
 
@@ -7801,6 +7984,317 @@ void Decoder::tp_body(int token, int pos) {
     std::fflush(stderr);
   }
 }
+// ---- dual-card CUDA graphs for True Megatron TP decode -----------------------------------------------------
+//
+// Each card's 40-layer forward pass + 80 ExchangeRing::post_sum rounds + vocab-split lm_head + argmax is
+// captured independently on its own non-blocking stream `meg_cap_[d]`. Cross-card ordering lives in the mapped
+// host ring flags inside the kernels, so both graphs replay concurrently with zero host launch overhead.
+void Decoder::meg_enqueue_card(int d, int pos, cudaStream_t st, DecodeGraphCapture* cap) {
+  const Acts& a = acts_[d];
+  check(embedding_row_dev(tp_embed_[d], meg_token_dev_[d], a.x, HIDDEN, st), "meg graph embed");
+  const bool skip_attn = std::getenv("QWEN35MOE_SKIP_ATTN") != nullptr;
+  const bool skip_moe = std::getenv("QWEN35MOE_SKIP_MOE") != nullptr;
+  const bool fused_ring = !skip_attn && !skip_moe && !tp_nocoll_;
+  constexpr int kHalfConv = LIN_CONV_DIM / 2;
+  constexpr int kHalfVH = LIN_VALUE_HEADS / 2;
+  constexpr int kHalfKH = LIN_KEY_HEADS / 2;
+  constexpr int kHalfK = LIN_KEY_DIM_TOT / 2;
+  constexpr int kPerCard = HEADS / 2;
+  constexpr int kHalfInter = MOE_INTER / 2;
+  const int splits = splits_at(pos);
+  int lin_slot = 0;
+  check(dense::rms_norm(a.x, tp_layers_[0].input_norm[d], a.h, HIDDEN, EPS, st), "meg graph input norm 0");
+  for (int l = 0; l < LAYERS; ++l) {
+    const TpLayer& t = tp_layers_[l];
+    if (!fused_ring && l > 0) {
+      check(dense::rms_norm(a.x, t.input_norm[d], a.h, HIDDEN, EPS, st), "meg graph input norm");
+    }
+    if (is_full_layer(l) && skip_attn) {
+      check(cudaMemsetAsync(a.y, 0, std::size_t(HIDDEN) * 4, st), "meg graph skip attn");
+    } else if (is_full_layer(l)) {
+      const KvBands& bands = kv_bands_[l / FULL_ATTENTION_INTERVAL];
+      const KvBand& band = bands.bands[d];
+      tp_gemv_local(d, t.q_proj, a.h, a.qgate, st);
+      tp_gemv_local(d, t.k_proj, a.h, a.k + std::size_t(d) * HEAD_DIM, st);
+      tp_gemv_local(d, t.v_proj, a.h, a.v + std::size_t(d) * HEAD_DIM, st);
+      attn::SplitQGateArgs split;
+      split.qgate = a.qgate;
+      split.q = a.q_attn + std::size_t(d) * kPerCard * HEAD_DIM;
+      split.gate = a.gate_attn + std::size_t(d) * kPerCard * HEAD_DIM;
+      split.heads = kPerCard;
+      split.head_dim = HEAD_DIM;
+      check(attn::split_q_gate(split, st), "meg graph split q gate");
+
+      attn::NormRopeArgs rope;
+      rope.q = a.q_attn + std::size_t(d) * kPerCard * HEAD_DIM;
+      rope.k = a.k + std::size_t(d) * HEAD_DIM;
+      rope.q_weight = t.q_norm[d];
+      rope.k_weight = t.k_norm[d];
+      rope.pos = pos;
+      rope.eps = EPS;
+      rope.q_heads = kPerCard;
+      rope.kv_heads = 1;
+      cap->begin(st);
+      check(attn::qk_norm_rope(rope, st), "meg graph qk norm rope");
+      cap->end(st, &rope, sizeof(rope), offsetof(attn::NormRopeArgs, pos), nullptr, 1);
+
+      attn::DecodeAttnArgs dec;
+      dec.q = a.q_attn;
+      dec.k_new = a.k;
+      dec.v_new = a.v;
+      dec.k_cache = band.k;
+      dec.v_cache = band.v;
+      dec.kv_type_k = kv_type_k_;
+      dec.kv_type_v = kv_type_v_;
+      dec.impl = attn_step_mma_ ? attn::kAttnMma : attn::kAttnFfma;
+      dec.out = a.attn;
+      dec.pos = pos;
+      dec.max_pos = bands.max_pos;
+      dec.pos_begin = band.pos_begin;
+      dec.pos_end = band.pos_end;
+      dec.kv_heads = 1;
+      dec.kv_head_base = d;
+      dec.head_begin = d * kPerCard;
+      dec.head_count = kPerCard;
+      dec.partial = tp_kv_partial_[d];
+      dec.splits = splits;
+      dec.col_begin = 0;
+      cap->begin(st);
+      check(attn::decode_kv_store(dec, st), "meg graph kv store");
+      cap->end(st, &dec, sizeof(dec), offsetof(attn::DecodeAttnArgs, pos), nullptr, 1);
+      cap->begin(st);
+      check(attn::decode_split(dec, splits, st), "meg graph attn split");
+      cap->end(st, &dec, sizeof(dec), offsetof(attn::DecodeAttnArgs, pos), nullptr, 1);
+      check(attn::decode_combine(dec, st), "meg graph attn combine");
+
+      attn::OutputGateArgs gate;
+      gate.x = a.attn + std::size_t(d) * kPerCard * HEAD_DIM;
+      gate.gate = a.gate_attn + std::size_t(d) * kPerCard * HEAD_DIM;
+      gate.count = kPerCard * HEAD_DIM;
+      check(attn::output_gate(gate, st), "meg graph output gate");
+      tp_gemv_local(d, t.o_proj, a.attn + std::size_t(d) * kPerCard * HEAD_DIM, tp_stage_[d][kTpSmall], st);
+      if (fused_ring) {
+        check(tp_ring_.post_sum_add_rmsnorm(d, 0, tp_stage_[d][kTpSmall], a.x, t.post_norm[d], a.h2, HIDDEN, EPS, st),
+              "meg graph sum+add+norm");
+      } else if (!tp_nocoll_) {
+        check(tp_ring_.post_sum(d, 0, tp_stage_[d][kTpSmall], tp_stage_[d][kTpSmall], HIDDEN, st), "meg graph sum");
+      }
+    } else {
+      const int slot = lin_slot++;
+      tp_gemv_local(d, t.in_qkv, a.h, a.qkv, st);
+      tp_gemv_local(d, t.in_z, a.h, a.z, st);
+      meg_gdn_ab_gates_kernel<<<kHalfVH, 256, 0, st>>>(reinterpret_cast<const __nv_bfloat16*>(t.in_a[d]),
+                                                       reinterpret_cast<const __nv_bfloat16*>(t.in_b[d]), a.h,
+                                                       t.dt_bias[d], t.a_log[d], a.beta, a.g);
+      check(cudaGetLastError(), "meg graph ab gates");
+      float* conv_hist = a.conv_state + std::size_t(slot) * (CONV_K - 1) * LIN_CONV_DIM;
+      gdn::ConvStepArgs conv;
+      conv.x = a.qkv;
+      conv.weight = t.conv_w[d];
+      conv.history = conv_hist;
+      conv.y = a.qkv2;
+      conv.conv_dim = kHalfConv;
+      check(gdn::conv_silu_step(conv, st), "meg graph conv");
+      const float* q_ptr = a.qkv2;
+      const float* k_ptr = a.qkv2 + kHalfK;
+      const float* v_ptr = a.qkv2 + 2 * kHalfK;
+      if (grouped_qkv_) {
+        gdn::GatherQkvArgs g;
+        g.qkv = a.qkv2;
+        g.q = a.q_lin;
+        g.k = a.k_lin;
+        g.v = a.v_lin;
+        g.key_heads = kHalfKH;
+        g.key_dim = LIN_KEY_DIM;
+        g.value_heads = kHalfVH;
+        g.value_dim = LIN_VALUE_DIM;
+        check(gdn::gather_qkv_grouped(g, st), "meg graph gather qkv");
+        q_ptr = a.q_lin;
+        k_ptr = a.k_lin;
+        v_ptr = a.v_lin;
+      }
+      gdn::GdnStepArgs step;
+      step.q = q_ptr;
+      step.k = k_ptr;
+      step.v = v_ptr;
+      step.beta = a.beta;
+      step.g = a.g;
+      step.state = a.gdn_state + std::size_t(slot) * LIN_VALUE_HEADS * LIN_KEY_DIM * LIN_VALUE_DIM;
+      step.out = a.gout;
+      step.v_heads = kHalfVH;
+      check(gdn::gdn_recurrent_step(step, st), "meg graph gdn step");
+      gdn::GatedNormArgs norm;
+      norm.x = a.gout;
+      norm.z = a.z;
+      norm.weight = t.gdn_norm[d];
+      norm.v_heads = kHalfVH;
+      norm.v_dim = LIN_VALUE_DIM;
+      norm.eps = EPS;
+      check(gdn::gated_norm(norm, st), "meg graph gdn norm");
+      tp_gemv_local(d, t.out_proj, a.gout, tp_stage_[d][kTpSmall], st);
+      if (fused_ring) {
+        check(tp_ring_.post_sum_add_rmsnorm(d, 0, tp_stage_[d][kTpSmall], a.x, t.post_norm[d], a.h2, HIDDEN, EPS, st),
+              "meg graph sum+add+norm");
+      } else if (!tp_nocoll_) {
+        check(tp_ring_.post_sum(d, 0, tp_stage_[d][kTpSmall], tp_stage_[d][kTpSmall], HIDDEN, st), "meg graph sum");
+      }
+    }
+    if (!fused_ring) {
+      check(attn::axpy(a.x, a.y, 1.0f, HIDDEN, st), "meg graph residual");
+      check(dense::rms_norm(a.x, t.post_norm[d], a.h2, HIDDEN, EPS, st), "meg graph post norm");
+    }
+    if (!skip_moe) {
+      attn::RouterArgs router;
+      router.weight = reinterpret_cast<const __nv_bfloat16*>(t.router[d]);
+      router.x = a.h2;
+      router.ids = a.ids;
+      router.weights = a.weights;
+      router.logits = a.router_logits;
+      check(attn::route(router, st), "meg graph router");
+      float* stage = tp_stage_[d][kTpAttention];
+      const TpExpertBlock& b = t.experts[d];
+      SplitExpertArgs ea;
+      ea.w_base = b.base;
+      ea.stride = b.stride;
+      ea.gate_w = b.gate_w;
+      ea.up_w = b.up_w;
+      ea.down_w = b.down_w;
+      ea.gate_s = b.gate_s;
+      ea.up_s = b.up_s;
+      ea.down_s = b.down_s;
+      ea.scale2 = a.scale2 + std::size_t(l) * EXPERTS * 3;
+      ea.x = a.h2;
+      ea.ids = a.ids;
+      ea.weights = a.weights;
+      ea.gate = stage;
+      ea.up = stage + TOP_K * kHalfInter;
+      ea.cols = HIDDEN;
+      ea.row_begin = b.row_begin;
+      ea.row_count = kHalfInter;
+      ea.fuse_silu = true;
+      const int groups = (kHalfInter + kGateUpRowsPerBlock - 1) / kGateUpRowsPerBlock;
+      split_gate_up_kernel<<<TOP_K * groups, kExpertThreads, 0, st>>>(ea);
+      check(cudaGetLastError(), "meg graph expert gate/up+silu");
+      ea.h = stage;
+      ea.h_stride = kHalfInter;
+      ea.h_begin = 0;
+      ea.down = a.moe;
+      ea.cols = kHalfInter;
+      ea.down_begin = 0;
+      ea.down_count = HIDDEN;
+      split_down_kernel<<<HIDDEN / kDownRowsPerBlock, kExpertThreads, 0, st>>>(ea);
+      check(cudaGetLastError(), "meg graph expert down");
+
+      meg_shared_gate_up_kernel<<<65, 128, 0, st>>>(t.shared_gate.w[d], t.shared_gate.s[d], t.shared_gate.scale,
+                                                    t.shared_up.w[d], t.shared_up.s[d], t.shared_up.scale,
+                                                    t.shared_gate_w[d], a.h2, a.sh, a.su);
+      meg_shared_down_add_kernel<<<512, 128, 0, st>>>(t.shared_down.w[d], t.shared_down.s[d], t.shared_down.scale,
+                                                      a.sh, a.su, a.moe);
+      check(cudaGetLastError(), "meg graph shared fused");
+      if (fused_ring) {
+        const float* next_nw = (l + 1 < LAYERS) ? tp_layers_[l + 1].input_norm[d] : tp_final_norm_[d];
+        check(tp_ring_.post_sum_add_rmsnorm(d, 0, a.moe, a.x, next_nw, a.h, HIDDEN, EPS, st),
+              "meg graph moe sum+add+norm");
+      } else if (!tp_nocoll_) {
+        check(tp_ring_.post_sum(d, 0, a.moe, a.moe, HIDDEN, st), "meg graph moe sum");
+      }
+    } else {
+      check(cudaMemsetAsync(a.moe, 0, std::size_t(HIDDEN) * 4, st), "meg graph skip moe");
+    }
+    if (!fused_ring) {
+      check(attn::axpy(a.x, a.moe, 1.0f, HIDDEN, st), "meg graph moe residual");
+    }
+  }
+  if (!fused_ring) {
+    check(dense::rms_norm(a.x, tp_final_norm_[d], a.h, HIDDEN, EPS, st), "meg graph final norm");
+  }
+  check(kernels::nvfp4_gemv_batch({tp_lm_head_.w[d], tp_lm_head_.s[d], tp_lm_head_.scale, a.h, a.logits,
+                                   tp_lm_head_.out_rows[d], HIDDEN, 1},
+                                  st),
+        "meg graph lm_head");
+  check(dense::argmax(a.logits, tp_lm_head_.out_rows[d], a.argmax, a.argmax_val, st), "meg graph argmax");
+}
+
+std::array<DecodeGraph, 2>* Decoder::meg_graph_for(int pos) {
+  if (!meg_use_graph_ || !primed_ || route_log_on_) return nullptr;
+  const int splits = splits_at(pos);
+  const auto hit = meg_graphs_.find(splits);
+  if (hit != meg_graphs_.end()) return &hit->second;
+  try {
+    for (int d = 0; d < 2; ++d) {
+      check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "meg graph prep dev");
+      if (!meg_cap_[d]) check(cudaStreamCreateWithFlags(&meg_cap_[d], cudaStreamNonBlocking), "meg cap stream");
+      if (!meg_token_dev_[d]) meg_token_dev_[d] = static_cast<int*>(alloc(4));
+      if (!meg_pos_dev_[d]) meg_pos_dev_[d] = static_cast<int*>(alloc(4));
+    }
+    auto& pair = meg_graphs_[splits];
+    for (int d = 0; d < 2; ++d) {
+      DecodeGraph& g = pair[std::size_t(d)];
+      check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "meg graph cap dev");
+      g.splits = splits;
+      g.stream = meg_cap_[d];
+      DecodeGraphCapture cap;
+      check(cudaStreamBeginCapture(meg_cap_[d], cudaStreamCaptureModeThreadLocal), "meg begin capture");
+      cudaGraph_t gr = nullptr;
+      try {
+        meg_enqueue_card(d, pos, meg_cap_[d], &cap);
+      } catch (...) {
+        if (cudaStreamEndCapture(meg_cap_[d], &gr) == cudaSuccess && gr) cudaGraphDestroy(gr);
+        throw;
+      }
+      check(cudaStreamEndCapture(meg_cap_[d], &gr), "meg end capture");
+      g.graph = gr;
+      check(cudaGraphInstantiate(&g.exec, gr, 0), "meg instantiate graph");
+      g.pos_nodes = cap.take_pos_nodes();
+      g.stats.pos_nodes = int(g.pos_nodes.size());
+      check(cudaGraphUpload(g.exec, meg_cap_[d]), "meg upload graph");
+    }
+    check(cudaSetDevice(dev0_), "meg graph restore");
+    std::fprintf(stderr, "[qwen35moe] megatron dual-card graph captured: splits=%d pos=%d (%d+%d pos-patched nodes)\n",
+                 splits, pos, pair[0].stats.pos_nodes, pair[1].stats.pos_nodes);
+    std::fflush(stderr);
+    return &pair;
+  } catch (const std::exception& e) {
+    for (int d = 0; d < 2; ++d) {
+      cudaSetDevice(d == 0 ? dev0_ : dev1_);
+      decode_graph_free(&meg_graphs_[splits][std::size_t(d)]);
+    }
+    meg_graphs_.erase(splits);
+    cudaSetDevice(dev0_);
+    meg_use_graph_ = false;
+    std::fprintf(stderr, "[qwen35moe] megatron dual-card graph off, stepping eagerly: %s\n", e.what());
+    std::fflush(stderr);
+    return nullptr;
+  }
+}
+
+bool Decoder::meg_graph_run(std::array<DecodeGraph, 2>* pair, int token, int pos, std::string* error) {
+  try {
+    for (int d = 0; d < 2; ++d) {
+      DecodeGraph& g = (*pair)[std::size_t(d)];
+      check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "meg run prep dev");
+      for (auto& node : g.pos_nodes) {
+        std::memcpy(node.bytes.data() + node.offset, &pos, sizeof(pos));
+        void* kp[4] = {node.bytes.data(), nullptr, nullptr, nullptr};
+        for (std::size_t k = 0; k < node.extra.size() && k + 1 < 4; ++k) kp[k + 1] = node.extra[k];
+        cudaKernelNodeParams p = node.params;
+        p.kernelParams = kp;
+        p.extra = nullptr;
+        check(cudaGraphExecKernelNodeSetParams(g.exec, node.node, &p), "meg patch pos");
+      }
+      check(set_step_inputs(token, pos, meg_token_dev_[d], meg_pos_dev_[d], meg_cap_[d]), "meg stage inputs");
+    }
+    check(cudaSetDevice(dev0_), "meg launch dev0");
+    check(cudaGraphLaunch((*pair)[0].exec, meg_cap_[0]), "meg launch 0");
+    check(cudaSetDevice(dev1_), "meg launch dev1");
+    check(cudaGraphLaunch((*pair)[1].exec, meg_cap_[1]), "meg launch 1");
+    check(cudaSetDevice(dev0_), "meg launch restore");
+    return true;
+  } catch (const std::exception& e) {
+    if (error) *error = e.what();
+    return false;
+  }
+}
 
 void Decoder::tp_batch_serial(const int* ids, int n, int pos, int* next_tokens) {
   // The output-axis layout keeps whole output rows per span, so a round gathers instead of summing and the
@@ -7980,9 +8474,13 @@ void Decoder::tp_batch_round(float* const block[2], int floats) {
     throw std::runtime_error("tp batch round: " + std::to_string(floats) + " floats over the ring's " +
                              std::to_string(tp_ring_.cols()));
   }
+  const bool bf16 = tp_megatron_ && tp_bf16_wire_ && floats >= 32 * HIDDEN;
   for (int d = 0; d < 2; ++d) {
     check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "tp batch round device");
-    check(tp_ring_.post_sum(d, 0, block[d], block[d], floats, d == 0 ? s_ : s1_), "tp batch sum");
+    const cudaStream_t st = d == 0 ? s_ : s1_;
+    check(bf16 ? tp_ring_.post_sum_bf16(d, 0, block[d], block[d], floats, st)
+               : tp_ring_.post_sum(d, 0, block[d], block[d], floats, st),
+          "tp batch sum");
   }
   check(cudaSetDevice(dev0_), "tp batch round device");
   ++tp_collectives_;

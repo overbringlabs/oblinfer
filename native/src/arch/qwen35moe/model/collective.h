@@ -307,6 +307,13 @@ class ExchangeRing {
   // peer's fill, reads it out of host memory and adds it into `acc` (`acc` may be `partial`). One launch per
   // card per round, and the cheapest form when the local result is a device block rather than an epilogue.
   cudaError_t post_sum(int card, int slot, const float* partial, float* acc, int n, cudaStream_t stream);
+  // Half-width wire variant of post_sum: packs partials as bf16 (16-byte uint4 stores/loads over PCIe) and
+  // accumulates into fp32 `acc`. Halves prefill PCIe wire traffic on large payloads.
+  cudaError_t post_sum_bf16(int card, int slot, const float* partial, float* acc, int n, cudaStream_t stream);
+  // Fused decode allreduce + residual add + RMSNorm: x += (partial + peer), norm_out = rms_norm(x, norm_w, eps).
+  // Requires n == 2048 (single 1024-thread block, 2 floats/thread); kills two downstream kernel launches per round.
+  cudaError_t post_sum_add_rmsnorm(int card, int slot, const float* partial, float* x, const float* norm_w,
+                                   float* norm_out, int n, float eps, cudaStream_t stream);
   cudaError_t post_gather(int card, int slot, const float* own, const GatherShape& shape, float* out,
                           cudaStream_t stream);
   // The same round for a payload that is `groups` intervals of `stride` floats: this card holds [groups] blocks of

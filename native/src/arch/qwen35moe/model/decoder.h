@@ -1016,6 +1016,15 @@ class Decoder {
   bool tp_megatron_ = false;
   float* argmax_val_dev_ = nullptr;
   void megatron_ensure_experts();
+  bool tp_bf16_wire_ = true;  // QWEN35MOE_TP_BF16_WIRE=0 keeps fp32 wire on prefill chunks
+  bool meg_use_graph_ = true;  // QWEN35MOE_GRAPH=0 disables Megatron dual-card decode graphs
+  cudaStream_t meg_cap_[2] = {nullptr, nullptr};
+  int* meg_token_dev_[2] = {nullptr, nullptr};
+  int* meg_pos_dev_[2] = {nullptr, nullptr};
+  std::unordered_map<int, std::array<DecodeGraph, 2>> meg_graphs_;
+  void meg_enqueue_card(int d, int pos, cudaStream_t st, DecodeGraphCapture* cap);
+  std::array<DecodeGraph, 2>* meg_graph_for(int pos);
+  bool meg_graph_run(std::array<DecodeGraph, 2>* pair, int token, int pos, std::string* error);
   TpLayer tp_layers_[LAYERS];
   Acts acts_[2];                       // [0] aliases the members below, [1] exists only under tp
   float* tp_stage_[2][4] = {};         // [span][width bucket]: the block a round moves, summed or gathered in it
