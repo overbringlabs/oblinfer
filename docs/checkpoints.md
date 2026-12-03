@@ -25,7 +25,7 @@ repo that has not been inspected at all; its rows carry no size or precision cla
 | `thinkingmachines/Inkling-2-Mini` | base model, rev `c9d028302cd0`; `Inkling2LoopForConditionalGeneration`, packed experts (1244 tensors) | 20.16 GB, 2 shards | 24 looped layers, 128 experts top-8, hidden 2304; vision 422 tensors | DSpark via `mtp.safetensors` | verified |
 | `satellitedown/Inkling-2-Mini-abliterated-ingine` | abliterated checkpoint served today, pinned at `cea73d6` in `runtime-manifest.json` | 20.2 GB | same | `mtp.safetensors` 0.64 GB | **running** |
 
-## `arch/qwen35moe` — first target
+## `arch/qwen35moe` — running
 
 | Checkpoint | What | Size | Precision / KV | Spec | Status |
 |---|---|---|---|---|---|
@@ -51,7 +51,7 @@ Fit on the two-16 GB Blackwell profile (2× RTX 5070 Ti, PCIe 5.0 x8/x8, no P2P)
 262,144 = 10 layers × 2 KV heads × 256 × 2 × 1 B. Two 16 GB cards hold it with ~5 GB for
 workspaces; one 32 GB card holds it comfortably.
 
-## `arch/qwen38` — scaffold
+## `arch/qwen38` — running
 
 | Checkpoint | What | Size | Precision / KV | Spec | Status |
 |---|---|---|---|---|---|
@@ -69,7 +69,7 @@ DaisyRose ships no FP8 KV calibration, so FP8 KV there is our choice rather than
 Qwen3.5-9B and Qwen3.5-4B stay only as build shapes (`Shape9`, `Shape4`). They are de-emphasized:
 no NVFP4 checkpoint with MTP from a publisher we trust.
 
-## `arch/nemotron_h` — scaffold
+## `arch/nemotron_h` — kernels in development
 
 | Checkpoint | What | Size | Precision / KV | Spec | Status |
 |---|---|---|---|---|---|
@@ -81,12 +81,12 @@ Shape per `docs/arch/nemotron-lightning-30b-a3b.config.json`: 52 layers (23 Mamb
 The config says **one** nextn layer; the earlier note of two physical MTP layers came from the pack
 README and is wrong. Experts ship per expert: 17,920 expert tensors (`backbone.layers.*.mixer.*`).
 
-## Later
+## Later / in development
 
 | Checkpoint | What | Shape | Why not now |
 |---|---|---|---|
 | `RadixArk/Muse-Glimmer-NVFP4` | `MuseGlimmerForConditionalGeneration`, dense + vision | 52 layers (39 sliding-2048 + 13 full), hidden 6656, 32/2 heads, MLP 19968, vocab 202048, 131,072 ctx, untied | needs sliding-window attention and soft-capped logits; ~25B dense, no experts |
-| `LiquidAI/LFM3-1.7B-NVFP4` | `Lfm3ForCausalLM` | 24 layers (conv k=7, sliding-256, full every 4th), hidden 2048, 16/4 heads, 262,144 ctx | short-conv + sliding-window kernels; small win |
+| `LiquidAI/LFM3-1.7B-NVFP4` | `Lfm3ForCausalLM` | 24 layers (conv k=7, sliding-256, full every 4th), hidden 2048, 16/4 heads, 262,144 ctx | in development — pack GO 2026-12-02 (D-20261202-02): GGUF-first Q8_0+NVFP4, short-conv + sliding-window kernels landing |
 
 ## Verification state
 

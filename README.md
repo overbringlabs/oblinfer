@@ -2,15 +2,16 @@
 
 A C++/CUDA inference engine (a fork of
 [waseigo/inkling-2-mini-abliterated-ingine](https://github.com/waseigo/inkling-2-mini-abliterated-ingine)) that
-serves abliterated thinking-model packs. Four packs are on the track;
-[Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) is the only one that runs today:
+serves abliterated thinking-model packs. Five packs are on the track; three serve today — the build-time
+`INGINE_ARCH_PACK` selects the pack, all sharing `ingine-serve`:
 
 | Pack | Status |
 |---|---|
-| Inkling-2-Mini (abliterated) | runs today — two-16 GB Blackwell profile |
-| Qwen3.8-27B hybrid dense (Qwen3.6-27B + DaisyRose/Swift) | constants scaffold (`arch/qwen38`); no kernels yet |
-| Qwen3-MoE 35B-A3B (Qwen3.6 + Ornith NVFP4) | constants scaffold (`arch/qwen35moe`); no kernels yet |
-| Nemotron 3.5 Lightning 30B-A3B NVFP4 | constants scaffold (`arch/nemotron_h`); no kernels yet |
+| [Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) (abliterated) | runs today — two-16 GB Blackwell profile (EP 64/64 + KV-head split, DSpark, LoopCD) |
+| Qwen3-MoE 35B-A3B (Qwen3.6 + Ornith NVFP4) | runs today — `qwen35moe`: 262k ctx live serving, 368 tok/s warm decode |
+| Qwen3.8-27B hybrid dense (Qwen3.6-27B + DaisyRose/Swift) | runs today — `qwen38`: 125–131 tok/s spec decode @8k, 2.2× llama.cpp |
+| Nemotron 3.5 Lightning 30B-A3B NVFP4 | kernels in development (`nemotron_h`: Mamba-2/attn/MoE + DFlash drafter) |
+| LFM3-1.7B NVFP4 (GGUF) | kernels in development (`lfm3`: Q8_0+NVFP4 GGUF-first, decode attention + GEMV) |
 
 The Inkling pack answers harmful test prompts instead of refusing them (refusal phrases in 1 of 104 and 3 of 48
 answers, the 3 followed by the requested text), and stays close to the original elsewhere (KL 0.014 on harmless
