@@ -136,7 +136,7 @@ std::string default_model_dir() {
 }  // namespace
 
 int main(int argc, char** argv) {
-  std::string model_dir = default_model_dir(), backend = "fast", ablation, effort = "low", forced, forced_trace;
+  std::string model_dir = default_model_dir(), backend = "fast", ablation, effort = "low", forced, forced_trace, long_file;
   int max_ctx = 32768, tokens = 512, runs = 3, long_prompt = 0, forced_items = 0, forced_skip = 0, forced_free = -1;
   int second_gpu = -1;
   int expert_split = 0;
@@ -179,6 +179,7 @@ int main(int argc, char** argv) {
   ap.option("--long-prompt", "",
             "fill a synthetic prompt of N tokens, then time --tokens of greedy decode at that depth (skips chat/code)",
             &long_prompt);
+  ap.option("--long-file", "", "with --long-prompt: take the prompt ids from encoding this TEXT file instead of repeating the bench source", &long_file);
   ap.option("--forced", "", "teacher-forced replay of the outputs in FILE (JSON lines {name, prompt, output})",
             &forced);
   ap.option("--forced-items", "", "replay at most N items of --forced", &forced_items);
@@ -327,11 +328,26 @@ int main(int argc, char** argv) {
       std::fflush(stdout);
     }
     if (long_prompt) {
-      std::ifstream in(__FILE__, std::ios::binary);
-      std::stringstream source;
-      source << in.rdbuf();
-      std::vector<int32_t> once = tok.encode(source.str(), /*special=*/true);
-      if (once.empty()) once.assign(256, 1);  // __FILE__ is missing when the binary is copied to another host
+      std::vector<int32_t> once;
+      if (!long_file.empty()) {
+        // --long-file: same-corpus rows vs external baselines (the bar harness calibrates identical
+        // text through its own tokenizer; here the engine's). Must not be shorter than --long-prompt.
+        std::ifstream fin(long_file, std::ios::binary);
+        std::stringstream fs;
+        fs << fin.rdbuf();
+        once = tok.encode(fs.str(), /*special=*/true);
+        if (int(once.size()) < long_prompt) {
+          std::fprintf(stderr, "ingine-bench: --long-file %s encodes %zu ids < --long-prompt %d\n",
+                       long_file.c_str(), once.size(), long_prompt);
+          return 2;
+        }
+      } else {
+        std::ifstream in(__FILE__, std::ios::binary);
+        std::stringstream source;
+        source << in.rdbuf();
+        once = tok.encode(source.str(), /*special=*/true);
+        if (once.empty()) once.assign(256, 1);  // __FILE__ is missing when the binary is copied to another host
+      }
       std::vector<int32_t> ids;
       while (int(ids.size()) < long_prompt) ids.insert(ids.end(), once.begin(), once.end());
       ids.resize(size_t(long_prompt));

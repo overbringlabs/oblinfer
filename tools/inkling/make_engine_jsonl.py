@@ -32,6 +32,9 @@ def build_corpus_text():
 cal = json.load(open(os.environ.get("BAR_OUT", "/home/tisaak/inkling-bar") + "/calib.json"))
 corpus = build_corpus_text()
 out = os.environ.get("BAR_OUT", "/home/tisaak/inkling-bar") + "/engine_rows.jsonl"
+# same-text prefix files for ingine-bench --long-file (the bar harness calibrated these offsets)
+for key in ("p8k", "p117k", "p250k"):
+    open(f"{os.path.dirname(out)}/{key}.txt", "w").write(corpus[:cal[key]["end"]])
 filler = ("The benchmark harness records timings per turn and the replay loop keeps the slot "
           "state stable across the window while the router prefers resident experts. ") * 2
 with open(out, "w") as f:
