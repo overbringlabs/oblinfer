@@ -42,6 +42,12 @@ question: What is pending
 | **inkling decode verdict** | 🟡 | Decode at the memory wall (93.7 vs ~106 floor). DSpark +77% @8k, 0% @250k, and not bitwise-plain. Isaak decides: keep DSpark at depth, or plain when ctx > 128k. | `reviews/20261203_inkling-decode-acceptance.md` |
 | **inkling pp strikes** | ✅ | Executed 2026-12-03: compact return +17.4% pp @250k, KV 4/8 +5.6%, combined 2722→3336. ids bitwise for compaction. llama bar 2354 @3072 (engine 1.6×). | `reviews/20261203_inkling-pp-strikes-adversarial.md` |
 
+## Rebrand migration (e7833e5, 2026-12-04)
+
+| **Config + env rename per box** | ⚪ | At next serve start: `~/.config/ingine` → `oblinfer`, `INGINE_*` exports → `OBLINFER_*`, `~/.local/bin/ingine` symlink, systemd unit `inkling-ingine`, stale `50-ingine` NVIDIA profile file. | `todo/20261204_rebrand-config-env-migration.md` |
+| **Build caches + llama-swap paths** | ⚪ | Before any bench/serve from an old tree: reconfigure every `native/build-*` (incl. supra mirrors), repoint llama-swap launch paths `ingine-serve` → `oblinfer`, delete stale old-name binaries. | `todo/20261204_rebrand-build-cache-llamaswap.md` |
+| **qwen3vl WIP still old-brand** | 🟡 | vision-impl's untracked `src/vision/qwen3vl/**` sources say `ingine::`/`ingine_*` targets; will not compile against the renamed libs — theirs to fix at next commit (collision discipline). | `todo/20261204_qwen3vl-old-brand.md` |
+
 ## Phase B of the speed push (2026-11-26)
 
 Ordered. Each row names its prerequisite; none is free to start out of order.
