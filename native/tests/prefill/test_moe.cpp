@@ -94,7 +94,7 @@ bool run(Rng& rng, int fmt, int T) {
                     fmt == 0 ? f2.get() : nullptr};
 
   pk::moe_topk(d_logits.get(), d_bias.get(), T, d_idx.get(), d_wts.get(), counts.get(), nullptr);
-  pk::moe_route(d_idx.get(), T, wk, nullptr);
+  pk::moe_route(d_idx.get(), T, wk, 0, nullptr);
   pk::moe_gate_up(ex, reinterpret_cast<const __nv_bfloat16*>(d_x.get()), T, wk,
                   reinterpret_cast<__nv_bfloat16*>(act.get()), nullptr);
   pk::moe_down(ex, reinterpret_cast<const __nv_bfloat16*>(act.get()), T, wk,
@@ -217,6 +217,71 @@ bool run(Rng& rng, int fmt, int T) {
   return ok;
 }
 
+// 64/64 compact return: the second shard's owned pairs (experts >= split) travel contiguously and are
+// scattered back by pair_dst. It must equal the full-row merge path, bit for bit.
+bool run_compact(Rng& rng, int fmt, int T) {
+  std::printf("-- compact %s, T=%d\n", fmt == 0 ? "NVFP4" : "MXFP8", T);
+  const int split = 5;  // experts [5, 10) play the second device's shard
+  const Mat w13 = make_mat(rng, fmt, 2 * I, H), w2 = make_mat(rng, fmt, H, I);
+  std::vector<float> logits(size_t(T) * E), bias(E);
+  for (auto& x : logits) x = float(rng.normal() * 2);
+  for (int e = 0; e < E; ++e) bias[e] = e < kAlloc ? float(rng.uniform(-0.1, 0.1)) : -1e30f;
+  std::vector<uint16_t> x(size_t(T) * H);
+  for (auto& v : x) v = bf16_bits(float(rng.normal()));
+
+  DeviceArray<float> d_logits(logits), d_bias(bias), d_wts(size_t(T) * TOPK);
+  DeviceArray<int> d_idx(size_t(T) * TOPK), counts(E), tiles_n(1), pair_token(size_t(T) * TOPK),
+      pair_dst(size_t(T) * TOPK), offs(1);
+  DeviceArray<int4> tiles(pk::moe_tiles_capacity(T));
+  DeviceArray<uint8_t> c13(w13.codes), s13(w13.scales), c2(w2.codes), s2(w2.scales);
+  DeviceArray<float> f13(fmt == 0 ? w13.factor : std::vector<float>(1)), f2(fmt == 0 ? w2.factor : std::vector<float>(1));
+  DeviceArray<uint16_t> d_x(x), act(size_t(T) * TOPK * I), down_ref(size_t(T) * TOPK * H),
+      down_shard(size_t(T) * TOPK * H), down_compact(size_t(T) * TOPK * H);
+  pk::MoeWork wk{counts.get(), tiles_n.get(), tiles.get(), pair_token.get(), pair_dst.get(), offs.get()};
+  const pk::MoeExperts all{fmt, 0, pk::kExperts, c13.get(), s13.get(), fmt == 0 ? f13.get() : nullptr, c2.get(),
+                           s2.get(), fmt == 0 ? f2.get() : nullptr};
+  // MoeExperts holds the shard's own rows starting at its first expert (the loader's view).
+  const size_t code_off = size_t(split) * size_t(H) * size_t(I) / (fmt == 0 ? 2 : 1);
+  const size_t scale_off = size_t(split) * size_t(H) * size_t(I) / (fmt == 0 ? 16 : 32);
+  const pk::MoeExperts shard{fmt, split, kAlloc - split, c2.get() + code_off, s2.get() + scale_off,
+                             fmt == 0 ? f2.get() + split : nullptr,
+                             c2.get() + code_off, s2.get() + scale_off,
+                             fmt == 0 ? f2.get() + split : nullptr};
+
+  pk::moe_topk(d_logits.get(), d_bias.get(), T, d_idx.get(), d_wts.get(), counts.get(), nullptr);
+  pk::moe_route(d_idx.get(), T, wk, split, nullptr);
+  auto* a = reinterpret_cast<const __nv_bfloat16*>(d_x.get());
+  auto* ac = reinterpret_cast<__nv_bfloat16*>(act.get());
+  pk::moe_gate_up(all, a, T, wk, ac, nullptr);
+  pk::moe_down(all, ac, T, wk, reinterpret_cast<__nv_bfloat16*>(down_ref.get()), nullptr);
+  pk::moe_down(shard, ac, T, wk, reinterpret_cast<__nv_bfloat16*>(down_shard.get()), nullptr);
+  const int rank_base = offs.download()[0];
+  pk::moe_down(shard, ac, T, wk, reinterpret_cast<__nv_bfloat16*>(down_compact.get()), nullptr, rank_base);
+  INGINE_TEST_CUDA(cudaDeviceSynchronize());
+
+  bool ok = true;
+  ok &= rank_base > 0 && rank_base < T * TOPK;
+  const auto ref = down_ref.download(), rows = down_shard.download(), comp = down_compact.download();
+  const auto dst = pair_dst.download(), idx = d_idx.download();
+  std::vector<uint16_t> got(size_t(T) * TOPK * H);
+  for (size_t i = 0; i < got.size(); ++i) got[i] = ref[i];
+  // full-row merge path (what the hop does today)
+  for (int p = 0; p < T * TOPK; ++p)  // pair p's slot is dst[p]; its expert is idx[that slot]
+    if (idx[dst[p]] >= split)
+      for (int c = 0; c < H; ++c) got[size_t(dst[p]) * H + c] = rows[size_t(dst[p]) * H + c];
+  // compact return: contiguous owned pairs, scattered by pair_dst
+  std::vector<uint16_t> sc(size_t(T) * TOPK * H);
+  for (size_t i = 0; i < sc.size(); ++i) sc[i] = ref[i];
+  for (int p = rank_base; p < T * TOPK; ++p)
+    for (int c = 0; c < H; ++c) sc[size_t(dst[p]) * H + c] = comp[size_t(p - rank_base) * H + c];
+  size_t bad = 0;
+  for (size_t i = 0; i < got.size(); ++i) bad += got[i] != sc[i];
+  ok &= bad == 0;
+  std::printf("%s compact scatter == full merge (%zu differing words), owned %d/%d\n", bad == 0 ? "PASS" : "FAIL",
+              bad, T * TOPK - rank_base, T * TOPK);
+  return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -228,6 +293,8 @@ int main() {
   ok &= run(rng, 0, 9);
   ok &= run(rng, 0, 700);  // 128-row tiles (T > 512)
   ok &= run(rng, 1, 700);
+  ok &= run_compact(rng, 0, 200);
+  ok &= run_compact(rng, 1, 700);
   std::printf("%s\n", ok ? "ALL PASS" : "SOME FAILED");
   return ok ? 0 : 1;
 }

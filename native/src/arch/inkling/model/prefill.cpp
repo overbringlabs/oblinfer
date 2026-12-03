@@ -35,9 +35,9 @@ namespace {
 constexpr int H = HIDDEN;
 
 // --kv-split: the second device's 3 full-attention KV heads and the proj columns of their query/rel/gate rows
-constexpr int kVkHere = KV_HEADS - KV_SPLIT_SECOND_HEADS;  // 5
-constexpr int kVkThere = KV_SPLIT_SECOND_HEADS;            // 3
-constexpr int kVkQ = kVkThere * 3;                         // its 9 query heads
+constexpr int kVkHere = KV_HEADS - KV_SPLIT_SECOND_HEADS;  // 4
+constexpr int kVkThere = KV_SPLIT_SECOND_HEADS;            // 4
+constexpr int kVkQ = kVkThere * 3;                         // its 12 query heads
 
 // kv_layer_'s per-full-layer slices: q_scale (all 24 heads, absolute indexing), r_scale, rel_proj (distance
 // addressed) and the static-conv rows of the shard's heads (compact)
@@ -86,6 +86,16 @@ int hop_parts(int T) {
   }();
   const int n = forced ? forced : 8;
   return std::max(1, std::min(n, T));
+}
+
+// 64/64 hop return: copy only the second shard's owned pairs (expert-sorted tail) instead of all T*8 rows.
+// INGINE_HOP_COMPACT=0 keeps the full return for A/B.
+bool hop_compact() {
+  static const bool off = [] {
+    const char* e = std::getenv("INGINE_HOP_COMPACT");
+    return e && e[0] == '0';
+  }();
+  return !off;
 }
 
 const float* f32p(const Tensor& t) { return static_cast<const float*>(t.data); }
@@ -174,6 +184,7 @@ Prefiller::Prefiller(const Weights& w, const Ablation& abl, int max_chunk, cudaS
     hop_work_ = MappedHostBuffer(4 + std::size_t(tiles_capacity_) * sizeof(int4) + 3 * C * TOP_K * 4);
     const BindDevice bind(second_->device);
     CUDA_CHECK(cudaEventCreateWithFlags(&hop_back_, cudaEventDisableTiming));
+    CUDA_CHECK(cudaEventCreateWithFlags(&hop_count_, cudaEventDisableTiming));
     for (cudaEvent_t& e : hop_part_) CUDA_CHECK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
     hop_hi_.device = second_->device;
     hop_hi_.buffers.emplace_back(C * H * 2);                        // xm
@@ -190,6 +201,7 @@ Prefiller::Prefiller(const Weights& w, const Ablation& abl, int max_chunk, cudaS
     // are merged here, so hop_rows0_ is a primary allocation: made outside the bind above
     hop_rows_ = MappedHostBuffer(C * TOP_K * H * 2);
     hop_rows0_ = DeviceBuffer(C * TOP_K * H * 2);
+    owned_n_ = DeviceBuffer(sizeof(int));
   }
   if (kv_split_) {
     const std::size_t CC = std::size_t(kVkThere) * HEAD_DIM;
@@ -223,6 +235,7 @@ Prefiller::~Prefiller() {
   {
     const BindDevice bind(second_->device);  // the second device's events and storage
     if (hop_back_) (void)cudaEventDestroy(hop_back_);
+    if (hop_count_) (void)cudaEventDestroy(hop_count_);
     for (cudaEvent_t& e : hop_part_)
       if (e) (void)cudaEventDestroy(e);
     if (kv_loaded_) (void)cudaEventDestroy(kv_loaded_);
@@ -439,7 +452,7 @@ void Prefiller::run(State& st, const std::int32_t* tokens, int T, int pos0, floa
     ap.v_w = f32p(layer.full ? layer.v_static : layer.v_conv);
     ap.conv_k = st.conv_k_at(v), ap.conv_v = st.conv_v_at(v);
     ap.q = q_, ap.rel = rel16_;
-    // the KV-head split caches the last 3 of the 8 heads on the second device: a full visit then writes and
+    // the KV-head split caches the last KV_SPLIT_SECOND_HEADS of the 8 heads on the second device: a full visit then writes and
     // attends this device's [0, kv_heads); the sliding rings and the one-device layout keep all 8 here
     const int kv = layer.full ? st.kv_heads : KV_HEADS;
     ap.head_count = kv, ap.cache_heads = kv;
@@ -509,9 +522,11 @@ void Prefiller::run(State& st, const std::int32_t* tokens, int T, int pos0, floa
     gemm_->run(xm_, H, bf16p(layer.router_bf16), H, router_logits_, EXPERTS, true, T, EXPERTS, H, s);
     CUDA_CHECK(cudaMemsetAsync(counts_, 0, EXPERTS * sizeof(int), s));
     pk::moe_topk(router_logits_, f32p(layer.router_bias), T, idx_, wts_, counts_, s);
-    const pk::MoeWork work{counts_, tiles_n_, tiles_, pair_token_, pair_dst_};
-    pk::moe_route(idx_, T, work, s);
     const Experts& ex = layer.experts;
+    const bool shard = ex.split != 0 && ex.split != EXPERTS;
+    const pk::MoeWork work{counts_, tiles_n_, tiles_, pair_token_, pair_dst_,
+                           shard ? static_cast<int*>(owned_n_.p) : nullptr};
+    pk::moe_route(idx_, T, work, shard ? ex.split : 0, s);
     if (ex.split == 0) {  // EP: every expert of this layer is on the second device
       expert_hop(ex, T, s);
     } else if (ex.split != EXPERTS) {  // 64/64: each device runs the grouped GEMMs of its half
@@ -605,7 +620,18 @@ void Prefiller::expert_split_hop(const Experts& ex, int T, cudaStream_t stream) 
   const std::size_t xb = std::size_t(T) * H * 2, pb = std::size_t(T) * TOP_K * 4;
   const std::size_t tb = std::size_t(tiles_capacity_) * sizeof(int4);
   const int parts = hop_parts(T);
-  const std::size_t rowb = std::size_t(TOP_K) * H * 2;
+  const bool compact = hop_compact();
+  int rank_base = -1;
+  if (compact) {
+    // the owned count is device-side (the router's prefix sum): one 4 B readback per visit
+    CUDA_CHECK(cudaMemcpyAsync(&owned_n_host_, owned_n_.p, sizeof(int), cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaEventRecord(hop_count_, stream));
+    CUDA_CHECK(cudaEventSynchronize(hop_count_));
+    rank_base = owned_n_host_;
+    if (rank_base < 0 || rank_base > T * TOP_K) throw std::logic_error("expert_split_hop: bad owned count");
+  }
+  const int pairs = T * TOP_K - (compact ? rank_base : 0);
+  const std::size_t rowb = H * 2;  // one pair row
   char* work = static_cast<char*>(hop_work_.data());
   char* pair_token = work + 4 + tb;
   char* pair_dst = pair_token + pb;
@@ -638,13 +664,13 @@ void Prefiller::expert_split_hop(const Experts& ex, int T, cudaStream_t stream) 
     const pk::MoeExperts me1{fmt, split, there, ex.w13_hi.data, ex.w13_scale_hi.data, f32p(ex.w13_factor_hi),
                              ex.w2_hi.data, ex.w2_scale_hi.data, f32p(ex.w2_factor_hi)};
     pk::moe_gate_up(me1, x1, T, work1, act1, hop_stream_);
-    pk::moe_down(me1, act1, T, work1, rows1, hop_stream_);
+    pk::moe_down(me1, act1, T, work1, rows1, hop_stream_, rank_base);
     auto* rows1b = reinterpret_cast<char*>(rows1);
     auto* hostb = static_cast<char*>(hop_rows_.data());
     for (int p = 0; p < parts; ++p) {
-      const int t0 = (T * p) / parts, n = (T * (p + 1)) / parts - t0;
+      const int q0 = (pairs * p) / parts, n = (pairs * (p + 1)) / parts - q0;
       if (n == 0) continue;
-      CUDA_CHECK(cudaMemcpyAsync(hostb + std::size_t(t0) * rowb, rows1b + std::size_t(t0) * rowb, n * rowb,
+      CUDA_CHECK(cudaMemcpyAsync(hostb + std::size_t(q0) * rowb, rows1b + std::size_t(q0) * rowb, n * rowb,
                                  cudaMemcpyDeviceToHost, hop_stream_));
       CUDA_CHECK(cudaEventRecord(hop_part_[p], hop_stream_));
     }
@@ -661,14 +687,18 @@ void Prefiller::expert_split_hop(const Experts& ex, int T, cudaStream_t stream) 
     auto* hostb = static_cast<char*>(hop_rows_.data());
     auto* dst = static_cast<char*>(hop_rows0_.p);
     for (int p = 0; p < parts; ++p) {
-      const int t0 = (T * p) / parts, n = (T * (p + 1)) / parts - t0;
+      const int q0 = (pairs * p) / parts, n = (pairs * (p + 1)) / parts - q0;
       if (n == 0) continue;
       CUDA_CHECK(cudaStreamWaitEvent(stream, hop_part_[p], 0));
-      CUDA_CHECK(cudaMemcpyAsync(dst + std::size_t(t0) * rowb, hostb + std::size_t(t0) * rowb, n * rowb,
+      CUDA_CHECK(cudaMemcpyAsync(dst + std::size_t(q0) * rowb, hostb + std::size_t(q0) * rowb, n * rowb,
                                  cudaMemcpyHostToDevice, stream));
     }
   }
-  pk::moe_rows_merge(down_, static_cast<const __nv_bfloat16*>(hop_rows0_.p), idx_, T, split, stream);
+  if (compact) {
+    pk::moe_rows_scatter(down_, static_cast<const __nv_bfloat16*>(hop_rows0_.p), pair_dst_, T, rank_base, stream);
+  } else {
+    pk::moe_rows_merge(down_, static_cast<const __nv_bfloat16*>(hop_rows0_.p), idx_, T, split, stream);
+  }
   pk::moe_combine(down_, wts_, T, moe_sum_, stream);
 }
 

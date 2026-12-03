@@ -121,7 +121,7 @@ int main(int argc, char** argv) {
       gemm.run(bf(x), H, bf(L.router_bf16.data), H, logits, 128, true, T, 128, H, s);
       cudaMemsetAsync(w.counts, 0, 512, s);
       pk::moe_topk(logits, static_cast<const float*>(L.router_bias.data), T, idx, wts, w.counts, s);
-      pk::moe_route(idx, T, w, s);
+      pk::moe_route(idx, T, w, 0, s);
     };
     auto experts = [](const Layer& L) {
       const Experts& e = L.experts;

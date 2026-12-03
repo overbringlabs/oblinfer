@@ -130,7 +130,7 @@ struct RuntimeOptions {
   // expert GEMM.
   ExpertResidency expert_residency;
   // KV-head split: KV_SPLIT_SECOND_HEADS of the 8 full-attention KV heads are cached and attended on the
-  // second device (5 stay here), so the full-visit KV bytes stream over both DRAM buses. Write both shards:
+  // second device (the rest stay here), so the full-visit KV bytes stream over both DRAM buses. Write both shards:
   // the chunked prefill and the decode step. Needs second_gpu and a table that puts some experts on the second
   // device (a split visit hops, so it cannot be a captured step); not with every layer's experts there (VRAM:
   // use a layer range or the 64/64 split).

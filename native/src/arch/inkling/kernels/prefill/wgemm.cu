@@ -65,6 +65,7 @@ struct GemmArgs {
   MoeWork w;                        // tiles and pair lists
   uint16_t* out = nullptr;
   int ebase = 0, ecount = kExperts;  // the expert shard `codes` holds; other tiles skip
+  int rank_base = -1;                // down only: write pair p at p - rank_base (compact shard return)
 };
 
 __device__ __forceinline__ void cp_async4(void* smem_dst, const void* gmem_src) {
@@ -272,7 +273,8 @@ __global__ void __launch_bounds__(NT, 1) wgemm_kernel(const GemmArgs g) {
           const float v = __fmul_rn(__fmul_rn(softcap(gt, 4.f), sig), softcap(u, 25.f));
           g.out[size_t(pb + row) * kInter + (n0 + cl) / 2] = f2bf_bits(v);
         } else {
-          const int dst = g.w.pair_dst[pb + row];
+          const int p = pb + row;
+          const int dst = g.rank_base >= 0 ? p - g.rank_base : g.w.pair_dst[p];
           *reinterpret_cast<uint32_t*>(g.out + size_t(dst) * kHidden + n0 + cl) = pack_bf16x2(c0, c1);
         }
       }
@@ -302,9 +304,11 @@ GemmArgs expert_args(const MoeExperts& e, const __nv_bfloat16* a, const MoeWork&
                   reinterpret_cast<const uint16_t*>(a), w, reinterpret_cast<uint16_t*>(out), e.ebase, e.ecount};
 }
 
-GemmArgs down_args(const MoeExperts& e, const __nv_bfloat16* a, const MoeWork& w, __nv_bfloat16* out) {
+GemmArgs down_args(const MoeExperts& e, const __nv_bfloat16* a, const MoeWork& w, __nv_bfloat16* out,
+                   int rank_base) {
   return GemmArgs{static_cast<const uint8_t*>(e.w2), static_cast<const uint8_t*>(e.w2_scale), e.w2_factor,
-                  reinterpret_cast<const uint16_t*>(a), w, reinterpret_cast<uint16_t*>(out), e.ebase, e.ecount};
+                  reinterpret_cast<const uint16_t*>(a), w, reinterpret_cast<uint16_t*>(out), e.ebase, e.ecount,
+                  rank_base};
 }
 
 }  // namespace
@@ -317,8 +321,8 @@ void moe_gate_up(const MoeExperts& e, const __nv_bfloat16* x, int T, const MoeWo
 }
 
 void moe_down(const MoeExperts& e, const __nv_bfloat16* act, int T, const MoeWork& w, __nv_bfloat16* down,
-              cudaStream_t stream) {
-  const GemmArgs g = down_args(e, act, w, down);
+              cudaStream_t stream, int rank_base) {
+  const GemmArgs g = down_args(e, act, w, down, rank_base);
   if (e.fmt == 0) launch_rows<FMT_NVFP4, Mode::Down, kInter>(g, moe_tile_rows(T), kHidden / TN, moe_max_tiles(T), stream);
   else launch_rows<FMT_MXFP8, Mode::Down, kInter>(g, moe_tile_rows(T), kHidden / TN, moe_max_tiles(T), stream);
 }

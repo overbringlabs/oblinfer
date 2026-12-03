@@ -101,7 +101,7 @@ int main(int argc, char** argv) {
             "both stream after every rout (64; needs --second-gpu, not with --remote-experts/--remote-layers)",
             &expert_split);
   ap.flag("--kv-split",
-          "3 of the 8 full-attention KV heads live on --second-gpu (needs --second-gpu and --remote-layers or "
+          "4 of the 8 full-attention KV heads live on --second-gpu (needs --second-gpu and --remote-layers or "
           "--expert-split)",
           &kv_split);
   ap.option("--backend", "{fast}", "decode step implementation", &backend, {"fast"});

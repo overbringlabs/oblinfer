@@ -61,7 +61,8 @@ __global__ void topk_kernel(const float* __restrict__ logits, const float* __res
 
 // One CTA: expert offsets, tiles, scatter of the pairs into expert order (order within an expert does not
 // affect any result: every pair row is computed independently).
-__global__ void __launch_bounds__(1024) route_kernel(const int* __restrict__ idx, int T, int TR, MoeWork w) {
+__global__ void __launch_bounds__(1024) route_kernel(const int* __restrict__ idx, int T, int TR, int split,
+                                                     MoeWork w) {
   __shared__ int offs[kExperts], tile0[kExperts + 1], cursor[kExperts];
   const int tid = threadIdx.x;
   if (tid == 0) {
@@ -75,6 +76,7 @@ __global__ void __launch_bounds__(1024) route_kernel(const int* __restrict__ idx
     }
     tile0[kExperts] = tl;
     *w.tiles_n = tl;
+    if (w.offs_split) *w.offs_split = split > 0 && split < kExperts ? offs[split] : 0;
   }
   if (tid < kExperts) cursor[tid] = 0;
   __syncthreads();
@@ -135,8 +137,8 @@ void moe_topk(const float* logits, const float* bias, int T, int* idx, float* wt
   topk_kernel<<<(T + 7) / 8, 256, 0, stream>>>(logits, bias, T, idx, wts, counts);
 }
 
-void moe_route(const int* idx, int T, const MoeWork& w, cudaStream_t stream) {
-  route_kernel<<<1, 1024, 0, stream>>>(idx, T, moe_tile_rows(T), w);
+void moe_route(const int* idx, int T, const MoeWork& w, int split, cudaStream_t stream) {
+  route_kernel<<<1, 1024, 0, stream>>>(idx, T, moe_tile_rows(T), split, w);
 }
 
 void moe_combine(const __nv_bfloat16* down, const float* wts, int T, __nv_bfloat16* out, cudaStream_t stream) {
@@ -148,6 +150,27 @@ void moe_rows_merge(__nv_bfloat16* down, const __nv_bfloat16* down_hi, const int
                     cudaStream_t stream) {
   const int words = T * kTopK * (kHidden / 4);
   rows_merge_kernel<<<(words + 255) / 256, 256, 0, stream>>>(down, down_hi, idx, words, ebase);
+}
+
+// Compact return of the second shard's owned pairs: destination slot from the pair list, source contiguous.
+__global__ void __launch_bounds__(256) rows_scatter_kernel(__nv_bfloat16* __restrict__ down,
+                                                           const __nv_bfloat16* __restrict__ compact,
+                                                           const int* __restrict__ pair_dst, int pairs,
+                                                           int rank_base) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= pairs * (kHidden / 4)) return;
+  const int q = i / (kHidden / 4);             // compact pair index
+  const int dst = __ldg(pair_dst + rank_base + q);
+  reinterpret_cast<uint2*>(down)[size_t(dst) * (kHidden / 4) + (i % (kHidden / 4))] =
+      reinterpret_cast<const uint2*>(compact)[i];
+}
+
+void moe_rows_scatter(__nv_bfloat16* down, const __nv_bfloat16* compact, const int* pair_dst, int T,
+                      int rank_base, cudaStream_t stream) {
+  const int pairs = T * kTopK - rank_base;
+  if (pairs <= 0) return;
+  const int words = pairs * (kHidden / 4);
+  rows_scatter_kernel<<<(words + 255) / 256, 256, 0, stream>>>(down, compact, pair_dst, pairs, rank_base);
 }
 
 }  // namespace ingine::kernels::prefill

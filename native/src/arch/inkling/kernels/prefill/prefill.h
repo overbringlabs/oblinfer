@@ -149,6 +149,7 @@ struct MoeWork {
   int4* tiles = nullptr;      // [moe_max_tiles(T)] {expert, first pair, pairs, 0}
   int* pair_token = nullptr;  // [T * 8] token of each expert-sorted pair
   int* pair_dst = nullptr;    // [T * 8] t * 8 + slot of each expert-sorted pair
+  int* offs_split = nullptr;  // [1] pairs of experts < split (the 64/64 hop's owned-count boundary)
 };
 // (token, expert) pairs per grouped-GEMM tile: 32 for small chunks (few pairs per expert: deeper weight
 // prefetch), 128 otherwise. INGINE_MOE_TILE_ROWS (32 or 128) overrides it (benchmarks).
@@ -160,8 +161,9 @@ int moe_tiles_capacity(int max_T);
 // Router selection on FP32 logits [T, 128] (x . router^T): s = sigmoid, top-8 of s + bias (descending),
 // wts = 8 s / (sum s + 1e-20); counts[e] += hits.
 void moe_topk(const float* logits, const float* bias, int T, int* idx, float* wts, int* counts, cudaStream_t stream);
-// Expert-sorted pair lists and moe_tile_rows(T)-pair tiles from idx and counts.
-void moe_route(const int* idx, int T, const MoeWork& w, cudaStream_t stream);
+// Expert-sorted pair lists and moe_tile_rows(T)-pair tiles from idx and counts. With `split` in (0, 128) and
+// w.offs_split set, the pair count of experts < split lands there (the 64/64 hop's compact boundary).
+void moe_route(const int* idx, int T, const MoeWork& w, int split, cudaStream_t stream);
 
 struct MoeExperts {
   int fmt = 0;  // 0 NVFP4, 1 MXFP8 (weights.py layouts)
@@ -181,15 +183,21 @@ struct MoeExperts {
 // outside the shard are skipped (the device holding it runs them), so a shard may take a subset of the tiles.
 void moe_gate_up(const MoeExperts& e, const __nv_bfloat16* x, int T, const MoeWork& w, __nv_bfloat16* act,
                  cudaStream_t stream);
-// down[t * 8 + slot] = bf16(W2_e . act[pair]), bf16 [T * 8, H].
+// down[t * 8 + slot] = bf16(W2_e . act[pair]), bf16 [T * 8, H]. With `rank_base >= 0` the row goes to
+// pair position - rank_base instead (compact return of a shard's owned pairs; pairs are expert-sorted, so a
+// shard holding experts >= split owns the contiguous tail from rank_base).
 void moe_down(const MoeExperts& e, const __nv_bfloat16* act, int T, const MoeWork& w, __nv_bfloat16* down,
-              cudaStream_t stream);
+              cudaStream_t stream, int rank_base = -1);
 // out[t] = bf16(sum over slots in order of down[t, slot] * wts[t, slot]), bf16 [T, H].
 void moe_combine(const __nv_bfloat16* down, const float* wts, int T, __nv_bfloat16* out, cudaStream_t stream);
 // down[p] = down_hi[p] for every slot p = t * 8 + k whose expert is >= ebase (the slots the second device's
 // shard owns in a 64/64 split); the others keep the rows this device wrote. Both bf16 [T * 8, H].
 void moe_rows_merge(__nv_bfloat16* down, const __nv_bfloat16* down_hi, const int* idx, int T, int ebase,
                     cudaStream_t stream);
+// Compact return: for pair p in [rank_base, T * 8), down[pair_dst[p]] = compact[p - rank_base]. Values are the
+// rows the second device computed for the slots its shard owns, placed where moe_combine reads them.
+void moe_rows_scatter(__nv_bfloat16* down, const __nv_bfloat16* compact, const int* pair_dst, int T,
+                      int rank_base, cudaStream_t stream);
 
 // ------------------------------------------------------------------------------------------------ misc
 

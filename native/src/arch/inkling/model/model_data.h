@@ -62,7 +62,7 @@ inline constexpr int NUM_SLIDING_VISITS = NUM_VISITS - NUM_FULL_VISITS;
 // --kv-split: the last KV_SPLIT_SECOND_HEADS of the 8 full-attention KV heads live on the second device,
 // the rest on the primary one (make_state with heads_second = 0 is the one-device layout). Sliding
 // attention always stays on the primary device.
-inline constexpr int KV_SPLIT_SECOND_HEADS = 3;
+inline constexpr int KV_SPLIT_SECOND_HEADS = 4;
 
 // weights.visit_plan(): layers 0-5, layers 6-17 three times, layers 18-23
 inline constexpr std::array<Visit, NUM_VISITS> VISITS = [] {

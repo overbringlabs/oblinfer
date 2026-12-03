@@ -185,7 +185,7 @@ chunk, not per token, so a split prompt costs 48 round trips per 3072-token chun
 64/64 hop moves the second device's per-pair rows (`T * 8 * H` bf16, 8x the combined block) because the slot
 order is only reproducible where all 8 slots are.
 
-The KV-head split (`options.kv_split`, 3 of the 8 full-attention heads on the second device) is written by both
+The KV-head split (`options.kv_split`, KV_SPLIT_SECOND_HEADS of the 8 full-attention heads on the second device) is written by both
 paths: decode runs one launch per device (`Decoder::full_attn_split`), a chunked prefill likewise
 (`Prefiller::full_attn_split`, the shard's proj columns, conv state and per-layer scales over, its 9 query-head
 rows and its conv state back into the full-width conv rows at `here * 128`, where decode keeps that state too).
@@ -209,7 +209,7 @@ captured graph, the verify call the captured switch, and the prefill chunked.
 // + final normed hidden).
 class Prefiller {
  public:
-  // `second`: the expert-parallel device, or null; `kv_split`: its State holds 3 of the 8 full-attention heads
+  // `second`: the expert-parallel device, or null; `kv_split`: its State holds KV_SPLIT_SECOND_HEADS of the 8 full-attention heads
   Prefiller(const Weights& w, const Ablation& abl, int max_chunk, cudaStream_t stream,
             const DeviceContext* second = nullptr, bool kv_split = false);
   // rows: embedding rows computed elsewhere (image tokens) for rows of the chunk

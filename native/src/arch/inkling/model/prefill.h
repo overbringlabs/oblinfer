@@ -49,8 +49,8 @@ struct EmbedRows {
 class Prefiller {
  public:
   // `second`: the device opened for expert parallelism (RuntimeOptions::second_gpu), or null. `kv_split`:
-  // the runtime's State has kv_heads_hi > 0 (RuntimeOptions::kv_split), i.e. the second device holds 3 of the
-  // 8 full-attention KV heads, which this Prefiller writes and attends there.
+  // the runtime's State has kv_heads_hi > 0 (RuntimeOptions::kv_split), i.e. the second device holds
+  // KV_SPLIT_SECOND_HEADS of the 8 full-attention KV heads, which this Prefiller writes and attends there.
   Prefiller(const Weights& w, const Ablation& abl, int max_chunk, cudaStream_t stream,
             const DeviceContext* second = nullptr, bool kv_split = false);
   ~Prefiller();
@@ -114,6 +114,9 @@ class Prefiller {
   cudaStream_t hop_stream_ = nullptr;  // the second device's compute stream
   cudaEvent_t hop_ready_ = nullptr;    // recorded on `stream` (device 0), waited on hop_stream_
   cudaEvent_t hop_back_ = nullptr;     // recorded on hop_stream_ (device 1), waited on `stream`
+  cudaEvent_t hop_count_ = nullptr;    // the compact return's owned-pair count arrives on the host
+  DeviceBuffer owned_n_;               // [1] pairs of experts < split (route_kernel)
+  int owned_n_host_ = 0;
   // 64/64 hop-return slices (D2H on GPU1 overlapping H2D on GPU0). Created only for a shard.
   static constexpr int kMaxHopParts = 8;
   std::array<cudaEvent_t, kMaxHopParts> hop_part_{};
