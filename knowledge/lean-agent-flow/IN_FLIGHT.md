@@ -206,3 +206,12 @@ R-20261203-03 + L-20261203-04. Acceptance is text (not depth); spec not bitwise-
 the memory wall. Lookup drafter landed env-gated, default off. Cards FREE.
 ```
 
+
+```
+## agent: llama-log-parity   since: 2026-12-04T02:0xZ
+writing: native/src/engine/scheduler.h
+         native/src/engine/scheduler.cpp
+         knowledge/lean-agent-flow/plans/20261204_llama-style-logging.md (status line only)
+next:    subagent implements steps 1-2 (eval block + 2 throttled live lines); parent verifies + commits
+aware:   engine-only; no GPU, no benches; nothing else in native/src is mine — no rows elsewhere in the tree touched
+```
