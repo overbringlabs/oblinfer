@@ -29,6 +29,25 @@ get here".
 
 ## Last completed
 
+- 2026-12-03: `inkling` **ludicrous pp + tg wave CLOSED on supra & turbo** (agent inkling-ludicrous,
+  plan `plans/20261203_inkling-ludicrous.md`, commits `b00e65b..HEAD`). Five shipped wins:
+  (1) `wgemm.cu` hw `cvt.rn.f16x2.e2m1x2` + streamed NVFP4 scales + `TM=64` occ-2 (96-104 regs, 0 spills,
+  2 CTAs/SM, 82% of BF16 TC peak); (2) prefill async `hop_copy_stream_` `xm_` overlap + GPU1 partial-combine
+  `[T, H]` return (`INGINE_HOP_RETURN=f16|f32|exact`, default `f16` 14.16 MB = 4x less wire, eliminates
+  `rows_scatter` & `owned_n_` sync); (3) MMA `rel_logits` (at DRAM write wall) + `gate_apply_fused`
+  (eliminates 192 `Kernel2` GEMMs + 10.7 GB DRAM) + `kv_split` GPU0 `rel_logits` head-slice fix;
+  (4) direct FP8->FP16 K staging + warp-skip rescale in `attention.cu` (FP32 accum kept; HMMA.F16 killed
+  after 250k FP16 overflow->NaN); (5) decode `moe_down_partial` + `moe_sum_add` (4x less decode wire:
+  73.7 vs 295 KB @M=8, full FP32, PDL on both GPUs, 0 `moe_rows_merge`) + `--device` + arbitrary
+  `--expert-split 1..127` for turbo's asymmetric x8(clean)/x4(desktop) PCIe layout.
+  Measured real code text (`ctx*_same.txt`, 262k ctx, NVFP4):
+  - **supra** (2x 5070 Ti, PCIe 5.0 x8/x8, `--expert-split 64`): pp 8k **4201->5562** (+32%), 32k **4390->5839**
+    (+33%, past old 5476 zero-idle ceiling), 250k **3306->4137** (+25%, 4.0x llama.cpp); tg 8k plain **141.8->144.6**,
+    8k spec **11.95->11.17 ms/round** (+7%/round), 250k plain **93.7->95.1**, 250k spec **93.7->138.1** (2.10 tv).
+  - **turbo** (2x 5060 Ti, `--device 1 --second-gpu 0 --expert-split 72`): pp 8k **1852->2779** (+50%),
+    32k **1854->2775** (+50%), 250k **2041** (2.0x llama.cpp on 2x 5070 Ti!); tg 8k spec **125.3->129.9**
+    (split 64 110.6->121.2), 250k plain **53.5**, 250k spec **64.0** (1.97 tv, fits 262k on GPU1 clean + desktop GPU0).
+  Gates: `prefill_moe`, `prefill_attention`, `prefill_rows`, `kernels_moe` ALL PASS on both hosts.
 - 2026-12-03: `inkling` **handoff written** — `plans/20261203_inkling-2-mini-handoff.md`: architecture
   constants, file map, shipped numbers, the eight paid-for laws (spec not bitwise, EP switch SIGSEGV,
   64-or-omit, KV fit, hop bytes, CS=16, bitlock red), knobs, reproduce commands, ranked next levers.
