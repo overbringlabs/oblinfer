@@ -29,6 +29,12 @@ get here".
 
 ## Last completed
 
+- 2026-12-03: `lfm3` **prefill pp 2673→8258 tok/s** (agent lfm3-beat-llama, `b181793`..`2806609`).
+  Bank-conflict pitch, M-tile-major grid, BX 64→128, and pre-quantized activations (each row tile
+  had been re-quantizing the same x: A/B 216k→405k tok-equiv). extra-id 34034=34034, short 64/64.
+  llama pp512 15124 same hour → **1.83x** behind (was 5.7x). nsys of 62 ms: MMA 39 ms, attn 10 ms,
+  ~13 ms gaps. MMA moves 6.6 GB at 169 GB/s; qonce gemv does 353 GB/s on the same weights.
+
 - 2026-12-03: `inkling` **pp strikes adversarially reviewed** (R-20261203-02, 3 DeepSeek-Flash
   adversaries, rows re-derived). Strike 1 next-visit overlap KILL (consumer = next visit's first
   mix). Strike 3 GPU1 partial combine KILL (fold seeded at k=0, not bitwise). Strike 2 owned-slot
