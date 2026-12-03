@@ -30,14 +30,13 @@ todo item 2. Nothing of mine left dirty in native/src/arch/qwen35moe/**. GPU rel
 
 ```
 ## agent: lfm3-beat-llama   since: 2026-12-03T~now
-writing: native/src/arch/lfm3/model/decoder.cu
-         native/src/arch/lfm3/kernels/attn/attn.cu
+writing: native/src/arch/lfm3/kernels/quant/q8_gemv.cu
+         native/src/arch/lfm3/model/decoder.h
          knowledge/lean-agent-flow/plans/20261203_lfm3-beat-llamacpp.md
          knowledge/lean-agent-flow/IN_FLIGHT.md
-released: kPrefillM=8 (448→510); batched add/swiglu/emb (510→548); k-tile/mmq/rms_add killed
-next:    PP: s8 mma.sync.m16n8k32 mmq (house pattern in qwen38 prefill_tile). TG: graph node tax (~300 launches).
-         llama-swap empty. Desktop on GPU0, do not kill.
-aware:   qwen35moe holds decoder.cu/h + test_qwen35moe_bench.cpp — foreign. New lesson file foreign.
+released: s8 MMA kPrefillM=32, pp512 548→1258, extra-id ok, ids 64/64
+next:    PP: larger MMA tile / M=64 if per-token holds. TG: graph node tax. llama-swap empty. Desktop on GPU0.
+aware:   qwen35moe holds decoder.cu/h + test_qwen35moe_bench.cpp — foreign.
 gpu-window: turbo GPU0+GPU1, per-run, two cards in parallel
 ```
 

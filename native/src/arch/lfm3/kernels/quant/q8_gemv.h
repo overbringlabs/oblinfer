@@ -32,8 +32,8 @@ cudaError_t q8_gemv(const Q8GemvArgs& args, cudaStream_t stream);
 void q8_gemv_cpu(const Q8GemvArgs& args);  // same semantics, fp64 sum-of-exact-int-partials
 
 // Prefill GEMM: y[m, row] = W[row] · x[m], m < M. x is [M, cols], y is [M, rows], both row-major.
-// Weights streamed once. M in {4,8,16,32}. Same q8_1 numerics as q8_gemv.
-// GB/s peaks at M=4; per-token time peaks at M=8 (192 GB/s × 8 > 332 × 4).
+// M=4/8: full-x smem (e2e default 8). M=1..128 otherwise: s8 m16n8k32 MMA tiles of 16x64.
+// Same q8_1 numerics as q8_gemv.
 struct Q8GemmArgs {
   const std::int8_t* w = nullptr;
   const std::uint16_t* sc = nullptr;

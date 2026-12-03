@@ -155,7 +155,7 @@ int main() {
   // Prefill GEMM vs M sequential GEMVs: same W bytes, M times fewer streams.
   {
     const int rows = 15360, cols = 2048, iters = 20;
-    for (const int M : {4, 8, 16}) {
+    for (const int M : {4, 8, 16, 32, 64}) {
     std::vector<std::int8_t> w;
     std::vector<std::uint16_t> sc;
     std::vector<float> x1;

@@ -29,6 +29,8 @@ get here".
 
 ## Last completed
 
+- 2026-12-03: `lfm3` **s8 MMA prefill, kPrefillM=32** (agent lfm3-beat-llama). `mma.sync.m16n8k32.s8` 32×64 tile, K-stage 128. extra-id 34034=34034, ids 64/64. pp512 **1258 tok/s** (was 548). Microbench 103k tok-equiv vs M=8 48k. llama still 14k / 163.
+
 - 2026-12-03: `lfm3` **batched prefill add/swiglu/emb** (agent lfm3-beat-llama). extra-id 34034=34034, ids 64/64. pp512 **548 tok/s** (was 510). eager 119.6 held. llama still 163 / 14k. Next: TG rms+add fuse; PP needs INT8 MMA mmq.
 
 - 2026-12-03: `lfm3` **kPrefillM=8** (agent lfm3-beat-llama). Per-token gemm beats M=4 (189×8 > 329×4). extra-id 34034=34034. pp512 **510 tok/s** (was 448). K-tile + 128×8 mmq killed (occupancy / uncoalesced W). 160 KB smem opt-in failed on 5060 Ti; set exact 69 KB. llama still 163 / 14k. Next: batch leftover per-m launches; TG tiny-kernel fuse.
@@ -39,8 +41,10 @@ get here".
   A (spec ids break) root-caused, NOT fixed (92e4cf9): the verify path is not a bitwise decode, so the accept loop
   flips the first logit near-tie — every arm and the new `QWEN35MOE_SPEC_ORACLE=k` control break at token 32 =
   position 164 of prose_weather. Ruling requested: tolerance gate vs verify-parity pass. Lesson L-20261203-01.
-  B (row-0 race, layer, max ctx) captured: 147 process-trials → 3 hits, BUSYCHECK idle, only the first ingest per
-  process wrong → first-use window, not a steady-state race. Gates green: decoder ep+layer ids `1879 … 198`.
+  B (row-0 race, layer, max ctx) FIXED: the lazy FP32 weight view was filled by a synchronous cudaMemcpy on the
+  legacy stream, which orders nothing against the mode's private non-blocking streams — first ingest could read
+  zeros. `stream_write()` + per-card handoff syncs; `QWEN35MOE_F32PROOF` 8 RACE → 0, 110 repro processes clean,
+  12-run 258048 soak clean, ids unchanged in every gate. Lesson L-20261203-02.
 
 - 2026-12-03: `qwen38` **GDN head-split half 3 swept** (agent qwen38-gdn-split, plan
   `plans/20261202_gdn-head-split.md`; commits 2d05eab..unpushed). Card heads live behind

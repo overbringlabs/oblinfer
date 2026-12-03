@@ -250,6 +250,135 @@ __global__ void q8_gemm_kernel(const std::int8_t* __restrict__ w, const std::uin
   }
 }
 
+// s8 tensor-core GEMM. Fragment map is the BITWISE-verified m16n8k32 layout from
+// tests/kernels/bench_prefill_gemm.cu fp8_mma_selftest (g=lane>>2, t=lane&3):
+//   A a0=row g K 4t.., a1=row g+8, a2=row g K 16+4t, a3=row g+8
+//   B b0=row g K 4t.., b1=row g K 16+4t   (B stored [n][k] row-major)
+//   D d0=C[g][2t], d1=C[g][2t+1], d2=C[g+8][2t], d3=C[g+8][2t+1]
+// Tile 32 tokens x 64 rows, K staged 128 (4 MMA / sync). Smem ~14 KB.
+constexpr int kMmaBX = 32;
+constexpr int kMmaBY = 64;
+constexpr int kMmaK32 = 4;  // 128-wide K stage
+
+__device__ __forceinline__ void mma_s8k32(int& d0, int& d1, int& d2, int& d3, unsigned a0, unsigned a1,
+                                          unsigned a2, unsigned a3, unsigned b0, unsigned b1) {
+  asm volatile(
+      "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, "
+      "{%0, %1, %2, %3};"
+      : "+r"(d0), "+r"(d1), "+r"(d2), "+r"(d3)
+      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+
+__global__ void q8_gemm_mma(const std::int8_t* __restrict__ w, const std::uint16_t* __restrict__ sc,
+                            const float* __restrict__ x, float* __restrict__ y, int rows, int cols, int M) {
+  constexpr int kK = kMmaK32 * 32;
+  extern __shared__ char sm[];
+  std::int8_t* xq = reinterpret_cast<std::int8_t*>(sm);  // [32][128]
+  float* dxs = reinterpret_cast<float*>(xq + kMmaBX * kK);  // [4][32]
+  std::int8_t* wq = reinterpret_cast<std::int8_t*>(dxs + kMmaK32 * kMmaBX);  // [64][128]
+  float* dws = reinterpret_cast<float*>(wq + kMmaBY * kK);  // [4][64]
+
+  const int tid = threadIdx.x;
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+  const int g = lane >> 2;
+  const int t = lane & 3;
+  const int row0 = blockIdx.x * kMmaBY;
+  const int m0 = blockIdx.y * kMmaBX;
+  const int nblk = cols / 32;
+
+  float acc[8];
+#pragma unroll
+  for (int i = 0; i < 8; ++i) acc[i] = 0.f;
+
+  for (int c0 = 0; c0 < nblk; c0 += kMmaK32) {
+    const int ns = (nblk - c0 < kMmaK32) ? (nblk - c0) : kMmaK32;
+    for (int i = tid; i < kMmaBX * ns; i += blockDim.x) {
+      const int m = i / ns;
+      const int s = i - m * ns;
+      int q[8];
+      float dx = 0.f;
+      if (m0 + m < M) {
+        quant_x_block(x + std::size_t(m0 + m) * cols + (c0 + s) * 32, q, dx);
+      } else {
+#pragma unroll
+        for (int k = 0; k < 8; ++k) q[k] = 0;
+      }
+      dxs[s * kMmaBX + m] = dx;
+#pragma unroll
+      for (int k = 0; k < 8; ++k) reinterpret_cast<int*>(xq + m * kK + s * 32)[k] = q[k];
+    }
+    {
+      const int r = tid & 63;
+      const int s = tid >> 6;
+      int* dst = reinterpret_cast<int*>(wq + r * kK + s * 32);
+      if (s < ns) {
+        const int gr = row0 + r;
+        if (gr < rows) {
+          const int* src = reinterpret_cast<const int*>(w + std::size_t(gr) * cols + (c0 + s) * 32);
+#pragma unroll
+          for (int k = 0; k < 8; ++k) dst[k] = src[k];
+          dws[s * kMmaBY + r] = __half2float(*reinterpret_cast<const __half*>(&sc[std::size_t(gr) * nblk + c0 + s]));
+        } else {
+#pragma unroll
+          for (int k = 0; k < 8; ++k) dst[k] = 0;
+          dws[s * kMmaBY + r] = 0.f;
+        }
+      }
+    }
+    __syncthreads();
+
+#pragma unroll
+    for (int s = 0; s < kMmaK32; ++s) {
+      if (s >= ns) break;
+#pragma unroll
+      for (int mt = 0; mt < 2; ++mt) {
+        const int toff = mt * 16;
+        const unsigned a0 = *reinterpret_cast<const unsigned*>(xq + (toff + g) * kK + s * 32 + 4 * t);
+        const unsigned a1 = *reinterpret_cast<const unsigned*>(xq + (toff + g + 8) * kK + s * 32 + 4 * t);
+        const unsigned a2 = *reinterpret_cast<const unsigned*>(xq + (toff + g) * kK + s * 32 + 16 + 4 * t);
+        const unsigned a3 = *reinterpret_cast<const unsigned*>(xq + (toff + g + 8) * kK + s * 32 + 16 + 4 * t);
+        const std::int8_t* wr = wq + (warp * 8 + g) * kK + s * 32;
+        const unsigned b0 = *reinterpret_cast<const unsigned*>(wr + 4 * t);
+        const unsigned b1 = *reinterpret_cast<const unsigned*>(wr + 16 + 4 * t);
+        int d0 = 0, d1 = 0, d2 = 0, d3 = 0;
+        mma_s8k32(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
+        const float dx0 = dxs[s * kMmaBX + toff + g];
+        const float dx1 = dxs[s * kMmaBX + toff + g + 8];
+        const float dw0 = dws[s * kMmaBY + warp * 8 + 2 * t];
+        const float dw1 = dws[s * kMmaBY + warp * 8 + 2 * t + 1];
+        acc[mt * 4 + 0] += float(d0) * dw0 * dx0;
+        acc[mt * 4 + 1] += float(d1) * dw1 * dx0;
+        acc[mt * 4 + 2] += float(d2) * dw0 * dx1;
+        acc[mt * 4 + 3] += float(d3) * dw1 * dx1;
+      }
+    }
+    __syncthreads();
+  }
+
+  const int row_a = row0 + warp * 8 + 2 * t;
+  const int row_b = row_a + 1;
+#pragma unroll
+  for (int mt = 0; mt < 2; ++mt) {
+    const int tok_a = m0 + mt * 16 + g;
+    const int tok_b = tok_a + 8;
+    if (tok_a < M && row_a < rows) y[std::size_t(tok_a) * rows + row_a] = acc[mt * 4 + 0];
+    if (tok_a < M && row_b < rows) y[std::size_t(tok_a) * rows + row_b] = acc[mt * 4 + 1];
+    if (tok_b < M && row_a < rows) y[std::size_t(tok_b) * rows + row_a] = acc[mt * 4 + 2];
+    if (tok_b < M && row_b < rows) y[std::size_t(tok_b) * rows + row_b] = acc[mt * 4 + 3];
+  }
+}
+
+cudaError_t launch_gemm_mma(const Q8GemmArgs& args, cudaStream_t stream) {
+  constexpr int kK = kMmaK32 * 32;
+  const std::size_t smem = kMmaBX * kK + kMmaK32 * kMmaBX * sizeof(float) + kMmaBY * kK +
+                           kMmaK32 * kMmaBY * sizeof(float);
+  const int tiles_n = (args.rows + kMmaBY - 1) / kMmaBY;
+  const int tiles_m = (args.M + kMmaBX - 1) / kMmaBX;
+  return launch_k(q8_gemm_mma, dim3(tiles_n, tiles_m), dim3(kThreads), smem, stream, args.w, args.sc, args.x,
+                  args.y, args.rows, args.cols, args.M);
+}
+
 }  // namespace
 
 cudaError_t q8_gemv(const Q8GemvArgs& args, cudaStream_t stream) {
@@ -277,9 +406,11 @@ cudaError_t q8_gemv(const Q8GemvArgs& args, cudaStream_t stream) {
 
 cudaError_t q8_gemm(const Q8GemmArgs& args, cudaStream_t stream) {
   if (!args.w || !args.sc || !args.x || !args.y || args.rows <= 0 || args.cols <= 0 || args.cols % 32 ||
-      args.M <= 0 || args.M > 32) {
+      args.M <= 0 || args.M > 128) {
     return cudaErrorInvalidValue;
   }
+  // M>8: s8 MMA. M=4/8 stay the full-x-smem kernels (e2e default kPrefillM=8).
+  if (args.M != 4 && args.M != 8) return launch_gemm_mma(args, stream);
   const int nblk = args.cols / 32;
   const std::size_t smem =
       std::size_t(args.M) * (std::size_t(args.cols) + std::size_t(nblk) * sizeof(float));
@@ -301,18 +432,6 @@ cudaError_t q8_gemm(const Q8GemmArgs& args, cudaStream_t stream) {
     const cudaError_t a = opt_in(reinterpret_cast<const void*>(q8_gemm_kernel<8>));
     if (a != cudaSuccess) return a;
     return launch_k(q8_gemm_kernel<8>, grid, block, smem, stream, args.w, args.sc, args.x, args.y, args.rows,
-                    args.cols);
-  }
-  if (args.M == 16) {
-    const cudaError_t a = opt_in(reinterpret_cast<const void*>(q8_gemm_kernel<16>));
-    if (a != cudaSuccess) return a;
-    return launch_k(q8_gemm_kernel<16>, grid, block, smem, stream, args.w, args.sc, args.x, args.y, args.rows,
-                    args.cols);
-  }
-  if (args.M == 32) {
-    const cudaError_t a = opt_in(reinterpret_cast<const void*>(q8_gemm_kernel<32>));
-    if (a != cudaSuccess) return a;
-    return launch_k(q8_gemm_kernel<32>, grid, block, smem, stream, args.w, args.sc, args.x, args.y, args.rows,
                     args.cols);
   }
   return cudaErrorInvalidValue;

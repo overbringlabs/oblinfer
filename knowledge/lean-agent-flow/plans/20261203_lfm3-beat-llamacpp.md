@@ -51,6 +51,7 @@ nsys, not as 4.4 ms closers on paper.
 | 9 | kPrefillM=8 on the old full-x-smem gemm | decoder.h + smem opt-in | 7 | DONE. extra-id ok. pp512 **510 tok/s** (was 448). FfnDown 69 KB needed opt-in (160 KB setAttribute failed on 5060 Ti ~99 KB cap). |
 | 10 | Batch leftover per-m add/swiglu/emb/rms | decoder.cu | 9 | DONE. extra-id ok, ids 64/64. pp512 **548 tok/s** (was 510). |
 | 11 | Fuse residual rms+add in launch_step | decoder.cu | — | KILL. extra-id ok, ids 64/64. eager 119.6→118.3, graph 110.9→112.6, pp 548→542. +0. Reverted. |
+| 12 | s8 mma.sync.m16n8k32, kPrefillM=32 | q8_gemv.cu + decoder.h | 10 | DONE. Fragment map from fp8 selftest. 16×64 staging-bound 60 GB/s; 32×64 K=128 is 102 GB/s, 103k tok-equiv vs M=8 48k. extra-id ok, ids 64/64. pp512 **1258 tok/s** (was 548). |
 
 ## Step 2–3 numbers (2026-12-03, GPU0, mem 13801 MHz P1)
 
