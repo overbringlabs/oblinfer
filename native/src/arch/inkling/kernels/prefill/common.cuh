@@ -70,7 +70,20 @@ __device__ __forceinline__ uint16_t f2bf_bits(float x) {
 }
 
 __device__ __forceinline__ uint32_t pack_bf16x2(float lo, float hi) {
-  return uint32_t(f2bf_bits(lo)) | (uint32_t(f2bf_bits(hi)) << 16);
+  const __nv_bfloat162 v = __floats2bfloat162_rn(lo, hi);
+  return *reinterpret_cast<const uint32_t*>(&v);
+}
+
+__device__ __forceinline__ void e2m1x2_to_half2_pair(uint32_t b0, uint32_t b1, uint32_t& h0, uint32_t& h1) {
+  const uint16_t packed = static_cast<uint16_t>((b0 & 0xffu) | ((b1 & 0xffu) << 8));
+  asm("{\n"
+      ".reg .b8 x0, x1;\n"
+      "mov.b16 {x0, x1}, %2;\n"
+      "cvt.rn.f16x2.e2m1x2 %0, x0;\n"
+      "cvt.rn.f16x2.e2m1x2 %1, x1;\n"
+      "}"
+      : "=r"(h0), "=r"(h1)
+      : "h"(packed));
 }
 
 __device__ __forceinline__ uint32_t pack_half2(float lo, float hi) {

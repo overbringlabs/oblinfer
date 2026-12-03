@@ -126,9 +126,9 @@ int moe_tile_rows(int T) {
   static const int forced = [] {
     const char* e = std::getenv("INGINE_MOE_TILE_ROWS");
     const int v = e ? std::atoi(e) : 0;
-    return v == 32 || v == 128 ? v : 0;
+    return v == 32 || v == 64 || v == 128 ? v : 0;
   }();
-  return forced ? forced : T <= 512 ? 32 : 128;
+  return forced ? forced : T <= 512 ? 32 : 64;
 }
 
 int moe_tiles_capacity(int max_T) { return std::max(moe_max_tiles(std::min(max_T, 512)), moe_max_tiles(max_T)); }
