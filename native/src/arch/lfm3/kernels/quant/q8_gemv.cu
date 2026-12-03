@@ -278,9 +278,12 @@ __device__ __forceinline__ void cp16(void* sm, const void* gm) {
 __global__ void q8_gemm_mma(const std::int8_t* __restrict__ w, const std::uint16_t* __restrict__ sc,
                             const float* __restrict__ x, float* __restrict__ y, int rows, int cols, int M) {
   constexpr int kK = kMmaK32 * 32;
-  constexpr int kXq = kMmaBX * kK;
+  // Row pitch kK+16: unpadded, every row of a fragment lands on the same 4 bank groups
+  // (row stride 128 B = 32 banks) → 8-way conflicts. +16 B rotates by 4 banks per row.
+  constexpr int kPitch = kK + 16;
+  constexpr int kXq = kMmaBX * kPitch;
   constexpr int kDxs = kMmaK32 * kMmaBX;
-  constexpr int kWq = kMmaBY * kK;
+  constexpr int kWq = kMmaBY * kPitch;
   constexpr int kDws = kMmaK32 * kMmaBY;
   extern __shared__ char sm[];
   std::int8_t* xq0 = reinterpret_cast<std::int8_t*>(sm);
@@ -320,12 +323,12 @@ __global__ void q8_gemm_mma(const std::int8_t* __restrict__ w, const std::uint16
       }
       dxs[s * kMmaBX + m] = dx;
 #pragma unroll
-      for (int k = 0; k < 8; ++k) reinterpret_cast<int*>(xq + m * kK + s * 32)[k] = q[k];
+      for (int k = 0; k < 8; ++k) reinterpret_cast<int*>(xq + m * kPitch + s * 32)[k] = q[k];
     }
     const int r = tid % kMmaBY;
     const int s = tid / kMmaBY;
     if (s < ns) {
-      std::int8_t* dst = wq + r * kK + s * 32;
+      std::int8_t* dst = wq + r * kPitch + s * 32;
       const int gr = row0 + r;
       if (gr < rows) {
         const std::int8_t* src = w + std::size_t(gr) * cols + (c0 + s) * 32;
@@ -354,11 +357,11 @@ __global__ void q8_gemm_mma(const std::int8_t* __restrict__ w, const std::uint16
 #pragma unroll
       for (int mt = 0; mt < 2; ++mt) {
         const int toff = mt * 16;
-        const unsigned a0 = *reinterpret_cast<const unsigned*>(xq + (toff + g) * kK + s * 32 + 4 * t);
-        const unsigned a1 = *reinterpret_cast<const unsigned*>(xq + (toff + g + 8) * kK + s * 32 + 4 * t);
-        const unsigned a2 = *reinterpret_cast<const unsigned*>(xq + (toff + g) * kK + s * 32 + 16 + 4 * t);
-        const unsigned a3 = *reinterpret_cast<const unsigned*>(xq + (toff + g + 8) * kK + s * 32 + 16 + 4 * t);
-        const std::int8_t* wr = wq + (warp * 8 + g) * kK + s * 32;
+        const unsigned a0 = *reinterpret_cast<const unsigned*>(xq + (toff + g) * kPitch + s * 32 + 4 * t);
+        const unsigned a1 = *reinterpret_cast<const unsigned*>(xq + (toff + g + 8) * kPitch + s * 32 + 4 * t);
+        const unsigned a2 = *reinterpret_cast<const unsigned*>(xq + (toff + g) * kPitch + s * 32 + 16 + 4 * t);
+        const unsigned a3 = *reinterpret_cast<const unsigned*>(xq + (toff + g + 8) * kPitch + s * 32 + 16 + 4 * t);
+        const std::int8_t* wr = wq + (warp * 8 + g) * kPitch + s * 32;
         const unsigned b0 = *reinterpret_cast<const unsigned*>(wr + 4 * t);
         const unsigned b1 = *reinterpret_cast<const unsigned*>(wr + 16 + 4 * t);
         int d0 = 0, d1 = 0, d2 = 0, d3 = 0;
@@ -404,10 +407,10 @@ __global__ void q8_gemm_mma(const std::int8_t* __restrict__ w, const std::uint16
 }
 
 cudaError_t launch_gemm_mma(const Q8GemmArgs& args, cudaStream_t stream) {
-  constexpr int kK = kMmaK32 * 32;
-  constexpr int kXq = kMmaBX * kK;
+  constexpr int kPitch = kMmaK32 * 32 + 16;
+  constexpr int kXq = kMmaBX * kPitch;
   constexpr int kDxs = kMmaK32 * kMmaBX;
-  constexpr int kWq = kMmaBY * kK;
+  constexpr int kWq = kMmaBY * kPitch;
   constexpr int kDws = kMmaK32 * kMmaBY;
   const std::size_t smem = 2 * (kXq + kDxs * sizeof(float) + kWq + kDws * sizeof(float));
   const int tiles_n = (args.rows + kMmaBY - 1) / kMmaBY;

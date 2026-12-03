@@ -59,6 +59,17 @@ nsys, not as 4.4 ms closers on paper.
 | 17 | kPrefillM=128 | decoder.h | 16 | DONE. extra-id ok. pp512 **2576 tok/s** (was 2478). |
 | 18 | Prefill attn: 8 queries × 4 GQA heads share KV tiles | attn.cu | 17 | DONE. extra-id ok. pp512 **2673 tok/s**. nsys: MMA 80% of pp (153 ms), this attn 10 ms. |
 | 19 | MMA K-stage 256 | q8_gemv.cu | 16 | KILL. M=32 154k→112k tok-equiv. |
+| 20 | MMA smem row pitch +16 B | q8_gemv.cu | 18 | DONE. Row stride 128 B = 32 banks → 8-way conflicts on every fragment load. M=64 tok-equiv 148k→220k. extra-id ok. pp512 **3363 tok/s** (was 2673). |
+
+## Live llama bar (same box, same hour, `llama-bench -fa 1 -ngl 99`, build f6d944f6d)
+
+| test | llama | engine | gap |
+|---|---:|---:|---:|
+| pp512 | **15124 ± 2196** | 3363 | 4.5× |
+| pp2048 | **17020 ± 997** | (not yet run) | — |
+
+Engine pp is ~11.6 TOPS effective; llama's 15.1k tok/s implies ≥52 TOPS on the same card,
+so the remaining pp gap is MMA inner-loop efficiency, not DRAM.
 
 ## Step 2–3 numbers (2026-12-03, GPU0, mem 13801 MHz P1)
 
