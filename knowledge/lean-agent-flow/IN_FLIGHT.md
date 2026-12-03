@@ -6,6 +6,20 @@ A claim older than ~15 minutes with no matching fresh write is stale — delete 
 This file is a whiteboard, not a ledger.
 
 ```
+## agent: qwen35moe-chunk512-remtest   since: 2026-12-03T~now
+claim:   native/src/arch/qwen35moe/model/decoder.h (kPrefillRows 256->512, MEASUREMENT-ONLY, reverted at end)
+         knowledge/lean-agent-flow/IN_FLIGHT.md
+purpose: re-test audit item (B) — chunk 512/1024 pp tok/s in LAYER mode + fp8-dense, the
+         config the 20261129 §10 null (ep, pre-fp8, kPrefillRows/Chunk 512=106.52s vs 256=104.60s
+         at 251k) never covered. Sweep chunk 256/512/1024 x {32768,258048} x {fp8 off,on},
+         3 runs/cell, spread; ids parity (both arms) @32768 on the winning cell.
+aware:   qwen35moe-p1-remnant live (prefill_flash.cu, default-off) — shares model_qwen35moe_bench
+         build; I build only when no ob-lay build is active and revert decoder.h before release.
+         fp8 ON breaks chunk-vs-token ids @4096 by one near-tie (p5a ruling) — reportable, not fatal.
+gpu-window: ~30-45 min per-run flock (control + 512 + maybe 1024 sweep), llama-swap outranks.
+```
+
+```
 ## agent: qwen35moe-p5a   released 2026-12-03 ~16:3xZ
 P5a DONE, shipped default-OFF (ffebebc alignment, this commit e4m3 path + flag + rows). QMMA e4m3 is 2.00x the
 f16 opcode rate on sm_120a; dense GEMM 1.5-1.9x; pp +7.1% @32768 / +3.9% @258048, decode unchanged, oracle
@@ -41,8 +55,12 @@ landed2: A/yes/yes IN. I0 BAR + SAME-TEXT ROWS ALL MEASURED: engine 3305.9 pp / 
          I1-follow CLOSED; NEW inkling tg #1 = context-degrading DSpark acceptance (probes, no
          kernels). All artifacts /home/tisaak/inkling-bar/ (disk). Bench --long-file landed (e8d6faa
          +1 fix). b64ed49 shipped I1+I3 mid-review (L-20261203-03).
-next:    qwen38 probe slice (GEMV rows-per-warp A/B 40 min; bench_exchange fence A/B 20 min;
-         n=1-mma decision rows) + inkling acceptance probes (draft-n-max x depth, fixed corpus).
+landed3: GENERATOR PORT COMPILES (ab77057): model/generator.cpp (greedy v1, Extend/Checkpoint/None
+         reuse, spec driver = depth-test loop transcribed), Decoder::reset_states, ingine_model
+         gated on PACK=qwen38 - ingine-serve BUILDS on ob-38 build-q38srv (fresh pack configure;
+         ob-38 default tree stays inkling). Serve smoke QUEUED (tools/qwen38_serve_smoke.sh): two
+         boots (default + GDN-split), 3 chat calls each (cold/extend/divergent), server HOLDS the
+         gpu lock for its lifecycle <=11 min/boot - other agents' runs queue ahead in flock.
 released: bar chains all closed; no GPU held now.
 gpu-window: ~2h remaining of the R3 allowance, per-run flock, idle-gated chains only.
 aware:   use workspace-relative paths this session (an absolute-path alias broke mid-run; handle +
@@ -169,8 +187,10 @@ R-20261203-02 landed. 1 KILL, 3 KILL, 2 REWORK. No GPU, no engine edits.
 ```
 
 ```
-## agent: inkling-kv4-compact   released 2026-12-03
-Landed b64ed49 + c609372. GPU rows done: 250k 2722→3336 pp (+22.5%), ids bitwise for compaction.
-llama bar pp3072 2354. Cards FREE. BITLOCK red predates this work (reproduced with files stashed).
+## agent: inkling-decode-accept   since: 2026-12-03
+writing: native/src/arch/inkling/model/drafter.{h,cpp}   (only after the probe implicates context rows)
+         /home/tisaak/inkling-bar/{ctx8k_same,ctx250k_same}.txt on supra
+next:    same-suffix acceptance probe: identical 4 KB tail at 8k vs 250k, tokens/verify.
+aware:   qwen38 spec_depth holds supra. bar corpus + harness are qwen38-gdn-split's; reused read-only.
 ```
 
