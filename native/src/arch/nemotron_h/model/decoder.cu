@@ -10,7 +10,10 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -443,23 +446,45 @@ void NemotronDecoder::prefill_chunk(const int32_t* ids, int64_t pos0, int n, cud
   }
 
   check(cudaSetDevice(dev_[0]), "cudaSetDevice");
+  // NEMOTRON_H_CHUNK_TIME=1 attributes a chunk's wall time to its stages. Every segment is synchronised, so the
+  // number is attribution, not throughput: the two spans stop overlapping. Never leave it on for a timed row.
+  const bool time_stages = std::getenv("NEMOTRON_H_CHUNK_TIME") != nullptr;
+  struct StageMs {
+    double embed = 0, hop = 0, norm = 0, mamba = 0, moe = 0, attn = 0, resid = 0;
+  };
+  StageMs stage;
+  const auto mark = [] { return std::chrono::steady_clock::now(); };
+  const auto lap = [&](double& acc, std::chrono::steady_clock::time_point t0, cudaStream_t s) {
+    if (!time_stages) return;
+    check(cudaStreamSynchronize(s), "stage timer sync");
+    acc += std::chrono::duration<double, std::milli>(mark() - t0).count();
+  };
+  auto t0 = mark();
   for (int t = 0; t < n; ++t)
     check(ingine::kernels::dense::embedding_row(embed_, ids[t], b[0].x + static_cast<std::size_t>(t) * hidden_,
                                                 hidden_, stream_[0]),
           "embedding");
+  lap(stage.embed, t0, stream_[0]);
 
   int span = 0;
   for (int l = 0; l < cfg_.layers; ++l) {
     Layer& layer = layers_[static_cast<std::size_t>(l)];
+    t0 = mark();
     span = hop_to(layer.span, span, b[layer.span].x, b[span].x, n);
+    lap(stage.hop, t0, stream_[span]);
     Acts& a = acts_[static_cast<std::size_t>(span)];  // stream/ones only; rows live in b[span]
     check(cudaSetDevice(dev_[span]), "cudaSetDevice");
+    t0 = mark();
     for (int t = 0; t < n; ++t)
       check(rms_norm(b[span].x + static_cast<std::size_t>(t) * hidden_, layer.norm,
                      b[span].h + static_cast<std::size_t>(t) * hidden_, hidden_, EPS, stream_[span]),
             "layer norm");
+    lap(stage.norm, t0, stream_[span]);
 
-    switch (kind_of(cfg_.shape, l)) {
+    const LayerKind kind = kind_of(cfg_.shape, l);
+    double& kind_ms = kind == LayerKind::Mamba ? stage.mamba : (kind == LayerKind::Moe ? stage.moe : stage.attn);
+    t0 = mark();
+    switch (kind) {
       case LayerKind::Mamba: {
         kernels::MambaCommon common;
         common.input = b[span].h;
@@ -549,6 +574,8 @@ void NemotronDecoder::prefill_chunk(const int32_t* ids, int64_t pos0, int n, cud
         break;
       }
     }
+    lap(kind_ms, t0, stream_[span]);
+    t0 = mark();
     add_into(span, b[span].x, b[span].out, static_cast<int>(rows * hidden_));
     for (int i = 0; i < 12; ++i) {
       if (aux_layer_[i] != l) continue;
@@ -556,7 +583,16 @@ void NemotronDecoder::prefill_chunk(const int32_t* ids, int64_t pos0, int n, cud
                             static_cast<std::size_t>(hidden_) * sizeof(float), cudaMemcpyDeviceToDevice,
                             stream_[span]), "aux capture");
     }
+    lap(stage.resid, t0, stream_[span]);
     (void)a;
+  }
+
+  if (time_stages) {
+    std::fprintf(stderr,
+                 "nemotron_h chunk n=%d pos=%lld ms: embed %.2f hop %.2f norm %.2f mamba %.2f moe %.2f attn "
+                 "%.2f resid %.2f\n",
+                 n, static_cast<long long>(pos0), stage.embed, stage.hop, stage.norm, stage.mamba, stage.moe,
+                 stage.attn, stage.resid);
   }
 
   for (int span = 0; span < 2; ++span) {
