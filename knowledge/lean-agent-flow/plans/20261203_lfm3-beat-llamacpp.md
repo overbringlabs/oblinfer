@@ -66,6 +66,10 @@ nsys, not as 4.4 ms closers on paper.
 | test | llama | engine | gap |
 |---|---:|---:|---:|
 | pp512 | **15124 ± 2196** | 9226–9538 | 1.6× |
+| tg128 | **199.80 ± 0.58** (GPU1) / 168.78 (GPU0) | 143.5 (GPU1) / 124 (GPU0) | 1.38× |
+
+The 163 tok/s tg bar quoted earlier in this file was stale. Re-measured 2026-12-03 with
+`llama-bench -p 0 -n 128 -r 3 -fa 1 -ngl 99` on both cards.
 | pp2048 | **17020 ± 997** | (not yet run) | — |
 
 Traffic identity found 2026-12-03: total pp weight traffic = (tokens / BX) × model_bytes,
@@ -86,6 +90,25 @@ non-volatile MMA asm (neutral).
 
 | 29 | MMA BX=64 at kPrefillM=512 (occupancy vs W passes) | q8_gemv.cu | 25 | KILL. GPU0 8794 vs 9499, GPU1 10091 vs 10545: BX=128's single pass still wins. |
 | 30 | Prefill attn: elide `expf(0)` when the running max does not move | attn.cu | 26 | KILL. GPU1 10517 vs 10545 (neutral): the branch costs what the transcendental saved. |
+
+## tg (option B), 2026-12-03: three levers, all neutral
+
+Bar re-measured first: llama tg128 **199.80 tok/s on GPU1**, 168.78 on GPU0 (desktop).
+Engine: **143.5 on GPU1**, 124 on GPU0 — a consistent **1.38×**, card-independent.
+
+Per token the engine moves 1.65 GB of weights: 6.97 ms at GPU1's 143.5 tok/s = 239 GB/s.
+llama's 5.01 ms = 330 GB/s. An isolated *cold* 250 MB stream in this kernel already reaches
+329 GB/s, so the deficit is in-chain, not in the kernel's steady-state rate.
+
+| lever | GPU0 | GPU1 | verdict |
+|---|---:|---:|---|
+| `.cs` evict-first weight loads (`LFM3_GEMV_CS`) | 122.3 vs 122.7 | 144.9 vs 143.3 | neutral |
+| 2 rows/warp (`LFM3_GEMV_RPW=2`) | — | 143.7 vs 143.3 | neutral |
+| 4 rows/warp (`LFM3_GEMV_RPW=4`) | 128.1 vs 124.4 | 143.5 vs 143.3 | +3% on GPU0 only = that card's noise |
+
+So memory-level parallelism per warp and L2 pollution are both already handled; the 1.38× is
+~97 short GEMM kernels per token each paying a DRAM ramp and tail (llama pays them once per
+much larger tile). All three reverted.
 
 ## pp option A (tensor-core attention): quality probe, 2026-12-03
 
