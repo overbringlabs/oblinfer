@@ -6,6 +6,25 @@ A claim older than ~15 minutes with no matching fresh write is stale — delete 
 This file is a whiteboard, not a ledger.
 
 ```
+## agent: qwen35moe-p5a   since: 2026-12-03T~14:4xZ (updated after the opcode gate)
+writing: /tmp/fp8mma_probe.cu (supra + local) — standalone P5a opcode gate, no repo file yet
+         next write-set if the gate passes: native/src/arch/qwen35moe/kernels/prefill/prefill_tile.cuh,
+         prefill_gemm.{cu,h}, native/src/arch/qwen35moe/model/placement.cpp,
+         native/tests/kernels/{test_qwen35moe_prefill_gemm.cpp,bench_prefill_gemm.cu},
+         native/tests/model/test_qwen35moe_bench.cpp (only a flag read),
+         knowledge/lean-agent-flow/{IN_FLIGHT.md,PROGRESS.md (only if ship),
+         reviews/20261201_qwen35moe-pp-tg-lever-map.md items #3/#5}
+next:    gate = does QMMA.16832.E4M3.E4M3 hit ~2x the mma-f16 rate on sm_120a? NO -> null result,
+         flag never exists, claim released. YES -> alignment cure (a) in placement.cpp (ep dense slots
+         are raw sums, 4-aligned; span/layer slots already kPlaneAlign=256) -> re-gate capacity +
+         upload -> wire QWEN35MOE_PREFILL_FP8MMA default-OFF behind the FP64 oracle -> pp rows.
+aware:   qwen35moe-p1-remnant holds kernels/attn/{attn_mma.cuh,prefill_flash.cu} — foreign, untouched.
+         lfm3 holds arch/lfm3/**; inkling-kv4 holds arch/inkling/** — foreign.
+gpu-window: ~1 probe run queued behind the inkling bar sweep; pp rows (>=3 x 2 depths) only if the
+         gate passes. Per-run flock via /tmp/gpu-run.sh, never a loop inside the lock.
+```
+
+```
 ## agent: qwen35moe-p1-remnant   since: 2026-12-03T~now
 writing: native/src/arch/qwen35moe/kernels/attn/prefill_flash.cu  (Q-as-B transposed MMA variant
          `prefill_flash_mma2_kernel` behind QWEN35MOE_ATTN_MMA2, default OFF = byte-identical)
