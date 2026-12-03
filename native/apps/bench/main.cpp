@@ -331,15 +331,21 @@ int main(int argc, char** argv) {
       std::vector<int32_t> once;
       if (!long_file.empty()) {
         // --long-file: same-corpus rows vs external baselines (the bar harness calibrates identical
-        // text through its own tokenizer; here the engine's). Must not be shorter than --long-prompt.
+        // text through its own tokenizer; here the engine's). The encoded count IS the prompt when
+        // the file is shorter than --long-prompt: cross-tokenizer counts land within ~0.2%, and the
+        // exact-match row beats a padded approximation.
         std::ifstream fin(long_file, std::ios::binary);
         std::stringstream fs;
         fs << fin.rdbuf();
         once = tok.encode(fs.str(), /*special=*/true);
-        if (int(once.size()) < long_prompt) {
-          std::fprintf(stderr, "ingine-bench: --long-file %s encodes %zu ids < --long-prompt %d\n",
-                       long_file.c_str(), once.size(), long_prompt);
+        if (once.empty()) {
+          std::fprintf(stderr, "ingine-bench: --long-file %s encodes nothing\n", long_file.c_str());
           return 2;
+        }
+        if (int(once.size()) < long_prompt) {
+          std::fprintf(stderr, "ingine-bench: note: --long-file gives %zu ids (asked %d); using the file\n",
+                       once.size(), long_prompt);
+          long_prompt = int(once.size());  // effective N = the file; no padding repeats
         }
       } else {
         std::ifstream in(__FILE__, std::ios::binary);
