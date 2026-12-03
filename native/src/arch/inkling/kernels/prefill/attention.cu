@@ -22,6 +22,7 @@
 #include "kernels/prefill/prefill.h"
 
 #include <cmath>
+#include <cstdlib>
 #include <stdexcept>
 
 namespace ingine::kernels::prefill {
@@ -36,11 +37,13 @@ constexpr int GATE_COL = kHeads * kHeadDim;                       // 3072
 constexpr int SINK_COL = 2 * kHeads * kHeadDim + kHeads * kRel;   // 6528
 constexpr float kScale = 0.08838834764831845f;                    // 128 ** -0.5
 constexpr float kLog2e = 1.4426950408889634f;
+constexpr float kScaleLog2e = kScale * kLog2e;
 constexpr float kLn2 = 0.6931471805599453f;
-constexpr float kPScale = 32768.f, kPUnscale = 1.f / 32768.f;
+constexpr float kPScaleF32 = 32768.f, kPUnscaleF32 = 1.f / 32768.f;
+constexpr float kPScaleF16 = 256.f, kPUnscaleF16 = 1.f / 256.f;
 
 struct Smem {
-  uint16_t k[2][BK * D];  // BF16 keys, swizzled [64][16 chunks]
+  uint16_t k[2][BK * D];  // FP16 keys, swizzled [64][16 chunks]
   uint16_t v[2][BK * D];  // FP16 values
   int kpos[2][BK];
   int4 bounds[kAttnMaxTiles];
@@ -97,11 +100,6 @@ __device__ __forceinline__ void load_tile(const AttnParams& p, int g, int j0, Kv
 
 __device__ __forceinline__ uint32_t bf16x2_to_half2(uint32_t u) { return pack_half2(bf_lo(u), bf_hi(u)); }
 
-__device__ __forceinline__ uint32_t e4m3x2_to_bf16x2(uint16_t u) {
-  const float2 f = e4m3x2_to_float2(u);
-  return pack_bf16x2(f.x, f.y);
-}
-
 template <bool FP8, bool EXPLICIT>
 __device__ __forceinline__ void store_tile(Smem& s, int buf, const KvRegs<FP8>& r) {
   const int tid = threadIdx.x;
@@ -112,10 +110,10 @@ __device__ __forceinline__ void store_tile(Smem& s, int buf, const KvRegs<FP8>& 
       const uint32_t kw[4] = {r.k[i].x, r.k[i].y, r.k[i].z, r.k[i].w};
       const uint32_t vw[4] = {r.v[i].x, r.v[i].y, r.v[i].z, r.v[i].w};
       uint4 k0, k1, v0, v1;
-      k0.x = e4m3x2_to_bf16x2(kw[0] & 0xffff); k0.y = e4m3x2_to_bf16x2(kw[0] >> 16);
-      k0.z = e4m3x2_to_bf16x2(kw[1] & 0xffff); k0.w = e4m3x2_to_bf16x2(kw[1] >> 16);
-      k1.x = e4m3x2_to_bf16x2(kw[2] & 0xffff); k1.y = e4m3x2_to_bf16x2(kw[2] >> 16);
-      k1.z = e4m3x2_to_bf16x2(kw[3] & 0xffff); k1.w = e4m3x2_to_bf16x2(kw[3] >> 16);
+      k0.x = e4m3x2_to_half2(kw[0] & 0xffff); k0.y = e4m3x2_to_half2(kw[0] >> 16);
+      k0.z = e4m3x2_to_half2(kw[1] & 0xffff); k0.w = e4m3x2_to_half2(kw[1] >> 16);
+      k1.x = e4m3x2_to_half2(kw[2] & 0xffff); k1.y = e4m3x2_to_half2(kw[2] >> 16);
+      k1.z = e4m3x2_to_half2(kw[3] & 0xffff); k1.w = e4m3x2_to_half2(kw[3] >> 16);
       v0.x = e4m3x2_to_half2(vw[0] & 0xffff); v0.y = e4m3x2_to_half2(vw[0] >> 16);
       v0.z = e4m3x2_to_half2(vw[1] & 0xffff); v0.w = e4m3x2_to_half2(vw[1] >> 16);
       v1.x = e4m3x2_to_half2(vw[2] & 0xffff); v1.y = e4m3x2_to_half2(vw[2] >> 16);
@@ -129,12 +127,12 @@ __device__ __forceinline__ void store_tile(Smem& s, int buf, const KvRegs<FP8>& 
 #pragma unroll
     for (int i = 0; i < r.N; ++i) {
       const int id = tid + i * NT, row = id >> 4, c = id & 15;
-      *reinterpret_cast<uint4*>(&s.k[buf][swz<DCH>(row, c)]) = r.k[i];
-      uint4 v;
-      v.x = bf16x2_to_half2(r.v[i].x);
-      v.y = bf16x2_to_half2(r.v[i].y);
-      v.z = bf16x2_to_half2(r.v[i].z);
-      v.w = bf16x2_to_half2(r.v[i].w);
+      uint4 k, v;
+      k.x = bf16x2_to_half2(r.k[i].x); k.y = bf16x2_to_half2(r.k[i].y);
+      k.z = bf16x2_to_half2(r.k[i].z); k.w = bf16x2_to_half2(r.k[i].w);
+      v.x = bf16x2_to_half2(r.v[i].x); v.y = bf16x2_to_half2(r.v[i].y);
+      v.z = bf16x2_to_half2(r.v[i].z); v.w = bf16x2_to_half2(r.v[i].w);
+      *reinterpret_cast<uint4*>(&s.k[buf][swz<DCH>(row, c)]) = k;
       *reinterpret_cast<uint4*>(&s.v[buf][swz<DCH>(row, c)]) = v;
     }
   }
@@ -143,7 +141,7 @@ __device__ __forceinline__ void store_tile(Smem& s, int buf, const KvRegs<FP8>& 
   }
 }
 
-template <bool FP8, bool EXPLICIT>
+template <bool FP8, bool EXPLICIT, int ACC_MODE>
 __global__ void __launch_bounds__(NT, 1) attn_kernel(const AttnParams p) {
   extern __shared__ __align__(128) unsigned char smem_raw[];
   Smem& s = *reinterpret_cast<Smem*>(smem_raw);
@@ -205,9 +203,13 @@ __global__ void __launch_bounds__(NT, 1) attn_kernel(const AttnParams p) {
 
   unsigned qf[DCH / 2][4];
 #pragma unroll
-  for (int kk = 0; kk < DCH / 2; ++kk)
+  for (int kk = 0; kk < DCH / 2; ++kk) {
     ldmatrix_x4(qf[kk][0], qf[kk][1], qf[kk][2], qf[kk][3],
                 smem_addr(&s.k[0][0] + swz<DCH>(warp * 16 + (lane & 15), kk * 2 + (lane >> 4))));
+    // Convert BF16 Q fragments -> FP16 once for HMMA.F16 Q.K^T (exact for L2-clipped Q).
+#pragma unroll
+    for (int f = 0; f < 4; ++f) qf[kk][f] = bf16x2_to_half2(qf[kk][f]);
+  }
   __syncthreads();  // Q staging is overwritten by the first key tile
 
   auto tile_at = [&](int i) { return EXPLICIT ? s.list[i] : first + i; };
@@ -244,29 +246,51 @@ __global__ void __launch_bounds__(NT, 1) attn_kernel(const AttnParams p) {
     const bool need_mask = !(allv && dmin >= 0 && (p.window == 0 || dmax < p.window));
     const bool need_bias = dmin < kRelExtent;
 
-    // ---- S = Q K^T
+    // ---- S = Q K^T (ACC_MODE==2 uses HMMA.F16 at 2x TC rate; ACC_MODE<2 uses FP32 accum)
     float sc[BK / 8][4];
-#pragma unroll
-    for (int nt = 0; nt < BK / 8; ++nt) sc[nt][0] = sc[nt][1] = sc[nt][2] = sc[nt][3] = 0.f;
     const uint16_t* Ks = s.k[buf];
+    if constexpr (ACC_MODE == 2) {
+      uint32_t sch[BK / 8][2];
 #pragma unroll
-    for (int kk = 0; kk < DCH / 2; ++kk) {
-      // all of the k16 group's key fragments first, then its 8 MMAs (each MMA no longer waits on the ldmatrix
-      // issued right before it)
-      unsigned b[BK / 16][4];
+      for (int nt = 0; nt < BK / 8; ++nt) sch[nt][0] = sch[nt][1] = 0u;
 #pragma unroll
-      for (int np = 0; np < BK / 16; ++np)
-        ldmatrix_x4(b[np][0], b[np][1], b[np][2], b[np][3],
-                    smem_addr(Ks + swz<DCH>(np * 16 + (lane & 7) + ((lane >> 4) << 3), kk * 2 + ((lane >> 3) & 1))));
+      for (int kk = 0; kk < DCH / 2; ++kk) {
+        unsigned b[BK / 16][4];
 #pragma unroll
-      for (int np = 0; np < BK / 16; ++np) {
-        mma_bf16(sc[2 * np], qf[kk], b[np][0], b[np][1]);
-        mma_bf16(sc[2 * np + 1], qf[kk], b[np][2], b[np][3]);
+        for (int np = 0; np < BK / 16; ++np)
+          ldmatrix_x4(b[np][0], b[np][1], b[np][2], b[np][3],
+                      smem_addr(Ks + swz<DCH>(np * 16 + (lane & 7) + ((lane >> 4) << 3), kk * 2 + ((lane >> 3) & 1))));
+#pragma unroll
+        for (int np = 0; np < BK / 16; ++np) {
+          mma_f16_f16(sch[2 * np], qf[kk], b[np][0], b[np][1]);
+          mma_f16_f16(sch[2 * np + 1], qf[kk], b[np][2], b[np][3]);
+        }
       }
+      if (i + 1 < ntiles) store_tile<FP8, EXPLICIT>(s, buf ^ 1, regs);
+#pragma unroll
+      for (int nt = 0; nt < BK / 8; ++nt) {
+        const float2 lo = __half22float2(*reinterpret_cast<const __half2*>(&sch[nt][0]));
+        const float2 hi = __half22float2(*reinterpret_cast<const __half2*>(&sch[nt][1]));
+        sc[nt][0] = lo.x; sc[nt][1] = lo.y; sc[nt][2] = hi.x; sc[nt][3] = hi.y;
+      }
+    } else {
+#pragma unroll
+      for (int nt = 0; nt < BK / 8; ++nt) sc[nt][0] = sc[nt][1] = sc[nt][2] = sc[nt][3] = 0.f;
+#pragma unroll
+      for (int kk = 0; kk < DCH / 2; ++kk) {
+        unsigned b[BK / 16][4];
+#pragma unroll
+        for (int np = 0; np < BK / 16; ++np)
+          ldmatrix_x4(b[np][0], b[np][1], b[np][2], b[np][3],
+                      smem_addr(Ks + swz<DCH>(np * 16 + (lane & 7) + ((lane >> 4) << 3), kk * 2 + ((lane >> 3) & 1))));
+#pragma unroll
+        for (int np = 0; np < BK / 16; ++np) {
+          mma_f16(sc[2 * np], qf[kk], b[np][0], b[np][1]);
+          mma_f16(sc[2 * np + 1], qf[kk], b[np][2], b[np][3]);
+        }
+      }
+      if (i + 1 < ntiles) store_tile<FP8, EXPLICIT>(s, buf ^ 1, regs);
     }
-    // stage the next tile now (its buffer was last read before the previous barrier): the conversion and the
-    // shared stores overlap the Q.K^T MMAs in flight instead of trailing the P.V MMAs
-    if (i + 1 < ntiles) store_tile<FP8, EXPLICIT>(s, buf ^ 1, regs);
 
     // ---- scores (log2 units), bias, mask
     float rmax[2] = {m[0], m[1]};
@@ -275,15 +299,16 @@ __global__ void __launch_bounds__(NT, 1) attn_kernel(const AttnParams p) {
 #pragma unroll
       for (int e = 0; e < 4; ++e) {
         const int r = e >> 1, jl = nt * 8 + (lane & 3) * 2 + (e & 1);
-        float x = sc[nt][e] * kScale;
+        float x;
         if (need_mask || need_bias) {
+          x = sc[nt][e] * kScale;
           const int kp = EXPLICIT ? s.kpos[buf][jl] : kt * BK + jl;
           const int d = qpos[r] - kp;
           const bool ok = kp >= 0 && d >= 0 && (p.window == 0 || d < p.window) && (EXPLICIT || kp < p.L);
           if (need_bias && ok && d < kRelExtent) x += bf2f(__ldg(relp[r] + d));
           x = ok ? x * kLog2e : -INFINITY;
         } else {
-          x *= kLog2e;
+          x = sc[nt][e] * kScaleLog2e;
         }
         sc[nt][e] = x;
         rmax[r] = fmaxf(rmax[r], x);
@@ -297,42 +322,78 @@ __global__ void __launch_bounds__(NT, 1) attn_kernel(const AttnParams p) {
       mref[r] = rmax[r] == -INFINITY ? 0.f : rmax[r];
       const float alpha = exp2f(m[r] - mref[r]);
       m[r] = rmax[r];
-      l[r] *= alpha;
+      if (__any_sync(0xffffffffu, alpha != 1.f)) {
+        l[r] *= alpha;
 #pragma unroll
-      for (int dt = 0; dt < D / 8; ++dt) {
-        o[dt][2 * r] *= alpha;
-        o[dt][2 * r + 1] *= alpha;
+        for (int dt = 0; dt < D / 8; ++dt) {
+          o[dt][2 * r] *= alpha;
+          o[dt][2 * r + 1] *= alpha;
+        }
       }
     }
+    constexpr float P_SCALE = ACC_MODE == 0 ? kPScaleF32 : kPScaleF16;
 #pragma unroll
     for (int nt = 0; nt < BK / 8; ++nt) {
 #pragma unroll
       for (int e = 0; e < 4; ++e) {
         const float pv = exp2f(sc[nt][e] - mref[e >> 1]);
         l[e >> 1] += pv;
-        sc[nt][e] = pv * kPScale;
+        sc[nt][e] = pv * P_SCALE;
       }
     }
 
     // ---- O += P V
     const uint16_t* Vs = s.v[buf];
+    if constexpr (ACC_MODE >= 1) {
+      uint32_t oh[D / 8][2];
 #pragma unroll
-    for (int kk = 0; kk < BK / 16; ++kk) {
-      const unsigned a[4] = {pack_half2(sc[2 * kk][0], sc[2 * kk][1]), pack_half2(sc[2 * kk][2], sc[2 * kk][3]),
-                             pack_half2(sc[2 * kk + 1][0], sc[2 * kk + 1][1]),
-                             pack_half2(sc[2 * kk + 1][2], sc[2 * kk + 1][3])};
+      for (int dt = 0; dt < D / 8; ++dt) oh[dt][0] = oh[dt][1] = 0u;
 #pragma unroll
-      for (int dq = 0; dq < D / 32; ++dq) {  // two value fragment loads, then their four MMAs
-        unsigned b[2][4];
+      for (int kk = 0; kk < BK / 16; ++kk) {
+        const unsigned a[4] = {pack_half2(sc[2 * kk][0], sc[2 * kk][1]), pack_half2(sc[2 * kk][2], sc[2 * kk][3]),
+                               pack_half2(sc[2 * kk + 1][0], sc[2 * kk + 1][1]),
+                               pack_half2(sc[2 * kk + 1][2], sc[2 * kk + 1][3])};
 #pragma unroll
-        for (int h = 0; h < 2; ++h)
-          ldmatrix_x4_t(b[h][0], b[h][1], b[h][2], b[h][3],
-                        smem_addr(Vs + swz<DCH>(kk * 16 + (lane & 7) + ((lane >> 3) & 1) * 8,
-                                                (2 * dq + h) * 2 + (lane >> 4))));
+        for (int dq = 0; dq < D / 32; ++dq) {
+          unsigned b[2][4];
 #pragma unroll
-        for (int h = 0; h < 2; ++h) {
-          mma_f16(o[2 * (2 * dq + h)], a, b[h][0], b[h][1]);
-          mma_f16(o[2 * (2 * dq + h) + 1], a, b[h][2], b[h][3]);
+          for (int h = 0; h < 2; ++h)
+            ldmatrix_x4_t(b[h][0], b[h][1], b[h][2], b[h][3],
+                          smem_addr(Vs + swz<DCH>(kk * 16 + (lane & 7) + ((lane >> 3) & 1) * 8,
+                                                  (2 * dq + h) * 2 + (lane >> 4))));
+#pragma unroll
+          for (int h = 0; h < 2; ++h) {
+            mma_f16_f16(oh[2 * (2 * dq + h)], a, b[h][0], b[h][1]);
+            mma_f16_f16(oh[2 * (2 * dq + h) + 1], a, b[h][2], b[h][3]);
+          }
+        }
+      }
+#pragma unroll
+      for (int dt = 0; dt < D / 8; ++dt) {
+        const float2 lo = __half22float2(*reinterpret_cast<const __half2*>(&oh[dt][0]));
+        const float2 hi = __half22float2(*reinterpret_cast<const __half2*>(&oh[dt][1]));
+        o[dt][0] += lo.x; o[dt][1] += lo.y;
+        o[dt][2] += hi.x; o[dt][3] += hi.y;
+      }
+    } else {
+#pragma unroll
+      for (int kk = 0; kk < BK / 16; ++kk) {
+        const unsigned a[4] = {pack_half2(sc[2 * kk][0], sc[2 * kk][1]), pack_half2(sc[2 * kk][2], sc[2 * kk][3]),
+                               pack_half2(sc[2 * kk + 1][0], sc[2 * kk + 1][1]),
+                               pack_half2(sc[2 * kk + 1][2], sc[2 * kk + 1][3])};
+#pragma unroll
+        for (int dq = 0; dq < D / 32; ++dq) {
+          unsigned b[2][4];
+#pragma unroll
+          for (int h = 0; h < 2; ++h)
+            ldmatrix_x4_t(b[h][0], b[h][1], b[h][2], b[h][3],
+                          smem_addr(Vs + swz<DCH>(kk * 16 + (lane & 7) + ((lane >> 3) & 1) * 8,
+                                                  (2 * dq + h) * 2 + (lane >> 4))));
+#pragma unroll
+          for (int h = 0; h < 2; ++h) {
+            mma_f16(o[2 * (2 * dq + h)], a, b[h][0], b[h][1]);
+            mma_f16(o[2 * (2 * dq + h) + 1], a, b[h][2], b[h][3]);
+          }
         }
       }
     }
@@ -341,6 +402,7 @@ __global__ void __launch_bounds__(NT, 1) attn_kernel(const AttnParams p) {
   }
 
   // ---- epilogue
+  constexpr float P_UNSCALE = ACC_MODE == 0 ? kPUnscaleF32 : kPUnscaleF16;
   const uint16_t* proj = reinterpret_cast<const uint16_t*>(p.proj);
 #pragma unroll
   for (int r = 0; r < 2; ++r) {
@@ -359,23 +421,40 @@ __global__ void __launch_bounds__(NT, 1) attn_kernel(const AttnParams p) {
       const int col = dt * 8 + (lane & 3) * 2;
       const uint32_t gw = *reinterpret_cast<const uint32_t*>(prow + GATE_COL + h * D + col);
       const float g0 = bf_lo(gw), g1 = bf_hi(gw);
-      const float a0 = round_bf16(o[dt][2 * r] * kPUnscale / lr * factor);
-      const float a1 = round_bf16(o[dt][2 * r + 1] * kPUnscale / lr * factor);
+      const float a0 = round_bf16(o[dt][2 * r] * P_UNSCALE / lr * factor);
+      const float a1 = round_bf16(o[dt][2 * r + 1] * P_UNSCALE / lr * factor);
       const float s0 = 1.f / (1.f + expf(-g0)), s1 = 1.f / (1.f + expf(-g1));
       *reinterpret_cast<uint32_t*>(out + col) = pack_bf16x2(a0 * s0, a1 * s1);
     }
   }
 }
 
-template <bool FP8, bool EXPLICIT>
-void launch(const AttnParams& p, cudaStream_t stream) {
-  // The dynamic shared memory opt-in is a per-device attribute of the function: a split visit runs this kernel
-  // on the second device too, so it is set on every launch, not once per process (dense::launch_ex).
-  const cudaError_t attr =
-      cudaFuncSetAttribute(attn_kernel<FP8, EXPLICIT>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(sizeof(Smem)));
+int attn_acc_mode() {
+  static const int mode = [] {
+    if (const char* e = std::getenv("INGINE_ATTN_F16")) {
+      const int v = std::atoi(e);
+      if (v >= 0 && v <= 2) return v;
+    }
+    return 0;
+  }();
+  return mode;
+}
+
+template <bool FP8, bool EXPLICIT, int ACC_MODE>
+void launch_mode(const AttnParams& p, cudaStream_t stream) {
+  const cudaError_t attr = cudaFuncSetAttribute(attn_kernel<FP8, EXPLICIT, ACC_MODE>,
+                                                cudaFuncAttributeMaxDynamicSharedMemorySize, int(sizeof(Smem)));
   if (attr != cudaSuccess) throw std::runtime_error("prefill attention: shared memory attribute failed");
   const dim3 grid((GQA * p.T + BR - 1) / BR, p.head_count);
-  attn_kernel<FP8, EXPLICIT><<<grid, NT, sizeof(Smem), stream>>>(p);
+  attn_kernel<FP8, EXPLICIT, ACC_MODE><<<grid, NT, sizeof(Smem), stream>>>(p);
+}
+
+template <bool FP8, bool EXPLICIT>
+void launch(const AttnParams& p, cudaStream_t stream) {
+  const int mode = attn_acc_mode();
+  if (mode == 2) launch_mode<FP8, EXPLICIT, 2>(p, stream);
+  else if (mode == 1) launch_mode<FP8, EXPLICIT, 1>(p, stream);
+  else launch_mode<FP8, EXPLICIT, 0>(p, stream);
 }
 
 // ---- sliding-visit key rows
