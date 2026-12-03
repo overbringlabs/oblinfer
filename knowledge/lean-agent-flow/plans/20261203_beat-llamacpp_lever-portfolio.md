@@ -196,6 +196,31 @@ go to /home/tisaak/inkling-bar/ on disk.
 
 ## Rulings REQUESTED (Isaak) — ANSWERED 2026-12-03 ~09:2x: R1=A, R2=yes (moot — see correction 2), R3=yes
 
+### I0 BAR MEASURED (2026-12-03 ~18:0x, supra, llama-server_unsloth 0.12.042/b12588, exact
+### inkling-2-mini-dspark flags, UD-IQ4_XS + draft-dspark n=3, layer split, q8_0 KV, medians of 3)
+
+| cell | llama.cpp inkling | engine (banked, synthetic-fill) | engine/bar |
+|---|---|---|---|
+| cold pp @8k | 1938 | ~3190 @3k | (1.6x) |
+| cold pp @117k | 1384 | — | pending same-text row |
+| cold pp @250k | 1038 (1065 spec-off) | **2722** | **2.6x** |
+| tg @250k spec ON (shipped profile) | **17.75** | **316.3** | **17.8x** |
+| tg @250k spec OFF (their best) | **41.0** | 316.3 | **7.7x** |
+| tg @8k spec ON | 61.6 | ~355 @4k | ~5.8x |
+| incremental turn (250k cache + 1.5k delta, cache-ram 8192) | pp-delta 686, tg 15.2 | — | pending |
+
+Headline findings: (1) their DSpark draft is NET-NEGATIVE at 250k (17.75 vs 41.0 raw) — the served
+config.yaml profile ships the slower arm; the server log explains why (set_token_state 2304-vs-6912
+mismatch against the dspark state). (2) Their incremental path (cache hit) is SLOWER per token than
+cold pp (686 vs 1038) — cache+kv-offload+layer-split overhead dominates. (3) The engine beats the
+bar on EVERY measured cell by 1.6x-17.8x on banked synthetic rows; same-text engine rows in flight.
+(4) Maya entry prior (pp ~3000/tg 90-100) still unmeasured — one lock unit away.
+Pre-registered thresholds: tg bar >=316 = behind -> actual 41 best: PASS. pp bar >=2722 = behind ->
+actual 1038: PASS. **INKLING EXCEEDS LLAMA.CPP ON BOTH METRICS AT DEPTH, measured, first pass.**
+Artifacts: /home/tisaak/inkling-bar/*.json + run.log + server logs (disk).
+Harness caveat recorded: inc cell delta was chars-vs-tokens mixup (1496 tok delta, not 4096) — the
+conclusion (inc slower than cold) is directionally safe at either size; fix = unit-correct slice.
+
 ### I0 field notes (chain v1 abort -> v2 redesign, 2026-12-03 ~14:4x)
 llama-server_unsloth (0.12.042 / b12588) rejects token-array prompts on /completion (HTTP 400 at
 every vocab ceiling) and its reached `set_token_state` path logs `state size mismatch, got 1x2304,
@@ -205,6 +230,17 @@ corpus assembled from on-disk docs/code, calibrated to exact token counts via th
 /tokenize (cached calib.json), same corpus feeds the engine-side rows later. Also banked: the
 config.yaml descriptions carry informal priors (dspark entry "pp 29/tg 59", maya "pp ~3000/tg ~90")
 — v2 measures the real cells; priors stay footnotes until measured.
+
+### I1 compaction design (pre-implementation; sources read: prefill.cpp:565-602, moe.cu:645-651, moe.h:52-58)
+The hop returns the FULL rows1 slab (rowb = TOP_K*H*2 = 8 slots/token) D2H->H2D, but GPU1 only fills
+slots whose expert >= split (merge skips the rest via ebase; rows are laid out in EXPERT-SORTED pair
+order) -> owned pairs form a contiguous SUFFIX of the sorted run. Plan (bitwise by construction:
+same values, same merge math, fewer bytes): (1) GPU1 computes n_owned device-side from tiles1/counts
+(carried in the existing 4-byte prefix slot pattern, no host sync); (2) GPU1 emits a compact idx
+remap (T*TOP_K ints = 98 KB at T=3072, already a transferred tensor class); (3) the return hop
+copies only n_owned*H*2 (tail slice) + the remap; (4) moe_rows_merge reads through the remap, H->sum
+order untouched -> bitwise gate stands. Bytes @T=3072: 113.2 -> ~56.6 MB + 0.1 -> +11-18% pp modeled;
+nsys exposure lap (parts=8) first.
 - **R1 fleet priority**: A (Recommended) inkling-first (I3->I0-CPU->I0-GPU->I1) + qwen38 pp gets a
   named fund-or-concede decision after the post-flip profile; B qwen38-pp-rewrite-first (3-6 wks,
   tops ~700-900, inkling waste stays).  -> todo/20261203_beat-llamacpp_priority.md
