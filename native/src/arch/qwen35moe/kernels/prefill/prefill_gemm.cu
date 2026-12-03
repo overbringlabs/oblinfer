@@ -29,7 +29,7 @@ __device__ float g_split_partial[kSplitMax][PREFILL_MAX_M][pf::kNT];
 // row tile are scheduled back to back and every one after the first hits the same weight tile in L2.
 // blockIdx.z is the split of the reduction range: at more than one, the tile writes its partial sums to the
 // split-K scratch and `split_fixup_kernel` adds them.
-template <int WT, int MT, bool MMA, int NT, bool FP4 = false>
+template <int WT, int MT, bool MMA, int NT, bool FP4 = false, int CP = 0, bool FP8 = false>
 __global__ __launch_bounds__(pf::kThreads) void dense_kernel(const std::uint8_t* __restrict__ w,
                                                             const std::uint8_t* __restrict__ s, float scale,
                                                             int n_rows, int k, const float* __restrict__ x,
@@ -37,7 +37,7 @@ __global__ __launch_bounds__(pf::kThreads) void dense_kernel(const std::uint8_t*
                                                             int m, float act_scale, int partial_stride,
                                                             int k_per_split) {
   INGINE_BATCH_E2M1_TABLE(s_lut, pf::kThreads);
-  __shared__ __align__(16) char smem[pf::smem_bytes<WT, MT, MMA, pf::kKT, NT, FP4>()];
+  __shared__ __align__(16) char smem[pf::smem_bytes<WT, MT, MMA, pf::kKT, NT, FP4, CP, FP8>()];
   const int n0 = blockIdx.y * NT;
   const int kc = int(blockIdx.z) * k_per_split;  // first column of this split
   const int kspan = min(k_per_split, k - kc);
@@ -49,8 +49,8 @@ __global__ __launch_bounds__(pf::kThreads) void dense_kernel(const std::uint8_t*
   const std::uint8_t* const wc = w + pf::weight_col_byte(WT, kc);
   const std::uint8_t* const sc = s ? s + kc / 16 : nullptr;
   const pf::DenseRows rows{x + kc, out, x_stride, y_stride, m, int(blockIdx.x) * MT};
-  pf::tile_gemm<WT, MT, MMA, pf::DenseRows, pf::kKT, 0, 0, NT, false, FP4>(smem, wc, sc, scale, n_rows, kspan, n0,
-                                                                         rows, lut, act_scale, k);
+  pf::tile_gemm<WT, MT, MMA, pf::DenseRows, pf::kKT, 0, 0, NT, false, FP4, CP, FP8>(
+      smem, wc, sc, scale, n_rows, kspan, n0, rows, lut, act_scale, k);
 }
 
 // y = sum of the split partials, in split order (so the reduction is deterministic).
@@ -72,6 +72,26 @@ cudaError_t launch_type(const PrefillGemmArgs& args, const dim3& grid, int n_row
                         int y_stride, int partial_stride, int k_per, cudaStream_t stream) {
   const auto* w = static_cast<const std::uint8_t*>(args.w);
   const bool fp4 = args.mode == PrefillGemm::Fp4Mma;
+  if constexpr (WT == pf::kTypeFp8) {
+    // The e4m3 form stages its own tile, so it takes the cp.async ring when the plane base can carry a 16-byte
+    // copy: the expert-parallel placement now aligns its dense slots to 16 (placement.cpp, kDenseSlotAlign) and
+    // the tensor-parallel and layer planes were always kPlaneAlign-aligned. A base that is not 16-byte aligned
+    // runs the same instruction through the synchronous staging instead of faulting, so the mode never depends
+    // on the layout cure to be safe. `prefill_gemm` rejects the mode on any other weight type.
+    if (args.mode == PrefillGemm::Fp8Mma) {
+#define INGINE_DENSE_FP8(CPD)                                                                      \
+  dense_kernel<WT, MT, true, NT, false, CPD, true><<<grid, pf::kThreads, 0, stream>>>(               \
+      w, nullptr, args.scale, n_rows, k, args.x, args.y, x_stride, y_stride, args.m, 1.0f,             \
+      partial_stride, k_per)
+      if ((reinterpret_cast<std::uintptr_t>(w) & 15u) == 0) {
+        INGINE_DENSE_FP8(pf::kCpStages);
+      } else {
+        INGINE_DENSE_FP8(0);
+      }
+#undef INGINE_DENSE_FP8
+      return cudaGetLastError();
+    }
+  }
   if (args.mode != PrefillGemm::Ffma) {
     if constexpr (WT == pf::kTypeNvfp4) {
       if (fp4) {
@@ -165,6 +185,8 @@ cudaError_t prefill_gemm(const PrefillGemmArgs& args, cudaStream_t stream) {
   // The block-scaled FP4 instruction takes e2m1 on both sides, so an FP8 or BF16 weight tile has no Fp4Mma
   // form; the mode is rejected rather than silently running another arithmetic.
   if (args.mode == PrefillGemm::Fp4Mma && args.type != PrefillWeight::Nvfp4) return cudaErrorInvalidValue;
+  // The e4m3 instruction takes e4m3 on both sides, so an NVFP4 or BF16 weight tile has no Fp8Mma form.
+  if (args.mode == PrefillGemm::Fp8Mma && args.type != PrefillWeight::Fp8) return cudaErrorInvalidValue;
   if (args.x_stride && args.x_stride < args.cols) return cudaErrorInvalidValue;
   if (args.y_stride && args.y_stride < args.rows) return cudaErrorInvalidValue;
   const int x_stride = args.x_stride ? args.x_stride : args.cols;

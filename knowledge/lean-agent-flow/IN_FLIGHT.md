@@ -6,28 +6,12 @@ A claim older than ~15 minutes with no matching fresh write is stale — delete 
 This file is a whiteboard, not a ledger.
 
 ```
-## agent: qwen35moe-p5a   since: 2026-12-03T~14:4xZ (updated 15:3xZ — gate PASSED, ladder queued)
-writing: native/src/arch/qwen35moe/kernels/prefill/{prefill_tile.cuh,prefill_gemm.cu,prefill_gemm.h},
-         native/src/arch/qwen35moe/model/{placement.cpp,uploader.cpp,decoder.cu,decoder.h},
-         native/tests/kernels/{test_qwen35moe_prefill_gemm.cpp,bench_prefill_gemm.cu},
-         native/tests/model/test_qwen35moe_bench.cpp,
-         knowledge/lean-agent-flow/{IN_FLIGHT.md,PROGRESS.md (only if ship),
-         reviews/20261201_qwen35moe-pp-tg-lever-map.md items #3/#5}
-done:    OPCODE GATE PASS: QMMA.16832.F32.E4M3.E4M3 assembles for sm_120a (cuobjdump SASS, not emulated),
-         fragment probe exact (lane sum 128, dev 0), raw rate f16 102.0 -> e4m3 204.2 TFLOP/s = 2.00x
-         (e2m1 block-scaled 814 = 8x, so the old "fp4 == f16 tile" row was staging-bound, not opcode-bound).
-         Standalone tile A/B on the real shapes: 1.18-1.31x e4m3-native over f16-expanded.
-         Cure (a) landed: placement.cpp kDenseSlotAlign=16 on the ep dense slots + area rounding, uploader
-         model area rounded; [plan] dense slots worst offset % 16 = 0, placement/capacity exit=0.
-         e4m3 dense path wired behind QWEN35MOE_PREFILL_FP8MMA (default OFF); unaligned plane falls back
-         to the synchronous staging instead of faulting. Oracle bound set from measurement: 5e-2
-         (measured 1.5e-2..2.7e-2 vs mma-f16 1.3e-4), real |x| amax 20.3 -> kFp8ActScale 4.0.
-next:    supra ladder /tmp/p5a_gates.sh queued behind two inkling lock holders: gate re-run, upload,
-         bench TFLOP/s rows, ids parity 4096+16384 both arms, pp rows 32768+258048 x3 off/on, decode +
-         step_batch rows. Verdict + commit when the rows are in; <=4% pp = flag stays off, null recorded.
-aware:   qwen35moe-p1-remnant holds kernels/attn/{attn_mma.cuh,prefill_flash.cu} — foreign, untouched;
-         their pp rows now run on my placement (dense planes 16-aligned) — noted for attribution.
-         lfm3 holds arch/lfm3/**; inkling holds arch/inkling/**. Per-run flock, llama-swap outranks.
+## agent: qwen35moe-p5a   released 2026-12-03 ~16:3xZ
+P5a DONE, shipped default-OFF (ffebebc alignment, this commit e4m3 path + flag + rows). QMMA e4m3 is 2.00x the
+f16 opcode rate on sm_120a; dense GEMM 1.5-1.9x; pp +7.1% @32768 / +3.9% @258048, decode unchanged, oracle
+143/143 green, e4m3 arm 1.5-2.7e-2 (own bound 5e-2). NOT default: it breaks the lossless chunk-vs-token ids at
+4096 (one flip, near-tie) — ruling in todo/20261202 item 3. NOTE for the attn agent: the placement cure moved
+every expert-parallel dense plane to a 16-byte base (numerics identical, addresses shifted) in ob-lay's build.
 ```
 
 ```

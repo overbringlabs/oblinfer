@@ -77,6 +77,14 @@ long checks_run = 0;
 constexpr double kFp4DenseBound = 2e-1;
 constexpr double kFp4MoeBound = 2e-1;
 
+// Fp8Mma bound (native e4m3 QMMA m16n8k32), of the output scale. The weight side is exact — e4m3 is what the
+// checkpoint stores — so the whole error is the activation rounding to a 3-bit mantissa, one rung finer than
+// the e2m1 side of the fp4 arm. Measured (sm_120a, 2x RTX 5070 Ti, 2026-12-03, real layer-0 activations,
+// in_proj_qkv [8192,2048]): 2.7e-2 at M=1 and M=8, 1.5e-2 .. 1.7e-2 at M = 64 .. 512, against the fp16 arm's
+// 1.3e-4 at the same rows. 5e-2 leaves 1.8x over the worst measurement, the same margin the fp4 arm carries,
+// and still fails hard on a wrong fragment or a byte order that moved.
+constexpr double kFp8DenseBound = 5e-2;
+
 void check(bool cond, const std::string& what) {
   ++checks_run;
   std::printf("%s %s\n", cond ? "PASS" : "FAIL", what.c_str());
@@ -715,6 +723,20 @@ int main() {
                 : c.type == bk::PrefillWeight::Bf16 ? "BF16"
                                                     : "NVFP4",
                 c.rows, c.cols, args.scale, args.input_scale);
+    if (c.type == bk::PrefillWeight::Fp8) {
+      // The two numbers the native e4m3 arm depends on: the plane base's alignment, which is what the cp.async
+      // ring stages 16 bytes from (placement.cpp, kDenseSlotAlign), and the real activation range, which is
+      // what the tile's e4m3 tensor scale has to keep inside the 448 the format saturates at.
+      double amax = 0.0;
+      std::size_t over = 0;
+      for (std::size_t i = 0; i < h2_log.size(); ++i) {
+        const double v = std::fabs(double(h2_log[i]));
+        if (v > amax) amax = v;
+        if (v > 448.0) ++over;
+      }
+      std::printf("fp8 plane align=%zu  real |x| amax %.4g  %zu of %zu values over the 448 e4m3 ceiling\n",
+                  std::size_t(reinterpret_cast<std::uintptr_t>(args.w) & 15u), amax, over, h2_log.size());
+    }
     // The shipped reference is computed eight rows at a time (its own buffer is eight rows) but every row of
     // every M is compared.
     auto compare = [&](int m) {
@@ -771,6 +793,27 @@ int main() {
         const cudaError_t rejected = bk::prefill_gemm(args, nullptr);
         check(rejected != cudaSuccess,
               std::string(c.name) + " rejects Fp4Mma with a non-NVFP4 weight");
+        args.mode = bk::PrefillGemm::Ffma;
+      }
+      // Native e4m3 tensor cores (QMMA m16n8k32) over the FP8 planes, against the same shipped reference. The
+      // weight side is exact - e4m3 is what the checkpoint stores - and the activation side carries this
+      // class's own quantization, so it is bounded like the fp4 arm rather than by the fp16 bound. The row
+      // runs when the build can assemble the instruction; off sm_120a the mode is rejected and checked.
+      if (c.type == bk::PrefillWeight::Fp8) {
+        args.mode = bk::PrefillGemm::Fp8Mma;
+        CUDA_OK(bk::prefill_gemm(args, nullptr));
+        CUDA_OK(cudaDeviceSynchronize());
+        const double d_fp8 = compare(m);
+        char l8[256];
+        std::snprintf(l8, sizeof(l8), "M=%3d rows %6d e4m3 %.2e", m, c.rows, d_fp8);
+        check(d_fp8 <= kFp8DenseBound, std::string(c.name) + " " + l8 + " (e4m3 bound 5e-2)");
+        if (m == widths[5]) std::printf("  e4m3 arm: %.2e vs mma-f16 %.2e at M=%d\n", d_fp8, d_mma, m);
+      }
+      if (c.type != bk::PrefillWeight::Fp8) {
+        args.mode = bk::PrefillGemm::Fp8Mma;
+        const cudaError_t rejected = bk::prefill_gemm(args, nullptr);
+        check(rejected != cudaSuccess,
+              std::string(c.name) + " rejects Fp8Mma with a non-FP8 weight");
         args.mode = bk::PrefillGemm::Ffma;
       }
       // A projection narrower than one output-row tile splits its reduction range by default. Pin it off and

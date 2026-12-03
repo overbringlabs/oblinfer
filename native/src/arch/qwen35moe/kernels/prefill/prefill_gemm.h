@@ -33,6 +33,13 @@
 //            run. The accumulator is fp32, but both operands are 4-bit; the test bounds it against the shipped
 //            fp32 GEMV from the measured error (see the header of the parity test). Requires NVFP4 weights and
 //            an sm_120a device; Fp4Mma with any other weight type is rejected.
+//   Fp8Mma — the native FP8 tensor core, `mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32` (SASS
+//            QMMA.16832.F32.E4M3.E4M3): the FP8 weight row is staged verbatim instead of expanded to half, and
+//            the activations are quantized to e4m3 at the tile's own tensor scale. The instruction is 2.0x the
+//            fp16 one at the opcode on this silicon and the tile is 1.2-1.3x the fp16 form at the checkpoint's
+//            dense shapes, but the accumulator now carries the 4-bit-mantissa quantization of the activation
+//            side, so it is a lossy class of its own (bounded separately in the parity test) and it is off
+//            unless QWEN35MOE_PREFILL_FP8MMA asks for it. Requires FP8 weights; rejected on any other type.
 #pragma once
 
 #include <cstdint>
@@ -50,7 +57,7 @@ enum class PrefillWeight : int {
   Bf16 = 2,   // [rows, cols] unquantized
 };
 
-enum class PrefillGemm : int { Ffma = 0, MmaF16 = 1, Fp4Mma = 2 };
+enum class PrefillGemm : int { Ffma = 0, MmaF16 = 1, Fp4Mma = 2, Fp8Mma = 3 };
 
 struct PrefillGemmArgs {
   const void* w = nullptr;               // see PrefillWeight

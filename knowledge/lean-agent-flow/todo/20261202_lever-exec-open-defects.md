@@ -99,11 +99,20 @@ Four named items from the lever-exec panel (`reviews/20261201_qwen35moe-lever-ex
    `PASS identical`, mtp_accept spec `ALL PASS accept loop`. Lesson L-20261203-02.
    Consequence: the serve-config flip this item gated is no longer blocked by nondeterminism; decide it on
    throughput.
-3. **P5a alignment**: the CP ring plumbing is fine but `cp_async8` (`prefill_tile.cuh:207`) needs an
-   8-byte global source and e4m3 dense tensor bases are 4-aligned (chain harness prints
-   `ALIGN ... align=4`). Two cures, decision needed when someone takes the pp work: (a) align e4m3
-   dense planes to 8 in `placement.cpp` (shifts arena offsets — re-gate capacity + upload), or
-   (b) a 4-byte cp.async variant for these stages (half the pipeline benefit, no layout change).
+3. **P5a alignment — CLOSED for alignment (2026-12-03, agent qwen35moe-p5a), REOPENED as a numerics ruling**:
+   the e4m3 dense path shipped behind `QWEN35MOE_PREFILL_FP8MMA` (default OFF) with cure (a): `placement.cpp`
+   starts every expert-parallel dense slot on 16 bytes (`kDenseSlotAlign`) and rounds the areas, `uploader.cpp`
+   rounds the model area. Readout `[plan] dense slots: worst offset % 16 = 0` and `fp8 plane align=0`; placement,
+   capacity, upload and the 143-check FP64 parity test all green, so the arena-offset shift cost nothing. The
+   tile also refuses the 16-byte ring on an unaligned plane and stages synchronously instead, so the class the
+   defect trapped on (CP=2 `cp_async8` over a 4-aligned base) cannot come back. Cure (b) was not needed: the
+   gate measured 2.00x at the opcode and 1.48-1.87x on the isolated dense GEMM (reviews/20261201 item #5 is
+   un-killed, #3 absorbed). **RULING ASKED:** the flag is worth +7.1% pp @32768 and +3.9% @258048, and it
+   quantises the dense activations to e4m3 (oracle 1.5e-2..2.7e-2, the fp4 arm's kind of loss, one rung
+   finer). With `QWEN35MOE_PREFILL_FP4=0` that breaks the lossless chunk-vs-token contract — ids match at
+   16384 and differ at 4096 token 31/32 on a 4e-1 vs 6e-2 near-tie. Ship as opt-in (done), or accept the ids
+   trade and make it the prefill default, or leave the whole axis parked. It is the same shape of decision as
+   DEFECT A above: a fast prefill path that is not bitwise-equal to the reference one.
 4. **bench first-block contract line is uncalibrated for PREFILL_FP4 default-on**: at 4096 with fp4
    experts enabled the line fails structurally (verify-block vs per-token caches differ by fp4
    expert numerics, "4960 of 5120 rows differ"); lossless (`PREFILL_FP4=0`) passes. Either express

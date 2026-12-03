@@ -102,8 +102,15 @@ template <int MT, int RPW> struct GeomWide {
 // Bytes of the shared tile of one arithmetic form. FP4 keeps both operands in the checkpoint's packed form:
 // a weight row is KT/2 nibble bytes plus one ue4m3 byte per 16 columns, an activation row is the same, and each
 // row carries eight bytes of pad so the staging stores are 8-aligned and consecutive rows do not share banks.
-template <int WT, int MT, bool MMA, int KT = kKT, int NT = kNT, bool FP4 = false, int CP = 0>
+// FP8 (the native e4m3 tensor core) keeps the weight row verbatim as KT bytes and quantizes the activation row
+// to e4m3 the same size, so one stage is half the fp16 form's and there is no expansion pass.
+template <int WT, int MT, bool MMA, int KT = kKT, int NT = kNT, bool FP4 = false, int CP = 0, bool FP8 = false>
 constexpr int smem_bytes() {
+  if constexpr (FP8) {
+    constexpr int stages = CP > 0 ? CP : 1;
+    constexpr int pitch = KT + 16;
+    return stages * NT * pitch + MT * pitch;
+  }
   if constexpr (FP4) {
     // The native FP4 path already stores the checkpoint's packed nibbles, so the ring stage is the weight tile
     // itself: CP stages of it, then the quantized activation tile.
@@ -509,6 +516,57 @@ __device__ __forceinline__ void mma_fp4(float* d, const std::uint32_t* a, const 
 #endif
 }
 
+// ---- native e4m3 tensor-core path --------------------------------------------------------------------------
+//
+// mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 (SASS QMMA.16832.F32.E4M3.E4M3) is the FP8 sibling of the
+// fp16 m16n8k16 instruction: same four fp32 accumulators, same D fragment, twice the K depth per instruction,
+// and on sm_120a it measures exactly 2.0x the fp16 rate at the opcode (102 -> 204 TFLOP/s, /tmp/fp8mma_probe,
+// 2026-12-03). It needs e4m3 on BOTH sides, so the weight row is staged verbatim (no expansion to half, half the
+// shared traffic of the fp16 form) and the activation row is quantized to e4m3, which is the class's own loss.
+//
+// Fragments (PTX kind::f8f6f4, M = token, N = output row, g = lane >> 2, t = lane & 3):
+//   A a0 = row g cols 4t..4t+3, a1 = row g+8 same, a2 = row g cols 16+4t.., a3 = row g+8 cols 16+4t..
+//   B b0 = col g (the output row) rows 4t..4t+3, b1 = col g rows 16+4t..   (K contiguous, as in the fp16 form)
+//   D is the m16n8k16 fragment, so the epilogue is shared with the fp16 form.
+//
+// e4m3 is a floating format: multiplying the operand by a power of two costs no precision and buys range. The
+// tensor scale below lifts a typical activation into the middle of the code space while keeping the largest one
+// measured on the real pack inside the 448 the format saturates at; the epilogue divides it back out exactly.
+// Measured (parity test, layer 0 over 512 real positions, 2026-12-03): max|x| = 20.3 on the `in_proj_qkv`
+// rows, none over 448, so 4.0 leaves 5.6x of range headroom and a 1.2e-4 underflow floor. The `fp8 plane`
+// line of `kernels_qwen35moe_prefill_gemm` is that readout, along with the plane's 16-byte alignment.
+constexpr float kFp8ActScale = 4.0f;
+
+__device__ __forceinline__ void cp_async16(void* dst, const void* src) {
+  const unsigned s = static_cast<unsigned>(__cvta_generic_to_shared(dst));
+  asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(s), "l"(src));
+}
+
+// 16 floats of one activation row, scaled and quantized into 16 e4m3 bytes (column order ascending).
+__device__ __forceinline__ void x16_e4m3(const float* src, std::uint8_t* dst) {
+  float v[16];
+  x16_f32(src, v);
+#pragma unroll
+  for (int q = 0; q < 4; ++q) {
+    std::uint16_t lo, hi;
+    asm("{ .reg .b16 t;\ncvt.rn.satfinite.e4m3x2.f32 t, %1, %2;\nmov.b16 %0, t; }"
+        : "=h"(lo)
+        : "f"(v[4 * q + 1] * kFp8ActScale), "f"(v[4 * q] * kFp8ActScale));
+    asm("{ .reg .b16 t;\ncvt.rn.satfinite.e4m3x2.f32 t, %1, %2;\nmov.b16 %0, t; }"
+        : "=h"(hi)
+        : "f"(v[4 * q + 3] * kFp8ActScale), "f"(v[4 * q + 2] * kFp8ActScale));
+    *reinterpret_cast<std::uint32_t*>(dst + 4 * q) = std::uint32_t(lo) | (std::uint32_t(hi) << 16);
+  }
+}
+
+// D += A * B for one k32 step; `a` and `b` are the four A and two B data registers.
+__device__ __forceinline__ void mma_e4m3(float* d, const std::uint32_t* a, const std::uint32_t* b) {
+  asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, "
+               "{%8, %9}, {%0, %1, %2, %3};"
+               : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+               : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+}
+
 // ---- the block --------------------------------------------------------------------------------------------
 
 // One NT-row x MT-token block over `k` columns starting at the caller's column offset within a row of `k_total`
@@ -525,13 +583,16 @@ __device__ __forceinline__ void mma_fp4(float* d, const std::uint32_t* a, const 
 // selects the wide warp mapping (GeomWide) instead of the row-depth one (Geom). FP4 replaces the fp16
 // tensor-core inner loop with the native NVFP4 block-scaled one (MMA must be set and the weight type NVFP4);
 // `act_scale` is the checkpoint's per-tensor activation scale, applied by the quantizer and multiplied back
-// into the output, and is 1 for every other form.
+// into the output, and is 1 for every other form. FP8 runs the native e4m3 m16n8k32 form (MMA set, weight type
+// FP8): the staged weight row is the checkpoint's bytes verbatim and the activation row is quantized to e4m3 at
+// the fixed tensor scale kFp8ActScale, which the epilogue divides back out.
 template <int WT, int MT, bool MMA, typename Rows, int KT = kKT, int ABL = 0, int PFD = 0, int NT = kNT,
-          bool WIDE = false, bool FP4 = false, int CP = 0>
+          bool WIDE = false, bool FP4 = false, int CP = 0, bool FP8 = false>
 __device__ __forceinline__ void tile_gemm(char* smem, const std::uint8_t* w, const std::uint8_t* s, float scale,
                                           int n_rows, int k, int n0, const Rows& rows,
                                           const std::uint32_t* lut, float act_scale = 1.0f, int k_total = 0) {
   static_assert(!FP4 || (MMA && WT == kTypeNvfp4), "the fp4 form needs an mma block over NVFP4 weights");
+  static_assert(!FP8 || (MMA && WT == kTypeFp8 && !FP4), "the e4m3 form needs an mma block over FP8 weights");
   constexpr int kPitchT = KT + 4;
   constexpr int kPitchHT = KT + 8;
   constexpr int kGroups = KT / 16;
@@ -792,6 +853,151 @@ __device__ __forceinline__ void tile_gemm(char* smem, const std::uint8_t* w, con
       const float wgt = rows.weight(token) * scale;
       const int nend = min(kRPL, nrows_tile - r0);
       for (int r = 0; r < nend; ++r) yo[n0 + r0 + r] = acc[r][j] * wgt;
+    }
+  } else if constexpr (FP8) {
+    // Native e4m3 tensor cores over the FP8 weight tile: the staged row is a verbatim copy of the checkpoint's
+    // bytes (no decode, no expansion to half), the activation row is quantized to e4m3, and one m16n8k32 step
+    // covers 32 K columns at twice the fp16 instruction rate. D is the m16n8k16 fragment, so the epilogue is
+    // the fp16 form's with the activation scale divided back out.
+    //
+    // CP > 0 is the ring: it copies 16 bytes at a time, so the plane base must be 16-byte aligned, which the
+    // expert-parallel placement now gives its dense slots (placement.cpp, kDenseSlotAlign). The launcher passes
+    // CP = 0 for a base it cannot prove aligned, and that form stages the same tile with 4-byte loads.
+    constexpr int kSlices = MT / 16;
+    constexpr int kRowSlices = kRowsPerWarp / 8;
+    static_assert(MT % 16 == 0 && kRowsPerWarp % 8 == 0, "the e4m3 path tiles whole 16x8 fragments");
+    static_assert(KT % 32 == 0, "one mma consumes 32 K columns");
+    constexpr int kQP = KT + 16;  // bytes per staged row: 16-byte staging stores, and a row's four fragment
+                                  // words of eight consecutive rows land on thirty-two distinct banks
+    constexpr int kStages = CP > 0 ? CP : 1;
+    constexpr int kChunksPerRow = KT / 16;
+    constexpr int kChunks = NT * kChunksPerRow;
+    std::uint8_t* const wq = reinterpret_cast<std::uint8_t*>(smem);
+    std::uint8_t* const xq = wq + kStages * NT * kQP;
+    const int g = lane >> 2, t = lane & 3;
+    const int row_base = warp * kRowsPerWarp;
+    const float out_scale = scale / kFp8ActScale;
+    (void)lut;
+    (void)act_scale;
+    (void)s;
+    (void)srow_bytes;
+    float d[kRowSlices][kSlices][4];
+#pragma unroll
+    for (int rs = 0; rs < kRowSlices; ++rs)
+#pragma unroll
+      for (int sl = 0; sl < kSlices; ++sl)
+#pragma unroll
+        for (int q = 0; q < 4; ++q) d[rs][sl][q] = 0.0f;
+
+    auto xstage = [&](int k0) {
+      if constexpr (ABL & kAblNoAct) return;
+      for (int task = threadIdx.x; task < MT * kGroups; task += kThreads) {
+        const int gr = task / kGroups, gc = (task % kGroups) * 16;
+        const float* src = rows.in(gr);
+        x16_e4m3(src ? src + k0 + gc : nullptr, xq + gr * kQP + gc);
+      }
+    };
+    auto cp_issue = [&](int k0, int stage) {
+      const std::uint8_t* const base = w + std::size_t(n0) * wrow_bytes + weight_col_byte(WT, k0);
+      std::uint8_t* const dstbase = wq + std::size_t(stage) * NT * kQP;
+      for (int i = int(threadIdx.x); i < kChunks; i += kThreads) {
+        const int gr = i / kChunksPerRow, off = (i % kChunksPerRow) * 16;
+        if (gr < nrows_tile) cp_async16(dstbase + gr * kQP + off, base + std::size_t(gr) * wrow_bytes + off);
+      }
+      cp_async_commit();
+    };
+    // The unaligned form: the same tile copied through registers 4 bytes at a time (`ld32` needs no alignment),
+    // with no stage in flight.
+    auto wstage = [&](int k0) {
+      if constexpr (ABL & (kAblNoWeight | kAblRawWeight)) return;
+      for (int task = threadIdx.x; task < NT * kGroups; task += kThreads) {
+        const int gr = task / kGroups, gc = (task % kGroups) * 16;
+        std::uint8_t* const dst = wq + gr * kQP + gc;
+        if (gr < nrows_tile) {
+          const std::uint8_t* const src = w + std::size_t(n0 + gr) * wrow_bytes + k0 + gc;
+          uint4 v;
+          std::uint32_t* const raw = reinterpret_cast<std::uint32_t*>(&v);
+#pragma unroll
+          for (int q = 0; q < 4; ++q) raw[q] = ld32(src + 4 * q);
+          *reinterpret_cast<uint4*>(dst) = v;
+        } else {
+          *reinterpret_cast<uint4*>(dst) = make_uint4(0u, 0u, 0u, 0u);
+        }
+      }
+    };
+    auto mma_step = [&](int stage) {
+      const std::uint8_t* const wt = wq + std::size_t(stage) * NT * kQP;
+      for (int kk = 0; kk < KT; kk += 32) {
+        std::uint32_t b[kRowSlices][2];
+#pragma unroll
+        for (int rs = 0; rs < kRowSlices; ++rs) {
+          const std::uint8_t* const brow = wt + (row_base + rs * 8 + g) * kQP + kk + 4 * t;
+          b[rs][0] = *reinterpret_cast<const std::uint32_t*>(brow);
+          b[rs][1] = *reinterpret_cast<const std::uint32_t*>(brow + 16);
+        }
+#pragma unroll
+        for (int sl = 0; sl < kSlices; ++sl) {
+          const int m0s = sl * 16;
+          const std::uint8_t* const lo = xq + (m0s + g) * kQP + kk + 4 * t;
+          const std::uint8_t* const hi = xq + (m0s + g + 8) * kQP + kk + 4 * t;
+          const std::uint32_t a[4] = {*reinterpret_cast<const std::uint32_t*>(lo),
+                                      *reinterpret_cast<const std::uint32_t*>(hi),
+                                      *reinterpret_cast<const std::uint32_t*>(lo + 16),
+                                      *reinterpret_cast<const std::uint32_t*>(hi + 16)};
+#pragma unroll
+          for (int rs = 0; rs < kRowSlices; ++rs) mma_e4m3(d[rs][sl], a, b[rs]);
+        }
+      }
+    };
+
+    if constexpr (CP > 0) {
+      static_assert(CP >= 2, "the ring needs a stage being filled and one being consumed");
+      (void)wstage;  // the ring copies, so nothing stages through registers
+      const int ntiles = (k + KT - 1) / KT;
+      for (int tt = 0; tt < CP - 1 && tt < ntiles; ++tt) cp_issue(tt * KT, tt % CP);
+      for (int i = 0; i < ntiles; ++i) {
+        const int stage = i % CP;
+        xstage(i * KT);
+        if (ntiles - 1 - i >= CP - 2) {
+          cp_async_wait<CP - 2>();
+        } else {
+          cp_async_wait<0>();
+        }
+        __syncthreads();
+        const int nxt = i + CP - 1;
+        if (nxt < ntiles) cp_issue(nxt * KT, nxt % CP);
+        mma_step(stage);
+        __syncthreads();
+      }
+    } else {
+      (void)cp_issue;  // no stage is 16-byte safe to copy asynchronously
+      for (int k0 = 0; k0 < k; k0 += KT) {
+        wstage(k0);
+        xstage(k0);
+        __syncthreads();
+        mma_step(0);
+        __syncthreads();
+      }
+    }
+
+#pragma unroll
+    for (int rs = 0; rs < kRowSlices; ++rs) {
+      const int r_out = n0 + row_base + rs * 8 + 2 * t;
+#pragma unroll
+      for (int sl = 0; sl < kSlices; ++sl) {
+        const int token = sl * 16 + g;
+        if (float* const yo = token < MT ? rows.out(token) : nullptr) {
+          const float wgt = rows.weight(token) * out_scale;
+          if (r_out < n_rows) yo[r_out] = d[rs][sl][0] * wgt;
+          if (r_out + 1 < n_rows) yo[r_out + 1] = d[rs][sl][1] * wgt;
+        }
+        const int token_hi = sl * 16 + g + 8;
+        if (float* const yh = token_hi < MT ? rows.out(token_hi) : nullptr) {
+          const float wgt = rows.weight(token_hi) * out_scale;
+          if (r_out < n_rows) yh[r_out] = d[rs][sl][2] * wgt;
+          if (r_out + 1 < n_rows) yh[r_out + 1] = d[rs][sl][3] * wgt;
+        }
+      }
     }
   } else if constexpr (!FP4) {
     // mma.sync.m16n8k16: m is the token, n the output row. A warp keeps its kRowsPerWarp rows as 8-row C

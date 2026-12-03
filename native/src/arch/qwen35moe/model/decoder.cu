@@ -3798,6 +3798,13 @@ void Decoder::ensure_chunk() {
   // equality. QWEN35MOE_PREFILL_FP4=0 pins the lossless mma-f16 form, byte-exact and 15% slower on prefill.
   const char* fp4_env = std::getenv("QWEN35MOE_PREFILL_FP4");
   chunk_fp4_ = chunk_mma_ && !(fp4_env && std::string(fp4_env) == "0");
+  // The FP8 sibling of that, for the dense linears: `mma.sync.m16n8k32.e4m3.e4m3` (QMMA) is 2.0x the fp16
+  // instruction at the opcode on this card, and the tile skips the expansion of the weight row to half. It
+  // quantises the activation side to e4m3, so it is off unless asked for: QWEN35MOE_PREFILL_FP8MMA=1. The
+  // value is read, not the presence (lessons 2026-12-02, pinned env): a pinned =0 has to mean off in an A/B.
+  const char* fp8_env = std::getenv("QWEN35MOE_PREFILL_FP8MMA");
+  chunk_fp8mma_ = chunk_mma_ && fp8_env && std::string(fp8_env) == "1";
+  if (chunk_fp8mma_) std::fprintf(stderr, "[qwen35moe] QWEN35MOE_PREFILL_FP8MMA: dense FP8 on e4m3 QMMA\n");
   // Both serial stages have a sub-block fallback, and these knobs pin it: the A/B the chunk-width kernels are
   // measured against. The mixer's tile and split pins exist for the sweep the rule came from.
   chunk_attn_flash_ = true;
@@ -4052,6 +4059,8 @@ void Decoder::chunk_gemm(int card, const ChunkDense& m, const float* x, int x_st
   a.y_stride = ys;
   a.type = m.type;
   a.mode = chunk_mma_ ? kernels::PrefillGemm::MmaF16 : kernels::PrefillGemm::Ffma;
+  // The e4m3 form exists only for the FP8 planes; an NVFP4 or bf16 dense shape keeps the fp16 tile.
+  if (chunk_fp8mma_ && m.type == kernels::PrefillWeight::Fp8) a.mode = kernels::PrefillGemm::Fp8Mma;
   // The current device is restored, not forced to card 0: a caller that keeps launching on the peer's stream
   // after this call must still be on the peer's device.
   int current = dev0_;

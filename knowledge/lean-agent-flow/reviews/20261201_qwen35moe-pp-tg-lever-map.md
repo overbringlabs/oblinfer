@@ -148,3 +148,56 @@ re-shape family is fully falsified (6 variants: half-group occupancy, ldmatrix.t
 K8V4, 4-query packing, Q-as-B). Remaining pp axes: P5a fp8 dense rate (in flight) + the unattributed
 "rest" bucket.
 
+
+## P5a / #5 — native e4m3 dense QMMA (2026-12-03, agent qwen35moe-p5a)
+
+**Un-killed.** The round-2 kill of #5 ("the stage sits at its own measured tile ceiling 41.6 vs 39.2
+TFLOP/s") measured a *staging* ceiling, not an opcode one, and the round-3 FP4 row that justified it
+(fp4 0.97x of mma-f16) killed FP4, not FP8. Opcode gate first, on supra (`/tmp/fp8mma_probe`, sm_120a,
+CUDA 13.3): `mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32` assembles and emits native
+**QMMA.16832.F32.E4M3.E4M3** (cuobjdump; `HMMA.16816.F32` and `OMMA.SF.16864...` beside it), the fragment
+probe is exact (lane sum 128 = 4x32, deviation 0), and chained independent accumulators give
+**f16 102.0 -> e4m3 204.2 TFLOP/s = 2.00x** (mxf4nvf4 k64 814.1 = 8.0x, which is why the FP4 tile's 0.97x
+was staging-bound, not instruction-bound).
+
+Isolated dense GEMM through the shipped module (`bench_prefill_gemm`, real shapes, synthetic weights,
+same tile and same global bytes both ways, 5 reps):
+
+| shape | M | FFMA | mma-f16 | e4m3 | e4m3/mma |
+|---|---|---|---|---|---|
+| in_proj_qkv [8192,2048] | 512 | 18.5 | 50.5 | **92.0** TFLOP/s | **1.82x** |
+| attn o_proj [2048,4096] | 512 | 18.3 | 46.1 | **86.3** TFLOP/s | **1.87x** |
+| attn o_proj | 128 | 11.3 | 27.4 | 42.3 | 1.54x |
+| in_proj_qkv | 64 | 13.0 | 33.0 | 49.0 | 1.48x |
+
+**Alignment (T-20261202-01.3 closed): cure (a) landed.** `placement.cpp` gives the expert-parallel dense
+slots a 16-byte start (`kDenseSlotAlign`) and rounds each area so the uploader's summed cursor stays
+aligned; `uploader.cpp` rounds the model area. Readout: `[plan] dense slots: worst offset % 16 = 0`, and the
+parity test prints `fp8 plane align=0`. The tensor-parallel and layer layouts were already `kPlaneAlign`.
+The tile's ring copies 16 bytes, and the launcher falls back to synchronous 4-byte staging for any plane it
+cannot prove aligned, so the mode cannot fault the way the parked CP=2 attempt did. placement / capacity /
+upload / the 143-check FP64 parity test all green. #3 (CP=2) is absorbed here: the ring now ships inside the
+e4m3 path, which is the only dense form that needs it.
+
+End-to-end pp (supra, ep default, `QWEN35MOE_PREFILL_FP4=0`, same binary, 3 runs/arm):
+
+| depth | flag off | flag on | gain | spread | decode off | decode on |
+|---|---|---|---|---|---|---|
+| 32768 | 3580.2 | **3834.1** | **+7.1%** | <=0.14% | 142.08 | 141.43 (-0.5%) |
+| 258048 | 2158.8 | **2243.0** | **+3.9%** | <=0.25% | 110.63 | 110.77 (+0.1%) |
+
+**Numerics: a lossy class, and the ids gate is what stops it.** The FP64 oracle bounds the e4m3 arm at
+1.54e-2 .. 2.74e-2 of the output scale (`in_proj_qkv`, M = 1..512) against mma-f16's 1.28e-4 on the same
+rows — the weight side is exact (e4m3 is what the pack stores), so the whole error is the 3-bit-mantissa
+activation rung, i.e. the same *kind* of loss `Fp4Mma` already carries, one rung finer. Real layer-0
+activations reach |x| = 20.3 with none over 448, so the tile quantizes at a tensor scale of 4.0.
+But with the lossless arm pinned (`FP4=0`) the chunked path is no longer byte-identical to the per-token
+reference: ids match at 16384 and differ at 4096, generated token 31 of 32, on a near-tie (per-token
+top1-top2 margin 4.06e-01, chunked 5.91e-02), and the bench's lossless contract line reads OUT OF CONTRACT
+(relative logit delta 3.8e-01 at 4096, 5.0e-02 at 16384). Decode and the spec gates are untouched
+(`model_qwen35moe_decoder` ALL PASS with the recorded ids, `step_batch` clean) — this is prefill-only.
+
+**Verdict: ship default-OFF, hold the default.** The lever is real (+7% pp at 32k, +4% at depth, 1.8x on the
+dense GEMM itself) and costs nothing while `QWEN35MOE_PREFILL_FP8MMA` is unset. Making it the prefill default
+is not a kernel question: it trades the lossless chunked-prefill ids contract for ~5-7% pp, and the harness
+gate that protects that contract is the one that goes red. Ruling asked in `todo/20261202_lever-exec-open-defects.md` item 3, which this closes for alignment and reopens for numerics.

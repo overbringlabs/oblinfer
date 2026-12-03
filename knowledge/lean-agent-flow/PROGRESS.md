@@ -29,6 +29,12 @@ get here".
 
 ## Last completed
 
+- 2026-12-03: `qwen35moe` **P5a e4m3 dense QMMA measured, shipped default-OFF** (agent qwen35moe-p5a, `ffebebc`
+  + this). QMMA.16832.F32.E4M3.E4M3 is native on sm_120a at **2.00x** the f16 opcode rate (102→204 TF/s) — the #5
+  kill had measured a staging ceiling — so the dense GEMM runs 1.5–1.9x (in_proj_qkv M=512: 50.4→91.8 TF/s) and pp
+  is **+7.1% @32768 / +3.9% @258048** (3 runs/arm, ≤0.25% spread, decode unchanged). Off by numerics: e4m3
+  activations (oracle 1.5–2.7e-2, own bound 5e-2) break the lossless chunk ids at 4096, one flip on a near-tie.
+
 - 2026-12-03: `inkling` **pp 2722→3336 tok/s @250k** (+22.5%, agent inkling-kv4-compact). Compact
   64/64 hop return (+17.4%, owned-pair tail only, 4 B count readback, scatter by `pair_dst`) and KV
   4/8 (+5.6%, GPU0 15.70→15.16 GB). ids bitwise compact 0/1 at 3072 and 250k; `prefill_moe` 0

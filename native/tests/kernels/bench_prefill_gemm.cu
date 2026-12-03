@@ -919,6 +919,22 @@ void prod_dense(const char* name, pk::PrefillWeight type, int n, int k, int reps
     const double ms_f = time_ms([&] { CHECK(pk::prefill_gemm(a, 0)); }, reps);
     a.mode = pk::PrefillGemm::MmaF16;
     const double ms_m = time_ms([&] { CHECK(pk::prefill_gemm(a, 0)); }, reps);
+    // P5a: the native e4m3 column over the FP8 planes (`mma.sync.m16n8k32.e4m3.e4m3`, QMMA), same bytes, same
+    // tile, no expansion of the weight row to half. `w` comes from cudaMalloc, so this is the 16-byte ring form.
+    double ms_8 = -1.0, d8 = -1.0;
+    if (type == pk::PrefillWeight::Fp8 && !g_sanitize) {
+      a.mode = pk::PrefillGemm::Fp8Mma;
+      ms_8 = time_ms([&] { CHECK(pk::prefill_gemm(a, 0)); }, reps);
+      const int cm8 = m < 8 ? m : 8;
+      gemv_rows(cm8, ref);
+      a.m = cm8;
+      CHECK(cudaMemset(y, 0, std::size_t(cm8) * n * 4));
+      CHECK(pk::prefill_gemm(a, 0));
+      CHECK(cudaDeviceSynchronize());
+      d8 = rel_diff(y, ref, std::size_t(cm8) * n);
+      a.m = m;
+      a.mode = pk::PrefillGemm::MmaF16;
+    }
     // M2 (round-2 review L1): the dense Fp4Mma column — the shape the grouped-table label never covered.
     double ms_4 = -1.0, d4 = -1.0;
     if (type == pk::PrefillWeight::Nvfp4 && !g_sanitize) {
@@ -956,6 +972,9 @@ void prod_dense(const char* name, pk::PrefillWeight type, int n, int k, int reps
     if (ms_4 >= 0)
       std::printf("       |   fp4 %7.3f %7.0f tok/s %6.1f TFLOP/s  %3.0f%% flr  (chk %.1e)\n", ms_4,
                   m / (ms_4 / 1e3), flops / (ms_4 / 1e3) / 1e12, 100.0 * ms_d / ms_4, d4);
+    if (ms_8 >= 0)
+      std::printf("       |  e4m3 %6.3f %7.0f tok/s %6.1f TFLOP/s  %3.0f%% flr  (chk %.1e)\n", ms_8,
+                  m / (ms_8 / 1e3), flops / (ms_8 / 1e3) / 1e12, 100.0 * ms_d / ms_8, d8);
   }
   CHECK(cudaFree(w));
   if (s) CHECK(cudaFree(s));
