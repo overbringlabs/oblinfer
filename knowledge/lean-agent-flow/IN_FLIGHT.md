@@ -35,7 +35,7 @@ writing: native/src/arch/lfm3/kernels/quant/q8_gemv.cu
          knowledge/lean-agent-flow/plans/20261203_lfm3-beat-llamacpp.md
          knowledge/lean-agent-flow/IN_FLIGHT.md
 released: s8 MMA kPrefillM=32 (548→1258); kPrefillM=64 (1258→1807), extra-id ok
-next:    PP: kMmaBX=64 so M=64 is one W pass. TG: graph node tax. llama-swap empty. Desktop on GPU0.
+next:    PP: BY=128 / cp.async W (BX=64 killed, acc[16]). TG: graph node tax. llama-swap empty. Desktop on GPU0.
 aware:   qwen35moe holds decoder.cu/h + test_qwen35moe_bench.cpp — foreign.
 gpu-window: turbo GPU0+GPU1, per-run, two cards in parallel
 ```
