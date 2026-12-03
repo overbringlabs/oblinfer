@@ -285,3 +285,19 @@ nsys exposure lap (parts=8) first.
 - **R3 GPU window**: one 3-h fragmented supra window this week for I0 rows + qwen38 probes (per-run
   flock, yield to owner llama-server and defectclose).
 
+## qwen38 probe slice RESULTS (2026-12-03 ~22:1x, ob-38 build, current head)
+Q1 stage profile @117k (QWEN38_CHUNK_TIME, whole-process ms, 3656 chunks):
+| stage | default | flagged | reading |
+| mlp | 202,618 | 202,919 | untouched; ~10 TF/s effective vs 48-63 bench tiles -> the A-resident headroom is REAL and LOCATED (mlp+attn ~= 80% of budget at ~20% of demonstrated tile rate) |
+| qkv | 170,464 | 101,778 | **-40.3%** (round deletion + row halving confirmed in situ) |
+| attn | 158,486 | 158,892 | untouched |
+| gdn | 148,747 | 135,572 | -8.9% |
+Q2 bench_exchange (v12 ring post_sum): 22.3 us @3072B -> 22.9 @16k -> flat in payload => rounds are
+LATENCY-bound: COUNT is the currency. qgate split = 32 fewer round calls/token ~= 0.7 ms ~= +1.5-2%
+tg plus pp share; same bitwise-safe class as the landed GDN split; M+.
+Q3 unify_probe re-run: scalar==batch1==chain one stream BITWISE PASS in BOTH configs - unification
+survives the entire half-3/4 stack. Remaining flip blocker is ONLY the operator tie-acceptance
+(D-20261203-01); n=1-MMA is a speed change, not a correctness gate.
+Process fixes: bench_exchange = tests/kernels target; no b1gate binary exists (unify_probe IS the
+gate); "$sz_RC" bash-variable bug mislabeled RC lines (rows fine).
+
