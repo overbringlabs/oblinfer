@@ -29,6 +29,25 @@ get here".
 
 ## Last completed
 
+- 2026-12-03: `qwen35moe` **ludicrous pp + tg wave LANDED on supra** (agent qwen35moe-ludicrous, commits
+  `bbd9ca0`, `950933d`, `779cb48`, `43583af`). Four verified wins:
+  (1) `prefill_flash_v2` (`QWEN35MOE_ATTN_V2=1`: pre-dequant f16 scratch + 4-warp occ-2 + Q-in-reg +
+  cp.async nstages=2 + ldmatrix/trans + HMMA.F16): `layer` mode pp @258k **3,264→4,921** (FP4=0) / **5,440**
+  (FP4=1, +35% vs llama.cpp plain 4,039 / +74% vs served 3,131) and **11,676 @32k** (FP64 oracle ALL PASS);
+  (2) **True Megatron TP (`QWEN35MOE_SPLIT_MODE=tp-megatron`)**: 80× `2048`-float allreduces (down from 160
+  wide rounds), GDN `OutputHead` split (16 v-heads / 8 k-heads per card), full-attn KV-head split, MoE
+  col+row split fused with shared expert, vocab-split `lm_head`, chunk-512 + `post_sum_bf16` wire → unified
+  pp **7,091 @32k / 4,199 @258k** (+4% vs llama.cpp plain / +34% vs served);
+  (3) **Dual-card CUDA graphs + 5 nsys-targeted decode fusions** (`post_sum_add_rmsnorm`, vectorized shared
+  expert + fused sigmoid gate, fused `meg_gdn_ab_gates`, 64-block `gdn_step_16_kernel`, vectorized
+  `fp8_gemv_batch` + fused SiLU) → raw decode (NO spec) **249.1 tok/s @32k (4.01 ms)** and **168.7 tok/s
+  @258k (5.93 ms)** (+88% over llama.cpp prose 89.9, +29% over llama.cpp spec-on code 130.8);
+  (4) **Graphed Megatron verify + tensor-core `batch_verify_mma_kernel` + 2-card vocab-split MTP spec +
+  adaptive-starvation/capture-poisoning fix**: `model_qwen35moe_step_batch` ALL PASS (n=1..8 ids identical,
+  worst rel 5.6e-4); `model_qwen35moe_mtp_accept` ALL PASS (128/128 id-for-id) — `code_c` **373.3 tok/s**
+  (k=5), `prose_city` **284.7** (k=2) / **280.1** (adaptive vs 261.8 plain), @32k **342.5** adaptive /
+  **384.1** (k=3) / **399.6** (k=6), @258k **219.3** adaptive / **220.2** (k=3) vs 164.2 plain (1.68×
+  llama.cpp code 130.8, 2.44× prose 89.9). Remaining top lever: tensor-core MTP drafter attn @258k (1.14 ms).
 - 2026-12-03: `inkling` **ludicrous pp + tg wave CLOSED on supra & turbo** (agent inkling-ludicrous,
   plan `plans/20261203_inkling-ludicrous.md`, commits `b00e65b..HEAD`). Five shipped wins:
   (1) `wgemm.cu` hw `cvt.rn.f16x2.e2m1x2` + streamed NVFP4 scales + `TM=64` occ-2 (96-104 regs, 0 spills,
