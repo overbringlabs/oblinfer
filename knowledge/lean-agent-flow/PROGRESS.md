@@ -36,8 +36,10 @@ get here".
   default, spec==greedy PASS at 1k. One red: spec_depth @117k diverge@5 — the w-ses4 family-gap
   razor slot (margins 0.12-0.56 vs the default's 0.23 there; luck-bounded BOTH configs, not a path
   bug). Half-1's GdnNorm split defect found + fixed (L-20261202-04). MTP has no GDN layer (plan
-  note corrected). Awaiting operator: opt-in vs default-ship decision (T-20261203-01), then half-4
-  buffer trims (~2.6 GB/card VRAM recovery deferred by design).
+  note corrected). C battery closed 03:1x (8 rows): greedy streams bitwise-equal across configs at
+  every window; flips only at the two documented deep razor slots (def carries 0.037/0.23 there
+  too); shallow <=2.1k fully clean, +7.6..10.4% spec tg, +13.1% pp. Measured verdict: hold opt-in
+  (A), half-4 next — Isaak confirms or overrides (T-20261203-01).
 
 - 2026-12-03: `inkling` **leftover scouts CLOSED** (R-20261203-01). Decode 316 tok/s is near its
   own ceiling; remaining tg is CS=8 attn grid (+8–15% modelled) and a PDL-capture check. Prefill

@@ -61,6 +61,28 @@ rows. Ship as default only on bitwise battery; opt-out kept for bisection.
 The attention qgate round (attn layers keep their shape — Q heads already per-card, the qgate
 round is input-split partials over 7168 rows: same trick applies LATER, one layer class at a time).
 
+## STATE 2026-12-03 ~03:1x — C BATTERY DONE: exposure quantified, verdict = hold opt-in (A)
+
+spec_depth x {default, flag} x 4 windows (serving recipe: chunk-64 ingest, chain 4, samepass, margins):
+| window | def gate | flag gate | flag-diverge | min margin DEF (spec/plain) | FLAG (spec/plain) | greedy hash def==flag | flag spec tg |
+| k2 2048 | PASS | PASS | — | 0.72/0.75 @L+36 | 0.73/0.73 | e91d700c090ad803 = | 102.39->110.33 (+7.8%) |
+| tail 2104 | PASS | PASS | — | 0.51/0.48 @L+41 | 0.54/0.51 | eec29f86c214d266 = | 89.31->96.08 (+7.6%) |
+| mid 60k | PASS | FAIL @35 | L+35 | 0.037/0.055 | 0.003/0.009 | af5b3b64f791e945 = | 70.93->78.31 (+10.4%) |
+| ses 117k | PASS | FAIL @5 | L+5 | 0.23/1.13 | 0.12/0.56 | (greedy ids bitwise-equal in mtp/b-load rows) | 55.61->61.40 (+10.4%) |
+Reading: (1) the plain/greedy stream is BITWISE-stable across configs at every window measured (hashes
+equal; the split never moves a committed token on the eager path). (2) The flips are spec-vs-plain
+within-run: the flag's verify-path logits differ from its own plain path at razor slots — re-rolled
+dice of the SAME class the default carries (def min 0.037 at mid L+35 = the documented 2026-12-01
+pair-verify slot; the near-EOS idx5 = w-ses4 class). (3) <=2.1k depth: clean, margins 0.5-0.7,
+bitwise-stable spec too. (4) Gain: +7.6..10.4% spec tg, +13.1% pp, rounds 384->288.
+C's criterion result: slots under 0.1 EXIST (flag: 0.003, 0.12; default: 0.037 same slots) -> house
+precedence (w-ses4: ids-exact violation = block ship) says A: hold opt-in, do not flip default.
+Revisit B after half 4 (VRAM) or if a same-family decode gate is built (batch1 n=1 shares the
+staged-scan kernel family with verify -> a bitwise plain-verify pairing kills the tie-class by
+construction — untested note for the next wave).
+BANKED anchors (new streamhash instrument): k2 e91d700c090ad803, tail eec29f86c214d266,
+mid af5b3b64f791e945 (all = flag greedy). Logs /home/tisaak/qwen38-par/M-*.log + GDN{DEF,FLAG}.log.
+
 ## STATE 2026-12-03 ~00:4x — half 3 SWEEP DONE: gates green except the deep-row luck-bounded flip
 
 Numbers (supra, same recipes): spec tg @116,984 55.61 -> 61.40 (+10.4%), pp 117k 348.0 -> 307.9 s

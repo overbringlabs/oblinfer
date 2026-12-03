@@ -32,8 +32,8 @@ writing: native/src/arch/lfm3/kernels/quant/q8_gemv.cu
          native/tests/model/CMakeLists.txt
          knowledge/lean-agent-flow/plans/20261203_lfm3-beat-llamacpp.md
          knowledge/lean-agent-flow/IN_FLIGHT.md
-next:    M=4/8 gemm occupancy, then wire decoder prefill (chunk 8). GPU0 perf, GPU1 ids.
-         llama-swap empty. Desktop on GPU0, do not kill.
+next:    PP: root-cause prefill_chunk DIFF (deepseek-flash). TG: fuse rms into qonce gemv.
+         GPU0+GPU1. llama-swap empty. Desktop on GPU0, do not kill.
 aware:   qwen35moe-defectclose holds supra + qwen35moe/** — foreign.
 gpu-window: turbo GPU0+GPU1, per-run, two cards in parallel
 ```
@@ -54,13 +54,13 @@ landed:  2d05eab 3a placement+GdnNorm defect fix | 84aaf1e 3b batch/chunk <24,8>
          ids BITWISE-equal to default, mtp spec==greedy PASS. ONE RED: spec_depth @117k diverge@5 —
          the w-ses4 family-gap razor slot (margins 0.12/0.56 flagged vs 0.23/1.13 default: luck-
          bounded BOTH configs, the split re-rolls ulp ties; it is the same ulp story as the +10%).
-next:    C IS GO (Isaak 2026-12-03): margin battery running now — spec_depth x {ids-mid 60k,
-         ids-tail56, ids-2k} x {default, flag}, per-run lock + yield-on-busy, logs M-*.log in
-         /home/tisaak/qwen38-par/, marker GDNM-DONE. Expected total hold ~20 min fragmented
-         (6 runs x <=3 min each, lock released between). spec_depth gained a streamhash line
-         (greedy+spec djb2) as the cross-config h-row re-anchor instrument.
-released: all supra runs CLOSED (GDN{DEF,FLAG}, GDNBENCH_*, GDNMTP_* logs + DONE markers in
-         /home/tisaak/qwen38-par/). Cards FREE; native write-set has no uncommitted bytes.
+next:    C BATTERY CLOSED (8 rows, table in the plan STATE 03:1x): greedy hashes bitwise-equal all
+         windows; flips only at the two deep razor slots (class exists in default too); +7.6..10.4%
+         spec tg, +13.1% pp. Measured verdict: A (hold opt-in) pending Isaak's confirm/override;
+         half 4 (buffer trims ~2.6 GB/card) queued behind his word.
+released: ALL supra runs CLOSED incl. margin battery (M-*.log + GDN* logs + GDNM-DONE in
+         /home/tisaak/qwen38-par/). Cards FREE; no uncommitted native bytes beyond the test-patch
+         commit; foreign dirty (qwen35moe, lever-exec files) untouched.
 aware:   defectclose owns the qwen35moe mtp_accept break I stepped on (their 124bd72, they're in it);
          lfm3-beat-llama holds TODO.md — I appended one row only. Foreign dirty todo untouched.
 ```
