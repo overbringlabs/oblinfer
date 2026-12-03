@@ -87,6 +87,22 @@ non-volatile MMA asm (neutral).
 | 29 | MMA BX=64 at kPrefillM=512 (occupancy vs W passes) | q8_gemv.cu | 25 | KILL. GPU0 8794 vs 9499, GPU1 10091 vs 10545: BX=128's single pass still wins. |
 | 30 | Prefill attn: elide `expf(0)` when the running max does not move | attn.cu | 26 | KILL. GPU1 10517 vs 10545 (neutral): the branch costs what the transcendental saved. |
 
+## pp option A (tensor-core attention): quality probe, 2026-12-03
+
+`LFM3_ATTN_F16=1` rounds stored prefill Q/K to the fp16 grid — exactly the values an
+`mma.sync.m16n8k16.f16.f16.f32` QK would consume, with fp32 accumulation, so it is a faithful
+pre-check of that kernel's numerics. Greedy continuation from the 512-token prefill state
+(16 ids, deterministic, reproduced on both cards with the roles swapped):
+
+| variant | ids |
+|---|---|
+| fp32 Q/K (today) | 51 386 11 54 11 51 11 54 11 51 11 54 11 51 11 54 |
+| fp16 Q/K | 51 386 11 54 **2673 275 8** 89289 89289 89289 89289 89289 89289 89289 89289 |
+
+Divergence at index 4/16, and the fp16 arm then collapses into a repeated token. extra-id
+(34034=34034) still passes, so the single-token gate is blind to this — which is why the
+16-token continuation was added to the bench. **The ids line is not preserved by fp16 QK.**
+
 **Plateau, measured.** GEMM runs at ~50 TFLOP/s and llama's own pp512 implies ~52, so the
 GEMM is at parity and the whole remaining gap is attention (7.8 ms, scalar fp32) plus ~5 ms of
 launch/tail gaps in a 54-60 ms prefill. Seven consecutive levers on those two items bounced
