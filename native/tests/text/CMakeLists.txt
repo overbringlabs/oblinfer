@@ -9,3 +9,5 @@ ingine_add_test(NAME text_render_cache SOURCES test_render_cache.cpp LIBS ingine
 # Captured chat requests (optional local data): cold vs incremental renders; skipped when no directory is set.
 set(INGINE_TRACE_DIRS "" CACHE STRING "Directories of captured chat requests for text_traces (;-separated)")
 ingine_add_test(NAME text_traces SOURCES trace_render.cpp LIBS ingine_text ARGS ${INGINE_TRACE_DIRS} TIMEOUT 600)
+
+ingine_add_test(NAME text_qwen38_tokenizer SOURCES test_qwen38_tokenizer.cpp LIBS ingine_text TIMEOUT 300)

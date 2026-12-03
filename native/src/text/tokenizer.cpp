@@ -27,10 +27,18 @@ constexpr std::string_view kNemotronSplitPattern =
     "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+"
     "|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*"
     "|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
+// Qwen3 (cl100k-lineage): contractions are an OWN leading alternative, words are a single
+// [\p{L}\p{M}]+ run (no case split), digits one at a time, symbol tail [\r\n]* without '/'.
+constexpr std::string_view kQwen3SplitPattern =
+    "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}|"
+    " ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
 
 struct SplitStyle {
   bool contractions;
   std::size_t digit_run;
+  // qwen3/cl100k: contractions are their OWN leading pieces; the same branch also selects the
+  // no-case-split word class [\p{L}\p{M}]+ and the '/'-free, M-excluding symbol alternative.
+  bool contraction_split = false;
 };
 
 void require(bool ok, const char* what) {
@@ -42,8 +50,12 @@ bool has_type(const Json& v, const char* name) {
 }
 
 // The pipeline this tokenizer implements; anything else is rejected rather than silently mis-tokenised.
-SplitStyle validate_pipeline(const Json& root, const Json& model) {
-  require(!root.contains("normalizer") || root["normalizer"].is_null(), "normalizer (expected none)");
+SplitStyle validate_pipeline(const Json& root, const Json& model, bool* normalizer_nfc) {
+  // inkling/nemotron carry no normalizer; qwen3 checkpoints request NFC (applied per ordinary
+  // segment in encode_ordinary - composition cannot cross an added-token boundary anyway).
+  const bool has_norm = root.contains("normalizer") && !root["normalizer"].is_null();
+  *normalizer_nfc = has_norm && has_type(root["normalizer"], "NFC");
+  require(!has_norm || *normalizer_nfc, "normalizer (none or NFC only)");
   const Json& pre = root.at("pre_tokenizer");
   require(has_type(pre, "Sequence") && pre.contains("pretokenizers") && pre["pretokenizers"].is_array() &&
               pre["pretokenizers"].size() == 2,
@@ -57,6 +69,8 @@ SplitStyle validate_pipeline(const Json& root, const Json& model) {
   SplitStyle style{true, 3};
   if (regex == kNemotronSplitPattern) {
     style = {false, 1};
+  } else if (regex == kQwen3SplitPattern) {
+    style = {false, 1, /*contraction_split=*/true};
   } else {
     require(regex == kSplitPattern, "pre_tokenizer.Split");
   }
@@ -65,7 +79,9 @@ SplitStyle validate_pipeline(const Json& root, const Json& model) {
           "pre_tokenizer.ByteLevel");
   require(has_type(root.at("decoder"), "ByteLevel"), "decoder");
   require(has_type(model, "BPE"), "model.type");
-  require(model.value("ignore_merges", Json(false)) == true, "model.ignore_merges (expected true)");
+  // ignore_merges=true (inkling/nemotron: pieces are vocabulary words; the whole-piece fast path
+  // below carries the load) and false (qwen3: ordinary greedy BPE merging) both run on this engine.
+  require(model.value("ignore_merges", Json(false)).is_boolean(), "model.ignore_merges");
   require(model.value("byte_fallback", Json(false)) == false, "model.byte_fallback");
   require(!model.contains("dropout") || model["dropout"].is_null(), "model.dropout");
   for (const char* field : {"continuing_subword_prefix", "end_of_word_suffix"}) {
@@ -140,6 +156,8 @@ bool c_lower(std::uint16_t m) { return (m & (kLl | kLm | kLo | kM)) != 0; }     
 bool c_number(std::uint16_t m) { return (m & kN) != 0; }                                 // \p{N}
 bool c_blank(std::uint16_t m) { return (m & kBlank) != 0; }                              // ' '
 bool c_symbol(std::uint16_t m) { return !(m & (kSpace | kLetter | kN)); }                // [^\s\p{L}\p{N}]
+bool c_symbol_nom(std::uint16_t m) { return !(m & (kSpace | kLetter | kN | kM)); }       // [^\s\p{L}\p{M}\p{N}]
+bool c_letter(std::uint16_t m) { return (m & (kLu | kLl | kLt | kLm | kLo | kM)) != 0; } // [\p{L}\p{M}]
 bool c_crlf_slash(std::uint16_t m) { return (m & (kCrLf | kSlash)) != 0; }               // [\r\n/]
 bool c_crlf(std::uint16_t m) { return (m & kCrLf) != 0; }                                // [\r\n]
 bool c_space(std::uint16_t m) { return (m & kSpace) != 0; }                              // \s
@@ -199,6 +217,22 @@ std::size_t piece_end(const Text& t, std::size_t pos, SplitStyle style) {
   static constexpr Element kA4[] = {{c_blank, 0, 1}, {c_symbol, 1, kMany}, {c_crlf_slash, 0, kMany}};
   static constexpr Element kA5[] = {{c_space, 0, kMany}, {c_crlf, 1, kMany}};
   static constexpr Element kA6[] = {{c_space, 1, kMany}};
+  // qwen3/cl100k alternatives: [\p{L}\p{M}]+ word (no case split, no joined contraction suffix) and
+  // a symbol class that also excludes \p{M} with a '/'-free [\r\n]* tail.
+  static constexpr Element kQ1[] = {{c_prefix, 0, 1}, {c_letter, 1, kMany}};
+  static constexpr Element kQ4[] = {{c_blank, 0, 1}, {c_symbol_nom, 1, kMany}, {c_crlf, 0, kMany}};
+  if (style.contraction_split) {  // cl100k: (?i:'s|'t|'re|'ve|'m|'ll|'d) is the FIRST, standalone alternative
+    const std::size_t ce = contraction(t, pos);
+    if (ce > pos) return ce;
+    std::size_t end = pos;
+    if (match_elements(t, kQ1, pos, false, end)) return end;
+    if (match_elements(t, a3, pos, false, end)) return end;
+    if (match_elements(t, kQ4, pos, false, end)) return end;
+    if (match_elements(t, kA5, pos, false, end)) return end;
+    if (match_elements(t, kA6, pos, true, end)) return end;
+    if (match_elements(t, kA6, pos, false, end)) return end;
+    return pos + 1;
+  }
   auto finish = [&](std::size_t end) { return style.contractions ? contraction(t, end) : end; };
   std::size_t end = pos;
   if (match_elements(t, kA1, pos, false, end)) return finish(end);
@@ -269,7 +303,8 @@ Tokenizer Tokenizer::load(const std::filesystem::path& model_dir) {
 Tokenizer Tokenizer::from_json(std::string_view tokenizer_json) {
   const Json root = Json::parse(tokenizer_json);
   const Json& model = root.at("model");
-  const SplitStyle style = validate_pipeline(root, model);
+  bool normalizer_nfc = false;
+  const SplitStyle style = validate_pipeline(root, model, &normalizer_nfc);
 
   std::unordered_map<std::int32_t, char> byte_decoder;
   const auto b2c = byte_to_codepoint();
@@ -278,6 +313,8 @@ Tokenizer Tokenizer::from_json(std::string_view tokenizer_json) {
   Tokenizer tok;
   tok.split_contractions_ = style.contractions;
   tok.split_digit_run_ = style.digit_run;
+  tok.split_contraction_split_ = style.contraction_split;
+  tok.normalizer_nfc_ = normalizer_nfc;
   const Json& vocab = model.at("vocab");
   std::unordered_map<std::string, std::int32_t> by_symbol;  // byte-level token string -> id (load only)
   by_symbol.reserve(vocab.size());
@@ -417,16 +454,40 @@ void Tokenizer::encode_piece(std::string_view piece, std::vector<int32_t>& ids) 
 
 void Tokenizer::encode_ordinary(std::string_view text, std::vector<int32_t>& ids) const {
   if (text.empty()) return;
-  const auto spans = uni::utf8_codepoints(text, "Tokenizer::encode input");
+  auto spans = uni::utf8_codepoints(text, "Tokenizer::encode input");
   std::vector<std::int32_t> cps(spans.size());
   std::vector<std::uint16_t> cls(spans.size());
   for (std::size_t i = 0; i < spans.size(); ++i) {
     cps[i] = spans[i].value;
     cls[i] = classify(spans[i].value);
   }
+  std::string nbuf;  // NFC-normalized bytes (qwen3 checkpoints request the NFC normalizer)
+  if (normalizer_nfc_) {
+    std::vector<utf8proc_int32_t> buf(cps.begin(), cps.end());
+    const utf8proc_ssize_t n = utf8proc_normalize_utf32(buf.data(), static_cast<utf8proc_ssize_t>(buf.size()),
+                                                        static_cast<utf8proc_option_t>(UTF8PROC_STABLE |
+                                                                                       UTF8PROC_COMPOSE));
+    require(n >= 0, "normalizer NFC (unhandled codepoint sequence)");
+    buf.resize(static_cast<std::size_t>(n));
+    cps.assign(buf.begin(), buf.end());
+    cls.resize(cps.size());
+    nbuf.resize(cps.size() * 4);
+    std::vector<uni::CodepointSpan> nspans(cps.size());
+    std::size_t out = 0;
+    for (std::size_t i = 0; i < cps.size(); ++i) {
+      nspans[i] = {cps[i], out};
+      const utf8proc_ssize_t w = utf8proc_encode_char(cps[i], reinterpret_cast<utf8proc_uint8_t*>(&nbuf[out]));
+      out += static_cast<std::size_t>(w);
+      cls[i] = classify(cps[i]);
+    }
+    nbuf.resize(out);
+    spans = std::move(nspans);
+    text = nbuf;
+  }
   const Text t{cps, cls};
+  const SplitStyle style{split_contractions_, split_digit_run_, split_contraction_split_};
   for (std::size_t pos = 0; pos < cps.size();) {
-    const std::size_t end = piece_end(t, pos, {split_contractions_, split_digit_run_});
+    const std::size_t end = piece_end(t, pos, style);
     const std::size_t b = spans[pos].offset;
     const std::size_t e = end < spans.size() ? spans[end].offset : text.size();
     encode_piece(text.substr(b, e - b), ids);

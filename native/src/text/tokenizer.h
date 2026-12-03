@@ -111,6 +111,10 @@ class Tokenizer {
   std::unordered_map<std::string, int32_t> added_by_content_;
   bool split_contractions_ = true;  // split pattern has the (?i:'s|'t|...) suffix
   std::size_t split_digit_run_ = 3;  // \p{N}{1,split_digit_run_}
+  // qwen3/cl100k family (Qwen3.8 checkpoints): contractions are their OWN leading pieces, words are a
+  // single [\p{L}\p{M}]+ run (no case split), the symbol tail class is [\r\n]* without '/'.
+  bool split_contraction_split_ = false;  // qwen3/cl100k family (see tokenizer.cpp piece_end)
+  bool normalizer_nfc_ = false;  // normalizer NFC: applied per ordinary segment (see tokenizer.cpp)
 };
 
 }  // namespace ingine::text
