@@ -49,6 +49,26 @@ reviewer's arithmetic; file:lines are theirs, spot-verified where load-bearing.
 - The pp story: no single lever closes 0.75x. #3/#8/#9/#10 each address the same measured anatomy (dense-on-card-0 + attention at ~55% roofline + wire 21 ms); order them by the two cheap benches (#3's attribution run, #9's ep-vs-layer row) before writing kernels.
 - Cross-reviewer disagreements are named in-line (#4, #9) — each resolves with one existing-binary run; none blocks another.
 
+## Depth-matched truth table vs llama.cpp (supra @251k, 2026-12-03, agent + commit 59109a3)
+
+CORRECTION of earlier claims in this file and the session reports: the "layer pp 1.88x/1.37x/4312"
+comparisons were DEPTH-MISMATCHED (4,312 = layer @131k vs llama 3,126 = spec-loaded @251k). The real
+depth-matched picture (llama f6d944f6d, LibertAIDAI Q8mix+MTP, draft-n-max 2, greedy, /tmp/soak logs
++ ~/keep/llama-real-spec/):
+- pp: llama plain 4,039 (prompt-insensitive) / llama spec-loaded 3,131 (their own 22.5% pp tax
+  reproduces). Ours: layer 2,963 @258k, ep 2,160. VERDICT: **-5% vs their spec-loaded pp, -27% vs
+  their plain** — pp at depth is LOST and compute-shaped (chunk-attention instruction mix; five
+  re-shape variants including P1's MMA2 all measured down — MMA2 1.06-1.13x SLOWER, e2e confirmed,
+  m1/s4 row-63 margin trip config-deterministic).
+- tg: llama prose spec 89.9 = 0.996x their plain (MTP earns NOTHING on natural prose; alpha 0.416);
+  llama code spec 130.8 (1.45x). Ours: ep raw 110.7, layer raw 103.4 — already +14-23% over llama's
+  PROSE tg (spec or not), parity-to-ahead on code (our spec@k=3..5 projections 121-137). The tg bar
+  to beat is **130.8 (code)**, and it is ACCEPTANCE-shaped (drafter alpha, verify-row cost), not kernels.
+- Implication for serve posture: spec-on is a per-content policy for BOTH engines (theirs loses on
+  prose too); the open war is pp-at-depth, and the named remaining axes are the dense GEMM stage
+  (P5a QMMA/e4m3, parked on the 4-byte arena alignment — now more valuable since the tile path is at
+  its own ceiling) and whatever the 37 ms "rest" bucket hides.
+
 ## Measured: the real-alpha k-sweep (agent, 2026-12-02, commit 124bd72)
 
 Harness truth found while running it: `SPEC_GEN` exists (gen is not hard-coded — ran 256), but there is
