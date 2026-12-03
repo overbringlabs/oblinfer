@@ -9,6 +9,10 @@
 namespace ingine::arch::lfm3 {
 namespace {
 
+// LFM3_ATTN_F16=1 (diagnostic): round stored Q/K to the fp16 grid, i.e. the operands a
+// tensor-core QK would consume. Declared early so both the decode and prefill rope use it.
+__device__ bool g_probe_f16 = false;
+
 // ---------------- norm_rope_store: blocks 0..15 q heads, 16..19 k rows, 20..23 v rows --------------
 
 // llama.cpp rope_neox math (ggml-cuda/rope.cu:294): theta_scale = powf(base, -2/n_dims) on the host;
@@ -65,8 +69,14 @@ __global__ void norm_rope_store_kernel(const float* __restrict__ q, const float*
     if (factors) ang /= factors[d];  // 1e30 factors => angle ~ 0 => pass-through (llama's exact math)
     const float co = cosf(ang);  // precise: llama.cpp rope uses sinf/cosf, not the fast intrinsics
     const float si = sinf(ang);
-    dst[d] = a * co - c * si;
-    dst[d + HEAD_DIM / 2] = c * co + a * si;
+    float q0 = a * co - c * si;
+    float q1 = c * co + a * si;
+    if (g_probe_f16) {  // LFM3_ATTN_F16: same fp16-grid probe on the decode path
+      q0 = __half2float(__float2half_rn(q0));
+      q1 = __half2float(__float2half_rn(q1));
+    }
+    dst[d] = q0;
+    dst[d + HEAD_DIM / 2] = q1;
   }
 }
 
@@ -156,6 +166,15 @@ __global__ void attn_merge_kernel(const float* __restrict__ sm, const float* __r
 cudaError_t norm_rope_store(const float* q_in, const float* k_in, const float* v_in, const float* qn,
                             const float* kn, const float* factors, float theta_scale, float eps, const int* pos,
                             int ring_size, float* q_out, float* k_base, float* v_base, cudaStream_t stream) {
+  static const bool probe = [] {
+    const char* e = std::getenv("LFM3_ATTN_F16");
+    return e && e[0] == '1';
+  }();
+  static bool pushed = false;
+  if (probe && !pushed) {
+    cudaMemcpyToSymbol(g_probe_f16, &probe, sizeof(bool));
+    pushed = true;
+  }
   norm_rope_store_kernel<<<HEADS + 2 * KV_HEADS, HEAD_DIM, 0, stream>>>(
       q_in, k_in, v_in, qn, kn, factors, theta_scale, eps, pos, ring_size, q_out, k_base, v_base);
   return cudaGetLastError();
@@ -176,7 +195,6 @@ constexpr int K_OFF = HEADS * HEAD_DIM;
 constexpr int V_OFF = K_OFF + KV_HEADS * HEAD_DIM;
 constexpr int G_OFF = V_OFF + KV_HEADS * HEAD_DIM;
 
-__device__ bool g_probe_f16 = false;  // set from LFM3_ATTN_F16 by norm_rope_store_m's host launcher
 
 __global__ void norm_rope_store_m_kernel(float* __restrict__ qkv, int q_stride, const float* __restrict__ qn,
                                          const float* __restrict__ kn, const float* __restrict__ factors,

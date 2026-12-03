@@ -103,6 +103,21 @@ Divergence at index 4/16, and the fp16 arm then collapses into a repeated token.
 (34034=34034) still passes, so the single-token gate is blind to this — which is why the
 16-token continuation was added to the bench. **The ids line is not preserved by fp16 QK.**
 
+Extended to the decode path and run against the llama anchor (the real gate):
+
+| variant | short | 32k |
+|---|---|---|
+| fp32 Q/K | 64/64 PASS | ALL PASS (near-tie only) |
+| fp16 Q/K | 64/64 PASS | **FAIL — divergence at 19/64, top-2 margin 0.0257** |
+
+The 32k break is *sharp*, not the 1.29 near-tie class we accept, so fp16 Q/K is a quality
+regression rather than a re-roll. **Decision (Isaak, 2026-12-03): pp option A is dead.** Tensor
+cores need fp16 operands, and fp16 Q/K breaks the deep-context ids gate. pp stays on fp32
+attention, which cannot use tensor cores, so the remaining pp gap is not closable this way.
+
+Consequence: pp is parked at **~9.4k GPU0 / 10.5k GPU1** with GEMM at llama's rate and attention
+at its fp32 structural floor. Option B (tg, 119-123 vs 163) is the live line.
+
 **Plateau, measured.** GEMM runs at ~50 TFLOP/s and llama's own pp512 implies ~52, so the
 GEMM is at parity and the whole remaining gap is attention (7.8 ms, scalar fp32) plus ~5 ms of
 launch/tail gaps in a 54-60 ms prefill. Seven consecutive levers on those two items bounced
