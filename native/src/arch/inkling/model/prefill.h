@@ -111,19 +111,24 @@ class Prefiller {
   // second device (nothing here is allocated without one, and the expert hop only with a remote layer)
   const DeviceContext* second_ = nullptr;
   bool kv_split_ = false;
-  cudaStream_t hop_stream_ = nullptr;  // the second device's compute stream
-  cudaEvent_t hop_ready_ = nullptr;    // recorded on `stream` (device 0), waited on hop_stream_
-  cudaEvent_t hop_back_ = nullptr;     // recorded on hop_stream_ (device 1), waited on `stream`
-  cudaEvent_t hop_count_ = nullptr;    // the compact return's owned-pair count arrives on the host
-  DeviceBuffer owned_n_;               // [1] pairs of experts < split (route_kernel)
+  cudaStream_t hop_stream_ = nullptr;       // the second device's compute stream
+  cudaStream_t hop_copy_stream_ = nullptr;  // device 0's async copy stream (overlaps xm_ D2H with router/wgemm)
+  cudaEvent_t hop_ready_ = nullptr;         // recorded on `stream` (device 0), waited on hop_stream_
+  cudaEvent_t hop_work_ready_ = nullptr;    // recorded on hop_copy_stream_ after work D2H, waited on hop_stream_
+  cudaEvent_t hop_x_done_ = nullptr;        // recorded on hop_stream_ after xm_ H2D, waited on hop_copy_stream_
+  cudaEvent_t hop_back_ = nullptr;          // recorded on hop_stream_ (device 1), waited on `stream`
+  cudaEvent_t hop_count_ = nullptr;         // the compact return's owned-pair count arrives on the host
+  DeviceBuffer owned_n_;                    // [1] pairs of experts < split (route_kernel)
   int owned_n_host_ = 0;
-  // 64/64 hop-return slices (D2H on GPU1 overlapping H2D on GPU0). Created only for a shard.
+  // 64/64 hop-return slices (D2H on GPU1 overlapping H2D on GPU0) and xm_ forward slices.
   static constexpr int kMaxHopParts = 8;
+  static constexpr int kXmParts = 4;
   std::array<cudaEvent_t, kMaxHopParts> hop_part_{};
+  std::array<cudaEvent_t, kXmParts> hop_xm_part_{};
   MappedHostBuffer hop_x_, hop_work_, hop_sum_;  // pinned staging: xm and the work lists out; the rows back
   MappedHostBuffer hop_rows_;  // the 64/64 split's per-slot rows back (sized for the whole chunk)
-  DeviceBuffer hop_rows0_;     // ... as they land on this device
-  SecondStorage hop_hi_;  // x, tiles_n, tiles, pair_token, pair_dst, wts, act, down, sum on the second device
+  DeviceBuffer hop_rows0_;     // ... as they land on this device (also holds partial sum buffers)
+  SecondStorage hop_hi_;  // x, tiles_n, tiles, pair_token, pair_dst, wts, act, down, sum, idx on the second device
   // KV-head split (allocated only with kv_split_): the packet in (proj slices + conv state) and the rows back
   cudaEvent_t kv_ready_ = nullptr;     // recorded here, waited on the second device
   cudaEvent_t kv_loaded_ = nullptr;    // recorded there, waited here (the packet may be rewritten)

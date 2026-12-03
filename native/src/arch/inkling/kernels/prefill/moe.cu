@@ -173,4 +173,73 @@ void moe_rows_scatter(__nv_bfloat16* down, const __nv_bfloat16* compact, const i
   rows_scatter_kernel<<<(words + 255) / 256, 256, 0, stream>>>(down, compact, pair_dst, pairs, rank_base);
 }
 
+template <bool OUT_F16>
+__global__ void __launch_bounds__(kHidden / 4) combine_shard_kernel(const uint2* __restrict__ down,
+                                                                    const float* __restrict__ wts,
+                                                                    const int* __restrict__ idx, int ebase, int eend,
+                                                                    void* __restrict__ out) {
+  const int t = blockIdx.x, c = threadIdx.x;
+  float acc[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+  for (int k = 0; k < kTopK; ++k) {
+    const int e = __ldg(idx + size_t(t) * kTopK + k);
+    if (e < ebase || e >= eend) continue;
+    const uint2 d = down[(size_t(t) * kTopK + k) * (kHidden / 4) + c];
+    const float wk = wts[size_t(t) * kTopK + k];
+    acc[0] = __fadd_rn(acc[0], __fmul_rn(bf_lo(d.x), wk));
+    acc[1] = __fadd_rn(acc[1], __fmul_rn(bf_hi(d.x), wk));
+    acc[2] = __fadd_rn(acc[2], __fmul_rn(bf_lo(d.y), wk));
+    acc[3] = __fadd_rn(acc[3], __fmul_rn(bf_hi(d.y), wk));
+  }
+  if constexpr (OUT_F16) {
+    reinterpret_cast<uint2*>(out)[size_t(t) * (kHidden / 4) + c] =
+        make_uint2(pack_half2(acc[0], acc[1]), pack_half2(acc[2], acc[3]));
+  } else {
+    reinterpret_cast<float4*>(out)[size_t(t) * (kHidden / 4) + c] = make_float4(acc[0], acc[1], acc[2], acc[3]);
+  }
+}
+
+template <bool IN_F16>
+__global__ void __launch_bounds__(256) combine_add_kernel(const float4* __restrict__ sum0, const void* __restrict__ sum1,
+                                                          int words, uint2* __restrict__ out) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= words) return;
+  const float4 a = sum0[i];
+  float4 b;
+  if constexpr (IN_F16) {
+    const uint2 h = reinterpret_cast<const uint2*>(sum1)[i];
+    const float2 lo = __half22float2(*reinterpret_cast<const __half2*>(&h.x));
+    const float2 hi = __half22float2(*reinterpret_cast<const __half2*>(&h.y));
+    b = make_float4(lo.x, lo.y, hi.x, hi.y);
+  } else {
+    b = reinterpret_cast<const float4*>(sum1)[i];
+  }
+  out[i] = make_uint2(pack_bf16x2(__fadd_rn(a.x, b.x), __fadd_rn(a.y, b.y)),
+                      pack_bf16x2(__fadd_rn(a.z, b.z), __fadd_rn(a.w, b.w)));
+}
+
+void moe_combine_shard_f32(const __nv_bfloat16* down, const float* wts, const int* idx, int T, int ebase, int eend,
+                           float* out, cudaStream_t stream) {
+  combine_shard_kernel<false><<<T, kHidden / 4, 0, stream>>>(reinterpret_cast<const uint2*>(down), wts, idx, ebase,
+                                                             eend, out);
+}
+
+void moe_combine_shard_f16(const __nv_bfloat16* down, const float* wts, const int* idx, int T, int ebase, int eend,
+                           __half* out, cudaStream_t stream) {
+  combine_shard_kernel<true><<<T, kHidden / 4, 0, stream>>>(reinterpret_cast<const uint2*>(down), wts, idx, ebase, eend,
+                                                            out);
+}
+
+void moe_combine_add_f16(const float* sum0, const __half* sum1, int T, __nv_bfloat16* out, cudaStream_t stream) {
+  const int words = T * (kHidden / 4);
+  combine_add_kernel<true><<<(words + 255) / 256, 256, 0, stream>>>(reinterpret_cast<const float4*>(sum0), sum1, words,
+                                                                    reinterpret_cast<uint2*>(out));
+}
+
+void moe_combine_add_f32(const float* sum0, const float* sum1, int T, __nv_bfloat16* out, cudaStream_t stream) {
+  const int words = T * (kHidden / 4);
+  combine_add_kernel<false><<<(words + 255) / 256, 256, 0, stream>>>(reinterpret_cast<const float4*>(sum0), sum1, words,
+                                                                     reinterpret_cast<uint2*>(out));
+}
+
 }  // namespace ingine::kernels::prefill

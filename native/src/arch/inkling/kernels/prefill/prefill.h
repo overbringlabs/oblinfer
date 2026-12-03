@@ -4,6 +4,7 @@
 #pragma once
 
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <cstddef>
@@ -198,6 +199,15 @@ void moe_rows_merge(__nv_bfloat16* down, const __nv_bfloat16* down_hi, const int
 // rows the second device computed for the slots its shard owns, placed where moe_combine reads them.
 void moe_rows_scatter(__nv_bfloat16* down, const __nv_bfloat16* compact, const int* pair_dst, int T,
                       int rank_base, cudaStream_t stream);
+// Shard partial-combine (64/64 EP): sum only slots whose expert lies in [ebase, eend) into [T, H].
+// FP16 output (14 MB for T=3072, 10-bit mantissa) cuts hop return 4x vs compact pairs; FP32 (28 MB) 2x.
+void moe_combine_shard_f32(const __nv_bfloat16* down, const float* wts, const int* idx, int T, int ebase, int eend,
+                           float* out, cudaStream_t stream);
+void moe_combine_shard_f16(const __nv_bfloat16* down, const float* wts, const int* idx, int T, int ebase, int eend,
+                           __half* out, cudaStream_t stream);
+// Finish shard combine on GPU0: out[t, c] = bf16(sum0[t, c] + sum1[t, c]).
+void moe_combine_add_f16(const float* sum0, const __half* sum1, int T, __nv_bfloat16* out, cudaStream_t stream);
+void moe_combine_add_f32(const float* sum0, const float* sum1, int T, __nv_bfloat16* out, cudaStream_t stream);
 
 // ------------------------------------------------------------------------------------------------ misc
 

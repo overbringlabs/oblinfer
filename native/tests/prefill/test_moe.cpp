@@ -279,6 +279,44 @@ bool run_compact(Rng& rng, int fmt, int T) {
   ok &= bad == 0;
   std::printf("%s compact scatter == full merge (%zu differing words), owned %d/%d\n", bad == 0 ? "PASS" : "FAIL",
               bad, T * TOPK - rank_base, T * TOPK);
+
+  // Shard partial-combine (f32 and f16) vs exact slot-ordered combine.
+  DeviceArray<uint16_t> out_exact(size_t(T) * H), out_f32(size_t(T) * H), out_f16(size_t(T) * H);
+  DeviceArray<float> sum0(size_t(T) * H), sum1_f32(size_t(T) * H);
+  DeviceArray<uint16_t> sum1_f16(size_t(T) * H);
+  pk::moe_combine(reinterpret_cast<const __nv_bfloat16*>(down_ref.get()), d_wts.get(), T,
+                  reinterpret_cast<__nv_bfloat16*>(out_exact.get()), nullptr);
+  pk::moe_combine_shard_f32(reinterpret_cast<const __nv_bfloat16*>(down_ref.get()), d_wts.get(), d_idx.get(), T, 0,
+                            split, sum0.get(), nullptr);
+  pk::moe_combine_shard_f32(reinterpret_cast<const __nv_bfloat16*>(down_shard.get()), d_wts.get(), d_idx.get(), T,
+                            split, E, sum1_f32.get(), nullptr);
+  pk::moe_combine_add_f32(sum0.get(), sum1_f32.get(), T, reinterpret_cast<__nv_bfloat16*>(out_f32.get()), nullptr);
+  pk::moe_combine_shard_f16(reinterpret_cast<const __nv_bfloat16*>(down_shard.get()), d_wts.get(), d_idx.get(), T,
+                            split, E, reinterpret_cast<__half*>(sum1_f16.get()), nullptr);
+  pk::moe_combine_add_f16(sum0.get(), reinterpret_cast<const __half*>(sum1_f16.get()), T,
+                          reinterpret_cast<__nv_bfloat16*>(out_f16.get()), nullptr);
+  INGINE_TEST_CUDA(cudaDeviceSynchronize());
+  const auto ref_o = out_exact.download(), g_f32 = out_f32.download(), g_f16 = out_f16.download();
+  size_t diff_f32 = 0, bad_f32 = 0, diff_f16 = 0, bad_f16 = 0;
+  for (size_t i = 0; i < ref_o.size(); ++i) {
+    const float r = bf16_val(ref_o[i]);
+    const float v32 = bf16_val(g_f32[i]), v16 = bf16_val(g_f16[i]);
+    if (g_f32[i] != ref_o[i]) {
+      ++diff_f32;
+      const int ulp = std::abs(int(g_f32[i]) - int(ref_o[i]));
+      if (ulp > 1 && std::fabs(v32 - r) > 1e-4f) ++bad_f32;
+    }
+    if (g_f16[i] != ref_o[i]) {
+      ++diff_f16;
+      if (std::fabs(v16 - r) > 4.0f) ++bad_f16;
+    }
+  }
+  const bool p32 = bad_f32 == 0, p16 = bad_f16 == 0;
+  std::printf("%s shard combine f32: %zu/%zu 1-ulp diffs, %zu >1-ulp\n", p32 ? "PASS" : "FAIL", diff_f32,
+              ref_o.size(), bad_f32);
+  std::printf("%s shard combine f16: %zu/%zu diffs, %zu >4.0\n", p16 ? "PASS" : "FAIL", diff_f16,
+              ref_o.size(), bad_f16);
+  ok &= p32 && p16;
   return ok;
 }
 
