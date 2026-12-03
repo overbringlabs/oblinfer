@@ -29,6 +29,17 @@ get here".
 
 ## Last completed
 
+- 2026-12-04: binaries renamed — `ingine-serve` is **`oblinfer`**, plus `oblinfer-bench`,
+  `oblinfer-validate`, `oblinfer-hop` (45 files; CMake targets, usage/error strings, install scripts,
+  NVIDIA app-profile procnames, wrapper pid check, live docs). The engine has diverged from the forked
+  single-GPU Inkling engine by ~560 commits and +370k lines (multi-GPU EP/KV-split, FP8/NVFP4 prefill
+  defaults, LoopCD, four further packs), so the name now matches the scope. Library targets, the
+  `ingine::` namespace, `INGINE_*` env vars and the `scripts/ingine` command intentionally keep the old
+  brand. vision-impl's claimed paths were clean at edit time — re-read
+  `native/apps/serve/main.cpp`, `native/CMakeLists.txt`, `native/tests/**` fresh.
+  Verified: oblinfer/oblinfer-bench/oblinfer-validate/oblinfer-hop build; both --help smokes print the new
+  names; repo-wide sweep: zero old binary refs outside `knowledge/` journals (kept as history).
+
 - 2026-12-03: `qwen38` **wave 3: wide-chunk `fill_cache_batch` + WY GDN steps 4&5 MMA LANDED** (agent qwen38-ludicrous-w3,
   plan `plans/20261203_qwen38-ludicrous.md`):
   (1) **`MtpDrafter::fill_cache_batch` (`mtp.cu`)**: replaced 1024× `n=8` GEMV + 1024 rounds + 16,384 scalar rope/store

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # Engine-side same-text rows for the inkling bar comparison (I0 follow-up). Rebuilds the EXACT
 # corpus the bar harness calibrated (identical glob order, deterministic), slices at calib.json
-# char offsets, writes JSONL items {name, prompt, output} for ingine-bench --forced. Output field
+# char offsets, writes JSONL items {name, prompt, output} for oblinfer-bench --forced. Output field
 # carries ~48 words of stable filler so replay measures a comparable decode window; --forced-free
 # rows ignore it for sampling seeds. Runs on supra next to ab_inkling_bar.py.
 import json, os, glob, sys
@@ -32,7 +32,7 @@ def build_corpus_text():
 cal = json.load(open(os.environ.get("BAR_OUT", "/home/tisaak/inkling-bar") + "/calib.json"))
 corpus = build_corpus_text()
 out = os.environ.get("BAR_OUT", "/home/tisaak/inkling-bar") + "/engine_rows.jsonl"
-# same-text prefix files for ingine-bench --long-file (the bar harness calibrated these offsets)
+# same-text prefix files for oblinfer-bench --long-file (the bar harness calibrated these offsets)
 for key in ("p8k", "p117k", "p250k"):
     open(f"{os.path.dirname(out)}/{key}.txt", "w").write(corpus[:cal[key]["end"]])
 filler = ("The benchmark harness records timings per turn and the replay loop keeps the slot "

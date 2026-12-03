@@ -1,7 +1,7 @@
 # qwen38: header-only for now. The INTERFACE target carries the pack's include root (so sources keep including
 # "model/..." and "kernels/..."), the constants header, and the compile-time shape selector. The OBJECT target
 # compiles that header on every build and instantiates all three shapes.
-# Nothing here is linked into ingine-serve unless INGINE_ARCH_PACK=qwen38.
+# Nothing here is linked into oblinfer unless INGINE_ARCH_PACK=qwen38.
 set(INGINE_QWEN38_SHAPE 27 CACHE STRING "Qwen3.5/3.8 dense-hybrid shape: 27 (Shape27), 9 (Shape9), or 4 (Shape4)")
 set_property(CACHE INGINE_QWEN38_SHAPE PROPERTY STRINGS 27 9 4)
 if(NOT INGINE_QWEN38_SHAPE MATCHES "^(27|9|4)$")
@@ -18,7 +18,7 @@ add_library(qwen38_data_check OBJECT model/model_data_check.cpp)
 target_link_libraries(qwen38_data_check PRIVATE qwen38_data)
 
 # Host-only tensor-name classifier: compiled on every build so it cannot rot, and not linked into
-# ingine-serve. The model_qwen38_names test links it.
+# oblinfer. The model_qwen38_names test links it.
 add_library(qwen38_names OBJECT model/tensor_names.cpp)
 target_include_directories(qwen38_names PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(qwen38_names PRIVATE qwen38_data)

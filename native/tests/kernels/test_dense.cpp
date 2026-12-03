@@ -483,7 +483,7 @@ bool test_fp8_rows(Rng& rng) {
 // recorded in kLock (taken from kernels checked byte for byte against the implementation they were ported
 // from). A changed hash means the arithmetic changed (order of a sum, an FMA contraction the compiler chose
 // differently, a rounding point). Either undo that, or, when the change is deliberate and qualified against
-// the model (ingine-validate), record the new hashes this test prints.
+// the model (oblinfer-validate), record the new hashes this test prints.
 struct LockGen {  // integer generator, exact float conversion: the inputs do not depend on libm
   uint64_t s;
   uint64_t next() {

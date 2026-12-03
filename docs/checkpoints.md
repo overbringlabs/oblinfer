@@ -1,7 +1,7 @@
 # Target checkpoints
 
 The specific checkpoints oblinfer supports, grouped by pack. A pack runs when
-`ingine-serve -m <dir-or-repo>` resolves the snapshot and the pack's `model_type` guard matches.
+`oblinfer -m <dir-or-repo>` resolves the snapshot and the pack's `model_type` guard matches.
 
 Status: **running** (serves today) · **first target** (current focus) · **scaffold** (constants only) ·
 **drafter** (speculation artifact, no standalone serving) · **later**.

@@ -1,6 +1,6 @@
 # ingine (C++): design
 
-ingine is a single C++20/CUDA program: `ingine-serve` loads Inkling-2-Mini (+ the ablation file) and serves the
+ingine is a single C++20/CUDA program: `oblinfer` loads Inkling-2-Mini (+ the ablation file) and serves the
 OpenAI-compatible API with no Python or PyTorch at run time. It replaced ingine's first engine, written in Python
 on PyTorch with custom CUDA extensions (`engine/`, in the history up to commit 44bc891), and reproduces its model
 math, decode kernels, CLI flags and HTTP behaviour. Hardware: Blackwell `sm_120a`, CUDA 13.4 — either one 32 GB
@@ -62,9 +62,9 @@ native/
                                                      implementation
   src/engine/      -> ingine_engine                  request scheduler (1 active + bounded FIFO), cancellation
   src/serve/       -> ingine_serve                   HTTP server, OpenAI chat request/response, SSE
-  apps/serve/      -> ingine-serve                   the server binary
-  apps/bench/      -> ingine-bench                   decode/prefill/spec benchmarks
-  apps/validate/   -> ingine-validate                parity against the golden data
+  apps/serve/      -> oblinfer                   the server binary
+  apps/bench/      -> oblinfer-bench                   decode/prefill/spec benchmarks
+  apps/validate/   -> oblinfer-validate                parity against the golden data
   tests/                                             CTest: text goldens (CPU), kernel tests, model parity (GPU)
 ```
 
@@ -294,7 +294,7 @@ about a hundredfold over its 23 layers). Memory: the weights are resident (609 M
 budget is measured); one encode holds about 36 KB per patch plus up to 256 MiB of attention scores (0.85 GB
 for 4096 tokens), released on return. Time on an RTX 5090: 3 ms up to 64 tokens, 21 ms for 576, 0.17 s for
 1849, 1.1 s for 4096 (attention is a GEMM pair per head over chunks of queries; a fused kernel would be the
-next step). `RuntimeOptions::vision` (ingine-serve: on unless `--no-vision`) loads the tower.
+next step). `RuntimeOptions::vision` (oblinfer: on unless `--no-vision`) loads the tower.
 
 ### Speculative decoding (`src/arch/inkling/drafter.*`, `src/arch/inkling/spec.*`)
 
@@ -348,7 +348,7 @@ Third-party CMake targets: `nlohmann_json::nlohmann_json`, `httplib::httplib`, `
   tokenizer encodes, chat renders, StreamParser delta sequences, and model logits (prefill last-token top-256 and
   32 teacher-forced decode steps for 10 prompt/cache/ablation cases).
 - Text: exact equality with the goldens (CPU). Kernels: FP64 CPU oracles (`tests/kernels`, `tests/prefill`,
-  `tests/spec`, < 2 GB of GPU memory). Model: `ingine-validate` (KL and top-1 per stage, limits at the Python
+  `tests/spec`, < 2 GB of GPU memory). Model: `oblinfer-validate` (KL and top-1 per stage, limits at the Python
   reference's own reproducibility; see `apps/validate/main.cpp`) and exact greedy continuations, with and without
   speculation, on the tie-free cases.
 - Images: `tests/golden/vision` holds outputs of the transformers reference (image processor, vision tower

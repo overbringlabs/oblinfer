@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Per-run A/B for the 64/64 hop-return compaction. Loop lives OUTSIDE the GPU lock (C-20261128-02).
-#   GPU_RUN=/tmp/gpu-run.sh BENCH=<build>/apps/bench/ingine-bench bash tools/inkling/pp_ab.sh
+#   GPU_RUN=/tmp/gpu-run.sh BENCH=<build>/apps/bench/oblinfer-bench bash tools/inkling/pp_ab.sh
 # Rows: compact=0 (full T*8 return) vs compact=1 (owned pairs only), at 3072 and 250k.
 set -uo pipefail
 

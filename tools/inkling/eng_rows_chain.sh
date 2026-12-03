@@ -3,7 +3,7 @@
 # Same flags as tools/inkling/ep_verify_sweep.sh FLAGS; same corpus as ab_inkling_bar.py calib.
 # Per-run lock (C-20261128-02); waits for lock release AND idle cards; artifacts on DISK.
 BAR=/home/tisaak/inkling-bar
-BENCH=/home/tisaak/work/ob-ink-ep/native/build/apps/bench/ingine-bench
+BENCH=/home/tisaak/work/ob-ink-ep/native/build/apps/bench/oblinfer-bench
 MODEL_DIR=/home/tisaak/work/ob-ink-ep/models/Inkling-2-Mini
 FLAGS="--model-dir $MODEL_DIR --second-gpu 1 --expert-split 64 --kv-split --dense-fp8 --kv-fp8 --spec"
 cd "$BAR" || exit 1

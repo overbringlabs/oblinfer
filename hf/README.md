@@ -122,7 +122,7 @@ With CMake 3.28 or newer, Ninja and a CUDA 13.4 toolkit with cuBLAS (e.g. in `/o
 hf download satellitedown/Inkling-2-Mini-abliterated-ingine --local-dir inkling-2-mini-abliterated
 git clone https://github.com/satellitedown/inkling-2-mini-abliterated-ingine ingine
 cd ingine/native && cmake --preset release && cmake --build --preset release
-build/apps/serve/ingine-serve --engine --model-dir ../../inkling-2-mini-abliterated \
+build/apps/serve/oblinfer --engine --model-dir ../../inkling-2-mini-abliterated \
     --ablation ../../inkling-2-mini-abliterated/inkling-2-mini-abliterated.safetensors \
     --max-ctx 262144 --dense-fp8 --kv-fp8 --spec --host 127.0.0.1 --port 8003
 ```
@@ -131,7 +131,7 @@ Without `--ablation`, ingine serves the original model; `--no-vision` leaves out
 less GPU memory). On two 16 GB cards, add the split profile:
 
 ```sh
-build/apps/serve/ingine-serve --engine --model-dir ../../inkling-2-mini-abliterated \
+build/apps/serve/oblinfer --engine --model-dir ../../inkling-2-mini-abliterated \
     --ablation ../../inkling-2-mini-abliterated/inkling-2-mini-abliterated.safetensors \
     --max-ctx 262144 --second-gpu 1 --expert-split 64 --kv-split \
     --dense-fp8 --kv-fp8 --spec --no-vision --park-mb 0 --host 127.0.0.1 --port 8003

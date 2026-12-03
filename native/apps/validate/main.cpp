@@ -1,4 +1,4 @@
-// ingine-validate: parity of the C++ model against the Python engine's goldens (tools/goldens_model.py).
+// oblinfer-validate: parity of the C++ model against the Python engine's goldens (tools/goldens_model.py).
 //
 // Default ("pieces"): for every golden case, runs the C++ Prefiller over the prompt (chunked as the goldens
 // were) and the width-1 decode graph for the golden greedy tokens (teacher forced), and reports per stage
@@ -46,7 +46,7 @@ using namespace ingine::model;
 
 namespace {
 
-// $INGINE_MODEL_DIR, else the installer's download location (as ingine-bench)
+// $INGINE_MODEL_DIR, else the installer's download location (as oblinfer-bench)
 fs::path default_model_dir() {
   if (const char* env = std::getenv("INGINE_MODEL_DIR"); env != nullptr && *env != '\0') return env;
   return fs::path(INGINE_REPO_DIR) / "models" / "Inkling-2-Mini";
@@ -69,7 +69,7 @@ struct Args {
 
 void usage() {
   std::printf(
-      "usage: ingine-validate [--model-dir DIR] [--ablation FILE] [--golden DIR] [--cases SUBSTR] [--generate [--spec]]\n"
+      "usage: oblinfer-validate [--model-dir DIR] [--ablation FILE] [--golden DIR] [--cases SUBSTR] [--generate [--spec]]\n"
       "                       [--path N [--spec] [--tie-margin X] [--max-gap-rate R]] [--max-kl X] [--max-mean-kl X]\n"
       "                       [--min-top1 F]\n"
       "--cases takes comma-separated name substrings; --ablation defaults to <golden>/ablation.safetensors, the\n"
@@ -363,7 +363,7 @@ int main(int argc, char** argv) {
                 ok ? "PASS" : "FAIL", tot.stages, top1, mean_kl, tot.max_kl, a.max_mean_kl, a.max_kl, a.min_top1);
     return ok ? 0 : 1;
   } catch (const std::exception& e) {
-    std::fprintf(stderr, "ingine-validate: %s\n", e.what());
+    std::fprintf(stderr, "oblinfer-validate: %s\n", e.what());
     return 1;
   }
 }

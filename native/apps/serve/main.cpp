@@ -1,4 +1,4 @@
-// ingine-serve: the OpenAI-compatible chat completions server (flags and defaults of `python -m ingine.server`).
+// oblinfer: the OpenAI-compatible chat completions server (flags and defaults of `python -m ingine.server`).
 #include "engine/fake_generator.h"
 #include "engine/log.h"
 #include "image/image.h"
@@ -81,7 +81,7 @@ int main(int argc, char** argv) {
   double temperature = -1, top_p = -1;
   int top_k = -1;
 
-  ingine::serve::ArgParser ap("ingine-serve", "OpenAI-compatible chat completions server for ingine.");
+  ingine::serve::ArgParser ap("oblinfer", "OpenAI-compatible chat completions server for oblinfer.");
   ap.option("--model-dir", "", "checkpoint dir (tokenizer + chat template)", &model_dir, {}, true);
   ap.option("--host", "", "", &host);
   ap.option("--port", "", "", &port);
@@ -91,7 +91,7 @@ int main(int argc, char** argv) {
   ap.option("--ablation", "", "ablation file (safetensors) applied at every visit", &ablation);
   ap.option("--max-ctx", "", "positions held by the full-attention caches", &max_ctx);
   ap.option("--prefill-chunk", "", "tokens per prefill chunk", &prefill_chunk);
-  ap.option("--device", "", "primary CUDA device id (default 0; e.g. 1 on turbo where GPU1 has the clean x8 slot)", &device);
+  ap.option("--device", "", "primary CUDA device id (default 0; on x8+x4 pairs prefer the card in the clean x8 slot)", &device);
   ap.option("--second-gpu", "",
             "second CUDA device the runtime opens for expert weights; decode stays on the first one; "
             "default: one device", &second_gpu);
@@ -148,72 +148,72 @@ int main(int argc, char** argv) {
     return 2;
   }
   if (temperature > 2 || top_p == 0 || top_p > 1) {
-    std::cerr << "ingine-serve: error: --temperature must be in [0, 2] and --top-p in (0, 1]\n";
+    std::cerr << "oblinfer: error: --temperature must be in [0, 2] and --top-p in (0, 1]\n";
     return 2;
   }
   if (second_gpu < -1) {
-    std::cerr << "ingine-serve: error: --second-gpu takes a CUDA device id (default -1: one device)\n";
+    std::cerr << "oblinfer: error: --second-gpu takes a CUDA device id (default -1: one device)\n";
     return 2;
   }
   if (remote_experts && (second_gpu < 0 || !engine)) {
-    std::cerr << "ingine-serve: error: --remote-experts needs --engine and --second-gpu (the device its experts "
+    std::cerr << "oblinfer: error: --remote-experts needs --engine and --second-gpu (the device its experts "
                  "load on)\n";
     return 2;
   }
   if (remote_experts && !remote_layers.empty()) {
-    std::cerr << "ingine-serve: error: --remote-experts and --remote-layers are exclusive\n";
+    std::cerr << "oblinfer: error: --remote-experts and --remote-layers are exclusive\n";
     return 2;
   }
   int remote_lo = -1, remote_hi = -1;
   if (!remote_layers.empty()) {
     if (!ingine::serve::parse_layer_range(remote_layers, ingine::model::EXPERT_RESIDENCY_LAYERS, &remote_lo,
                                           &remote_hi)) {
-      std::cerr << "ingine-serve: error: --remote-layers takes LO-HI inside 0-"
+      std::cerr << "oblinfer: error: --remote-layers takes LO-HI inside 0-"
                 << ingine::model::EXPERT_RESIDENCY_LAYERS - 1 << ", e.g. 0-19\n";
       return 2;
     }
     if (second_gpu < 0) {
-      std::cerr << "ingine-serve: error: --remote-layers needs --second-gpu\n";
+      std::cerr << "oblinfer: error: --remote-layers needs --second-gpu\n";
       return 2;
     }
   }
   if (kv_split && second_gpu < 0) {
-    std::cerr << "ingine-serve: error: --kv-split needs --second-gpu (the device the 3 heads run on)\n";
+    std::cerr << "oblinfer: error: --kv-split needs --second-gpu (the device the 4 remote KV heads run on)\n";
     return 2;
   }
   if (expert_split < 0 || expert_split >= ingine::model::LAYER_EXPERTS) {
-    std::cerr << "ingine-serve: error: --expert-split must be in 1.." << (ingine::model::LAYER_EXPERTS - 1)
+    std::cerr << "oblinfer: error: --expert-split must be in 1.." << (ingine::model::LAYER_EXPERTS - 1)
               << " (or 0/omitted)\n";
     return 2;
   }
   if (expert_split && (second_gpu < 0 || !engine)) {
-    std::cerr << "ingine-serve: error: --expert-split needs --engine and --second-gpu (the device the second "
+    std::cerr << "oblinfer: error: --expert-split needs --engine and --second-gpu (the device the second "
                  "half loads and runs on)\n";
     return 2;
   }
   if (expert_split && (remote_experts || !remote_layers.empty())) {
-    std::cerr << "ingine-serve: error: --expert-split and --remote-experts/--remote-layers are exclusive (the "
+    std::cerr << "oblinfer: error: --expert-split and --remote-experts/--remote-layers are exclusive (the "
                  "latter move whole layers)\n";
     return 2;
   }
   if (kv_split && remote_experts) {
-    std::cerr << "ingine-serve: error: --kv-split with --remote-experts leaves no room for the KV shard; use "
+    std::cerr << "oblinfer: error: --kv-split with --remote-experts leaves no room for the KV shard; use "
                  "--remote-layers 0-19 or --expert-split\n";
     return 2;
   }
   if (kv_split && remote_layers.empty() && expert_split == 0) {
-    std::cerr << "ingine-serve: error: --kv-split needs --remote-layers or --expert-split (an expert placement "
+    std::cerr << "oblinfer: error: --kv-split needs --remote-layers or --expert-split (an expert placement "
                  "that leaves room for the KV shard)\n";
     return 2;
   }
   if (second_gpu >= 0 && !engine) {
-    std::cerr << "ingine-serve: error: --second-gpu needs --engine\n";
+    std::cerr << "oblinfer: error: --second-gpu needs --engine\n";
     return 2;
   }
 
   auto& log = ingine::engine::server_log();
   if (!ingine::engine::set_log_level(log_level)) {
-    std::cerr << "ingine-serve: error: unknown level: '" << log_level << "'\n";
+    std::cerr << "oblinfer: error: unknown level: '" << log_level << "'\n";
     return 2;
   }
   std::signal(SIGPIPE, SIG_IGN);
@@ -259,7 +259,7 @@ int main(int argc, char** argv) {
       }
       generator = ingine::model::make_generator(options);
 #else
-      log.critical("--engine: this ingine-serve was built without ingine_model (src/model)");
+      log.critical("--engine: this oblinfer was built without ingine_model (src/model)");
       return 1;
 #endif
     }

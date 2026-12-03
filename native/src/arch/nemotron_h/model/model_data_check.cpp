@@ -1,5 +1,5 @@
 // The pack is header-only at this stage, so this translation unit exists to make the default build compile
-// model/model_data.h: a broken constant or layer table fails `ingine-serve`'s build without linking anything from
+// model/model_data.h: a broken constant or layer table fails `oblinfer`'s build without linking anything from
 // the pack into it.
 #include "model/model_data.h"
 

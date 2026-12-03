@@ -4,7 +4,7 @@
 # <=10 min per boot, two boots. Own process, killed by pid. Artifacts on DISK (C-20261203-01).
 BAR=/home/tisaak/inkling-bar
 SNAP=/DATA/llm/huggingface/hub/models--RadixArk--DaisyRose-27B-NVFP4/snapshots/d7a485994f1cc0c756efb9f157a9842b2df703fc
-SRV=/home/tisaak/work/ob-38/native/build-q38srv/apps/serve/ingine-serve
+SRV=/home/tisaak/work/ob-38/native/build-q38srv/apps/serve/oblinfer
 LOG=$BAR/serve-smoke.log
 rm -f $LOG $BAR/SERVE-DONE
 boot() {

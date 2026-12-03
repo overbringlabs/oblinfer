@@ -17,7 +17,7 @@ Scaffolding only. What exists:
   head shape. Header-only, no CUDA, no `core/` headers.
 - `CMakeLists.txt` — `qwen35moe_data` INTERFACE target plus `qwen35moe_data_check` OBJECT target. The OBJECT
   target compiles `model_data.h` in the default build, so the constants are checked without linking the pack
-  into `ingine-serve`.
+  into `oblinfer`.
 
 ## Constants
 
@@ -69,13 +69,13 @@ attention state, `-1` on the other kind.
 ## Build wiring
 
 The default pack stays `inkling`. `native/CMakeLists.txt` adds this directory unconditionally, so the constants
-header is always compiled, but it links `qwen35moe_data` into `ingine-serve` only when the pack is selected:
+header is always compiled, but it links `qwen35moe_data` into `oblinfer` only when the pack is selected:
 
 ```bash
-# default: Inkling, ingine-serve links ingine_model
+# default: Inkling, oblinfer links ingine_model
 cmake --preset release
 
-# the header-only pack: ingine-serve builds --fake only, ingine-bench is skipped, and ingine-validate does not
+# the header-only pack: oblinfer builds --fake only, oblinfer-bench is skipped, and oblinfer-validate does not
 # build (it includes the Inkling pack's model headers) until this pack has a model target
 cmake -S native -B native/build-qwen35moe -DINGINE_ARCH_PACK=qwen35moe
 ```

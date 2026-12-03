@@ -62,7 +62,7 @@ add_subdirectory(src/core)
 #   src/arch/lfm3                   -> lfm3_data | lfm3_names | lfm3_data_check (header-only, always built)
 #   src/engine                      -> ingine_engine
 #   src/serve                       -> ingine_serve
-#   apps/serve|bench|validate       -> ingine-serve | ingine-bench | ingine-validate
+#   apps/serve|bench|validate       -> oblinfer | oblinfer-bench | oblinfer-validate
 function(ingine_add_component dir)
   if(EXISTS ${PROJECT_SOURCE_DIR}/${dir}/CMakeLists.txt)
     add_subdirectory(${dir})
@@ -84,7 +84,7 @@ if(NOT EXISTS ${PROJECT_SOURCE_DIR}/src/arch/${INGINE_ARCH_PACK})
 endif()
 
 # Header-only packs (constants and layer tables, no model or kernel sources yet): add_subdirectory always, so their
-# headers compile with any pack selected, and nothing from them reaches ingine-serve unless that pack is selected.
+# headers compile with any pack selected, and nothing from them reaches oblinfer unless that pack is selected.
 set(INGINE_HEADER_ONLY_PACKS qwen35moe qwen38 nemotron_h lfm3)
 foreach(pack ${INGINE_HEADER_ONLY_PACKS})
   if(EXISTS ${PROJECT_SOURCE_DIR}/src/arch/${pack}/CMakeLists.txt)
@@ -114,8 +114,8 @@ if(INGINE_BUILD_APPS)
 endif()
 
 # A header-only pack reaches the server only through its <pack>_data target, and only when it is the selected pack.
-if(TARGET ingine-serve AND TARGET ${INGINE_ARCH_PACK}_data)
-  target_link_libraries(ingine-serve PRIVATE ${INGINE_ARCH_PACK}_data)
+if(TARGET oblinfer AND TARGET ${INGINE_ARCH_PACK}_data)
+  target_link_libraries(oblinfer PRIVATE ${INGINE_ARCH_PACK}_data)
 endif()
 
 if(INGINE_BUILD_TESTS)

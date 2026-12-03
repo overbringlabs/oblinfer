@@ -29,7 +29,7 @@ INGINE_MODEL_DIR (environment or ~/.config/ingine/env) selects an existing downl
 one is reused as is. When it comes from the environment it is saved to ~/.config/ingine/env so
 the ingine command serves from it.
 INGINE_GPU_PROFILE=0 skips (and removes) the NVIDIA application profile the installer writes to
-~/.nv/nvidia-application-profiles-rc.d/50-ingine, which lets ingine-serve run at the GPU's P0
+~/.nv/nvidia-application-profiles-rc.d/50-ingine, which lets oblinfer run at the GPU's P0
 performance state (driver 595 or newer; about 0.8% more tokens per second).
 CUDAHOSTCXX selects the host compiler nvcc uses; by default CXX when set, else the first of c++,
 g++, g++-16, g++-15, g++-14, g++-13 and g++-12 that the pinned nvcc accepts. CXX (default: that
@@ -57,7 +57,7 @@ fi
 TOOLS="$ROOT/.tools/venv"
 CUDA_HOME="$ROOT/.cuda-toolkit/nvidia/cu13"
 BUILD="$ROOT/native/build-install"  # the "install" preset in native/CMakePresets.json
-SERVER="$BUILD/apps/serve/ingine-serve"
+SERVER="$BUILD/apps/serve/oblinfer"
 PROFILE="$BUILD/profile.env"
 MIN_DRIVER=580
 MIN_GPU_MIB=15000
@@ -316,13 +316,13 @@ else
   # binaries with a relative RPATH into .cuda-toolkit/, so the server needs no system CUDA, LD_LIBRARY_PATH or
   # Python. Ninja rebuilds only what changed.
   [[ ! -L "$BUILD" ]] || fail "Refusing to modify a symlinked build directory: $BUILD."
-  printf '\nBuilding the C++ engine (ingine-serve, %d parallel jobs) into native/build-install/; the first build takes a few minutes...\n' "$jobs"
+  printf '\nBuilding the C++ engine (oblinfer, %d parallel jobs) into native/build-install/; the first build takes a few minutes...\n' "$jobs"
   if ! (cd "$ROOT/native" && "$TOOLS/bin/cmake" --preset install --log-level=WARNING \
     -DCMAKE_MAKE_PROGRAM="$TOOLS/bin/ninja" -DCMAKE_C_COMPILER="$CC_PATH" -DCMAKE_CXX_COMPILER="$CXX_PATH" \
     -DCMAKE_CUDA_HOST_COMPILER="$NVCC_HOST" >/dev/null); then
     fail 'Configuring the C++ build failed; see the error above. If native/build-install was configured in another folder or with other compilers, move it aside and rerun; it was not deleted.'
   fi
-  (cd "$ROOT/native" && "$TOOLS/bin/cmake" --build --preset install --target ingine-serve --parallel "$jobs") \
+  (cd "$ROOT/native" && "$TOOLS/bin/cmake" --build --preset install --target oblinfer --parallel "$jobs") \
     || fail 'Building the C++ engine failed; see the error above. Rerun to retry; finished parts are kept.'
   "$SERVER" --help >/dev/null || fail "The built server does not run ($SERVER); see the error above."
 
@@ -358,7 +358,7 @@ PY
   mv -f -- "$PROFILE.tmp" "$PROFILE"
   echo 'The C++ engine is built.'
 
-  # Optional: let ingine-serve use the GPU's P0 performance state (driver 595+).
+  # Optional: let oblinfer use the GPU's P0 performance state (driver 595+).
   NV_PROFILE="$HOME/.nv/nvidia-application-profiles-rc.d/50-ingine"
   if [[ "${INGINE_GPU_PROFILE:-1}" == 0 ]]; then
     rm -f -- "$NV_PROFILE"
@@ -367,8 +367,8 @@ PY
     cat > "$NV_PROFILE" <<'JSON'
 {
     "rules": [
-        { "pattern": { "feature": "procname", "matches": "ingine-serve" }, "profile": [ "0x166c5e", 0 ] },
-        { "pattern": { "feature": "procname", "matches": "ingine-bench" }, "profile": [ "0x166c5e", 0 ] }
+        { "pattern": { "feature": "procname", "matches": "oblinfer" }, "profile": [ "0x166c5e", 0 ] },
+        { "pattern": { "feature": "procname", "matches": "oblinfer-bench" }, "profile": [ "0x166c5e", 0 ] }
     ]
 }
 JSON

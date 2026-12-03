@@ -3,7 +3,7 @@
 A C++/CUDA inference engine (a fork of
 [waseigo/inkling-2-mini-abliterated-ingine](https://github.com/waseigo/inkling-2-mini-abliterated-ingine)) that
 serves abliterated thinking-model packs. Five packs are on the track; three serve today — the build-time
-`INGINE_ARCH_PACK` selects the pack, all sharing `ingine-serve`:
+`INGINE_ARCH_PACK` selects the pack, all sharing `oblinfer`:
 
 | Pack | Status |
 |---|---|
@@ -27,7 +27,7 @@ expert GEMMs, both **default ON** after a real-model quality gate over 1,024 mul
 unchanged (−1%), mean KL 0.032 to the BF16 path, 96.7% top-1 agreement, identical DSpark acceptance. Opt out
 with `INGINE_PREFILL_FP8_DENSE=0` / `INGINE_PREFILL_NVFP4_MOE=0`.
 
-Measured with `ingine-bench --dense-fp8 --kv-fp8 --kv-split --expert-split 64 --spec`, one request:
+Measured with `oblinfer-bench --dense-fp8 --kv-fp8 --kv-split --expert-split 64 --spec`, one request:
 
 Two **RTX 5070 Ti 16 GB** (PCIe 5.0 x8/x8, no P2P, 16 GB host RAM):
 
@@ -80,12 +80,12 @@ cd oblinfer
 bash setup.sh
 ```
 
-Menu: **1** install (tools, private CUDA 13.4, build `ingine-serve`, download the model), **2** download/resume
+Menu: **1** install (tools, private CUDA 13.4, build `oblinfer`, download the model), **2** download/resume
 model, **3** foreground serve, **4** update, **5** install the `ingine` command. `bash setup.sh --help` lists
 flags. After the build, run the two-GPU profile:
 
 ```bash
-ingine-serve --engine --host 127.0.0.1 --port 8003 \
+oblinfer --engine --host 127.0.0.1 --port 8003 \
   --model-dir models/Inkling-2-Mini \
   --ablation models/Inkling-2-Mini/inkling-2-mini-abliterated.safetensors \
   --max-ctx 262144 --second-gpu 1 --expert-split 64 --kv-split \
@@ -100,7 +100,7 @@ through a SATA volume and 16 GB of host RAM is slow; once resident, weights stay
 |---|---|
 | `.tools/` | uv / a small venv (CMake, Ninja, `huggingface_hub`) for the installer only |
 | `.cuda-toolkit/` | private CUDA 13.4 used to build; the server loads CUDA libs from here |
-| `native/build-install/` | `ingine-serve` and `profile.env` |
+| `native/build-install/` | `oblinfer` and `profile.env` |
 | `models/Inkling-2-Mini/` | Hugging Face files + abliteration (`INGINE_MODEL_DIR` to reuse a copy) |
 
 | Variable | Default | Meaning |
@@ -111,7 +111,7 @@ through a SATA volume and 16 GB of host RAM is slow; once resident, weights stay
 | `INGINE_PREFILL_FP8_DENSE` | 1 | native `sm_120a` FP8 E4M3 dense prefill GEMMs (`0` = BF16 dequant path) |
 | `INGINE_PREFILL_NVFP4_MOE` | 1 | native `sm_120a` NVFP4 (`mxf4nvf4`) MoE prefill GEMMs (`0` = BF16 dequant path) |
 | `HOST`, `PORT` | 127.0.0.1, 8003 | bind |
-| `INGINE_EXTRA_ARGS` | empty | extra `ingine-serve` flags (two-GPU set, sampling, …) |
+| `INGINE_EXTRA_ARGS` | empty | extra `oblinfer` flags (two-GPU set, sampling, …) |
 
 ### LoopCD
 

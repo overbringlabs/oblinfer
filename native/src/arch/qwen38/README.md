@@ -58,7 +58,7 @@ Scaffolding only. What exists:
   typedef. Header-only, no CUDA, no `core/` headers.
 - `CMakeLists.txt` — `qwen38_data` INTERFACE target plus `qwen38_data_check` OBJECT target. The OBJECT target
   compiles `model_data.h` and instantiates all three shapes in the default build, so a wrong constant or layer
-  table fails without linking the pack into `ingine-serve`.
+  table fails without linking the pack into `oblinfer`.
 - Back-compat aliases: bare `HIDDEN`, `LAYERS`, `HEADS`, `LAYER_KIND`, … resolve to `Shape27` (`Defaults`) so
   the existing names keep compiling.
 
@@ -104,11 +104,11 @@ full-attention KV cache or the linear attention state, `-1` on the other kind.
 ## Build wiring
 
 The default pack stays `inkling`. `native/CMakeLists.txt` adds this directory unconditionally, so the constants
-header is always compiled, but it links `qwen38_data` into `ingine-serve` only when the pack is selected. The
+header is always compiled, but it links `qwen38_data` into `oblinfer` only when the pack is selected. The
 default shape is the 27B.
 
 ```bash
-# default: Inkling, ingine-serve links ingine_model
+# default: Inkling, oblinfer links ingine_model
 cmake --preset release
 
 # the header-only pack, 27B shape (Shape27)
@@ -121,6 +121,6 @@ cmake -S native -B native/build-qwen38-4b -DINGINE_ARCH_PACK=qwen38 -DINGINE_QWE
 
 `INGINE_QWEN38_SHAPE` (27, 9 or 4) becomes the `INGINE_QWEN38_SHAPE` compile definition on `qwen38_data`;
 `Qwen38Shape` then names `Shape27`, `Shape9` or `Shape4`. A plain `-DINGINE_QWEN38_SHAPE=9` compile definition
-also works. With the header-only pack, `ingine-serve` builds `--fake` only, `ingine-bench` is skipped, and
-`ingine-validate` does not build (it includes the Inkling pack's model headers) until this pack has a model
+also works. With the header-only pack, `oblinfer` builds `--fake` only, `oblinfer-bench` is skipped, and
+`oblinfer-validate` does not build (it includes the Inkling pack's model headers) until this pack has a model
 target.

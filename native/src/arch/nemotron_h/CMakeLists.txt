@@ -1,6 +1,6 @@
 # nemotron_h: header-only for now. The INTERFACE target carries the pack's include root (so sources keep including
 # "model/..." and "kernels/...") and the constants header; the OBJECT target compiles that header on every build.
-# Nothing here is linked into ingine-serve unless INGINE_ARCH_PACK=nemotron_h.
+# Nothing here is linked into oblinfer unless INGINE_ARCH_PACK=nemotron_h.
 add_library(nemotron_h_data INTERFACE)
 target_include_directories(nemotron_h_data INTERFACE
   ${CMAKE_CURRENT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include)
@@ -87,7 +87,7 @@ target_include_directories(nemotron_h_dflash PUBLIC
 target_link_libraries(nemotron_h_dflash PUBLIC nemotron_h_config nemotron_h_data qwen35moe_dflash_kernels
                       ingine_kernels_dense_ops ingine_kernels_quant ingine_core CUDA::cudart)
 
-# One-request generator (the make_generator entry point ingine-serve links when this pack is selected).
+# One-request generator (the make_generator entry point oblinfer links when this pack is selected).
 add_library(nemotron_h_model STATIC model/generator.cpp)
 target_include_directories(nemotron_h_model PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include)

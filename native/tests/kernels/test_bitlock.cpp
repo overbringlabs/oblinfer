@@ -5,7 +5,7 @@
 // output byte (activations, conv states and histories, cache rows, ring positions) is hashed and compared
 // with kLock. A changed hash means the arithmetic changed (order of a sum, an FMA contraction, a rounding
 // point). Either undo that, or, when the change is deliberate and qualified against the model
-// (ingine-validate), record the new hashes this test prints.
+// (oblinfer-validate), record the new hashes this test prints.
 #include "kernels/oracle.h"
 
 #include "kernels/attn/attn.h"

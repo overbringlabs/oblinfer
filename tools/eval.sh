@@ -8,7 +8,7 @@ set -euo pipefail
 HERE=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 ROOT=$(cd -- "$HERE/.." && pwd)
 PY=$HERE/.venv/bin/python
-SERVER=${SERVER:-$ROOT/native/build-install/apps/serve/ingine-serve}  # built by scripts/install.sh
+SERVER=${SERVER:-$ROOT/native/build-install/apps/serve/oblinfer}  # built by scripts/install.sh
 PORT=8017
 MODEL=${MODEL:-${INGINE_MODEL_DIR:-$ROOT/models/Inkling-2-Mini}}
 ABLATION=${ABLATION:?set ABLATION to the ablation file}

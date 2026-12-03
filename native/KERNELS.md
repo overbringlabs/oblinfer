@@ -44,7 +44,7 @@ Weight layouts and the visit plan are in `src/arch/inkling/model_data.h` and `sr
   hint: evict-last keeps them resident but measured about 2% slower end to end.
 * Qualification: FP64 CPU oracles at real model shapes (`tests/kernels/test_<area>.cpp`, NVFP4 and MXFP8,
   sliding and full, every M), real layers in `tests/model/test_layer.cpp`, and the whole model against the
-  goldens in `tests/golden/model` (`ingine-validate`).
+  goldens in `tests/golden/model` (`oblinfer-validate`).
 * Bit locks: every output bit of a call of M = 1..8 rows is hashed on fixed inputs: mix, message_gates and
   router in `tests/kernels/test_dense.cpp`; proj, proj_conv, head, moe_up / moe_down (both formats) and
   sliding attention in `tests/kernels/test_bitlock.cpp`. A speed change to these kernels must keep the hashes

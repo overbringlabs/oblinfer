@@ -1,8 +1,8 @@
-// ingine-hop: EP step 3 probe (plans/20261124_ingine-vs-maya-ds.md §7.3). One Maya-style expert hop
+// oblinfer-hop: EP step 3 probe (plans/20261124_ingine-vs-maya-ds.md §7.3). One Maya-style expert hop
 // GPU0 -> pinned host -> GPU1 -> pinned host -> GPU0, 48 hops per token-shaped visit, no peer access
 // even when the driver reports it. Measures copy+sync latency, not math.
 //
-//     ingine-hop [--visits 200] [--seconds 2]
+//     oblinfer-hop [--visits 200] [--seconds 2]
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
@@ -90,7 +90,7 @@ int main(int argc, char** argv) {
         } else if (std::strcmp(argv[i], "--seconds") == 0 && i + 1 < argc) {
             seconds = std::atof(argv[++i]);
         } else {
-            std::fprintf(stderr, "usage: ingine-hop [--visits N] [--seconds S]\n");
+            std::fprintf(stderr, "usage: oblinfer-hop [--visits N] [--seconds S]\n");
             return 2;
         }
     }
@@ -99,7 +99,7 @@ int main(int argc, char** argv) {
     int count = 0;
     CHECK(cudaGetDeviceCount(&count));
     if (count < 2) {
-        std::fprintf(stderr, "ingine-hop needs 2 CUDA devices, found %d\n", count);
+        std::fprintf(stderr, "oblinfer-hop needs 2 CUDA devices, found %d\n", count);
         return 1;
     }
     cudaDeviceProp p0{}, p1{};
@@ -239,7 +239,7 @@ int main(int argc, char** argv) {
     const Stats visit = summarize(visit_us);
     const double token_us = hop.mean * kHopsPerVisit;
 
-    std::printf("ingine-hop: EP step 3 hop probe, pinned host staging, no peer access\n");
+    std::printf("oblinfer-hop: EP step 3 hop probe, pinned host staging, no peer access\n");
     std::printf("GPU0  %s  CC %d.%d  SMs %d  CUDA runtime %d.%d\n", p0.name, p0.major, p0.minor,
                 p0.multiProcessorCount, CUDART_VERSION / 1000, (CUDART_VERSION % 1000) / 10);
     std::printf("GPU1  %s  CC %d.%d  SMs %d\n", p1.name, p1.major, p1.minor,

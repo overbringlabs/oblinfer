@@ -3,7 +3,7 @@
 #
 #   # on supra, once cards are free:
 #   bash tools/inkling/ep_verify_sweep.sh
-#   GPU_RUN='/tmp/gpu-run.sh' BENCH=./native/build/apps/bench/ingine-bench bash tools/inkling/ep_verify_sweep.sh
+#   GPU_RUN='/tmp/gpu-run.sh' BENCH=./native/build/apps/bench/oblinfer-bench bash tools/inkling/ep_verify_sweep.sh
 #
 # Rows:
 #   1. switch  — new default (capture_switch + kStep hop children)
@@ -17,7 +17,7 @@ set -euo pipefail
 ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
 GPU_RUN=${GPU_RUN:-}
 if [[ -z $GPU_RUN && -x /tmp/gpu-run.sh ]]; then GPU_RUN=/tmp/gpu-run.sh; fi
-BENCH=${BENCH:-$ROOT/native/build/apps/bench/ingine-bench}
+BENCH=${BENCH:-$ROOT/native/build/apps/bench/oblinfer-bench}
 EP_SPEC=${EP_SPEC:-$ROOT/native/build/tests/model/model_ep_spec}
 MODEL_DIR=${INGINE_MODEL_DIR:-$ROOT/models/Inkling-2-Mini}
 OUT=${OUT:-/tmp/inkling-ep-verify}

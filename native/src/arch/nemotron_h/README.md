@@ -116,7 +116,7 @@ Scaffolding only. What exists:
   headers.
 - `CMakeLists.txt` — `nemotron_h_data` INTERFACE target plus `nemotron_h_data_check` OBJECT target. The OBJECT
   target compiles `model_data.h` in the default build, so a wrong constant or layer table fails without linking
-  the pack into `ingine-serve`.
+  the pack into `oblinfer`.
 - Default-shape aliases: bare `HIDDEN`, `LAYERS`, `LAYER_KIND`, `ATTENTION_INDEX`, … resolve to `Shape30` so early
   porting code can use the short names.
 
@@ -136,13 +136,13 @@ Scaffolding only. What exists:
 ## Build wiring
 
 The default pack stays `inkling`. `native/CMakeLists.txt` adds this directory unconditionally, so the constants
-header is always compiled, but it links `nemotron_h_data` into `ingine-serve` only when the pack is selected:
+header is always compiled, but it links `nemotron_h_data` into `oblinfer` only when the pack is selected:
 
 ```bash
-# default: Inkling, ingine-serve links ingine_model
+# default: Inkling, oblinfer links ingine_model
 cmake --preset release
 
-# the header-only pack: ingine-serve builds --fake only, ingine-bench is skipped, and ingine-validate does not
+# the header-only pack: oblinfer builds --fake only, oblinfer-bench is skipped, and oblinfer-validate does not
 # build (it includes the Inkling pack's model headers) until this pack has a model target
 cmake -S native -B native/build-nemotron-h -DINGINE_ARCH_PACK=nemotron_h
 ```

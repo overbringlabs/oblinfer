@@ -2,7 +2,7 @@
 # flat-form serve smoke (v1's nested bash -c quoting died before exec). One boot per invocation;
 # gpu-run.sh wraps THIS script so the lock spans boot+calls+kill.
 SNAP=/DATA/llm/huggingface/hub/models--RadixArk--DaisyRose-27B-NVFP4/snapshots/d7a485994f1cc0c756efb9f157a9842b2df703fc
-SRV=/home/tisaak/work/ob-38/native/build-q38srv/apps/serve/ingine-serve
+SRV=/home/tisaak/work/ob-38/native/build-q38srv/apps/serve/oblinfer
 LOG=/home/tisaak/inkling-bar/serve2-$TAG.log
 $SRV --engine --host 127.0.0.1 --port 10095 --model-id qwen38-27b --model-dir "$SNAP" \
   --max-ctx 262144 --dense-fp8 --kv-fp8 --spec --no-vision --park-mb 0 --log-level INFO > $LOG 2>&1 &

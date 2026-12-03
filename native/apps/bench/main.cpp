@@ -1,9 +1,9 @@
-// ingine-bench: end-to-end speed, prefill tokens/s and decode tokens/s for one request (port of
+// oblinfer-bench: end-to-end speed, prefill tokens/s and decode tokens/s for one request (port of
 // engine/bench/bench_e2e.py; same flags, lines and JSON).
 //
-//     ingine-bench --tokens 512 --dense-fp8
-//     ingine-bench --spec --forced agentic.jsonl   (teacher-forced replay, see forced.h)
-//     ingine-bench --spec --forced agentic.jsonl --forced-free 1 --temperature 1   (free generation from each
+//     oblinfer-bench --tokens 512 --dense-fp8
+//     oblinfer-bench --spec --forced agentic.jsonl   (teacher-forced replay, see forced.h)
+//     oblinfer-bench --spec --forced agentic.jsonl --forced-free 1 --temperature 1   (free generation from each
 //         item's prompt for len(output) tokens at the temperature: sampled A/B, where forced acceptance by
 //         equality under-counts)
 #include "forced.h"
@@ -147,13 +147,13 @@ int main(int argc, char** argv) {
   std::string loopcd_mode = "off";
   double loopcd_omega = 0.5, loopcd_plausibility = 0.0;
   int loopcd_ref_pass = 1;
-  ingine::serve::ArgParser ap("ingine-bench",
-                              "End-to-end ingine speed: prefill tokens/s and greedy decode tokens/s for one request.");
+  ingine::serve::ArgParser ap("oblinfer-bench",
+                              "End-to-end oblinfer speed: prefill tokens/s and greedy decode tokens/s for one request.");
   ap.option("--model-dir", "", "", &model_dir);
   ap.option("--backend", "{fast}", "", &backend, {"fast"});
   ap.option("--ablation", "", "", &ablation);
   ap.option("--max-ctx", "", "", &max_ctx);
-  ap.option("--device", "", "primary CUDA device id (default 0; e.g. 1 on turbo where GPU1 has the clean x8 slot)", &device);
+  ap.option("--device", "", "primary CUDA device id (default 0; on x8+x4 pairs prefer the card in the clean x8 slot)", &device);
   ap.option("--second-gpu", "",
             "second CUDA device the runtime opens for expert weights; decode stays on the first one; "
             "default: one device", &second_gpu);
@@ -196,55 +196,55 @@ int main(int argc, char** argv) {
   ap.option("--forced-free", "", "with --forced: sample freely from each item's prompt with this seed (no replay)", &forced_free);
   ap.parse(argc, argv);
   if (second_gpu < -1) {
-    std::fprintf(stderr, "ingine-bench: error: --second-gpu takes a CUDA device id (default -1: one device)\n");
+    std::fprintf(stderr, "oblinfer-bench: error: --second-gpu takes a CUDA device id (default -1: one device)\n");
     return 2;
   }
   if (remote_experts && second_gpu < 0) {
-    std::fprintf(stderr, "ingine-bench: error: --remote-experts needs --second-gpu (the device its experts load on)\n");
+    std::fprintf(stderr, "oblinfer-bench: error: --remote-experts needs --second-gpu (the device its experts load on)\n");
     return 2;
   }
   if (remote_experts && !remote_layers.empty()) {
-    std::fprintf(stderr, "ingine-bench: error: --remote-experts and --remote-layers are exclusive\n");
+    std::fprintf(stderr, "oblinfer-bench: error: --remote-experts and --remote-layers are exclusive\n");
     return 2;
   }
   int remote_lo = -1, remote_hi = -1;
   if (!remote_layers.empty()) {
     if (!ingine::serve::parse_layer_range(remote_layers, ingine::model::EXPERT_RESIDENCY_LAYERS, &remote_lo, &remote_hi)) {
-      std::fprintf(stderr, "ingine-bench: error: --remote-layers takes LO-HI inside 0-%d, e.g. 0-19\n",
+      std::fprintf(stderr, "oblinfer-bench: error: --remote-layers takes LO-HI inside 0-%d, e.g. 0-19\n",
                    ingine::model::EXPERT_RESIDENCY_LAYERS - 1);
       return 2;
     }
     if (second_gpu < 0) {
-      std::fprintf(stderr, "ingine-bench: error: --remote-layers needs --second-gpu\n");
+      std::fprintf(stderr, "oblinfer-bench: error: --remote-layers needs --second-gpu\n");
       return 2;
     }
   }
   if (kv_split && second_gpu < 0) {
-    std::fprintf(stderr, "ingine-bench: error: --kv-split needs --second-gpu (the device the 3 heads run on)\n");
+    std::fprintf(stderr, "oblinfer-bench: error: --kv-split needs --second-gpu (the device the 3 heads run on)\n");
     return 2;
   }
   if (expert_split < 0 || expert_split >= ingine::model::LAYER_EXPERTS) {
-    std::fprintf(stderr, "ingine-bench: error: --expert-split must be in 1..%d (or 0/omitted)\n",
+    std::fprintf(stderr, "oblinfer-bench: error: --expert-split must be in 1..%d (or 0/omitted)\n",
                  ingine::model::LAYER_EXPERTS - 1);
     return 2;
   }
   if (expert_split && second_gpu < 0) {
-    std::fprintf(stderr, "ingine-bench: error: --expert-split needs --second-gpu (the device the second half "
+    std::fprintf(stderr, "oblinfer-bench: error: --expert-split needs --second-gpu (the device the second half "
                          "loads and runs on)\n");
     return 2;
   }
   if (expert_split && (remote_experts || !remote_layers.empty())) {
-    std::fprintf(stderr, "ingine-bench: error: --expert-split and --remote-experts/--remote-layers are exclusive "
+    std::fprintf(stderr, "oblinfer-bench: error: --expert-split and --remote-experts/--remote-layers are exclusive "
                          "(the latter move whole layers)\n");
     return 2;
   }
   if (kv_split && remote_experts) {
-    std::fprintf(stderr, "ingine-bench: error: --kv-split with --remote-experts leaves no room for the KV shard; "
+    std::fprintf(stderr, "oblinfer-bench: error: --kv-split with --remote-experts leaves no room for the KV shard; "
                          "use --remote-layers 0-19 or --expert-split\n");
     return 2;
   }
   if (kv_split && remote_layers.empty() && expert_split == 0) {
-    std::fprintf(stderr, "ingine-bench: error: --kv-split needs --remote-layers or --expert-split (an expert "
+    std::fprintf(stderr, "oblinfer-bench: error: --kv-split needs --remote-layers or --expert-split (an expert "
                          "placement that leaves room for the KV shard)\n");
     return 2;
   }
@@ -363,11 +363,11 @@ int main(int argc, char** argv) {
         fs << fin.rdbuf();
         once = tok.encode(fs.str(), /*special=*/true);
         if (once.empty()) {
-          std::fprintf(stderr, "ingine-bench: --long-file %s encodes nothing\n", long_file.c_str());
+          std::fprintf(stderr, "oblinfer-bench: --long-file %s encodes nothing\n", long_file.c_str());
           return 2;
         }
         if (int(once.size()) < long_prompt) {
-          std::fprintf(stderr, "ingine-bench: note: --long-file gives %zu ids (asked %d); using the file\n",
+          std::fprintf(stderr, "oblinfer-bench: note: --long-file gives %zu ids (asked %d); using the file\n",
                        once.size(), long_prompt);
           long_prompt = int(once.size());  // effective N = the file; no padding repeats
         }
@@ -382,7 +382,7 @@ int main(int argc, char** argv) {
       while (int(ids.size()) < long_prompt) ids.insert(ids.end(), once.begin(), once.end());
       ids.resize(size_t(long_prompt));
       if (long_prompt + tokens > max_ctx) {
-        std::fprintf(stderr, "ingine-bench: error: --long-prompt %d + --tokens %d exceeds --max-ctx %d\n",
+        std::fprintf(stderr, "oblinfer-bench: error: --long-prompt %d + --tokens %d exceeds --max-ctx %d\n",
                      long_prompt, tokens, max_ctx);
         return 2;
       }
@@ -426,7 +426,7 @@ int main(int argc, char** argv) {
     std::printf("%s}\n", json.c_str());
     return 0;
   } catch (const std::exception& e) {
-    std::fprintf(stderr, "ingine-bench: %s\n", e.what());
+    std::fprintf(stderr, "oblinfer-bench: %s\n", e.what());
     return 1;
   }
 }

@@ -30,7 +30,7 @@ HF=${HF_MODELS:-${HF_HOME:-/mnt/nvme/llm/huggingface}}
 [[ -d $HF/hub ]] && HF=$HF/hub
 
 LLAMA_SERVER=${LLAMA_SERVER:-$HOME/.unsloth/llama.cpp/llama-server}
-INGINE_SERVE=${INGINE_SERVE:-$ROOT/native/build-nh/apps/serve/ingine-serve}
+INGINE_SERVE=${INGINE_SERVE:-$ROOT/native/build-nh/apps/serve/oblinfer}
 PYTHON=${PYTHON:-python3}
 
 snapshot() {  # snapshot <org--repo>; newest snapshot directory

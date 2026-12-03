@@ -1,4 +1,4 @@
-// ingine-bench --forced: teacher-forced replay of fixed outputs, or free sampling from their prompts
+// oblinfer-bench --forced: teacher-forced replay of fixed outputs, or free sampling from their prompts
 // (see forced.cpp).
 #pragma once
 

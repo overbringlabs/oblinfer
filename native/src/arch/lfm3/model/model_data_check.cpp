@@ -1,6 +1,6 @@
 // Compile guard for the header-only phase of the pack (house pattern from qwen38): this TU makes
 // the default build compile model/model_data.h — a broken constant or layer table fails the build
-// without linking anything into ingine-serve. It also self-checks the layer table at compile time.
+// without linking anything into oblinfer. It also self-checks the layer table at compile time.
 #include "arch/lfm3/model/model_data.h"
 
 namespace {

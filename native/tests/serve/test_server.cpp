@@ -445,7 +445,7 @@ void test_sampling_and_max_tokens() {
   CHECK(check_chunks(sr.body).finish == "length");
 }
 
-// ServerOptions::sampling (ingine-serve --temperature / --top-p / --top-k) fills the fields a request omits;
+// ServerOptions::sampling (oblinfer --temperature / --top-p / --top-k) fills the fields a request omits;
 // fields the request sets win.
 void test_sampling_defaults() {
   ingine::model::Sampling defaults;

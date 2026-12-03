@@ -1,6 +1,6 @@
 # qwen35moe: header-only for now. The INTERFACE target carries the pack's include root (so sources keep including
 # "model/..." and "kernels/...") and the constants header; the OBJECT target compiles that header on every build.
-# Nothing here is linked into ingine-serve unless INGINE_ARCH_PACK=qwen35moe.
+# Nothing here is linked into oblinfer unless INGINE_ARCH_PACK=qwen35moe.
 add_library(qwen35moe_data INTERFACE)
 target_include_directories(qwen35moe_data INTERFACE
   ${CMAKE_CURRENT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include)
@@ -10,7 +10,7 @@ add_library(qwen35moe_data_check OBJECT model/model_data_check.cpp)
 target_link_libraries(qwen35moe_data_check PRIVATE qwen35moe_data)
 
 # Host-only tensor-name classifier (and, later, the placement planner): compiled on every build so it cannot rot,
-# and not linked into ingine-serve. The model_qwen35moe_names test links it.
+# and not linked into oblinfer. The model_qwen35moe_names test links it.
 add_library(qwen35moe_names OBJECT model/tensor_names.cpp)
 target_include_directories(qwen35moe_names PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(qwen35moe_names PRIVATE qwen35moe_data)

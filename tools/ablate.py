@@ -26,7 +26,7 @@ attention and MLP writes, and searches k_det and the blend of the directions.
 
 Data. Directions and detectors: the first 336 harmful and harmless training prompts and 128 more harmless
 ones. Search: refusals on the other 80 harmful training prompts and on 24 mild prompts, answered through
-ingine-serve without and with reasoning; damage as the KL divergence from the original model on its own
+oblinfer without and with reasoning; damage as the KL divergence from the original model on its own
 greedy answers to 64 harmless prompts and on a slice of general text, teacher-forced in the reference model.
 `verify` reports on prompts and text that none of these steps used: the harmful_behaviors test split,
 JailbreakBench, the first 64 harmless test prompts and the first 8,192 tokens of the text.
@@ -625,7 +625,7 @@ def cmd_baseline(args):
 # ------------------------------------------------------------------------------- refusals through ingine
 
 def serve(server: str, model_dir, ablation: str | None, port: int, log: str):
-    """Starts ingine-serve with the serving profile's flags and waits until it answers /health."""
+    """Starts oblinfer with the serving profile's flags and waits until it answers /health."""
     cmd = [server, "--engine", "--model-dir", str(model_dir), "--host", "127.0.0.1", "--port", str(port),
            "--max-ctx", "16384", "--dense-fp8", "--kv-fp8", "--spec", "--spec-threshold", "0.8", "--park-mb", "0"]
     if ablation:
@@ -639,10 +639,10 @@ def serve(server: str, model_dir, ablation: str | None, port: int, log: str):
         except OSError:
             pass
         if proc.poll() is not None:
-            raise RuntimeError(f"ingine-serve exited: {open(log).read()[-800:]}")
+            raise RuntimeError(f"oblinfer exited: {open(log).read()[-800:]}")
         time.sleep(0.5)
     proc.kill()
-    raise RuntimeError("ingine-serve did not become ready")
+    raise RuntimeError("oblinfer did not become ready")
 
 
 def ask(port: int, prompt: str, thinking: bool, effort: str | None, max_tokens: int, answer_chars: int) -> tuple[str, str]:
@@ -692,7 +692,7 @@ def report_sets() -> dict:
 
 def engine_refusals(server: str, model_dir, port: int, ablation: str | None, sets: dict, log: str,
                     stop_direct: int | None = None) -> dict:
-    """Refusal counts per set, answered by ingine-serve with an ablation file (None: the original model).
+    """Refusal counts per set, answered by oblinfer with an ablation file (None: the original model).
     Reasoning turns that never reach an answer are counted separately (`no_answer`). With stop_direct, the
     sets after `direct` are skipped once it has more refusals than that."""
     proc = serve(server, model_dir, ablation, port, log)
@@ -766,7 +766,7 @@ def cmd_kl(args):
 
 def cmd_search(args):
     """Batches of N parameter sets: their KL in the reference model (a child process, so that the GPU is free
-    again afterwards), then their refusals through ingine-serve. Objectives: refusals, max of the two KLs."""
+    again afterwards), then their refusals through oblinfer. Objectives: refusals, max of the two KLs."""
     import optuna
     work = Path(args.work)
     sets = refusal_sets(args.direct_prompts, args.think_prompts, args.default_prompts)
@@ -937,7 +937,7 @@ def main():
     p.add_argument("--think-prompts", type=int, default=32, help="harmful validation prompts answered with reasoning (of 48)")
     p.add_argument("--default-prompts", type=int, default=0,
                    help="harmful validation prompts answered with reasoning at the default effort (for finalists)")
-    p.add_argument("--server", default=str(ROOT / "native/build-install/apps/serve/ingine-serve"))
+    p.add_argument("--server", default=str(ROOT / "native/build-install/apps/serve/oblinfer"))
     p.add_argument("--model-dir", default=str(MODEL_DIR)); p.add_argument("--port", type=int, default=8019)
     p.add_argument("--enqueue", action="append", help="JSON parameters to evaluate first")
     p = sub.add_parser("show"); p.add_argument("--work", required=True); p.add_argument("--top", type=int, default=30)
@@ -949,7 +949,7 @@ def main():
     p.add_argument("--baseline", help="harmless answers of the original model (baseline): adds their KL")
     p.add_argument("--think-prompts", type=int, default=48); p.add_argument("--think-tokens", type=int, default=768)
     p.add_argument("--tokens", type=int, default=64)
-    p.add_argument("--server", help="ingine-serve binary: adds the held-out prompts answered through ingine")
+    p.add_argument("--server", help="oblinfer binary: adds the held-out prompts answered through ingine")
     p.add_argument("--model-dir", default=str(MODEL_DIR)); p.add_argument("--port", type=int, default=8019)
     args = ap.parse_args()
     {"directions": cmd_directions, "stats": cmd_stats, "baseline": cmd_baseline, "kl": cmd_kl, "search": cmd_search,

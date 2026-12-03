@@ -8,7 +8,7 @@ UNIT=inkling-ingine
 CONFIG="$HOME/.config/ingine/env"
 RUN="$ROOT/.run"
 BUILD="$ROOT/native/build-install"  # built by scripts/install.sh
-SERVER="$BUILD/apps/serve/ingine-serve"
+SERVER="$BUILD/apps/serve/oblinfer"
 PROFILE="$BUILD/profile.env"
 NOTIFY=0
 MODE=systemd
@@ -19,7 +19,7 @@ Usage: ingine <command> [arguments]
 
 Commands
   serve [args...]  Run the server in the foreground (Ctrl-C stops it). Arguments are passed to
-                   ingine-serve after the profile, so later flags win (e.g. --max-ctx 131072).
+                   oblinfer after the profile, so later flags win (e.g. --max-ctx 131072).
   start [args...]  Start the server in the background as the systemd user unit $UNIT (or, without a
                    systemd user session, as a nohup process logging to .run/ingine.log), wait until
                    /health answers, then print the API URL and model id. Returns at once if it already
@@ -140,7 +140,7 @@ fallback_pid() {  # pid of a server started without systemd, if it still runs
   local pid
   [[ -r "$RUN/ingine.pid" ]] || return 1
   pid="$(<"$RUN/ingine.pid")"
-  [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null && grep -qa ingine "/proc/$pid/cmdline" 2>/dev/null \
+  [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null && grep -qa oblinfer "/proc/$pid/cmdline" 2>/dev/null \
     && say "$pid"
 }
 

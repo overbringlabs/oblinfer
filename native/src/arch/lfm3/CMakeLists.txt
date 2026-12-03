@@ -1,6 +1,6 @@
 # lfm3: header-only at scaffold stage. The INTERFACE target carries the pack's include root and the
 # constants header; the name classifier and inventory checker are host-only objects compiled on every
-# build so they cannot rot. Nothing here links into ingine-serve unless INGINE_ARCH_PACK=lfm3.
+# build so they cannot rot. Nothing here links into oblinfer unless INGINE_ARCH_PACK=lfm3.
 add_library(lfm3_data INTERFACE)
 target_include_directories(lfm3_data INTERFACE
   ${CMAKE_CURRENT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include)

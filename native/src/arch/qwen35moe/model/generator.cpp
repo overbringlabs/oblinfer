@@ -1,4 +1,4 @@
-// qwen35moe serving generator for ingine-serve (OpenAI-compatible / llama-swap).
+// qwen35moe serving generator for oblinfer (OpenAI-compatible / llama-swap).
 //
 // Default topology: True Megatron TP (`tp-megatron`, 80x 2048-float allreduces, chunk-512, prefill_flash_v2,
 // FP4 + FP8MMA prefill, dual-card CUDA graphs for decode and verify, tensor-core batch_verify_mma_kernel,

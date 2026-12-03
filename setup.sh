@@ -262,7 +262,7 @@ while true; do
       fi
       ;;
     3)
-      if [[ ! -x "$ROOT/native/build-install/apps/serve/ingine-serve" || ! -r "$ROOT/native/build-install/profile.env" ]]; then
+      if [[ ! -x "$ROOT/native/build-install/apps/serve/oblinfer" || ! -r "$ROOT/native/build-install/profile.env" ]]; then
         echo "Choose 1 to install the engine and download the model first." >&2
       else
         exec bash "$ROOT/scripts/ingine" serve

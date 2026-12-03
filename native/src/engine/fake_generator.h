@@ -1,4 +1,4 @@
-// Canned-output generator (mirror of engine/ingine/server.py FakeGenerator) for tests and `ingine-serve --fake`.
+// Canned-output generator (mirror of engine/ingine/server.py FakeGenerator) for tests and `oblinfer --fake`.
 #pragma once
 
 #include "ingine/generator.h"
