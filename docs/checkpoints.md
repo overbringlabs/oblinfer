@@ -46,7 +46,8 @@ Verified details of the NVIDIA checkpoint:
 Ornith differs from NVIDIA's export in ways the loader must normalise: no `input_scale` on expert
 tensors, and the MTP block is per-expert instead of packed `gate_up_proj` / `down_proj`.
 
-Fit on supra: 23.42 GB of weights, ~21.9 GB without the vision tower, plus 2.68 GB of FP8 KV at
+Fit on the two-16 GB Blackwell profile (2× RTX 5070 Ti, PCIe 5.0 x8/x8, no P2P): 23.42 GB of weights,
+~21.9 GB without the vision tower, plus 2.68 GB of FP8 KV at
 262,144 = 10 layers × 2 KV heads × 256 × 2 × 1 B. Two 16 GB cards hold it with ~5 GB for
 workspaces; one 32 GB card holds it comfortably.
 

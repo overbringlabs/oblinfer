@@ -24,7 +24,9 @@ written for this model. It answers instead of refusing, whether it replies direc
 original's scores on the tested math, code and knowledge sets, and reads images as well as text through the
 checkpoint's own vision tower. On one RTX 5090 ingine decodes about 300 tokens/s, 490-560 tokens/s with DSpark
 speculative decoding, reads prompts at 6,200-10,900 tokens/s and serves 262,144 tokens of context through an
-OpenAI-compatible API.
+OpenAI-compatible API. The same engine serves the model across **two 16 GB Blackwell cards** (expert- and
+KV-head-split over pinned host memory, no NVLink): on a pair of RTX 5070 Ti, 7,128 tokens/s prefill and 290
+decode at 8k context, still 5,045 prefill / 113 decode at 250k; a pair of RTX 5060 Ti reaches 3,621 / 142 at 8k.
 
 This repository is ready to run with ingine: Inkling-2-Mini's files, unchanged, plus
 `inkling-2-mini-abliterated.safetensors`, which ingine applies at run time. No weights were trained or modified, so
@@ -62,7 +64,8 @@ context and memory settings, updates and agent setup (including Oh My Pi).
 ## Requirements
 
 * an NVIDIA GPU with compute capability 12.0 and at least 32 GB: RTX 5090 (RTX PRO 6000/5000/4500 Blackwell
-  untested); ingine is built for `sm_120a` and uses Blackwell's FP4 instructions
+  untested); **or two such cards with 16 GB each** (2× RTX 5070 Ti, 2× RTX 5060 Ti) on the split profile —
+  NVLink/P2P not needed. ingine is built for `sm_120a` and uses Blackwell's FP4/FP8 instructions
 * Linux x86_64 with an NVIDIA driver for CUDA 13 and a C++20 compiler (GCC 12-16)
 * ~22 GB of disk: 20.2 GB for this repository, about 1.2 GB for the CUDA toolkit, build tools and the build
 
@@ -101,6 +104,12 @@ DSpark's drafts are checked by the full model, so it returns what plain decoding
 twelve recorded agent sessions (230 requests) need 50 s to first token in total. Decoding after 254K tokens of
 context runs at 258 tokens/s, and a passphrase hidden in the middle of those 254K tokens of source code was found.
 
+Two 16 GB cards (`--second-gpu 1 --expert-split 64 --kv-split`, one request, DSpark on) run the same checkpoint
+with prefill on native Blackwell FP8-dense + NVFP4-expert kernels (default ON after a quality gate: mean KL
+0.032 to the BF16 path, unchanged perplexity, identical acceptance): on 2× RTX 5070 Ti (PCIe 5.0 x8/x8) 7,128
+tokens/s prefill and 290 decode at 8k, 7,833 / 184 at 32k, 5,045 / 113 at 250k; on 2× RTX 5060 Ti (PCIe 4.0,
+the second card in a desktop x4 slot) 3,621 / 142 at 8k.
+
 Images: the vision tower takes 3 ms for an image of up to 64 tokens, 0.17 s for 1,849 tokens (1720x1720 pixels) and
 1.1 s for 4,096, and its image embeddings match the transformers reference (FP32) to a cosine of 0.9995-0.99999 on
 the test images.
@@ -119,7 +128,14 @@ build/apps/serve/ingine-serve --engine --model-dir ../../inkling-2-mini-ablitera
 ```
 
 Without `--ablation`, ingine serves the original model; `--no-vision` leaves out the vision tower (text only, 0.6 GB
-less GPU memory).
+less GPU memory). On two 16 GB cards, add the split profile:
+
+```sh
+build/apps/serve/ingine-serve --engine --model-dir ../../inkling-2-mini-abliterated \
+    --ablation ../../inkling-2-mini-abliterated/inkling-2-mini-abliterated.safetensors \
+    --max-ctx 262144 --second-gpu 1 --expert-split 64 --kv-split \
+    --dense-fp8 --kv-fp8 --spec --no-vision --park-mb 0 --host 127.0.0.1 --port 8003
+```
 
 ## Files
 

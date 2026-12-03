@@ -3,7 +3,10 @@
 ingine is a single C++20/CUDA program: `ingine-serve` loads Inkling-2-Mini (+ the ablation file) and serves the
 OpenAI-compatible API with no Python or PyTorch at run time. It replaced ingine's first engine, written in Python
 on PyTorch with custom CUDA extensions (`engine/`, in the history up to commit 44bc891), and reproduces its model
-math, decode kernels, CLI flags and HTTP behaviour. Hardware: RTX 5090 class only (`sm_120a`), CUDA 13.4, 32 GB.
+math, decode kernels, CLI flags and HTTP behaviour. Hardware: Blackwell `sm_120a`, CUDA 13.4 — either one 32 GB
+card (RTX 5090 class) or two 16 GB cards (2× RTX 5070 Ti, 2× RTX 5060 Ti) with the expert-parallel 64/64 and
+4+4 KV-head split profile; no NVLink or P2P is required or assumed (cross-device hops go through pinned host
+memory).
 
 ## Origin of each part
 
@@ -12,15 +15,18 @@ math, decode kernels, CLI flags and HTTP behaviour. Hardware: RTX 5090 class onl
 | `src/arch/inkling/model_data.h`, `weights.cpp`, `state.cpp` | `weights.py`: checkpoint names, constants, visit plan (48 visits: layers 0-5, 6-17 three times, 18-23), expert formats (NVFP4 layers 0-19, MXFP8 20-23); `model.py` `State` (caches), ablation, taps |
 | `src/arch/inkling/decoder.cpp`, `runtime.cpp` | `fast.py`: the fused decode step (kernel sequence per visit, buffers per call width, projection layout, FP8 dense conversion) |
 | `src/arch/inkling/{dense,moe,attn}`, `KERNELS.md` | `csrc/**` and `SPEC.md`: the decode kernels and their contracts, ported unchanged |
-| `src/arch/inkling/prefill.cpp`, `src/arch/inkling/prefill` | `model.py` `Model.prefill` (chunked prompt processing); new kernels (flash attention, grouped MoE GEMMs) |
+| `src/arch/inkling/prefill.cpp`, `src/arch/inkling/prefill` | `model.py` `Model.prefill` (chunked prompt processing); new kernels (flash attention, grouped MoE GEMMs; native `sm_120a` FP8 E4M3 dense + NVFP4 `mxf4nvf4` expert paths, default ON) |
 | `src/arch/inkling/drafter.*`, `src/arch/inkling/draft` | `dspark.py`: the DSpark drafter (draft/commit, context buckets, top-1024 Markov candidates) |
 | `src/arch/inkling/generator.cpp`, `spec.*`, `src/arch/inkling/head` | `engine.py`: prefix reuse, decode graphs per width (1, 2, 4, 8), speculative loop (draft, adaptive verify width, accept, rollback, commit), sampling |
 | `src/text` | `chat.py`: chat rendering (the model's `chat_template.jinja`), reasoning/tool output parsing (`StreamParser`), effort levels |
 | `src/serve`, `src/engine` | `server.py`: `/health`, `/v1/models`, `/v1/chat/completions` (streaming, `reasoning_content`, tools), FIFO scheduler |
 | `src/image`, `src/arch/inkling/vision`, `src/arch/inkling/vision.*` | none (the Python engine was text only): image input, written against the transformers reference (`Inkling2ImageProcessor`, `Inkling2VisionModel`); see "Images" below |
 
-The serving profile (262,144 tokens, `--dense-fp8 --kv-fp8 --spec --spec-threshold 0.8`, 127.0.0.1:8003) comes
-from `runtime-manifest.json`.
+The serving profile comes from `runtime-manifest.json`: 262,144 tokens on two 16 GB cards
+(`--second-gpu 1 --expert-split 64 --kv-split --dense-fp8 --kv-fp8 --spec --spec-threshold 0.8 --no-vision
+--park-mb 0`, 127.0.0.1:8003). Prefill uses native `sm_120a` FP8 E4M3 dense GEMMs and NVFP4 (`mxf4nvf4`) expert
+GEMMs, both default ON after the real-model quality gate (`INGINE_PREFILL_FP8_DENSE=0` /
+`INGINE_PREFILL_NVFP4_MOE=0` restore the BF16 paths).
 
 ## Base: fngine
 
@@ -120,8 +126,13 @@ struct GenerateStats { int prompt_tokens = 0, reused_tokens = 0, generated_token
                        double prefill_seconds = 0, decode_seconds = 0; int spec_rounds = 0, spec_accepted = 0; };
 struct RuntimeOptions {
   std::filesystem::path model_dir, ablation;      // empty ablation: original model
-  int max_ctx = 65536; int prefill_chunk = 2048;
+  int max_ctx = 65536; int prefill_chunk = 3072;
   bool dense_fp8 = true, kv_fp8 = false, spec = false; float spec_threshold = 0.8f;
+  int park_mb = -1; bool vision = false; int device = 0;
+  int second_gpu = -1;                            // expert-parallel device; negative: one device
+  ExpertResidency expert_residency;               // --expert-split 64: contiguous 64/64 halves
+  bool kv_split = false;                          // 4 of 8 full-attention KV heads on the second device
+  LoopCdOptions loopcd;                           // off | hidden | logits (+adaptive/answer_only = recommended)
 };
 class Generator {
  public:
@@ -199,6 +210,15 @@ reads the same device `width`). The drafter, its commit/advance graphs and the a
 device. A round costs one extra host synchronisation and loses the overlap of the next draft with the host's
 emission. With one device, or a table that moves nothing, `ep_` is false and nothing changes: every step is a
 captured graph, the verify call the captured switch, and the prefill chunked.
+
+LoopCD (`options.loopcd`, matching caveling-2-mini) guides the loop's second pass with the model itself.
+`Hidden` extrapolates the loop-state hidden states at the layer-18 entry (prefill and decode alike, omega
+`--loopcd-omega`) and stays compatible with `--spec`. `Logits` runs a reference coda through the loop's last six
+layers into a dedicated `st.ref_*` KV/conv state (captured with the decode graphs) and contrasts the final
+logits; with `adaptive` (omega scaled by the reference's top-1/top-2 margin) and `answer_only` (guidance only
+inside answer/tool spans) this is `--loopcd recommended`. Logits-mode guidance is incompatible with `--spec`
+(the drafter would chase unguided targets) and is rejected at init. The numeric contracts and their FP64
+oracles live in `src/arch/inkling/model/model_kernels.{h,cu}` and `tests/model/test_loopcd.cpp`.
 
 ### Prefill (`src/arch/inkling/prefill.{h,cpp}`)
 

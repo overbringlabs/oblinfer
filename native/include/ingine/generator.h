@@ -143,7 +143,7 @@ struct RuntimeOptions {
   int park_mb = -1;
   // Image input: load the vision tower (636 MB of the checkpoint, resident) and accept prompts with images.
   bool vision = false;
-  // Primary CUDA device (default 0; e.g. 1 on turbo where GPU1 has the clean PCIe x8 slot).
+  // Primary CUDA device (default 0; set it to the card in the clean PCIe x8 slot on x8+x4 pairs).
   int device = 0;
   // Expert parallelism: the CUDA device opened as the second device; expert weights can be loaded onto it
   // (expert_residency) and their visits run there. Decode's other kernels stay on the primary device. Negative:

@@ -1,8 +1,11 @@
 # ingine decode kernels: contracts
 
-ingine runs Inkling-2-Mini on one RTX 5090 (sm_120a, 32 GB, ~1.79 TB/s). The decode step (one token, or up to 8
-consecutive tokens for speculative verification) is a fixed sequence of custom kernels captured in one CUDA graph
-per call width (`src/arch/inkling/decoder.cpp`, `src/arch/inkling/runtime.cpp`). This file is the contract between those
+ingine runs Inkling-2-Mini on Blackwell (`sm_120a`): one RTX 5090 (32 GB, ~1.79 TB/s), or two 16 GB cards
+(2× RTX 5070 Ti or 2× RTX 5060 Ti) with expert-parallel and KV-head split across them — no NVLink or P2P, so
+cross-device work moves through pinned host memory. The contracts below hold on either layout. The decode step
+(one token, or up to 8 consecutive tokens for speculative verification) is a fixed sequence of custom kernels
+captured in one CUDA graph per call width (`src/arch/inkling/decoder.cpp`, `src/arch/inkling/runtime.cpp`; an
+expert split decodes eagerly instead — see `native/DESIGN.md`). This file is the contract between those
 kernels (`src/arch/inkling/{moe,attn,dense}`) and the host code. The prefill (`src/arch/inkling/prefill`) and the DSpark
 drafter (`src/arch/inkling/draft`) compute the same model math; their headers document their own precision.
 
@@ -115,9 +118,10 @@ log_scaling, workspace, out)`
     included, uses that E4M3 value. Sliding rings are BF16 only (an FP8 ring is rejected).
   * KV-head range: a launch covers KV heads `[head_begin, head_begin + head_count)` of the 8; `cache_heads`
     is the head stride of `k_cache`/`v_cache` and of the conv state on that device (its own shard), and `out`
-    starts at query head `out_head0` with `out_stride` elements per row. Defaults: 0, 8, 8, 0, 3072. A
-    KV-head split runs heads 0-4 on one device and 5-7 on the other, each writing its own cache shard and its
-    disjoint `out` heads (three query heads per KV head); Q/K/V of a head stay on one device, so the outputs
+    starts at query head `out_head0` with `out_stride` elements per row. Defaults: 0, 8, 8, 0, 3072. The
+    KV-head split (`KV_SPLIT_SECOND_HEADS` = 4) runs heads 0-3 on one device and 4-7 on the other, each
+    writing its own cache shard and its disjoint
+    `out` heads (three query heads per KV head); Q/K/V of a head stay on one device, so the outputs
     concatenate along the head axis with no partial-softmax combine.
   * Scores over cached keys j (positions `kp`, distance `d = p - kp`): valid if `0 ≤ d` and, for sliding
     layers, `d < 1024` and `kp ≥ 0`. `s_j = (q_h · k_j)/√128 + (d < 1024 ? rel_logits[h, d] : 0)`.

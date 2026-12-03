@@ -18,20 +18,32 @@ answers).
 
 The checkpoint is mixed **NVFP4** (layers 0–19) and **MXFP8** (20–23), about 20 GB. That does not fit one 16 GB
 card, and 16 GB of host RAM cannot hold the spill. Serving uses **two Blackwell GPUs** (compute capability 12.0):
-expert-parallel 64/64, three of eight full-attention KV heads on the second card, DSpark, FP8 KV, 262,144 tokens
+expert-parallel 64/64, four of eight full-attention KV heads on the second card, DSpark, FP8 KV, 262,144 tokens
 of context, OpenAI-compatible HTTP. There is no NVLink/P2P; activations hop through pinned host memory.
 
-Measured on an RTX 5070 Ti 16 GB + RTX 5060 Ti 16 GB (PCIe 5.0 x8/x8, no P2P), live chat with speculative
-decoding, prefix cache on:
+Prefill runs native Blackwell kernels: FP8 E4M3 dense GEMMs (`wproj`/`wo`) and NVFP4 `mxf4nvf4` tensor-core
+expert GEMMs, both **default ON** after a real-model quality gate over 1,024 multi-slice tokens: perplexity
+unchanged (−1%), mean KL 0.032 to the BF16 path, 96.7% top-1 agreement, identical DSpark acceptance. Opt out
+with `INGINE_PREFILL_FP8_DENSE=0` / `INGINE_PREFILL_NVFP4_MOE=0`.
 
-| Cached context | Decode | Prefill (new tail) |
-|---|---:|---:|
-| ~4k | 140–170 tok/s | ~1.5–3k tok/s |
-| ~50k | ~150–220 tok/s | ~2–2.8k tok/s |
-| ~237k | ~108–122 tok/s | ~1.1–2.5k tok/s |
+Measured with `ingine-bench --dense-fp8 --kv-fp8 --kv-split --expert-split 64 --spec`, one request:
 
-A follow-up only prefills what is new. `--no-vision` is the 16 GB layout (saves 0.6 GiB). `--park-mb 0`: there is
-no spare VRAM for parked conversations.
+Two **RTX 5070 Ti 16 GB** (PCIe 5.0 x8/x8, no P2P, 16 GB host RAM):
+
+| Prompt | Prefill | Decode | Spec tok/verify |
+|---|---:|---:|---:|
+| 8k | 7,128 tok/s | 290 tok/s | 3.37 |
+| 32k | 7,833 tok/s | 184 tok/s | 1.87 |
+| 250k | 5,045 tok/s (49.9 s full) | 113 tok/s | 1.74 |
+
+Two **RTX 5060 Ti 16 GB** (PCIe 4.0; primary in an x8 slot, second in a desktop x4 slot, no P2P):
+
+| Prompt | Prefill | Decode | Spec tok/verify |
+|---|---:|---:|---:|
+| 8k | 3,621 tok/s | 142 tok/s | 3.12 |
+
+A follow-up only prefills what is new, so live-chat numbers on warm prefixes land between these rows;
+`--no-vision` is the 16 GB layout (saves 0.6 GiB). `--park-mb 0`: there is no spare VRAM for parked conversations.
 
 The model files are
 [satellitedown/Inkling-2-Mini-abliterated-ingine](https://huggingface.co/satellitedown/Inkling-2-Mini-abliterated-ingine)
@@ -44,6 +56,8 @@ The model files are
 - Driver for CUDA 13 (580+). Kernels are `sm_120a` (Blackwell FP4 conversion). 16-CTA clusters fall back to 8 on
   smaller GPCs (5060-class).
 - C++20 compiler (GCC 12–16), ~24 GB disk for the checkpoint and build.
+- The two slots need not match: on a PCIe x8 + x4 pair pass `--device 1` (or set the x8 card as primary) so the
+  device streaming weights and KV over the slower slot loses as little as possible.
 - Two-GPU flags: `--second-gpu 1 --expert-split 64 --kv-split --dense-fp8 --kv-fp8 --spec --no-vision --park-mb 0 --max-ctx 262144`.
 
 The installer checks for two matching GPUs, then builds with a private CUDA 13.4 toolkit. It does not install
@@ -93,8 +107,20 @@ through a SATA volume and 16 GB of host RAM is slow; once resident, weights stay
 | `INGINE_MODEL_DIR` | `models/Inkling-2-Mini` | model folder |
 | `INGINE_ABLATION` | `$INGINE_MODEL_DIR/inkling-2-mini-abliterated.safetensors` | empty serves the original (`inkling-2-mini`) |
 | `INGINE_CTX` | 262144 | context length |
+| `INGINE_PREFILL_FP8_DENSE` | 1 | native `sm_120a` FP8 E4M3 dense prefill GEMMs (`0` = BF16 dequant path) |
+| `INGINE_PREFILL_NVFP4_MOE` | 1 | native `sm_120a` NVFP4 (`mxf4nvf4`) MoE prefill GEMMs (`0` = BF16 dequant path) |
 | `HOST`, `PORT` | 127.0.0.1, 8003 | bind |
 | `INGINE_EXTRA_ARGS` | empty | extra `ingine-serve` flags (two-GPU set, sampling, …) |
+
+### LoopCD
+
+`--loopcd hidden|logits|recommended` runs loop contrastive decoding against the model's own second loop pass
+(the caveling-2-mini recipe, same checkpoint). `hidden` extrapolates the loop hidden states at the layer-18
+entry, keeps `--spec`, and costs 0% prefill (7,828 tok/s prefill, 197 tok/s decode at 32k on two RTX 5070 Ti).
+`logits` runs a reference coda through the loop's last six layers and contrasts the logits there; `recommended`
+is `logits` with the caveling-2-mini defaults (adaptive omega, answer-only gating). Those two require dropping
+`--spec` (drafts would chase unguided targets): 6,958 tok/s prefill, 114 tok/s decode at 32k. Strength and
+variants: `--loopcd-omega` (default 0.5), `--loopcd-ref-pass` (1 or 2), `--loopcd-plausibility` (0 = off).
 
 ## API
 
