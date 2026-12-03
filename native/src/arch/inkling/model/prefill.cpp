@@ -176,6 +176,7 @@ Prefiller::Prefiller(const Weights& w, const Ablation& abl, int max_chunk, cudaS
   if (second_ == nullptr) return;
   hop_stream_ = second_->stream;
   CUDA_CHECK(cudaEventCreateWithFlags(&hop_ready_, cudaEventDisableTiming));
+  CUDA_CHECK(cudaEventCreateWithFlags(&hop_count_, cudaEventDisableTiming));  // device 0: the owned count
   if (remote || shard) {
     // The hop's staging is sized for the whole chunk: xm out (bf16 [T, H]), the router's tile and pair lists
     // out, the combined rows back (bf16 [T, H]).
@@ -184,7 +185,6 @@ Prefiller::Prefiller(const Weights& w, const Ablation& abl, int max_chunk, cudaS
     hop_work_ = MappedHostBuffer(4 + std::size_t(tiles_capacity_) * sizeof(int4) + 3 * C * TOP_K * 4);
     const BindDevice bind(second_->device);
     CUDA_CHECK(cudaEventCreateWithFlags(&hop_back_, cudaEventDisableTiming));
-    CUDA_CHECK(cudaEventCreateWithFlags(&hop_count_, cudaEventDisableTiming));
     for (cudaEvent_t& e : hop_part_) CUDA_CHECK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
     hop_hi_.device = second_->device;
     hop_hi_.buffers.emplace_back(C * H * 2);                        // xm
@@ -235,7 +235,6 @@ Prefiller::~Prefiller() {
   {
     const BindDevice bind(second_->device);  // the second device's events and storage
     if (hop_back_) (void)cudaEventDestroy(hop_back_);
-    if (hop_count_) (void)cudaEventDestroy(hop_count_);
     for (cudaEvent_t& e : hop_part_)
       if (e) (void)cudaEventDestroy(e);
     if (kv_loaded_) (void)cudaEventDestroy(kv_loaded_);
@@ -244,6 +243,7 @@ Prefiller::~Prefiller() {
     kv_hi_.release();
   }
   if (hop_ready_) (void)cudaEventDestroy(hop_ready_);
+  if (hop_count_) (void)cudaEventDestroy(hop_count_);
   if (kv_ready_) (void)cudaEventDestroy(kv_ready_);
   if (kv_consumed_) (void)cudaEventDestroy(kv_consumed_);
 }
