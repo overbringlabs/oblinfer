@@ -46,14 +46,6 @@ __device__ __forceinline__ void mma_f16(float (&c)[4], const unsigned (&a)[4], u
                : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
 
-// D += A * B, m16n8k16, FP16 inputs, FP16 accumulation (2x tensor core throughput on sm_120a consumer GPUs).
-__device__ __forceinline__ void mma_f16_f16(uint32_t (&c)[2], const unsigned (&a)[4], unsigned b0, unsigned b1) {
-  asm volatile("mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 "
-               "{%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};\n"
-               : "+r"(c[0]), "+r"(c[1])
-               : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
-}
-
 // 16-byte cp.async (L2 only); src_bytes < 16 zero-fills the rest (0: nothing is read).
 __device__ __forceinline__ void cp_async16(void* smem_dst, const void* gmem_src, int src_bytes = 16) {
   asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"

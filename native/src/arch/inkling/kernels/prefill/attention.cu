@@ -22,9 +22,7 @@
 #include "kernels/prefill/prefill.h"
 
 #include <cmath>
-#include <cstdlib>
 #include <stdexcept>
-
 namespace ingine::kernels::prefill {
 namespace {
 
@@ -39,8 +37,7 @@ constexpr float kScale = 0.08838834764831845f;                    // 128 ** -0.5
 constexpr float kLog2e = 1.4426950408889634f;
 constexpr float kScaleLog2e = kScale * kLog2e;
 constexpr float kLn2 = 0.6931471805599453f;
-constexpr float kPScaleF32 = 32768.f, kPUnscaleF32 = 1.f / 32768.f;
-constexpr float kPScaleF16 = 256.f, kPUnscaleF16 = 1.f / 256.f;
+constexpr float kPScale = 32768.f, kPUnscale = 1.f / 32768.f;
 
 struct Smem {
   uint16_t k[2][BK * D];  // FP16 keys, swizzled [64][16 chunks]
@@ -141,7 +138,7 @@ __device__ __forceinline__ void store_tile(Smem& s, int buf, const KvRegs<FP8>& 
   }
 }
 
-template <bool FP8, bool EXPLICIT, int ACC_MODE>
+template <bool FP8, bool EXPLICIT>
 __global__ void __launch_bounds__(NT, 1) attn_kernel(const AttnParams p) {
   extern __shared__ __align__(128) unsigned char smem_raw[];
   Smem& s = *reinterpret_cast<Smem*>(smem_raw);
@@ -246,51 +243,25 @@ __global__ void __launch_bounds__(NT, 1) attn_kernel(const AttnParams p) {
     const bool need_mask = !(allv && dmin >= 0 && (p.window == 0 || dmax < p.window));
     const bool need_bias = dmin < kRelExtent;
 
-    // ---- S = Q K^T (ACC_MODE==2 uses HMMA.F16 at 2x TC rate; ACC_MODE<2 uses FP32 accum)
+    // ---- S = Q K^T via FP16->FP32 MMA (exact for BF16/E4M3 inputs, FP32 scores for softmax accuracy)
     float sc[BK / 8][4];
+#pragma unroll
+    for (int nt = 0; nt < BK / 8; ++nt) sc[nt][0] = sc[nt][1] = sc[nt][2] = sc[nt][3] = 0.f;
     const uint16_t* Ks = s.k[buf];
-    if constexpr (ACC_MODE == 2) {
-      uint32_t sch[BK / 8][2];
 #pragma unroll
-      for (int nt = 0; nt < BK / 8; ++nt) sch[nt][0] = sch[nt][1] = 0u;
+    for (int kk = 0; kk < DCH / 2; ++kk) {
+      unsigned b[BK / 16][4];
 #pragma unroll
-      for (int kk = 0; kk < DCH / 2; ++kk) {
-        unsigned b[BK / 16][4];
+      for (int np = 0; np < BK / 16; ++np)
+        ldmatrix_x4(b[np][0], b[np][1], b[np][2], b[np][3],
+                    smem_addr(Ks + swz<DCH>(np * 16 + (lane & 7) + ((lane >> 4) << 3), kk * 2 + ((lane >> 3) & 1))));
 #pragma unroll
-        for (int np = 0; np < BK / 16; ++np)
-          ldmatrix_x4(b[np][0], b[np][1], b[np][2], b[np][3],
-                      smem_addr(Ks + swz<DCH>(np * 16 + (lane & 7) + ((lane >> 4) << 3), kk * 2 + ((lane >> 3) & 1))));
-#pragma unroll
-        for (int np = 0; np < BK / 16; ++np) {
-          mma_f16_f16(sch[2 * np], qf[kk], b[np][0], b[np][1]);
-          mma_f16_f16(sch[2 * np + 1], qf[kk], b[np][2], b[np][3]);
-        }
+      for (int np = 0; np < BK / 16; ++np) {
+        mma_f16(sc[2 * np], qf[kk], b[np][0], b[np][1]);
+        mma_f16(sc[2 * np + 1], qf[kk], b[np][2], b[np][3]);
       }
-      if (i + 1 < ntiles) store_tile<FP8, EXPLICIT>(s, buf ^ 1, regs);
-#pragma unroll
-      for (int nt = 0; nt < BK / 8; ++nt) {
-        const float2 lo = __half22float2(*reinterpret_cast<const __half2*>(&sch[nt][0]));
-        const float2 hi = __half22float2(*reinterpret_cast<const __half2*>(&sch[nt][1]));
-        sc[nt][0] = lo.x; sc[nt][1] = lo.y; sc[nt][2] = hi.x; sc[nt][3] = hi.y;
-      }
-    } else {
-#pragma unroll
-      for (int nt = 0; nt < BK / 8; ++nt) sc[nt][0] = sc[nt][1] = sc[nt][2] = sc[nt][3] = 0.f;
-#pragma unroll
-      for (int kk = 0; kk < DCH / 2; ++kk) {
-        unsigned b[BK / 16][4];
-#pragma unroll
-        for (int np = 0; np < BK / 16; ++np)
-          ldmatrix_x4(b[np][0], b[np][1], b[np][2], b[np][3],
-                      smem_addr(Ks + swz<DCH>(np * 16 + (lane & 7) + ((lane >> 4) << 3), kk * 2 + ((lane >> 3) & 1))));
-#pragma unroll
-        for (int np = 0; np < BK / 16; ++np) {
-          mma_f16(sc[2 * np], qf[kk], b[np][0], b[np][1]);
-          mma_f16(sc[2 * np + 1], qf[kk], b[np][2], b[np][3]);
-        }
-      }
-      if (i + 1 < ntiles) store_tile<FP8, EXPLICIT>(s, buf ^ 1, regs);
     }
+    if (i + 1 < ntiles) store_tile<FP8, EXPLICIT>(s, buf ^ 1, regs);
 
     // ---- scores (log2 units), bias, mask
     float rmax[2] = {m[0], m[1]};
@@ -331,69 +302,35 @@ __global__ void __launch_bounds__(NT, 1) attn_kernel(const AttnParams p) {
         }
       }
     }
-    constexpr float P_SCALE = ACC_MODE == 0 ? kPScaleF32 : kPScaleF16;
 #pragma unroll
     for (int nt = 0; nt < BK / 8; ++nt) {
 #pragma unroll
       for (int e = 0; e < 4; ++e) {
         const float pv = exp2f(sc[nt][e] - mref[e >> 1]);
         l[e >> 1] += pv;
-        sc[nt][e] = pv * P_SCALE;
+        sc[nt][e] = pv * kPScale;
       }
     }
 
-    // ---- O += P V
+    // ---- O += P V (FP16 inputs, FP32 accumulation)
     const uint16_t* Vs = s.v[buf];
-    if constexpr (ACC_MODE >= 1) {
-      uint32_t oh[D / 8][2];
 #pragma unroll
-      for (int dt = 0; dt < D / 8; ++dt) oh[dt][0] = oh[dt][1] = 0u;
+    for (int kk = 0; kk < BK / 16; ++kk) {
+      const unsigned a[4] = {pack_half2(sc[2 * kk][0], sc[2 * kk][1]), pack_half2(sc[2 * kk][2], sc[2 * kk][3]),
+                             pack_half2(sc[2 * kk + 1][0], sc[2 * kk + 1][1]),
+                             pack_half2(sc[2 * kk + 1][2], sc[2 * kk + 1][3])};
 #pragma unroll
-      for (int kk = 0; kk < BK / 16; ++kk) {
-        const unsigned a[4] = {pack_half2(sc[2 * kk][0], sc[2 * kk][1]), pack_half2(sc[2 * kk][2], sc[2 * kk][3]),
-                               pack_half2(sc[2 * kk + 1][0], sc[2 * kk + 1][1]),
-                               pack_half2(sc[2 * kk + 1][2], sc[2 * kk + 1][3])};
+      for (int dq = 0; dq < D / 32; ++dq) {
+        unsigned b[2][4];
 #pragma unroll
-        for (int dq = 0; dq < D / 32; ++dq) {
-          unsigned b[2][4];
+        for (int h = 0; h < 2; ++h)
+          ldmatrix_x4_t(b[h][0], b[h][1], b[h][2], b[h][3],
+                        smem_addr(Vs + swz<DCH>(kk * 16 + (lane & 7) + ((lane >> 3) & 1) * 8,
+                                                (2 * dq + h) * 2 + (lane >> 4))));
 #pragma unroll
-          for (int h = 0; h < 2; ++h)
-            ldmatrix_x4_t(b[h][0], b[h][1], b[h][2], b[h][3],
-                          smem_addr(Vs + swz<DCH>(kk * 16 + (lane & 7) + ((lane >> 3) & 1) * 8,
-                                                  (2 * dq + h) * 2 + (lane >> 4))));
-#pragma unroll
-          for (int h = 0; h < 2; ++h) {
-            mma_f16_f16(oh[2 * (2 * dq + h)], a, b[h][0], b[h][1]);
-            mma_f16_f16(oh[2 * (2 * dq + h) + 1], a, b[h][2], b[h][3]);
-          }
-        }
-      }
-#pragma unroll
-      for (int dt = 0; dt < D / 8; ++dt) {
-        const float2 lo = __half22float2(*reinterpret_cast<const __half2*>(&oh[dt][0]));
-        const float2 hi = __half22float2(*reinterpret_cast<const __half2*>(&oh[dt][1]));
-        o[dt][0] += lo.x; o[dt][1] += lo.y;
-        o[dt][2] += hi.x; o[dt][3] += hi.y;
-      }
-    } else {
-#pragma unroll
-      for (int kk = 0; kk < BK / 16; ++kk) {
-        const unsigned a[4] = {pack_half2(sc[2 * kk][0], sc[2 * kk][1]), pack_half2(sc[2 * kk][2], sc[2 * kk][3]),
-                               pack_half2(sc[2 * kk + 1][0], sc[2 * kk + 1][1]),
-                               pack_half2(sc[2 * kk + 1][2], sc[2 * kk + 1][3])};
-#pragma unroll
-        for (int dq = 0; dq < D / 32; ++dq) {
-          unsigned b[2][4];
-#pragma unroll
-          for (int h = 0; h < 2; ++h)
-            ldmatrix_x4_t(b[h][0], b[h][1], b[h][2], b[h][3],
-                          smem_addr(Vs + swz<DCH>(kk * 16 + (lane & 7) + ((lane >> 3) & 1) * 8,
-                                                  (2 * dq + h) * 2 + (lane >> 4))));
-#pragma unroll
-          for (int h = 0; h < 2; ++h) {
-            mma_f16(o[2 * (2 * dq + h)], a, b[h][0], b[h][1]);
-            mma_f16(o[2 * (2 * dq + h) + 1], a, b[h][2], b[h][3]);
-          }
+        for (int h = 0; h < 2; ++h) {
+          mma_f16(o[2 * (2 * dq + h)], a, b[h][0], b[h][1]);
+          mma_f16(o[2 * (2 * dq + h) + 1], a, b[h][2], b[h][3]);
         }
       }
     }
@@ -402,7 +339,6 @@ __global__ void __launch_bounds__(NT, 1) attn_kernel(const AttnParams p) {
   }
 
   // ---- epilogue
-  constexpr float P_UNSCALE = ACC_MODE == 0 ? kPUnscaleF32 : kPUnscaleF16;
   const uint16_t* proj = reinterpret_cast<const uint16_t*>(p.proj);
 #pragma unroll
   for (int r = 0; r < 2; ++r) {
@@ -421,40 +357,21 @@ __global__ void __launch_bounds__(NT, 1) attn_kernel(const AttnParams p) {
       const int col = dt * 8 + (lane & 3) * 2;
       const uint32_t gw = *reinterpret_cast<const uint32_t*>(prow + GATE_COL + h * D + col);
       const float g0 = bf_lo(gw), g1 = bf_hi(gw);
-      const float a0 = round_bf16(o[dt][2 * r] * P_UNSCALE / lr * factor);
-      const float a1 = round_bf16(o[dt][2 * r + 1] * P_UNSCALE / lr * factor);
+      const float a0 = round_bf16(o[dt][2 * r] * kPUnscale / lr * factor);
+      const float a1 = round_bf16(o[dt][2 * r + 1] * kPUnscale / lr * factor);
       const float s0 = 1.f / (1.f + expf(-g0)), s1 = 1.f / (1.f + expf(-g1));
       *reinterpret_cast<uint32_t*>(out + col) = pack_bf16x2(a0 * s0, a1 * s1);
     }
   }
 }
 
-int attn_acc_mode() {
-  static const int mode = [] {
-    if (const char* e = std::getenv("INGINE_ATTN_F16")) {
-      const int v = std::atoi(e);
-      if (v >= 0 && v <= 2) return v;
-    }
-    return 0;
-  }();
-  return mode;
-}
-
-template <bool FP8, bool EXPLICIT, int ACC_MODE>
-void launch_mode(const AttnParams& p, cudaStream_t stream) {
-  const cudaError_t attr = cudaFuncSetAttribute(attn_kernel<FP8, EXPLICIT, ACC_MODE>,
+template <bool FP8, bool EXPLICIT>
+void launch(const AttnParams& p, cudaStream_t stream) {
+  const cudaError_t attr = cudaFuncSetAttribute(attn_kernel<FP8, EXPLICIT>,
                                                 cudaFuncAttributeMaxDynamicSharedMemorySize, int(sizeof(Smem)));
   if (attr != cudaSuccess) throw std::runtime_error("prefill attention: shared memory attribute failed");
   const dim3 grid((GQA * p.T + BR - 1) / BR, p.head_count);
-  attn_kernel<FP8, EXPLICIT, ACC_MODE><<<grid, NT, sizeof(Smem), stream>>>(p);
-}
-
-template <bool FP8, bool EXPLICIT>
-void launch(const AttnParams& p, cudaStream_t stream) {
-  const int mode = attn_acc_mode();
-  if (mode == 2) launch_mode<FP8, EXPLICIT, 2>(p, stream);
-  else if (mode == 1) launch_mode<FP8, EXPLICIT, 1>(p, stream);
-  else launch_mode<FP8, EXPLICIT, 0>(p, stream);
+  attn_kernel<FP8, EXPLICIT><<<grid, NT, sizeof(Smem), stream>>>(p);
 }
 
 // ---- sliding-visit key rows
