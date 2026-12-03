@@ -175,7 +175,26 @@ export, prefill_gemm.cu block topology) — ALL HELD. Verdicts below SUPERSEDE t
    is UNPROVEN (k=5 row = w=6 replay artifact), (c) "w=5/48-row mma" kill rests on contaminated bench
    rows, (d) adaptive-k stays dead-but-retestable via the offline oracle.
 
-## RULINGS REQUESTED (Isaak)
+## EXECUTION LOG 2026-12-03 ~09:3x — A/yes/yes IN, three pre-run corrections (parent-verified)
+
+1. **I3 IS ALREADY SHIPPED**: KV_SPLIT_SECOND_HEADS = 4 since 0b4804a (11-25); both reviewers read a
+   stale value (scout said 3/8, pp-reviewer 5/3). kVkHere/kVkThere = 4/4 in prefill.cpp:38-39.
+   The 316.3/2722 rows ALREADY RUN 4/4. I3 closes as no-op; its "+5-12%" was spent months ago.
+   (Review-value stands on GPU0-pacer mechanics — future 5/3 vs 4/4 A/B only if hop math changes.)
+2. **R2 = NO DOWNLOAD**: the llama.cpp bar is LIVE ON SUPRA ALREADY — /DATA/llm/Inkling-2-Mini-UD-
+   IQ4_XS.gguf + /DATA/llm/dspark-Inkling-2-Mini-Q8_0.gguf + /DATA/llm/llama-server_unsloth, exact
+   serving flags in /DATA/llm/config.yaml inkling-2-mini-dspark (draft-dspark n-max 3, q8_0 KV,
+   q4_0 draft KV, -b 1024 -ub 512 -sm layer, fa on, cache-ram 0, 262k ctx). The config description
+   claims "pp 29/tg 59" — I0 measures whether that shorthand is 2.9k/59. Maya entry claims pp ~3000
+   / tg ~90-100 — a second live prior worth a row. BF16 conversion stays descoped (not needed for
+   the bar; IQ4_XS is the served quant).
+3. **I1 premise CONFIRMED in code** (prefill.cpp:595-600 comments: both GDDR buses stream routed
+   pairs, 113 MB row-return = T x TOP_K x H x 2 = ALL 8 slots, merge maps via pair_dst lists).
+   Compaction design note pending the exposure lap.
+Tmpfs constraint banked (C-20261203-01): turbo ~/.cache+/tmp AND supra /tmp are RAM — bar artifacts
+go to /home/tisaak/inkling-bar/ on disk.
+
+## Rulings REQUESTED (Isaak) — ANSWERED 2026-12-03 ~09:2x: R1=A, R2=yes (moot — see correction 2), R3=yes
 - **R1 fleet priority**: A (Recommended) inkling-first (I3->I0-CPU->I0-GPU->I1) + qwen38 pp gets a
   named fund-or-concede decision after the post-flip profile; B qwen38-pp-rewrite-first (3-6 wks,
   tops ~700-900, inkling waste stays).  -> todo/20261203_beat-llamacpp_priority.md
