@@ -195,6 +195,16 @@ Tmpfs constraint banked (C-20261203-01): turbo ~/.cache+/tmp AND supra /tmp are 
 go to /home/tisaak/inkling-bar/ on disk.
 
 ## Rulings REQUESTED (Isaak) — ANSWERED 2026-12-03 ~09:2x: R1=A, R2=yes (moot — see correction 2), R3=yes
+
+### I0 field notes (chain v1 abort -> v2 redesign, 2026-12-03 ~14:4x)
+llama-server_unsloth (0.12.042 / b12588) rejects token-array prompts on /completion (HTTP 400 at
+every vocab ceiling) and its reached `set_token_state` path logs `state size mismatch, got 1x2304,
+expected 6912` against the dspark draft (block_size=8, n_extract=4) — the server-side token-injection
+route is BROKEN on this build with draft-dspark, not merely unsupported. v2 cells = REAL TEXT:
+corpus assembled from on-disk docs/code, calibrated to exact token counts via the server's own
+/tokenize (cached calib.json), same corpus feeds the engine-side rows later. Also banked: the
+config.yaml descriptions carry informal priors (dspark entry "pp 29/tg 59", maya "pp ~3000/tg ~90")
+— v2 measures the real cells; priors stay footnotes until measured.
 - **R1 fleet priority**: A (Recommended) inkling-first (I3->I0-CPU->I0-GPU->I1) + qwen38 pp gets a
   named fund-or-concede decision after the post-flip profile; B qwen38-pp-rewrite-first (3-6 wks,
   tops ~700-900, inkling waste stays).  -> todo/20261203_beat-llamacpp_priority.md
