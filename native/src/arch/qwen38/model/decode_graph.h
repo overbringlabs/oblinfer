@@ -107,6 +107,7 @@ bool qwen_graph_build(CardGraph* g, Decoder& dec, int card, std::string* error);
 // node reads, and replays. Enqueue-only: the caller drains the card's stream and reads the pinned
 // argmax pair afterwards. The decoder's current device must be this card's.
 bool qwen_graph_run(CardGraph* g, Decoder& dec, int card, int token, int pos, std::string* error);
+bool qwen_graph_patch_positions(CardGraph* g, int pos, std::string* error);
 
 void qwen_graph_free(CardGraph* g);
 

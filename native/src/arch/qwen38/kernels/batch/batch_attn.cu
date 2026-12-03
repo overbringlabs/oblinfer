@@ -271,13 +271,13 @@ __device__ __forceinline__ void stream_step(const KvStage& in, bool live, float 
 // dim for bf16, so the block scale and the values it covers never leave the warp. A band that does not hold the
 // row has nothing to write, and the band that holds it stores it. The cache row holds the head's slot, the
 // source row holds the absolute head: a one-head cache stores `kv_head_base`'s row of k_new / v_new.
-template <KvType TYPE>
-__global__ __launch_bounds__(kDim) void batch_kv_store_kernel(const BatchAttnArgs args, int side) {
+template <KvType TYPE, int SIDE>
+__global__ __launch_bounds__(kDim) void batch_kv_store_kernel(const BatchAttnArgs args) {
   const int t = blockIdx.x / args.kv_heads;
   const int h_slot = blockIdx.x % args.kv_heads;
   const int h = args.kv_stride_heads == args.kv_heads ? h_slot : (args.kv_head_base + h_slot);
-  const float* in = (side == 0 ? args.k_new : args.v_new) + (std::size_t(t) * args.kv_stride_heads + h) * kDim;
-  void* dst = side == 0 ? args.k_cache : args.v_cache;
+  const float* in = (SIDE == 0 ? args.k_new : args.v_new) + (std::size_t(t) * args.kv_stride_heads + h) * kDim;
+  void* dst = SIDE == 0 ? args.k_cache : args.v_cache;
   const int pos = args.pos0 + t;
   if (pos < args.pos_begin || pos >= args.pos_begin + args.cache_rows) return;
   const int row = pos - args.pos_begin;
@@ -1313,7 +1313,7 @@ int head_pairing(const BatchAttnArgs& args) {
 
 #define INGINE_BATCH_STORE(TYPE, SIDE)                                                                   \
   do {                                                                                                   \
-    batch_kv_store_kernel<TYPE><<<args.n * args.kv_heads, kDim, 0, stream>>>(args, SIDE);                 \
+    batch_kv_store_kernel<TYPE, SIDE><<<args.n * args.kv_heads, kDim, 0, stream>>>(args);                \
   } while (0)
 
 #define INGINE_BATCH_VERIFY4(TK, TV) \
@@ -1465,6 +1465,35 @@ cudaError_t batch_attention_split(const BatchAttnArgs& in, cudaStream_t stream) 
   const BatchAttnArgs args = normalised(in);
   if (!valid(args)) return cudaErrorInvalidValue;
   return split_and_store(args, stream);
+}
+
+cudaError_t batch_attention_store_k(const BatchAttnArgs& in, cudaStream_t stream) {
+  const BatchAttnArgs args = normalised(in);
+  if (!valid_core(args)) return cudaErrorInvalidValue;
+  switch (args.kv_type_k) {
+    case KvType::Bf16: INGINE_BATCH_STORE(KvType::Bf16, 0); break;
+    case KvType::Q8_0: INGINE_BATCH_STORE(KvType::Q8_0, 0); break;
+    default: INGINE_BATCH_STORE(KvType::Q4_0, 0); break;
+  }
+  return cudaGetLastError();
+}
+
+cudaError_t batch_attention_store_v(const BatchAttnArgs& in, cudaStream_t stream) {
+  const BatchAttnArgs args = normalised(in);
+  if (!valid_core(args)) return cudaErrorInvalidValue;
+  switch (args.kv_type_v) {
+    case KvType::Bf16: INGINE_BATCH_STORE(KvType::Bf16, 1); break;
+    case KvType::Q8_0: INGINE_BATCH_STORE(KvType::Q8_0, 1); break;
+    default: INGINE_BATCH_STORE(KvType::Q4_0, 1); break;
+  }
+  return cudaGetLastError();
+}
+
+cudaError_t batch_attention_verify_only(const BatchAttnArgs& in, cudaStream_t stream) {
+  const BatchAttnArgs args = normalised(in);
+  if (!valid(args)) return cudaErrorInvalidValue;
+  if (mma_shape(args)) return verify_mma(args, stream);
+  return four_query_shape(args) ? verify_four(args, stream) : verify_pair(args, stream);
 }
 
 cudaError_t batch_attention_pair(const BatchAttnArgs& in, cudaStream_t stream) {

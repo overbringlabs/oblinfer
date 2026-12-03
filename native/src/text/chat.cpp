@@ -473,8 +473,7 @@ RenderedPrompt ChatFormat::render(const Json& messages, const Json& tools, const
   context["documents"] = nullptr;
   context["add_generation_prompt"] = data_->plain;
   if (data_->plain) context["enable_thinking"] = py::truthy(options.enable_thinking);
-  context["reasoning_effort"] = effort;
-
+  if (!data_->plain || !effort.is_null()) context["reasoning_effort"] = effort;
   RenderedPrompt prompt;
   try {
     prompt.text = data_->chat_template.render(context);

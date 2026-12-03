@@ -175,7 +175,8 @@ namespace {
 // Rewrites the position inside every argument the capture registered. Returns false with the reason
 // on the first node that refuses the patch, which is what tells the caller to drop the graph.
 bool patch_positions(CardGraph* g, int pos, std::string* error) {
-  for (auto& node : g->pos_nodes) {
+  for (std::size_t idx = 0; idx < g->pos_nodes.size(); ++idx) {
+    auto& node = g->pos_nodes[idx];
     if (node.offset + sizeof(pos) > node.bytes.size()) {
       if (error) *error = "the captured argument is shorter than its position field";
       return false;
@@ -187,7 +188,11 @@ bool patch_positions(CardGraph* g, int pos, std::string* error) {
     p.extra = nullptr;
     const cudaError_t err = cudaGraphExecKernelNodeSetParams(g->exec, node.node, &p);
     if (err != cudaSuccess) {
-      if (error) *error = std::string("rewrite the captured position: ") + cudaGetErrorString(err);
+      if (error)
+        *error = "rewrite the captured position (card=" + std::to_string(g->card) +
+                 " idx=" + std::to_string(idx) + " grid=" + std::to_string(p.gridDim.x) + "," +
+                 std::to_string(p.gridDim.y) + "," + std::to_string(p.gridDim.z) + " smem=" +
+                 std::to_string(p.sharedMemBytes) + "): " + cudaGetErrorString(err);
       return false;
     }
   }
@@ -195,6 +200,14 @@ bool patch_positions(CardGraph* g, int pos, std::string* error) {
 }
 
 }  // namespace
+
+bool qwen_graph_patch_positions(CardGraph* g, int pos, std::string* error) {
+  if (!g || !g->exec) {
+    if (error) *error = "no captured graph";
+    return false;
+  }
+  return patch_positions(g, pos, error);
+}
 
 bool qwen_graph_run(CardGraph* g, Decoder& dec, int card, int token, int pos, std::string* error) {
   const auto fail = [&](const std::string& what) {

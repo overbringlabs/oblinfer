@@ -487,10 +487,7 @@ bool Decoder::step_chunk(const int* ids, int n, int pos, int* next, std::string*
             sg(d, t.o_proj, c.attn, QH * HEAD_DIM, c.y, S::HIDDEN, S::HIDDEN, n);
           }
         }
-        for (int d = 0; d < 2; ++d) {
-          use(d);
-          round_bf16(d, chunk_[d].y, n * S::HIDDEN);
-        }
+        round_chunk_pair(chunk_[0].y, chunk_[1].y, n * S::HIDDEN);
         if (std::getenv("QWEN38_CHUNK_DUMP")) dump_layers_chunk(100 + l, chunk_[0].y, pos, n, dev0_);
         lap(ct.g[2]);
       } else {
@@ -508,12 +505,7 @@ bool Decoder::step_chunk(const int* ids, int n, int pos, int* next, std::string*
             sg(d, t.in_z, c.h, S::HIDDEN, c.qkvz + convd, WQKV, vdim_tot, n);
           }
         }
-        if (!gs) {
-          for (int d = 0; d < 2; ++d) {
-            use(d);
-            round_bf16(d, chunk_[d].qkvz, n * WQKV);
-          }
-        }
+        if (!gs) round_chunk_pair(chunk_[0].qkvz, chunk_[1].qkvz, n * WQKV);
         if (std::getenv("QWEN38_CHUNK_DUMP")) dump_layers_chunk(300 + l, chunk_[0].qkvz, pos, n, dev0_, WQKV);
         lap(ct.g[1]);
         for (int d = 0; d < 2; ++d) {
@@ -609,10 +601,7 @@ bool Decoder::step_chunk(const int* ids, int n, int pos, int* next, std::string*
             sg(d, t.out_proj, c.gout, vdim_tot, c.y, S::HIDDEN, S::HIDDEN, n);
           }
         }
-        for (int d = 0; d < 2; ++d) {
-          use(d);
-          round_bf16(d, chunk_[d].y, n * S::HIDDEN);
-        }
+        round_chunk_pair(chunk_[0].y, chunk_[1].y, n * S::HIDDEN);
         lap(ct.g[3]);
         ++lin;
       }
@@ -652,10 +641,7 @@ bool Decoder::step_chunk(const int* ids, int n, int pos, int* next, std::string*
           sg(d, t.down, c.inter, S::INTERMEDIATE, c.y, S::HIDDEN, S::HIDDEN, n);
         }
       }
-      for (int d = 0; d < 2; ++d) {
-        use(d);
-        round_bf16(d, chunk_[d].y, n * S::HIDDEN);
-      }
+      round_chunk_pair(chunk_[0].y, chunk_[1].y, n * S::HIDDEN);
       for (int d = 0; d < 2; ++d) {
         use(d);
         chk(attn::axpy(chunk_[d].x, chunk_[d].y, 1.0f, std::size_t(n) * S::HIDDEN, stream(d)), "chunk mlp residual");

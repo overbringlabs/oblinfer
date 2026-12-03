@@ -15,11 +15,11 @@
 
 #include <cuda_runtime.h>
 
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <vector>
-
 using namespace ingine::test;
 
 namespace {
@@ -108,12 +108,81 @@ void cmp_bits(const char* what, const std::vector<float>& a, const std::vector<f
 
 }  // namespace
 
-int main() {
+int run_bench() {
+  cudaDeviceProp prop{};
+  cudaGetDeviceProperties(&prop, 0);
+  constexpr int vh = 24;
+  constexpr int kh = 8;
+  constexpr int khk = kh * gdnk::GDN_K_DIM;
+  constexpr int vtd = gdnk::GDN_V_DIM;
+  constexpr int n = 512;
+  const std::size_t state_n = std::size_t(vh) * gdnk::GDN_K_DIM * vtd;
+  Lcg rng;
+  std::vector<float> q(std::size_t(n) * khk), k(std::size_t(n) * khk), v(std::size_t(n) * vh * vtd),
+      beta(std::size_t(n) * vh), g(std::size_t(n) * vh), state0(state_n);
+  for (auto& x : q) x = rng.centered();
+  for (auto& x : k) x = rng.centered();
+  for (auto& x : v) x = rng.centered();
+  for (auto& x : beta) x = rng.unit();
+  for (auto& x : g) x = -2.0f * rng.unit();
+  for (auto& x : state0) x = 0.25f * rng.centered();
+  float *dq = dev(q), *dk = dev(k), *dv = dev(v), *dbeta = dev(beta), *dg = dev(g);
+  float *ds0 = dev(state0), *ds1 = dev(state0), *do0 = nullptr, *do1 = nullptr;
+  cudaMalloc((void**)&do0, std::size_t(n) * vh * vtd * 4);
+  cudaMalloc((void**)&do1, std::size_t(n) * vh * vtd * 4);
+
+  batch::GdnStepsArgs a{dq, dk, dv, dbeta, dg, ds0, do0, vh, n, nullptr, 0};
+  for (int i = 0; i < 3; ++i) batch::gdn_recurrent_chunk(a, nullptr);
+  cudaDeviceSynchronize();
+  cudaEvent_t e0, e1;
+  cudaEventCreate(&e0); cudaEventCreate(&e1);
+  constexpr int kIters = 20;
+  cudaEventRecord(e0);
+  for (int i = 0; i < kIters; ++i) batch::gdn_recurrent_chunk(a, nullptr);
+  cudaEventRecord(e1);
+  cudaEventSynchronize(e1);
+  float ms = 0.0f;
+  cudaEventElapsedTime(&ms, e0, e1);
+  const double us = (ms * 1000.0) / kIters;
+  const double proj_117k_s = (us * 1e-6) * 48.0 * 229.0;
+  // Accuracy check vs steps chain on fresh state
+  cudaMemcpy(ds0, state0.data(), state_n * 4, cudaMemcpyHostToDevice);
+  cudaMemcpy(ds1, state0.data(), state_n * 4, cudaMemcpyHostToDevice);
+  batch::gdn_recurrent_chunk(a, nullptr);
+  chain_steps(dq, dk, dv, dbeta, dg, ds1, do1, vh, khk, vtd, n);
+  cudaDeviceSynchronize();
+  std::vector<float> o0(std::size_t(n) * vh * vtd), o1(o0.size()), s0(state_n), s1(state_n);
+  cudaMemcpy(o0.data(), do0, o0.size() * 4, cudaMemcpyDeviceToHost);
+  cudaMemcpy(o1.data(), do1, o1.size() * 4, cudaMemcpyDeviceToHost);
+  cudaMemcpy(s0.data(), ds0, state_n * 4, cudaMemcpyDeviceToHost);
+  cudaMemcpy(s1.data(), ds1, state_n * 4, cudaMemcpyDeviceToHost);
+  auto err_of = [](const std::vector<float>& x, const std::vector<float>& y) {
+    double w = 0.0, s2 = 0.0, e2 = 0.0;
+    for (std::size_t i = 0; i < x.size(); ++i) {
+      const double e = std::fabs(double(x[i]) - double(y[i]));
+      w = std::max(w, e);
+      s2 += double(y[i]) * double(y[i]);
+      e2 += e * e;
+    }
+    return std::pair<double, double>{std::sqrt(e2 / x.size()) / std::sqrt(s2 / x.size()), w / std::sqrt(s2 / x.size())};
+  };
+  const auto [orms, omax] = err_of(o0, o1);
+  const auto [srms, smax] = err_of(s0, s1);
+  std::printf("gdn_chunk (vh=%d, n=%d, WY=%s) on %s: %.1f us/layer -> 48L*229=%.2f s | out rel_rms=%.2e max=%.2e | st rel_rms=%.2e max=%.2e\n",
+              vh, n, std::getenv("QWEN38_GDN_WY") ? std::getenv("QWEN38_GDN_WY") : "0", prop.name, us, proj_117k_s,
+              orms, omax, srms, smax);
+  return 0;
+}
+
+int main(int argc, char** argv) {
   setenv("CUDA_MODULE_LOADING", "EAGER", 1);
   int n_dev = 0;
   if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev < 1) {
     std::printf("skip: no CUDA device\n");
     return kSkip;
+  }
+  for (int i = 1; i < argc; ++i) {
+    if (std::strcmp(argv[i], "--bench") == 0) return run_bench();
   }
   cudaDeviceProp prop{};
   cudaGetDeviceProperties(&prop, 0);

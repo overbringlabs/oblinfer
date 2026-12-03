@@ -64,9 +64,9 @@ __device__ __forceinline__ void publish(const ExchangeSlot& s) {
   __threadfence_system();
   __syncthreads();
   if (threadIdx.x == 0) {
-    const unsigned int done = atomicAdd(s.arrived, 1u) + 1u;
+    const unsigned int done = atomicAdd(s.arrived_pub, 1u) + 1u;
     if (done == gridDim.x) {
-      *s.arrived = 0u;
+      *s.arrived_pub = 0u;
       __threadfence_system();
       *s.posted = *s.posted + 1u;
     }
@@ -88,9 +88,9 @@ __device__ __forceinline__ void release_peer(const ExchangeSlot& s) {
   __threadfence_system();
   __syncthreads();
   if (threadIdx.x == 0) {
-    const unsigned int done = atomicAdd(s.arrived, 1u) + 1u;
+    const unsigned int done = atomicAdd(s.arrived_rel, 1u) + 1u;
     if (done == gridDim.x) {
-      *s.arrived = 0u;
+      *s.arrived_rel = 0u;
       __threadfence_system();
       *s.peer_taken = *s.peer_posted;
     }
@@ -254,6 +254,34 @@ __global__ __launch_bounds__(kNormRingThreads) void exchange_sum_add_rmsnorm_row
   }
   release_peer(slot);
 }
+__global__ __launch_bounds__(256) void f32_to_bf16_kernel(const float* __restrict__ src,
+                                                          __nv_bfloat16* __restrict__ dst, int n) {
+  const int i = (blockIdx.x * 256 + threadIdx.x) * 4;
+  if (i + 3 < n) {
+    const float4 v = *reinterpret_cast<const float4*>(src + i);
+    const __nv_bfloat162 h0 = __floats2bfloat162_rn(v.x, v.y);
+    const __nv_bfloat162 h1 = __floats2bfloat162_rn(v.z, v.w);
+    *reinterpret_cast<uint2*>(dst + i) =
+        make_uint2(*reinterpret_cast<const unsigned*>(&h0), *reinterpret_cast<const unsigned*>(&h1));
+    return;
+  }
+  for (int j = i; j < n; ++j) dst[j] = __float2bfloat16(src[j]);
+}
+
+__global__ __launch_bounds__(256) void add_bf16_to_f32_kernel(float* __restrict__ acc,
+                                                              const __nv_bfloat16* __restrict__ peer, int n) {
+  const int i = (blockIdx.x * 256 + threadIdx.x) * 4;
+  if (i + 3 < n) {
+    const uint2 p = *reinterpret_cast<const uint2*>(peer + i);
+    const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&p.x));
+    const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&p.y));
+    const float4 a = *reinterpret_cast<const float4*>(acc + i);
+    *reinterpret_cast<float4*>(acc + i) = make_float4(a.x + f0.x, a.y + f0.y, a.z + f1.x, a.w + f1.y);
+    return;
+  }
+  for (int j = i; j < n; ++j) acc[j] += __bfloat162float(peer[j]);
+}
+
 
 unsigned int* flags_at(unsigned int* flags, int direction, int slot, int slots, int kind) {
   return flags + (std::size_t(direction) * std::size_t(slots) + std::size_t(slot)) * 2 + kind;
@@ -300,13 +328,13 @@ bool ExchangeRing::init(int device0, int device1, int cols, int slots, std::stri
       if (cudaSetDevice(current) != cudaSuccess) { /* nothing better to do */ }
       return fail(error, "ring: cannot select device " + std::to_string(device_[d]));
     }
-    if (cudaMalloc(reinterpret_cast<void**>(&arrived_[d]), std::size_t(slots) * sizeof(unsigned int)) !=
+    if (cudaMalloc(reinterpret_cast<void**>(&arrived_[d]), std::size_t(slots) * 2 * sizeof(unsigned int)) !=
         cudaSuccess) {
       release();
       if (cudaSetDevice(current) != cudaSuccess) { /* nothing better to do */ }
       return fail(error, "ring: device " + std::to_string(device_[d]) + " counter allocation failed");
     }
-    if (cudaMemset(arrived_[d], 0, std::size_t(slots) * sizeof(unsigned int)) != cudaSuccess) {
+    if (cudaMemset(arrived_[d], 0, std::size_t(slots) * 2 * sizeof(unsigned int)) != cudaSuccess) {
       release();
       if (cudaSetDevice(current) != cudaSuccess) { /* nothing better to do */ }
       return fail(error, "ring: counter reset failed");
@@ -336,8 +364,15 @@ void ExchangeRing::release() {
   int current = -1;
   const bool have_current = cudaGetDevice(&current) == cudaSuccess;
   for (int d = 0; d < 2; ++d) {
+    if (device_[d] >= 0) cudaSetDevice(device_[d]);
+    if (dma_own_[d]) { cudaFree(dma_own_[d]); dma_own_[d] = nullptr; }
+    if (dma_peer_[d]) { cudaFree(dma_peer_[d]); dma_peer_[d] = nullptr; }
+    if (dma_ev_ready_) {
+      for (int c = 0; c < kDmaChunks; ++c) {
+        if (dma_ev_[d][c]) { cudaEventDestroy(dma_ev_[d][c]); dma_ev_[d][c] = nullptr; }
+      }
+    }
     if (arrived_[d]) {
-      if (device_[d] >= 0) cudaSetDevice(device_[d]);
       cudaFree(arrived_[d]);
       arrived_[d] = nullptr;
     }
@@ -348,6 +383,8 @@ void ExchangeRing::release() {
     slot_dev_[d] = nullptr;
     device_[d] = -1;
   }
+  dma_cap_ = 0;
+  dma_ev_ready_ = false;
   if (flags_host_) {
     cudaFreeHost(flags_host_);
     flags_host_ = nullptr;
@@ -369,7 +406,8 @@ ExchangeSlot ExchangeRing::view(int card, int slot) const noexcept {
   view.taken = flags_at(flags_dev_, card, slot, slots_, 1);
   view.peer_posted = flags_at(flags_dev_, peer, slot, slots_, 0);
   view.peer_taken = flags_at(flags_dev_, peer, slot, slots_, 1);
-  view.arrived = arrived_[card] + slot;
+  view.arrived_pub = arrived_[card] + slot * 2;
+  view.arrived_rel = arrived_[card] + slot * 2 + 1;
   return view;
 }
 
@@ -431,6 +469,83 @@ cudaError_t ExchangeRing::post_sum_add_rmsnorm_rows(int card, int slot, const fl
   if (status != cudaSuccess) return status;
   exchange_sum_add_rmsnorm_rows_kernel<<<1, kNormRingThreads, 0, stream>>>(view(card, slot), partial, x, norm_w,
                                                                            norm_out, n_rows, eps);
+  return cudaGetLastError();
+}
+
+cudaError_t ExchangeRing::post_sum_bf16_dma(float* block0, float* block1, int n, cudaStream_t s0, cudaStream_t s1) {
+  if (!ready() || !block0 || !block1 || n < 1 || n > cols_) return cudaErrorInvalidValue;
+  int saved_dev = device_[0];
+  cudaGetDevice(&saved_dev);
+  if (dma_cap_ < n) {
+    for (int d = 0; d < 2; ++d) {
+      cudaSetDevice(device_[d]);
+      if (dma_own_[d]) { cudaFree(dma_own_[d]); dma_own_[d] = nullptr; }
+      if (dma_peer_[d]) { cudaFree(dma_peer_[d]); dma_peer_[d] = nullptr; }
+      const std::size_t bytes = std::size_t(cols_) * sizeof(__nv_bfloat16);
+      cudaError_t e1 = cudaMalloc(&dma_own_[d], bytes);
+      cudaError_t e2 = cudaMalloc(&dma_peer_[d], bytes);
+      if (e1 != cudaSuccess || e2 != cudaSuccess) {
+        cudaSetDevice(saved_dev);
+        return e1 != cudaSuccess ? e1 : e2;
+      }
+    }
+    dma_cap_ = cols_;
+  }
+  if (!dma_ev_ready_) {
+    for (int d = 0; d < 2; ++d) {
+      cudaSetDevice(device_[d]);
+      for (int c = 0; c < kDmaChunks; ++c) {
+        cudaError_t e = cudaEventCreateWithFlags(&dma_ev_[d][c], cudaEventDisableTiming);
+        if (e != cudaSuccess) { cudaSetDevice(saved_dev); return e; }
+      }
+    }
+    dma_ev_ready_ = true;
+  }
+  float* blocks[2] = {block0, block1};
+  cudaStream_t streams[2] = {s0, s1};
+  __nv_bfloat16* hosts[2] = {reinterpret_cast<__nv_bfloat16*>(slot_host_[0]),
+                             reinterpret_cast<__nv_bfloat16*>(slot_host_[1])};
+  const int per = ((n + kDmaChunks - 1) / kDmaChunks + 3) & ~3;
+  for (int c = 0; c < kDmaChunks; ++c) {
+    const int off = c * per;
+    const int cnt = std::min(per, n - off);
+    if (cnt <= 0) break;
+    for (int d = 0; d < 2; ++d) {
+      cudaSetDevice(device_[d]);
+      auto* own_bf = static_cast<__nv_bfloat16*>(dma_own_[d]) + off;
+      f32_to_bf16_kernel<<<((cnt + 3) / 4 + 255) / 256, 256, 0, streams[d]>>>(blocks[d] + off, own_bf, cnt);
+      cudaError_t e = cudaMemcpyAsync(hosts[d] + off, own_bf, std::size_t(cnt) * sizeof(__nv_bfloat16),
+                                      cudaMemcpyDeviceToHost, streams[d]);
+      if (e != cudaSuccess) { cudaSetDevice(saved_dev); return e; }
+      e = cudaEventRecord(dma_ev_[d][c], streams[d]);
+      if (e != cudaSuccess) { cudaSetDevice(saved_dev); return e; }
+    }
+  }
+  for (int c = 0; c < kDmaChunks; ++c) {
+    const int off = c * per;
+    const int cnt = std::min(per, n - off);
+    if (cnt <= 0) break;
+    for (int d = 0; d < 2; ++d) {
+      const int peer = 1 - d;
+      cudaSetDevice(device_[d]);
+      cudaError_t e = cudaStreamWaitEvent(streams[d], dma_ev_[peer][c], 0);
+      if (e != cudaSuccess) { cudaSetDevice(saved_dev); return e; }
+      auto* peer_bf = static_cast<__nv_bfloat16*>(dma_peer_[d]) + off;
+      e = cudaMemcpyAsync(peer_bf, hosts[peer] + off, std::size_t(cnt) * sizeof(__nv_bfloat16),
+                          cudaMemcpyHostToDevice, streams[d]);
+      if (e != cudaSuccess) { cudaSetDevice(saved_dev); return e; }
+      add_bf16_to_f32_kernel<<<((cnt + 3) / 4 + 255) / 256, 256, 0, streams[d]>>>(blocks[d] + off, peer_bf, cnt);
+    }
+  }
+  for (int d = 0; d < 2; ++d) {
+    cudaSetDevice(device_[d]);
+    cudaEventRecord(dma_ev_[d][0], streams[d]);
+  }
+  for (int d = 0; d < 2; ++d) {
+    cudaSetDevice(device_[d]);
+    cudaStreamWaitEvent(streams[d], dma_ev_[1 - d][0], 0);
+  }
+  cudaSetDevice(saved_dev);
   return cudaGetLastError();
 }
 

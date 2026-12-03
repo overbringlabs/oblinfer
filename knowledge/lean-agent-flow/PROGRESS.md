@@ -29,6 +29,32 @@ get here".
 
 ## Last completed
 
+- 2026-12-03: `qwen38` **ludicrous pp + tg wave 2 LANDED on supra & turbo** (agent qwen38-ludicrous-w2,
+  plan `plans/20261203_qwen38-ludicrous.md`). Four verified wins:
+  (1) **Tensor-Core WY Chunkwise GDN (`gdn_chunk_wy_kernel` in `batch_gdn.cu`, default ON for `n>=128`, opt-out
+  `QWEN38_GDN_WY=0`)**: 32-token WY decomposition with `mma.m16n8k16.f32.f16` on `K*K^T`, `Q*K^T`, `K*S`, `Q*S`,
+  and `K^T*U_dec`, plus race-free row-by-row warp-synced triangular inversion `T=(I+L)^-1`. Micro-bench on
+  5070 Ti (`vh=24, n=512`): **467.1 → 312.3 µs/layer (1.50×, -33%)**, `rel_rms = 3.02e-4`, `max = 2.88e-3`.
+  8k prefill `gdn` bucket on supra: **1,164 → 1,036 ms (-128 ms)**;
+  (2) **4-chunk pipelined DMA BF16 AllReduce (`post_sum_bf16_dma` in `collective.cu`) + multi-block ring race fix**
+  (split `arrived_pub` / `arrived_rel` counters in `ExchangeSlot` to eliminate `gridDim.x > 1` publish/release
+  deadlock): 8k prefill+fill on **supra** (2× 5070 Ti) **4.8s (1,707 tok/s F16) → 3.2s (2,560 tok/s FAST+WY,
+  2,777 tok/s pure pp)**; on **turbo** (2× 5060 Ti) **12.4s (661 tok/s F16) → 8.2s (999 tok/s FAST+WY, +51%)**;
+  (3) **Dual-card CUDA Graphs on `step_batch` (`n=1..8`, 64+64 pos-patched nodes, default ON, opt-out
+  `QWEN38_BATCH_GRAPH=0`)** + latent `Decoder::init` `cudaSetDevice(dev0_)` before `s0_` fix:
+  - **supra** (2× 5070 Ti): greedy @1k **73.2 → 74.4 tok/s**, @8k **71.9 → 73.0 tok/s**, @117k **51.1 → 51.8 tok/s**;
+    spec k=4 @8k **123.2–131.05 tok/s** (E=3.51–3.71, **>2.2× llama.cpp**), 129-token streamhash `bc1d3fb33de2282b`
+    exact match with F16 scalar reference;
+  - **turbo** (2× 5060 Ti): greedy @8k **30.4 tok/s**, spec k=4 @8k **55.2–58.9 tok/s** (E=3.67–3.88), exact
+    65-token streamhash `ac24b41eacc5a6b3` match with F16 scalar reference;
+  (4) **Serving stop-on-token-1 + multi-turn + thinking fixes** (`chunk.cu` final-row `lm_head`, `generator.cpp`
+  `temperature==0` greedy check + `dev0` restore, `text/chat.cpp` omit undefined `reasoning_effort` in plain mode,
+  `collective.cu` `arrived_pub`/`arrived_rel` deadlock fix): live 4-turn `ingine-serve` HTTP smoke on turbo 4/4
+  PASS (`"Paris"`, `"France"`, thinking-ON `reasoning_content` + `"\n\n391"` at 55.2 tok/s, 128-tok at 61.8 tok/s).
+  Gates: `kernels_qwen38_gdn_chunk_bits` (ALL PASS), `text_qwen38_tokenizer` (15/15), `model_qwen38_load` (ALL PASS),
+  `model_qwen38_chunk_audit` (`seed 30653 MATCH`), `model_qwen38_spec_depth` (ALL PASS supra+turbo), live `ingine-serve`.
+  Next top pp lever from profile: `fill_cache_batch` (250 ms/8k = 1024× `n=8` GEMVs → chunk GEMM) + WY `T*rhs`/`P*U` MMA.
+
 - 2026-12-03: `inkling` **Next-Tier Blackwell (`sm_120a`) prefill + LoopCD LANDED & quality-gated to default ON** (agent inkling-next-tier, plan `plans/20261203_inkling-ludicrous.md`, commits `5498b8c`, `fa9cde5`, + LoopCD & default flip):
   (1) **Native `sm_120a` FP8 E4M3 dense GEMM (`wproj`/`wo`) + NVFP4 `mxf4nvf4` `m16n8k64` MoE `wgemm` + 3.55× smaller `xm` PCIe hop**:
   - **supra** (2× RTX 5070 Ti, EP64+KV-split+DSpark): 8k **7,128 pp / 290.3 tg** (3.37 tok/v); 32k **5,746 → 7,833 pp** (+36.3% over Wave 1, +78.4% over 4,390 baseline) / **184.2 tg** (1.87 tok/v, identical); 250k **4,125 → 5,045 pp** (+22.3% / +52.6% over 3,306; full 250k in 49.9s);

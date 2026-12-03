@@ -251,6 +251,7 @@ class Decoder {
   void body(int token, int pos);
   void round(int d, float* block, int n);
   void round_bf16(int d, float* block, int n);
+  void round_chunk_pair(float* block0, float* block1, int n);
   void gemv(int d, const TpMatmul& m, const float* x, float* y, int rows);
   // The MTP block's GEMV: BF16 normally, the converted e4m3 plane when QWEN38_MTP_FP8=1 stored it
   // (uploader.cpp). `local_input` leaves the input base alone for the fc, whose per-span half is the
@@ -431,6 +432,11 @@ class Decoder {
   bool capturing_ = false;
   int cap_rounds_ = 0;
   int graph_replays_ = 0;
+  bool batch_graph_on_ = true;
+  std::unordered_map<std::uint64_t, std::array<CardGraph, 2>> batch_graphs_;
+  void enqueue_batch_card(int d, int n, int pos, int splits, bool use_mma, GraphCapture* cap);
+  std::array<CardGraph, 2>* batch_graph_for(int n, int pos, int splits, bool use_mma);
+  bool batch_graph_run(std::array<CardGraph, 2>* pair, const int* ids, int n, int pos, int* next, std::string* error);
   static constexpr int kGraphCapturePos = 2;      // any in-cache pos; the replay patches it
   static constexpr int kRoundsPerToken =
       2 * (Qwen38Shape::NUM_LINEAR_LAYERS * 3 + Qwen38Shape::NUM_FULL_LAYERS * 2);

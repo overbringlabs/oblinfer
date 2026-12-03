@@ -64,6 +64,7 @@ class Qwen38Generator final : public Generator {
         throw std::runtime_error("qwen38 generator: stash alloc failed");
       }
     }
+    cudaSetDevice(span_device(arena_, 0));
     cudaGetLastError();
   }
 
@@ -81,8 +82,8 @@ class Qwen38Generator final : public Generator {
   GenerateStats generate(std::span<const int32_t> prompt, int max_new_tokens, const Sampling& sampling,
                          std::span<const int32_t> stop_ids,
                          const std::function<bool(std::span<const int32_t>)>& on_tokens) override {
-    if (sampling.temperature != 0.0f || sampling.top_k > 0 || sampling.top_p < 1.0f)
-      throw std::invalid_argument("qwen38 generator v1 is greedy-only (temperature 0; no top_k/top_p)");
+    if (sampling.temperature > 0.0f)
+      throw std::invalid_argument("qwen38 generator v1 is greedy-only (set temperature=0)");
     GenerateStats st;
     std::string error;
     if (int(prompt.size()) + 2 >= max_ctx_)
@@ -118,8 +119,15 @@ class Qwen38Generator final : public Generator {
                        &seed, dr_.get(), &error))
       throw std::runtime_error("qwen38 prefill: " + error);
     cudaDeviceSynchronize();
+    if (std::getenv("QWEN38_SERVE_TRACE")) {
+      std::fprintf(stderr, "[qwen38-srv] prompt_len=%zu prefill_from=%d seed=%d tail=",
+                   prompt.size(), prefill_from, seed);
+      for (size_t i = prompt.size() > 8 ? prompt.size() - 8 : 0; i < prompt.size(); ++i)
+        std::fprintf(stderr, "%d ", int(prompt[i]));
+      std::fprintf(stderr, "\n");
+      std::fflush(stderr);
+    }
     st.prefill_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-
     stream_.assign(prompt.begin(), prompt.end());
     live_len_ = prompt.size();
     boundary_len_ = prompt.size();

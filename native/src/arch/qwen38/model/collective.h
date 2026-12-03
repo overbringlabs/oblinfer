@@ -35,7 +35,8 @@ struct ExchangeSlot {
   volatile unsigned int* taken = nullptr;   // fills read on this card's direction (written by the peer)
   volatile unsigned int* peer_posted = nullptr;  // fills published on the peer's direction
   volatile unsigned int* peer_taken = nullptr;   // fills this card has read of the peer's direction
-  unsigned int* arrived = nullptr;               // per-launch block counter for this slot on this card
+  unsigned int* arrived_pub = nullptr;           // per-launch publish block counter for this slot
+  unsigned int* arrived_rel = nullptr;           // per-launch release block counter for this slot
 };
 
 class ExchangeRing {
@@ -74,6 +75,9 @@ class ExchangeRing {
   // Batched fused allreduce + residual add + RMSNorm over n_rows of 5120 floats (verify rows 1..8).
   cudaError_t post_sum_add_rmsnorm_rows(int card, int slot, const float* partial, float* x, const float* norm_w,
                                         float* norm_out, int n_rows, float eps, cudaStream_t stream);
+  // High-throughput pipelined DMA allreduce for large prefill payloads (PCIe DMA copy engines,
+  // 4-way overlapped D2H||H2D in bf16).
+  cudaError_t post_sum_bf16_dma(float* block0, float* block1, int n, cudaStream_t s0, cudaStream_t s1);
 
   static constexpr int kDefaultSlots = 3;
 
@@ -94,6 +98,12 @@ class ExchangeRing {
   unsigned int* flags_host_ = nullptr;  // [direction][slot][posted, taken], mapped pinned
   unsigned int* flags_dev_ = nullptr;
   unsigned int* arrived_[2] = {nullptr, nullptr};  // [card]: one block counter per slot, device memory
+  static constexpr int kDmaChunks = 4;
+  void* dma_own_[2] = {nullptr, nullptr};
+  void* dma_peer_[2] = {nullptr, nullptr};
+  int dma_cap_ = 0;
+  cudaEvent_t dma_ev_[2][kDmaChunks] = {};
+  bool dma_ev_ready_ = false;
 };
 
 }  // namespace ingine::arch::qwen38
