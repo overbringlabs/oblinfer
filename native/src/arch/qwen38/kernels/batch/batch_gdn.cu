@@ -1,6 +1,7 @@
 #include "arch/qwen38/kernels/batch/batch_gdn.h"
 
 #include <cmath>
+#include <cstdlib>
 #include <cuda_bf16.h>
 #include <cstddef>
 #include "arch/qwen38/kernels/batch/batch_gemv.h"
@@ -235,6 +236,167 @@ __global__ __launch_bounds__(kThreads) void gdn_chunk_kernel(const GdnStepsArgs 
   for (int j = 0; j < kRowsPerThread; ++j) s_head[std::size_t(i0 + j) * kV] = sreg[j];
 }
 
+// Chunkwise Parallel WY GDN (C = 32, pure FP32): eliminates per-token serial dependency on S[128][32]
+// and redundant per-segment L2 norms.
+template <int V_HEADS, int K_HEADS = kKHeadDim>
+__global__ __launch_bounds__(kThreads, 2) void gdn_chunk_wy_kernel(const GdnStepsArgs args) {
+  static_assert(V_HEADS % K_HEADS == 0, "key heads must divide value heads");
+  constexpr int GROUP = V_HEADS / K_HEADS;
+  constexpr int C = 32;
+
+  const int h = int(blockIdx.x);
+  const int kh = h / GROUP;
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int d = int(blockIdx.y) * kColGroup + lane;
+  const int i0 = warp * kRowsPerThread;
+
+  float* const s_head = args.state + std::size_t(h) * kK * kV + d;
+  float sreg[kRowsPerThread];
+#pragma unroll
+  for (int j = 0; j < kRowsPerThread; ++j) sreg[j] = s_head[std::size_t(i0 + j) * kV];
+
+  __shared__ float s_q[C][kK];
+  __shared__ float s_k[C][kK];
+  __shared__ float s_mat[C][C];
+  __shared__ float s_u[C][kColGroup];
+  __shared__ float s_ks[C][kColGroup];
+  __shared__ float s_beta[C];
+  __shared__ float s_G[C];
+  __shared__ float s_expG[C];
+  __shared__ float s_part[kRowChunks][kColGroup];
+
+  for (int p0 = 0; p0 < args.n; p0 += C) {
+    const int len = min(C, args.n - p0);
+
+    for (int t = warp; t < len; t += 4) {
+      const float* qp = args.q + std::size_t(p0 + t) * K_HEADS * kK + kh * kK;
+      const float* kp = args.k + std::size_t(p0 + t) * K_HEADS * kK + kh * kK;
+      const float4 qv = reinterpret_cast<const float4*>(qp)[lane];
+      const float4 kv = reinterpret_cast<const float4*>(kp)[lane];
+      float qn = qv.x * qv.x + qv.y * qv.y + qv.z * qv.z + qv.w * qv.w;
+      float kn = kv.x * kv.x + kv.y * kv.y + kv.z * kv.z + kv.w * kv.w;
+#pragma unroll
+      for (int off = 16; off > 0; off >>= 1) {
+        qn += __shfl_xor_sync(0xffffffffu, qn, off);
+        kn += __shfl_xor_sync(0xffffffffu, kn, off);
+      }
+      const float qsc = rsqrtf(qn + 1e-6f) * kQScale;
+      const float ksc = rsqrtf(kn + 1e-6f);
+      reinterpret_cast<float4*>(s_q[t])[lane] = make_float4(qv.x * qsc, qv.y * qsc, qv.z * qsc, qv.w * qsc);
+      reinterpret_cast<float4*>(s_k[t])[lane] = make_float4(kv.x * ksc, kv.y * ksc, kv.z * ksc, kv.w * ksc);
+    }
+    if (tid == 0) {
+      float acc_g = 0.0f;
+      for (int t = 0; t < len; ++t) {
+        acc_g += args.g[std::size_t(p0 + t) * args.v_heads + h];
+        s_G[t] = acc_g;
+        s_expG[t] = expf(acc_g);
+        s_beta[t] = args.beta[std::size_t(p0 + t) * args.v_heads + h];
+      }
+    }
+    __syncthreads();
+
+    for (int idx = tid; idx < len * C; idx += kThreads) {
+      const int t = idx >> 5;
+      const int j = idx & 31;
+      float val = 0.0f;
+      if (j == t) {
+        val = 1.0f;
+      } else if (j < t) {
+        float dot = 0.0f;
+#pragma unroll 4
+        for (int m = 0; m < kK; ++m) dot = fmaf(s_k[t][m], s_k[j][m], dot);
+        val = s_beta[t] * expf(s_G[t] - s_G[j]) * dot;
+      }
+      s_mat[t][j] = val;
+    }
+    __syncthreads();
+
+    if (warp == 0) {
+      const int j = lane;
+      for (int t = j + 1; t < len; ++t) {
+        float sum = 0.0f;
+        for (int m = j; m < t; ++m) sum = fmaf(s_mat[t][m], (m == j ? 1.0f : s_mat[m][j]), sum);
+        s_mat[t][j] = -sum;
+      }
+    }
+    __syncthreads();
+
+    for (int t = 0; t < len; ++t) {
+      float kv = 0.0f;
+#pragma unroll 4
+      for (int j = 0; j < kRowsPerThread; ++j) kv = fmaf(sreg[j], s_k[t][i0 + j], kv);
+      s_part[warp][lane] = kv;
+      __syncthreads();
+      if (warp == 0) {
+        s_ks[t][lane] = (s_part[0][lane] + s_part[1][lane]) + (s_part[2][lane] + s_part[3][lane]);
+      }
+      __syncthreads();
+    }
+
+    for (int t = warp; t < len; t += 4) {
+      const float v = args.v[(std::size_t(p0 + t) * args.v_heads + h) * kV + d];
+      s_u[t][lane] = s_beta[t] * (v - s_expG[t] * s_ks[t][lane]);
+    }
+    __syncthreads();
+    for (int t = warp; t < len; t += 4) {
+      float ut = s_u[t][lane];
+      for (int j = 0; j < t; ++j) ut = fmaf(s_mat[t][j], s_u[j][lane], ut);
+      s_ks[t][lane] = ut;
+    }
+    __syncthreads();
+    for (int t = warp; t < len; t += 4) s_u[t][lane] = s_ks[t][lane];
+    __syncthreads();
+
+    for (int t = 0; t < len; ++t) {
+      float qv = 0.0f;
+#pragma unroll 4
+      for (int j = 0; j < kRowsPerThread; ++j) qv = fmaf(sreg[j], s_q[t][i0 + j], qv);
+      s_part[warp][lane] = qv;
+      __syncthreads();
+      if (warp == 0) {
+        s_ks[t][lane] = (s_part[0][lane] + s_part[1][lane]) + (s_part[2][lane] + s_part[3][lane]);
+      }
+      __syncthreads();
+    }
+    for (int idx = tid; idx < len * C; idx += kThreads) {
+      const int t = idx >> 5;
+      const int j = idx & 31;
+      float val = 0.0f;
+      if (j <= t) {
+        float dot = 0.0f;
+#pragma unroll 4
+        for (int m = 0; m < kK; ++m) dot = fmaf(s_q[t][m], s_k[j][m], dot);
+        val = expf(s_G[t] - s_G[j]) * dot;
+      }
+      s_mat[t][j] = val;
+    }
+    __syncthreads();
+
+    for (int t = warp; t < len; t += 4) {
+      float o = s_expG[t] * s_ks[t][lane];
+      for (int j = 0; j <= t; ++j) o = fmaf(s_mat[t][j], s_u[j][lane], o);
+      args.out[(std::size_t(p0 + t) * args.v_heads + h) * kV + d] = o;
+    }
+
+    const float G_last = s_G[len - 1];
+    const float dec_last = s_expG[len - 1];
+#pragma unroll
+    for (int j = 0; j < kRowsPerThread; ++j) sreg[j] *= dec_last;
+    for (int t = 0; t < len; ++t) {
+      const float u_dec = s_u[t][lane] * expf(G_last - s_G[t]);
+#pragma unroll 4
+      for (int j = 0; j < kRowsPerThread; ++j) sreg[j] = fmaf(s_k[t][i0 + j], u_dec, sreg[j]);
+    }
+    __syncthreads();
+  }
+
+#pragma unroll
+  for (int j = 0; j < kRowsPerThread; ++j) s_head[std::size_t(i0 + j) * kV] = sreg[j];
+}
+
 // ---- the per-position passes around the recurrence ---- verbatim from kernels/gdn/{conv,gates}.cu, one
 // position at a time inside the block, so row t of the batched call is the single-token kernel's output.
 
@@ -416,9 +578,18 @@ cudaError_t gdn_recurrent_chunk(const GdnStepsArgs& args, cudaStream_t stream) {
     return cudaErrorInvalidValue;
   }
   if (args.n < 1 || args.n > GDN_CHUNK_MAX) return cudaErrorInvalidValue;
-  // Shape27 runs 48 value heads, Shape9/4 run 32, the GDN-split card runs 24 (+8 key heads).
   if (args.v_heads != 32 && args.v_heads != 48 && args.v_heads != 24) return cudaErrorInvalidValue;
+  static const bool use_wy = [] {
+    const char* e = std::getenv("QWEN38_GDN_WY");
+    return e && e[0] == '1';
+  }();
   const dim3 grid(args.v_heads, kColGroups);
+  if (use_wy && args.n >= 32) {
+    if (args.v_heads == 48) gdn_chunk_wy_kernel<48><<<grid, kThreads, 0, stream>>>(args);
+    else if (args.v_heads == 24) gdn_chunk_wy_kernel<24, 8><<<grid, kThreads, 0, stream>>>(args);
+    else gdn_chunk_wy_kernel<32><<<grid, kThreads, 0, stream>>>(args);
+    return cudaGetLastError();
+  }
   if (args.v_heads == 48) gdn_chunk_kernel<48><<<grid, kThreads, 0, stream>>>(args);
   else if (args.v_heads == 24) gdn_chunk_kernel<24, 8><<<grid, kThreads, 0, stream>>>(args);
   else gdn_chunk_kernel<32><<<grid, kThreads, 0, stream>>>(args);
