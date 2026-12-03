@@ -6,17 +6,29 @@ A claim older than ~15 minutes with no matching fresh write is stale — delete 
 This file is a whiteboard, not a ledger.
 
 ```
-## agent: qwen35moe-chunk512-remtest   since: 2026-12-03T~now
-claim:   native/src/arch/qwen35moe/model/decoder.h (kPrefillRows 256->512, MEASUREMENT-ONLY, reverted at end)
-         knowledge/lean-agent-flow/IN_FLIGHT.md
-purpose: re-test audit item (B) — chunk 512/1024 pp tok/s in LAYER mode + fp8-dense, the
-         config the 20261129 §10 null (ep, pre-fp8, kPrefillRows/Chunk 512=106.52s vs 256=104.60s
-         at 251k) never covered. Sweep chunk 256/512/1024 x {32768,258048} x {fp8 off,on},
-         3 runs/cell, spread; ids parity (both arms) @32768 on the winning cell.
-aware:   qwen35moe-p1-remnant live (prefill_flash.cu, default-off) — shares model_qwen35moe_bench
-         build; I build only when no ob-lay build is active and revert decoder.h before release.
-         fp8 ON breaks chunk-vs-token ids @4096 by one near-tie (p5a ruling) — reportable, not fatal.
-gpu-window: ~30-45 min per-run flock (control + 512 + maybe 1024 sweep), llama-swap outranks.
+## agent: qwen35moe-ludicrous   since: 2026-12-03T17:00Z
+writing: native/src/arch/qwen35moe/kernels/attn/{prefill_flash.h,prefill_flash.cu,attn_mma.cuh}
+         native/tests/kernels/test_qwen35moe_prefill_attn.cpp
+         knowledge/lean-agent-flow/{IN_FLIGHT.md,PROGRESS.md}
+next:    Step 1: fast prefill flash-attention (f16 pre-dequant scratch + 4-warp occ-2 + Q-in-reg +
+         cp.async nstages=2 + swizzled ldmatrix/trans + HMMA.F16 vs F32), FP64 oracle gate + supra bench.
+         Step 2: True Megatron TP (80x 2048 ring, GDN OutputHead, full-attn head split, MoE col+row split
+         fused with shared, vocab-split lm_head, chunk-512, bf16 prefill wire, dual-card CUDA graphs).
+         Step 3: MTP spec on Megatron TP + MMA verify attn + adaptive-starvation fix.
+         Step 4: 2-GPU pipelined layer-split prefill.
+aware:   lfm3/qwen38/inkling/nemotron foreign; GPU per-run only via /tmp/gpu-run.sh; llama-swap outranks.
+gpu-window: short per-run kernel gates & benches (~10-60s each), FIFO.
+```
+
+```
+## agent: qwen35moe-chunk512-remtest   released 2026-12-03 ~18:30Z
+DONE. Audit item (B) = REAL GAIN. Layer mode: chunk 512 vs 256 -> pp +6.4% @258048 / +16% @32768 (f16),
++7.4% / +19% (fp8); 512+fp8 = 3264 tok/s @258048 (+10.2% over today's 2962 control). Decode unchanged
+(103/173). ids "PASS identical" vs token arm @4096/16384 (512 f16 & fp8). Chunk 1024 NOT reachable:
+prefill GEMM "invalid argument" at M=1024 (kernel cap, not VRAM). Ceiling bump kPrefillRows 256->1024 was
+MEASUREMENT-ONLY, REVERTED (workspace + supra, bench rebuilt at 256); no engine commit — a ship needs the
+owner to raise the ceiling to 512 + flip default chunk (serving-profile + capacity decision). Logs:
+supra ~/keep/chunk512/ (timing+parity, RESULTS.md). GPU released, tree clean.
 ```
 
 ```
@@ -187,10 +199,8 @@ R-20261203-02 landed. 1 KILL, 3 KILL, 2 REWORK. No GPU, no engine edits.
 ```
 
 ```
-## agent: inkling-decode-accept   since: 2026-12-03
-writing: native/src/arch/inkling/model/drafter.{h,cpp}   (only after the probe implicates context rows)
-         /home/tisaak/inkling-bar/{ctx8k_same,ctx250k_same}.txt on supra
-next:    same-suffix acceptance probe: identical 4 KB tail at 8k vs 250k, tokens/verify.
-aware:   qwen38 spec_depth holds supra. bar corpus + harness are qwen38-gdn-split's; reused read-only.
+## agent: inkling-decode-accept   released 2026-12-03
+R-20261203-03 + L-20261203-04. Acceptance is text (not depth); spec not bitwise-plain; decode at
+the memory wall. Lookup drafter landed env-gated, default off. Cards FREE.
 ```
 
