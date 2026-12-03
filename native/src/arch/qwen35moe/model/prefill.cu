@@ -62,6 +62,7 @@ bool prefill(Decoder& decoder, const int* ids, int n, int pos, const std::vector
     };
     std::unique_ptr<float, decltype(free_row)> prev_row(nullptr, free_row);
     std::unique_ptr<float, decltype(free_row)> token_rows(nullptr, free_row);
+    if (drafter) cudaSetDevice(decoder.primary_device());
     if (drafter) {
       float* p = nullptr;
       if (cudaMalloc(reinterpret_cast<void**>(&p),

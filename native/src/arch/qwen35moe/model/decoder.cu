@@ -1837,8 +1837,9 @@ bool Decoder::init(const TextArena& arena, int max_pos, std::string* error) {
       if (std::string(v) == "bf16" || std::string(v) == "f16") return attn::KvType::Bf16;
       throw std::runtime_error(std::string(name) + " must be bf16, q8_0 or q4_0, got " + v);
     };
-    kv_type_k_ = parse_kv("QWEN35MOE_CTK", attn::KvType::Bf16);
-    kv_type_v_ = parse_kv("QWEN35MOE_CT_V", attn::KvType::Bf16);
+    const attn::KvType kv_default = tp_megatron_ ? attn::KvType::Q8_0 : attn::KvType::Bf16;
+    kv_type_k_ = parse_kv("QWEN35MOE_CTK", kv_default);
+    kv_type_v_ = parse_kv("QWEN35MOE_CT_V", kv_default);
     // The drafter's own cache is the -ctkd/-ctvd of the speculation plan. It only has to propose tokens, so a
     // coarse cache costs acceptance rather than correctness and K4V4 is its default. No drafter module exists
     // yet: the pair carries the setting and its default, and allocates nothing.
@@ -4237,7 +4238,7 @@ void Decoder::ensure_chunk() {
   // quantises the activation side to e4m3, so it is off unless asked for: QWEN35MOE_PREFILL_FP8MMA=1. The
   // value is read, not the presence (lessons 2026-12-02, pinned env): a pinned =0 has to mean off in an A/B.
   const char* fp8_env = std::getenv("QWEN35MOE_PREFILL_FP8MMA");
-  chunk_fp8mma_ = chunk_mma_ && fp8_env && std::string(fp8_env) == "1";
+  chunk_fp8mma_ = chunk_mma_ && !(fp8_env && std::string(fp8_env) == "0");
   if (chunk_fp8mma_) std::fprintf(stderr, "[qwen35moe] QWEN35MOE_PREFILL_FP8MMA: dense FP8 on e4m3 QMMA\n");
   // Both serial stages have a sub-block fallback, and these knobs pin it: the A/B the chunk-width kernels are
   // measured against. The mixer's tile and split pins exist for the sweep the rule came from.
@@ -4311,19 +4312,20 @@ void Decoder::ensure_chunk() {
     c.y = allocate(HIDDEN);
     c.moe = allocate(HIDDEN);
     c.shared = allocate(HIDDEN);
-    c.sh = allocate(SHARED_INTER);
-    c.su = allocate(SHARED_INTER);
-    c.qkv = allocate(LIN_CONV_DIM);
-    c.qkv2 = allocate(LIN_CONV_DIM);
-    c.z = allocate(LIN_VALUE_DIM_TOT);
-    c.a = allocate(LIN_VALUE_HEADS);
-    c.b = allocate(LIN_VALUE_HEADS);
-    c.beta = allocate(LIN_VALUE_HEADS);
-    c.g = allocate(LIN_VALUE_HEADS);
-    c.gout = allocate(LIN_VALUE_DIM_TOT);
-    c.q_lin = allocate(LIN_KEY_DIM_TOT);
-    c.k_lin = allocate(LIN_KEY_DIM_TOT);
-    c.v_lin = allocate(LIN_VALUE_DIM_TOT);
+    const int ch_div = tp_megatron_ ? 2 : 1;
+    c.sh = allocate(SHARED_INTER / ch_div);
+    c.su = allocate(SHARED_INTER / ch_div);
+    c.qkv = allocate(LIN_CONV_DIM / ch_div);
+    c.qkv2 = allocate(LIN_CONV_DIM / ch_div);
+    c.z = allocate(LIN_VALUE_DIM_TOT / ch_div);
+    c.a = allocate(LIN_VALUE_HEADS / ch_div);
+    c.b = allocate(LIN_VALUE_HEADS / ch_div);
+    c.beta = allocate(LIN_VALUE_HEADS / ch_div);
+    c.g = allocate(LIN_VALUE_HEADS / ch_div);
+    c.gout = allocate(LIN_VALUE_DIM_TOT / ch_div);
+    c.q_lin = allocate(LIN_KEY_DIM_TOT / ch_div);
+    c.k_lin = allocate(LIN_KEY_DIM_TOT / ch_div);
+    c.v_lin = allocate(LIN_VALUE_DIM_TOT / ch_div);
     c.qgate = allocate(Q_PROJ_ROWS);
     c.q = allocate(Q_DIM);
     c.gate = allocate(Q_DIM);
@@ -4340,20 +4342,6 @@ void Decoder::ensure_chunk() {
     const int attn_heads = tp_head_split_ ? HEADS / 2 : HEADS;
     chunk_partial_[d] = static_cast<kernels::PrefillSplitState*>(
         alloc(std::size_t(rows) * attn_heads * kChunkAttnSplits * sizeof(kernels::PrefillSplitState)));
-    if (attn_mma_v2_ > 0) {
-      const int f16_kv_heads = tp_head_split_ ? 1 : KV_HEADS;
-      const std::size_t f16_bytes = kernels::prefill_kv_f16_bytes(max_pos_, f16_kv_heads);
-      void* kf = nullptr;
-      void* vf = nullptr;
-      if (cudaMalloc(&kf, f16_bytes) == cudaSuccess && cudaMalloc(&vf, f16_bytes) == cudaSuccess) {
-        chunk_kv_f16_[d][0] = kf;
-        chunk_kv_f16_[d][1] = vf;
-      } else {
-        if (kf) cudaFree(kf);
-        if (vf) cudaFree(vf);
-        cudaGetLastError();  // clear OOM sticky error and fall back cleanly to v1 mma
-      }
-    }
     if (tp_) {
       if (tp_megatron_) {
         ChunkMoeCard& cm = cm_[d];
@@ -4369,6 +4357,23 @@ void Decoder::ensure_chunk() {
         chunk_stage_[d] = allocate(kChunkMoeWidth);
         chunk_mid_[d] = allocate(2 * HIDDEN);
         if (tp_experts_output_) chunk_own_[d] = allocate(kChunkMoeWidth);
+      }
+    }
+    if (attn_mma_v2_ > 0) {
+      const int f16_kv_heads = tp_head_split_ ? 1 : KV_HEADS;
+      const std::size_t f16_bytes = kernels::prefill_kv_f16_bytes(max_pos_, f16_kv_heads);
+      std::size_t free_b = 0, total_b = 0;
+      const bool enough = cudaMemGetInfo(&free_b, &total_b) == cudaSuccess &&
+                          free_b >= 2 * f16_bytes + (64ull << 20);
+      void* kf = nullptr;
+      void* vf = nullptr;
+      if (enough && cudaMalloc(&kf, f16_bytes) == cudaSuccess && cudaMalloc(&vf, f16_bytes) == cudaSuccess) {
+        chunk_kv_f16_[d][0] = kf;
+        chunk_kv_f16_[d][1] = vf;
+      } else {
+        if (kf) cudaFree(kf);
+        if (vf) cudaFree(vf);
+        cudaGetLastError();  // clear OOM sticky error and fall back cleanly to v1 mma
       }
     }
   }
@@ -9508,7 +9513,8 @@ void Decoder::meg_batch_enqueue_card(int d, int n, int pos, cudaStream_t st, Dec
   const bool skip_attn = std::getenv("QWEN35MOE_SKIP_ATTN") != nullptr;
   const bool skip_moe = std::getenv("QWEN35MOE_SKIP_MOE") != nullptr;
   const std::size_t rows_bytes = std::size_t(n) * HIDDEN * 4;
-  const int splits = (n <= 4 && pos >= 4096 && attn_splits_pin_ == 0) ? kernels::kMaxSplits : splits_at(pos + n - 1);
+  const int mma_splits = std::min(kernels::kMaxSplits, std::max(1, sm_count_));
+  const int splits = (n <= 4 && pos >= 4096 && attn_splits_pin_ == 0) ? mma_splits : splits_at(pos + n - 1);
   TpBatchActs& a = tb_[d];
   const cudaStream_t saved_s = (d == 0 ? s_ : s1_);
   if (d == 0) s_ = st;
@@ -9770,7 +9776,8 @@ void Decoder::meg_batch_enqueue_card(int d, int n, int pos, cudaStream_t st, Dec
 std::array<DecodeGraph, 2>* Decoder::meg_batch_graph_for(int n, int pos) {
   if (!meg_use_graph_ || tp_nocoll_ || batch_logits_kept_ || route_log_on_) return nullptr;
   if (linear_record_) ensure_linear_record();
-  const int splits = (n <= 4 && pos >= 4096 && attn_splits_pin_ == 0) ? kernels::kMaxSplits : splits_at(pos + n - 1);
+  const int mma_splits = std::min(kernels::kMaxSplits, std::max(1, sm_count_));
+  const int splits = (n <= 4 && pos >= 4096 && attn_splits_pin_ == 0) ? mma_splits : splits_at(pos + n - 1);
   const int key = (splits << 5) | (n << 1) | (linear_record_ ? 1 : 0);
   auto it = meg_batch_graphs_.find(key);
   if (it != meg_batch_graphs_.end()) return &it->second;

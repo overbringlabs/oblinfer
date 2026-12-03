@@ -75,7 +75,7 @@ struct TextArena {
 std::uint64_t device_bandwidth(int cuda_device);
 
 bool upload_text_model(const std::filesystem::path& snapshot_dir, bool include_mtp, int experts_on_first,
-                       TextArena* out, std::string* error);
+                       TextArena* out, std::string* error, int primary_device = -1, int secondary_device = -1);
 
 void free_text_arena(TextArena* arena);
 

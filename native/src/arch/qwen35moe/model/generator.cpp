@@ -1,0 +1,588 @@
+// qwen35moe serving generator for ingine-serve (OpenAI-compatible / llama-swap).
+//
+// Default topology: True Megatron TP (`tp-megatron`, 80x 2048-float allreduces, chunk-512, prefill_flash_v2,
+// FP4 + FP8MMA prefill, dual-card CUDA graphs for decode and verify, tensor-core batch_verify_mma_kernel,
+// 2-card vocab-split Q4_0 MTP drafter with tensor-core kAttnMma attention).
+//
+// Multi-GPU selection:
+//   - Explicit `--device A --second-gpu B` pins primary=A (hosts MTP drafter), secondary=B.
+//   - Otherwise `QWEN35MOE_DEVICES=A,B` or automatic selection (picks GPU 1 as primary if it has >512 MiB
+//     more free VRAM than GPU 0 — e.g. turbo's clean GPU 1 + desktop GPU 0 topology; equal cards keep 0,1).
+//
+// Decoding modes:
+//   - Greedy (temperature <= 0) with `--spec`: streaming adaptive MTP speculative decoding via MtpDrafter +
+//     graphed Megatron verify + GDN prefix replay.
+//   - Greedy without `--spec`: dual-card graphed plain decode (`Decoder::step`).
+//   - Sampling (temperature > 0): top_k / top_p / temperature sampling over `Decoder::logits()` on graphed
+//     plain decode so OpenAI/llama-swap requests with arbitrary sampling params always succeed.
+//
+// Cross-turn KV/GDN prefix reuse: Extend (prompt extends live state), Checkpoint (prompt shares prefix past
+// last prefill boundary via save_anchor_gdn/restore_anchor_gdn), or None (reset_linear_state + cold prefill).
+#include "ingine/generator.h"
+
+#include "arch/qwen35moe/model/decoder.h"
+#include "arch/qwen35moe/model/model_data.h"
+#include "arch/qwen35moe/model/mtp.h"
+#include "arch/qwen35moe/model/prefill.h"
+#include "arch/qwen35moe/model/uploader.h"
+
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <limits>
+#include <memory>
+#include <numeric>
+#include <random>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace ingine::model {
+namespace qwen = ingine::arch::qwen35moe;
+
+namespace {
+
+const void* arena_tensor_on(const qwen::TextArena& arena, const char* name, int span) {
+  for (const qwen::PlacedTensor& t : arena.placed) {
+    if (t.span == span && t.name == name) {
+      return static_cast<const std::byte*>(arena.spans[std::size_t(t.span)].device) + t.offset;
+    }
+  }
+  return nullptr;
+}
+
+float arena_scalar_on(const qwen::TextArena& arena, const char* name, int span) {
+  const void* at = arena_tensor_on(arena, name, span);
+  float v = 1.0f;
+  if (at) {
+    cudaSetDevice(arena.spans[std::size_t(span)].cuda_device);
+    cudaMemcpy(&v, at, sizeof(float), cudaMemcpyDeviceToHost);
+  }
+  return v;
+}
+
+qwen::MtpTrunkHead build_trunk_head(const qwen::TextArena& arena) {
+  qwen::MtpTrunkHead head;
+  head.embed_tokens =
+      static_cast<const __nv_bfloat16*>(arena_tensor_on(arena, "model.language_model.embed_tokens.weight", 0));
+  head.head_w = static_cast<const std::uint8_t*>(arena_tensor_on(arena, "lm_head.weight", 0));
+  head.head_scales = static_cast<const std::uint8_t*>(arena_tensor_on(arena, "lm_head.weight_scale", 0));
+  head.head_scale = arena_scalar_on(arena, "lm_head.weight_scale_2", 0);
+  if (arena.mode == qwen::PlacementMode::TensorParallelMegatron && arena.spans.size() >= 2) {
+    for (const qwen::PlacedTensor& t : arena.placed) {
+      if (t.name == "lm_head.weight") {
+        const int rows = int(t.bytes / (qwen::HIDDEN / 2));
+        if (t.span == 0) {
+          head.head_rows = rows;
+        } else if (t.span == 1) {
+          head.peer_device = arena.spans[1].cuda_device;
+          head.peer_head_w = static_cast<const std::uint8_t*>(arena.spans[1].device) + t.offset;
+          head.peer_head_rows = rows;
+        }
+      } else if (t.name == "lm_head.weight_scale" && t.span == 1) {
+        head.peer_head_scales = static_cast<const std::uint8_t*>(arena.spans[1].device) + t.offset;
+      }
+    }
+  }
+  return head;
+}
+
+int argmax_host(const float* logits, int n) {
+  int best = 0;
+  float best_v = logits[0];
+  for (int i = 1; i < n; ++i) {
+    if (logits[i] > best_v) {
+      best_v = logits[i];
+      best = i;
+    }
+  }
+  return best;
+}
+
+int sample_logits(const float* logits, int vocab, const Sampling& s, std::mt19937_64& rng) {
+  if (s.temperature <= 1e-5f) return argmax_host(logits, vocab);
+  const float inv_t = 1.0f / s.temperature;
+  const int k = (s.top_k > 0 && s.top_k < vocab) ? s.top_k : vocab;
+  // Partial sort indices when top_k is small (typical k=20..100) to avoid sorting all 248,320 logits.
+  std::vector<std::pair<float, int>> cand;
+  if (k < vocab) {
+    // Fast threshold pre-filter: find max first, keep top-k via nth_element on a small pass or min-heap.
+    cand.reserve(std::size_t(k));
+    auto cmp = [](const std::pair<float, int>& a, const std::pair<float, int>& b) { return a.first > b.first; };
+    for (int i = 0; i < vocab; ++i) {
+      const float v = logits[i];
+      if (int(cand.size()) < k) {
+        cand.emplace_back(v, i);
+        if (int(cand.size()) == k) std::make_heap(cand.begin(), cand.end(), cmp);
+      } else if (v > cand.front().first) {
+        std::pop_heap(cand.begin(), cand.end(), cmp);
+        cand.back() = {v, i};
+        std::push_heap(cand.begin(), cand.end(), cmp);
+      }
+    }
+    std::sort(cand.begin(), cand.end(),
+              [](const std::pair<float, int>& a, const std::pair<float, int>& b) { return a.first > b.first; });
+  } else {
+    float max_v = -std::numeric_limits<float>::infinity();
+    for (int i = 0; i < vocab; ++i) max_v = std::max(max_v, logits[i]);
+    const float cutoff = max_v - 18.0f * s.temperature;  // exp(-18) < 2e-8
+    for (int i = 0; i < vocab; ++i) {
+      if (logits[i] >= cutoff) cand.emplace_back(logits[i], i);
+    }
+    std::sort(cand.begin(), cand.end(),
+              [](const std::pair<float, int>& a, const std::pair<float, int>& b) { return a.first > b.first; });
+  }
+  if (cand.empty()) return argmax_host(logits, vocab);
+
+  const float max_l = cand.front().first;
+  std::vector<double> probs(cand.size());
+  double sum = 0.0;
+  for (std::size_t i = 0; i < cand.size(); ++i) {
+    probs[i] = std::exp(double((cand[i].first - max_l) * inv_t));
+    sum += probs[i];
+  }
+  if (sum <= 0.0) return cand.front().second;
+  for (double& p : probs) p /= sum;
+
+  std::size_t keep = probs.size();
+  if (s.top_p > 0.0f && s.top_p < 1.0f) {
+    double cum = 0.0;
+    keep = 0;
+    for (std::size_t i = 0; i < probs.size(); ++i) {
+      cum += probs[i];
+      ++keep;
+      if (cum >= double(s.top_p)) break;
+    }
+  }
+  double keep_sum = 0.0;
+  for (std::size_t i = 0; i < keep; ++i) keep_sum += probs[i];
+  std::uniform_real_distribution<double> uni(0.0, keep_sum);
+  double r = uni(rng);
+  for (std::size_t i = 0; i < keep; ++i) {
+    r -= probs[i];
+    if (r <= 0.0) return cand[i].second;
+  }
+  return cand[keep - 1].second;
+}
+
+bool is_stop_token(int tok, std::span<const int32_t> stop_ids) {
+  return std::find(stop_ids.begin(), stop_ids.end(), int32_t(tok)) != stop_ids.end();
+}
+
+}  // namespace
+
+class Qwen35MoeGenerator final : public Generator {
+ public:
+  explicit Qwen35MoeGenerator(const RuntimeOptions& options) {
+    // Spin-ring TP kernels wait on a peer flag; eager module loading prevents lazy CUDA loader deadlocks.
+    setenv("CUDA_MODULE_LOADING", "EAGER", 1);
+
+    max_ctx_ = options.max_ctx > 0 ? options.max_ctx : qwen::MAX_POS;
+    if (!std::getenv("QWEN35MOE_MAXPOS")) {
+      setenv("QWEN35MOE_MAXPOS", std::to_string(max_ctx_).c_str(), 1);
+    }
+    if (options.prefill_chunk > 0 && !std::getenv("QWEN35MOE_PREFILL_CHUNK")) {
+      const int clamped = std::clamp(options.prefill_chunk, qwen::kernels::BATCH_MAX, qwen::Decoder::kPrefillRows);
+      setenv("QWEN35MOE_PREFILL_CHUNK", std::to_string(clamped).c_str(), 1);
+    }
+    if (options.kv_fp8 && !std::getenv("QWEN35MOE_CTK") && !std::getenv("QWEN35MOE_CT_V")) {
+      setenv("QWEN35MOE_CTK", "q8_0", 1);
+      setenv("QWEN35MOE_CT_V", "q8_0", 1);
+    }
+
+    const int primary_dev = options.second_gpu >= 0 ? options.device : -1;
+    const int secondary_dev = options.second_gpu;
+    const bool want_spec = options.spec || (std::getenv("QWEN35MOE_SPEC") && std::string(std::getenv("QWEN35MOE_SPEC")) != "0");
+
+    std::string error;
+    if (!qwen::upload_text_model(options.model_dir, /*include_mtp=*/false, -1, &arena_, &error, primary_dev,
+                                 secondary_dev)) {
+      throw std::runtime_error("qwen35moe upload: " + error);
+    }
+
+    dec_ = std::make_unique<qwen::Decoder>();
+    if (!dec_->init(arena_, max_ctx_, &error)) {
+      qwen::free_text_arena(&arena_);
+      throw std::runtime_error("qwen35moe decoder init: " + error);
+    }
+
+    if (want_spec) {
+      const qwen::MtpTrunkHead head = build_trunk_head(arena_);
+      if (head.embed_tokens && head.head_w && head.head_scales) {
+        dr_ = std::make_unique<qwen::MtpDrafter>();
+        const int dev0 = arena_.spans[0].cuda_device;
+        if (!dr_->init(options.model_dir, head, max_ctx_, qwen::kMtpKvDefault, dev0, &error)) {
+          std::fprintf(stderr, "ingine: qwen35moe MTP drafter init failed (%s) — serving plain\n", error.c_str());
+          std::fflush(stderr);
+          dr_.reset();
+        } else {
+          std::fprintf(stderr,
+                       "[qwen35moe] MTP drafter ready on GPU %d (%s cache, %.2f GB weights, %.3f GB cache at %d)\n",
+                       dev0, qwen::kernels::mtp_kv_type_name(dr_->kv_type()), double(dr_->weight_bytes()) / 1e9,
+                       double(dr_->cache_bytes()) / 1e9, max_ctx_);
+          std::fflush(stderr);
+        }
+      }
+    }
+
+    // Reserve a device row on dev0 for holding the trunk hidden state across prefill -> draft handoff.
+    cudaSetDevice(dec_->primary_device());
+    if (cudaMalloc(reinterpret_cast<void**>(&last_hidden_dev_), std::size_t(qwen::HIDDEN) * sizeof(float)) !=
+        cudaSuccess) {
+      dr_.reset();
+      dec_.reset();
+      qwen::free_text_arena(&arena_);
+      throw std::runtime_error("qwen35moe generator: hidden stash alloc failed");
+    }
+    model_id_ = options.model_dir.filename().string();
+    if (model_id_.empty()) model_id_ = "qwen3.6-35b-a3b-nvfp4";
+  }
+
+  ~Qwen35MoeGenerator() override {
+    if (last_hidden_dev_) {
+      if (dec_) cudaSetDevice(dec_->primary_device());
+      cudaFree(last_hidden_dev_);
+      last_hidden_dev_ = nullptr;
+    }
+    dr_.reset();
+    dec_.reset();
+    qwen::free_text_arena(&arena_);
+  }
+
+  std::string model_id() const override { return model_id_; }
+  int max_model_len() const override { return max_ctx_; }
+
+  GenerateStats generate(std::span<const int32_t> prompt, int max_new_tokens, const Sampling& sampling,
+                         std::span<const int32_t> stop_ids,
+                         const std::function<bool(std::span<const int32_t>)>& on_tokens) override {
+    GenerateStats st;
+    std::string error;
+    if (prompt.empty()) throw std::invalid_argument("qwen35moe generator: empty prompt");
+    if (int(prompt.size()) + 2 >= max_ctx_) {
+      throw std::invalid_argument("qwen35moe generator: prompt length " + std::to_string(prompt.size()) +
+                                  " exceeds context " + std::to_string(max_ctx_));
+    }
+    if (max_new_tokens <= 0) max_new_tokens = 1;
+    int budget = std::min(max_new_tokens, max_ctx_ - int(prompt.size()) - 2);
+    if (!sampling.forced.empty() && int(sampling.forced.size()) < budget) budget = int(sampling.forced.size());
+
+    // ---- cross-turn prefix reuse ----
+    const std::size_t cp = common_prefix(prompt);
+    int prefill_from = 0;
+    if (!live_ || cp == 0) {
+      cold_reset();
+      st.reuse = Reuse::None;
+    } else if (cp == live_len_ && prompt.size() > live_len_) {
+      st.reuse = Reuse::Extend;
+      prefill_from = int(cp);
+    } else if (checkpoint_valid_ && cp >= boundary_len_ && prompt.size() > boundary_len_) {
+      if (dec_->restore_anchor_gdn(&error)) {
+        st.reuse = Reuse::Checkpoint;
+        prefill_from = int(boundary_len_);
+      } else {
+        cold_reset();
+        st.reuse = Reuse::None;
+      }
+    } else {
+      cold_reset();
+      st.reuse = Reuse::None;
+    }
+    st.reused_tokens = prefill_from;
+
+    // ---- prefill ----
+    const auto t0 = std::chrono::steady_clock::now();
+    std::vector<int> suffix(prompt.size() - std::size_t(prefill_from));
+    for (std::size_t i = 0; i < suffix.size(); ++i) suffix[i] = int(prompt[std::size_t(prefill_from) + i]);
+    std::vector<float> last_logits;
+    if (!qwen::prefill_last(*dec_, suffix.data(), int(suffix.size()), prefill_from, &last_logits, &error, dr_.get())) {
+      live_ = false;
+      throw std::runtime_error("qwen35moe prefill: " + error);
+    }
+    // Save the last prefilled row's residual on dev0 for the first MTP draft.
+    const float* last_res =
+        int(suffix.size()) <= qwen::kernels::BATCH_MAX && prefill_from == 0
+            ? dec_->residual_dev()
+            : dec_->chunk_residual_dev((int(suffix.size()) - 1) % qwen::kPrefillChunk);
+    if (dec_->chunk_residual_dev(0) != nullptr && int(suffix.size()) > qwen::kernels::BATCH_MAX) {
+      // prefill_last's final chunk size:
+      const int chunk_w =
+          std::getenv("QWEN35MOE_PREFILL_CHUNK")
+              ? std::clamp(std::atoi(std::getenv("QWEN35MOE_PREFILL_CHUNK")), qwen::kernels::BATCH_MAX,
+                           qwen::Decoder::kPrefillRows)
+              : qwen::kPrefillChunk;
+      const int rem_after_head = (prefill_from == 0 && int(suffix.size()) > qwen::kernels::BATCH_MAX)
+                                     ? int(suffix.size()) - qwen::kernels::BATCH_MAX
+                                     : int(suffix.size());
+      const int last_rows = rem_after_head % chunk_w == 0 ? chunk_w : (rem_after_head % chunk_w);
+      last_res = dec_->chunk_residual_dev(last_rows - 1);
+    }
+    if (last_res) {
+      cudaSetDevice(dec_->primary_device());
+      cudaMemcpy(last_hidden_dev_, last_res, std::size_t(qwen::HIDDEN) * sizeof(float), cudaMemcpyDeviceToDevice);
+    }
+    st.prefill_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+
+    stream_.assign(prompt.begin(), prompt.end());
+    live_len_ = prompt.size();
+    boundary_len_ = prompt.size();
+    live_ = true;
+    checkpoint_valid_ = dec_->save_anchor_gdn(&error);
+    if (!checkpoint_valid_) error.clear();
+
+    // ---- first token from prefill logits ----
+    std::mt19937_64 rng(sampling.seed ? *sampling.seed : std::random_device{}());
+    const bool greedy = sampling.temperature <= 1e-5f;
+    int first_tok = !sampling.forced.empty()
+                        ? int(sampling.forced[0])
+                        : (greedy ? argmax_host(last_logits.data(), qwen::VOCAB)
+                                  : sample_logits(last_logits.data(), qwen::VOCAB, sampling, rng));
+
+    // ---- decode ----
+    const auto t1 = std::chrono::steady_clock::now();
+    int emitted = 0;
+    bool stopped = false;
+    if (dr_ && greedy && sampling.forced.empty() && last_res != nullptr) {
+      stopped = run_spec(first_tok, int(prompt.size()), budget, stop_ids, on_tokens, &st, &emitted, &error);
+    } else {
+      stopped = run_plain(first_tok, int(prompt.size()), budget, sampling, rng, stop_ids, on_tokens, &st, &emitted,
+                          &error);
+    }
+    st.decode_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count();
+    st.prompt_tokens = int(prompt.size());
+    st.generated_tokens = emitted;
+    if (!error.empty()) {
+      live_ = false;
+      throw std::runtime_error("qwen35moe generate: " + error);
+    }
+    if (stopped) {
+      // Mid-stream cancel or stop-token emitted before stepping it: keep boundary checkpoint valid for next turn.
+      live_ = checkpoint_valid_;
+    }
+    return st;
+  }
+
+ private:
+  std::size_t common_prefix(std::span<const int32_t> prompt) const {
+    const std::size_t n = std::min(live_len_, prompt.size());
+    std::size_t i = 0;
+    while (i < n && stream_[i] == prompt[i]) ++i;
+    return i;
+  }
+
+  void cold_reset() {
+    std::string error;
+    if (!dec_->reset_linear_state(&error)) throw std::runtime_error("qwen35moe reset: " + error);
+    live_len_ = 0;
+    boundary_len_ = 0;
+    checkpoint_valid_ = false;
+    stream_.clear();
+    live_ = false;
+  }
+
+  bool emit_tokens(std::span<const int32_t> toks, std::span<const int32_t> stop_ids,
+                   const std::function<bool(std::span<const int32_t>)>& on, int* emitted) {
+    if (toks.empty()) return false;
+    std::vector<int32_t> batch;
+    batch.reserve(toks.size());
+    bool hit_stop = false;
+    for (int32_t tok : toks) {
+      batch.push_back(tok);
+      stream_.push_back(tok);
+      ++*emitted;
+      if (is_stop_token(int(tok), stop_ids)) {
+        hit_stop = true;
+        break;
+      }
+    }
+    const bool keep_going = on(std::span<const int32_t>(batch));
+    return hit_stop || !keep_going;
+  }
+
+  bool run_plain(int first_tok, int pos, int budget, const Sampling& sampling, std::mt19937_64& rng,
+                 std::span<const int32_t> stop_ids, const std::function<bool(std::span<const int32_t>)>& on,
+                 GenerateStats* /*st*/, int* emitted, std::string* error) {
+    const bool greedy = sampling.temperature <= 1e-5f;
+    int32_t one = int32_t(first_tok);
+    if (emit_tokens(std::span<const int32_t>(&one, 1), stop_ids, on, emitted)) return true;
+
+    int tok = first_tok;
+    int p = pos;
+    while (*emitted < budget && p < max_ctx_ - 1) {
+      if (dr_ && greedy) {
+        // Keep drafter cache warm on plain steps if drafter is alive.
+        const float* h = (p == pos) ? last_hidden_dev_ : dec_->residual_dev();
+        if (h) dr_->fill_cache(&tok, h, 1, p, error);
+      }
+      int next_greedy = -1;
+      if (!dec_->step(tok, p, &next_greedy, error)) return true;
+      live_len_ = std::size_t(p + 1);
+      ++p;
+      if (!sampling.forced.empty() && *emitted < int(sampling.forced.size())) {
+        tok = int(sampling.forced[std::size_t(*emitted)]);
+      } else if (greedy) {
+        tok = next_greedy;
+      } else {
+        tok = sample_logits(dec_->logits().data(), qwen::VOCAB, sampling, rng);
+      }
+      one = int32_t(tok);
+      if (emit_tokens(std::span<const int32_t>(&one, 1), stop_ids, on, emitted)) return true;
+    }
+    return false;
+  }
+
+  bool run_spec(int first_tok, int pos, int budget, std::span<const int32_t> stop_ids,
+                const std::function<bool(std::span<const int32_t>)>& on, GenerateStats* st, int* emitted,
+                std::string* error) {
+    using clock = std::chrono::steady_clock;
+    auto ms = [](clock::time_point t0) {
+      return std::chrono::duration<double, std::milli>(clock::now() - t0).count();
+    };
+
+    int32_t one = int32_t(first_tok);
+    if (emit_tokens(std::span<const int32_t>(&one, 1), stop_ids, on, emitted)) return true;
+
+    dec_->record_linear_inputs(true);
+    qwen::SpecOptions opts;
+    opts.adaptive = true;
+    opts.default_drafts = 3;
+    opts.max_drafts = 5;  // caps graph capture fanout while hitting peak E/T at both 32k and 258k
+    qwen::SpecStats s = spec_history_;
+    int pending = first_tok;
+    const float* hidden = last_hidden_dev_;
+    int p = pos;
+    bool first_round = (s.plain_ema <= 0.0);
+
+    std::vector<int32_t> out_batch;
+    while (*emitted < budget && p < max_ctx_ - 2) {
+      const int remain = budget - *emitted;
+      const int room = max_ctx_ - 1 - p;
+      const int kmax = std::min({opts.max_drafts, qwen::kernels::BATCH_MAX - 1, room, remain});
+      const int k = first_round ? 0 : (hidden ? qwen::spec_detail::choose_drafts(s, opts, kmax) : 0);
+
+      if (k <= 0) {
+        if (hidden) {
+          if (!dr_->fill_cache(&pending, hidden, 1, p, error)) break;
+        }
+        const auto t0 = clock::now();
+        int next = -1;
+        if (!dec_->step(pending, p, &next, error)) break;
+        const double dt = ms(t0);
+        ++s.plain_steps;
+        ++s.consecutive_plain;
+        qwen::spec_detail::ema(&s.plain_ema, dt, 0.5);
+        live_len_ = std::size_t(p + 1);
+        ++p;
+        pending = next;
+        hidden = dec_->residual_dev();
+        first_round = false;
+        one = int32_t(next);
+        if (emit_tokens(std::span<const int32_t>(&one, 1), stop_ids, on, emitted)) {
+          dec_->record_linear_inputs(false);
+          spec_history_ = s;
+          return true;
+        }
+        continue;
+      }
+
+      std::vector<int> cand(std::size_t(k), -1);
+      const auto t_draft = clock::now();
+      if (!dr_->draft_auto(pending, hidden, k, p, cand.data(), error)) break;
+      const double draft_ms = ms(t_draft);
+      qwen::spec_detail::ema(&s.draft_ema, draft_ms / k, 0.4);
+
+      const auto t_ckpt = clock::now();
+      if (!dec_->checkpoint_gdn(error)) break;
+      const double ckpt_ms = ms(t_ckpt);
+
+      std::vector<int> ids(std::size_t(k + 1));
+      ids[0] = pending;
+      for (int i = 0; i < k; ++i) ids[std::size_t(i + 1)] = cand[std::size_t(i)];
+      std::vector<int> next(std::size_t(k + 1), -1);
+      const auto t_verify = clock::now();
+      if (!dec_->step_batch(ids.data(), k + 1, p, next.data(), error)) break;
+      const double verify_ms = ms(t_verify);
+
+      const double seen = verify_ms + ckpt_ms;
+      const int cnt = int(s.verify_seen[std::size_t(k + 1)]);
+      s.verify_ema[std::size_t(k + 1)] = cnt < 2 ? seen : (0.5 * s.verify_ema[std::size_t(k + 1)] + 0.5 * seen);
+      if (cnt < 2) s.verify_seen[std::size_t(k + 1)] = char(cnt + 1);
+
+      int accepted = 0;
+      while (accepted < k && cand[std::size_t(accepted)] == next[std::size_t(accepted)]) ++accepted;
+      st->spec_rounds += 1;
+      st->spec_drafted += k;
+      st->spec_accepted += accepted;
+      ++s.rounds;
+      s.consecutive_plain = 0;
+      for (int i = 0; i < k; ++i) {
+        if (i > accepted) break;
+        ++s.candidate_samples[std::size_t(i)];
+        if (i < accepted) ++s.candidate_hits[std::size_t(i)];
+        const double hit = i < accepted ? 1.0 : 0.0;
+        s.alpha_ema[std::size_t(i)] =
+            s.candidate_samples[std::size_t(i)] == 1 ? hit : (0.85 * s.alpha_ema[std::size_t(i)] + 0.15 * hit);
+      }
+
+      const float* row = dec_->batch_residual_dev(accepted);
+      if (accepted == k && row) {
+        const float* before = dec_->batch_residual_dev(k - 1);
+        if (before) {
+          int row_tok = cand[std::size_t(k - 1)];
+          if (!dr_->fill_cache(&row_tok, before, 1, p + k, error)) break;
+        }
+      }
+      if (accepted < k) {
+        const auto t_roll = clock::now();
+        if (!dec_->replay_linear_prefix(accepted + 1, error)) break;
+        qwen::spec_detail::ema(&s.rollback_ema, ms(t_roll), 0.4);
+      }
+
+      out_batch.clear();
+      for (int i = 0; i < accepted && *emitted + int(out_batch.size()) < budget; ++i) {
+        out_batch.push_back(int32_t(cand[std::size_t(i)]));
+      }
+      if (*emitted + int(out_batch.size()) < budget) {
+        out_batch.push_back(int32_t(next[std::size_t(accepted)]));
+      }
+      p += accepted + 1;
+      live_len_ = std::size_t(p);
+      pending = next[std::size_t(accepted)];
+      hidden = row;
+      first_round = false;
+
+      if (emit_tokens(std::span<const int32_t>(out_batch), stop_ids, on, emitted)) {
+        dec_->record_linear_inputs(false);
+        spec_history_ = s;
+        return true;
+      }
+    }
+
+    dec_->record_linear_inputs(false);
+    spec_history_ = s;
+    return !error->empty();
+  }
+
+  qwen::TextArena arena_;
+  std::unique_ptr<qwen::Decoder> dec_;
+  std::unique_ptr<qwen::MtpDrafter> dr_;
+  float* last_hidden_dev_ = nullptr;
+  int max_ctx_ = qwen::MAX_POS;
+  std::string model_id_;
+  std::vector<int32_t> stream_;
+  std::size_t live_len_ = 0;
+  std::size_t boundary_len_ = 0;
+  bool live_ = false;
+  bool checkpoint_valid_ = false;
+  qwen::SpecStats spec_history_;
+};
+
+std::unique_ptr<Generator> make_generator(const RuntimeOptions& options) {
+  return std::make_unique<Qwen35MoeGenerator>(options);
+}
+
+}  // namespace ingine::model

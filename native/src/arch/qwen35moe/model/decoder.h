@@ -44,6 +44,7 @@ class Decoder {
 
   // `max_pos` bounds both the KV caches and the positions the router may see.
   bool init(const TextArena& arena, int max_pos, std::string* error);
+  int primary_device() const { return dev0_; }
 
   // Runs one token at `pos` (0-based, strictly increasing) and writes the greedy next token.
   bool step(int token, int pos, int* next_token, std::string* error);

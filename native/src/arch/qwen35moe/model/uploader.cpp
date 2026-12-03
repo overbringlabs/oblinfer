@@ -76,6 +76,53 @@ std::uint64_t capacity_reserve(int device) {
   return mib > 0 ? std::uint64_t(mib) << 20 : 0;
 }
 
+
+// Selects the two CUDA device indices [span 0 (primary, hosts MTP drafter), span 1 (secondary)].
+// Priority: explicit arguments -> QWEN35MOE_DEVICES=a,b -> auto (pick GPU 1 first if it has >512 MiB
+// more free VRAM than GPU 0, which matches turbo's desktop GPU 0 + clean GPU 1 topology).
+bool resolve_device_pair(int primary, int secondary, int devs[2], std::string* error) {
+  int count = 0;
+  if (cudaGetDeviceCount(&count) != cudaSuccess || count < 2) {
+    if (error) *error = "qwen35moe requires at least 2 CUDA devices (got " + std::to_string(count) + ")";
+    return false;
+  }
+  if (primary >= 0 && secondary >= 0) {
+    if (primary >= count || secondary >= count || primary == secondary) {
+      if (error) *error = "invalid device pair (" + std::to_string(primary) + ", " + std::to_string(secondary) + ")";
+      return false;
+    }
+    devs[0] = primary;
+    devs[1] = secondary;
+    return true;
+  }
+  if (const char* env = std::getenv("QWEN35MOE_DEVICES"); env && *env) {
+    int a = -1, b = -1;
+    if (std::sscanf(env, "%d,%d", &a, &b) == 2 && a >= 0 && b >= 0 && a < count && b < count && a != b) {
+      devs[0] = a;
+      devs[1] = b;
+      return true;
+    }
+    if (error) *error = std::string("QWEN35MOE_DEVICES: expected 'a,b' distinct valid device ids, got ") + env;
+    return false;
+  }
+  devs[0] = 0;
+  devs[1] = 1;
+  std::size_t free0 = 0, total0 = 0, free1 = 0, total1 = 0;
+  if (cudaSetDevice(0) == cudaSuccess && cudaMemGetInfo(&free0, &total0) == cudaSuccess &&
+      cudaSetDevice(1) == cudaSuccess && cudaMemGetInfo(&free1, &total1) == cudaSuccess) {
+    constexpr std::size_t kDesktopDelta = 512ull << 20;
+    if (free1 > free0 + kDesktopDelta) {
+      devs[0] = 1;
+      devs[1] = 0;
+      std::fprintf(stderr,
+                   "[qwen35moe] auto-selected primary GPU 1 (%zu MiB free) over GPU 0 (%zu MiB free)\n",
+                   free1 >> 20, free0 >> 20);
+      std::fflush(stderr);
+    }
+  }
+  cudaSetDevice(devs[0]);
+  return true;
+}
 // Theoretical read bandwidth of `device` in bytes/s: the driver's peak memory clock (kHz) times the bus width,
 // two transfers per clock. Zero when the driver reports neither, which sends the split back to free memory.
 }  // namespace
@@ -119,46 +166,63 @@ bool plane_shape(const SafetensorsRef& ref, const TensorSplit& split, PlaneShape
 // slice of every row, so its source rows are staged through pinned memory once and each span takes its own
 // columns with one pitched copy per run.
 static bool upload_tensor_parallel(const SafetensorsModel& model, const PlacementPlan& plan, bool include_mtp,
-                                   TextArena* out, std::string* error) {
+                                   const int devs[2], TextArena* out, std::string* error) {
   auto fail = [&](const std::string& what) {
     if (error) *error = what;
     return false;
   };
   const auto started = std::chrono::steady_clock::now();
 
-  // Preflight the spans the way the expert-split fit does for its own layout. A tensor-parallel span holds its
-  // mirrored dense planes plus its half of the experts, and then the decoder asks it for the cache and its
-  // workspace; without this the shortfall shows up as a raw cudaMalloc failure here or an out-of-memory in
-  // decoder init, with nothing said about which knob buys the room.
+  // Preflight the spans against free VRAM. For tp-megatron, default KV is Q8_0 (instead of BF16 which cannot
+  // fit 258k on 2x16 GB), degrading cleanly to Q4_0 if a desktop GPU leaves too little headroom.
   {
-    const CacheType fit_k = capacity_request("QWEN35MOE_CTK");
-    const CacheType fit_v = capacity_request("QWEN35MOE_CT_V");
-    const std::uint64_t kv_total = capacity_kv_bytes(fit_k, fit_v, capacity_max_pos());
-    const std::uint64_t kv_first = capacity_kv_bytes_on_span(kv_total, 0);
-    for (int d = 0; d < 2; ++d) {
-      if (cudaSetDevice(d) != cudaSuccess) return fail("cudaSetDevice failed");
-      std::size_t free_b = 0, total_b = 0;
-      if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
-        return fail("cannot query the free memory of device " + std::to_string(d));
+    const bool meg = plan.mode == PlacementMode::TensorParallelMegatron;
+    const bool explicit_kv = std::getenv("QWEN35MOE_CTK") != nullptr || std::getenv("QWEN35MOE_CT_V") != nullptr;
+    CacheType fit_k = explicit_kv ? capacity_request("QWEN35MOE_CTK") : (meg ? CacheType::Q8_0 : CacheType::Bf16);
+    CacheType fit_v = explicit_kv ? capacity_request("QWEN35MOE_CT_V") : (meg ? CacheType::Q8_0 : CacheType::Bf16);
+    const bool even_kv =
+        plan.mode == PlacementMode::LayerParallel || plan.mode == PlacementMode::TensorParallelMegatron;
+    auto fits_with = [&](CacheType tk, CacheType tv, int* fail_span, std::uint64_t* need_out,
+                         std::uint64_t* free_out, std::uint64_t* kv_out) -> bool {
+      const std::uint64_t kv_total = capacity_kv_bytes(tk, tv, capacity_max_pos());
+      const std::uint64_t kv_first = capacity_kv_bytes_on_span(kv_total, 0);
+      for (int d = 0; d < 2; ++d) {
+        if (cudaSetDevice(devs[d]) != cudaSuccess) return false;
+        std::size_t free_b = 0, total_b = 0;
+        if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) return false;
+        const std::uint64_t kv_here = even_kv ? kv_total / 2 : (d == 0 ? kv_first : kv_total - kv_first);
+        const std::uint64_t need = std::max<std::uint64_t>(plan.total_bytes_span[std::size_t(d)], 1) +
+                                   kWorkspaceBytes + kv_here + capacity_reserve(devs[d]);
+        if (need > std::uint64_t(free_b)) {
+          *fail_span = d;
+          *need_out = need;
+          *free_out = std::uint64_t(free_b);
+          *kv_out = kv_here;
+          return false;
+        }
       }
-      // Under the layer split each span holds half the trunk's layers, so it holds half the cache: a full range
-      // for its five full-attention layers, not a band of every layer's range.
-      const bool even_kv =
-          plan.mode == PlacementMode::LayerParallel || plan.mode == PlacementMode::TensorParallelMegatron;
-      const std::uint64_t kv_here = even_kv ? kv_total / 2 : (d == 0 ? kv_first : kv_total - kv_first);
-      const std::uint64_t need = std::max<std::uint64_t>(plan.total_bytes_span[std::size_t(d)], 1) +
-                                 kWorkspaceBytes + kv_here + capacity_reserve(d);
-      if (need > std::uint64_t(free_b)) {
-        return fail("the tensor-parallel layout does not fit device " + std::to_string(d) + ": it needs " +
+      return true;
+    };
+    int fail_span = 0;
+    std::uint64_t need = 0, free_b = 0, kv_here = 0;
+    if (!fits_with(fit_k, fit_v, &fail_span, &need, &free_b, &kv_here)) {
+      if (meg && !explicit_kv && fit_k == CacheType::Q8_0 &&
+          fits_with(CacheType::Q4_0, CacheType::Q4_0, &fail_span, &need, &free_b, &kv_here)) {
+        fit_k = CacheType::Q4_0;
+        fit_v = CacheType::Q4_0;
+        setenv("QWEN35MOE_CTK", "q4_0", 1);
+        setenv("QWEN35MOE_CT_V", "q4_0", 1);
+        std::fprintf(stderr,
+                     "[qwen35moe] capacity: degraded tp-megatron KV to q4_0 to fit desktop/tight GPU at %llu positions\n",
+                     static_cast<unsigned long long>(capacity_max_pos()));
+      } else {
+        return fail("the tensor-parallel layout does not fit device " + std::to_string(devs[fail_span]) + ": it needs " +
                     std::to_string(need >> 20) + " MiB, the card has " + std::to_string(free_b >> 20) +
-                    " MiB free (weights " + std::to_string(plan.total_bytes_span[std::size_t(d)] >> 20) +
-                    ", cache " + std::to_string((plan.mode == PlacementMode::LayerParallel
-                                                    ? kv_total / 2
-                                                    : (d == 0 ? kv_first : kv_total - kv_first)) >> 20) +
-                    " MiB at " +
-                    std::to_string(capacity_max_pos()) +
-                    " positions, workspace " + std::to_string(kWorkspaceBytes >> 20) +
-                    " MiB); the expert split (QWEN35MOE_SPLIT_MODE=ep) or a smaller -c is what fits here");
+                    " MiB free (weights " + std::to_string(plan.total_bytes_span[std::size_t(fail_span)] >> 20) +
+                    ", cache " + std::to_string(kv_here >> 20) + " MiB at " +
+                    std::to_string(capacity_max_pos()) + " positions, workspace " +
+                    std::to_string(kWorkspaceBytes >> 20) +
+                    " MiB); try QWEN35MOE_CTK=q4_0 QWEN35MOE_CT_V=q4_0 or a smaller --max-ctx");
       }
     }
   }
@@ -168,16 +232,15 @@ static bool upload_tensor_parallel(const SafetensorsModel& model, const Placemen
   arena.mode = plan.mode;
   for (int d = 0; d < 2; ++d) {
     DeviceSpan span;
-    span.cuda_device = d;
+    span.cuda_device = devs[d];
     span.bytes = std::max<std::uint64_t>(plan.total_bytes_span[std::size_t(d)], 1);
-    if (cudaSetDevice(d) != cudaSuccess) return fail("cudaSetDevice failed");
+    if (cudaSetDevice(devs[d]) != cudaSuccess) return fail("cudaSetDevice failed");
     if (cudaMalloc(&span.device, span.bytes) != cudaSuccess) {
-      return fail("cudaMalloc of " + std::to_string(span.bytes >> 20) + " MiB on device " + std::to_string(d) +
-                  " failed");
+      return fail("cudaMalloc of " + std::to_string(span.bytes >> 20) + " MiB on device " +
+                  std::to_string(devs[d]) + " failed");
     }
     arena.spans.push_back(span);
   }
-
   std::vector<UploadRequest> requests[2];
   cudaStream_t streams[2] = {nullptr, nullptr};
   void* stage = nullptr;
@@ -243,7 +306,7 @@ static bool upload_tensor_parallel(const SafetensorsModel& model, const Placemen
       }
       if (streams[0] == nullptr) {
         for (int d = 0; d < 2; ++d) {
-          if (cudaSetDevice(d) != cudaSuccess) return fail("cudaSetDevice failed");
+          if (cudaSetDevice(devs[d]) != cudaSuccess) return fail("cudaSetDevice failed");
           if (cudaStreamCreateWithFlags(&streams[d], cudaStreamNonBlocking) != cudaSuccess) {
             return fail("gather stream creation failed");
           }
@@ -255,8 +318,7 @@ static bool upload_tensor_parallel(const SafetensorsModel& model, const Placemen
       const std::uint64_t n = std::min(per_run, shape.rows - row);
       ref.file->read_range(ref->offset + row * shape.row_bytes, n * shape.row_bytes, stage);
       for (int d = 0; d < 2; ++d) {
-        if (cudaSetDevice(d) != cudaSuccess) return fail("cudaSetDevice failed");
-        // Each span takes its own columns out of the staged row: span 1's plane starts at the column span 0 stops.
+        if (cudaSetDevice(devs[d]) != cudaSuccess) return fail("cudaSetDevice failed");
         const std::uint64_t first = shape.element_bytes * split.begin[std::size_t(d)];
         const cudaError_t status =
             cudaMemcpy2DAsync(base(d) + dst[d] + row * width[d], std::size_t(width[d]),
@@ -265,7 +327,7 @@ static bool upload_tensor_parallel(const SafetensorsModel& model, const Placemen
         if (status != cudaSuccess) return fail("gather copy of " + source + ": " + cudaGetErrorString(status));
       }
       for (int d = 0; d < 2; ++d) {
-        if (cudaSetDevice(d) != cudaSuccess) return fail("cudaSetDevice failed");
+        if (cudaSetDevice(devs[d]) != cudaSuccess) return fail("cudaSetDevice failed");
         if (cudaStreamSynchronize(streams[d]) != cudaSuccess) return fail("gather sync failed");
       }
       read_bytes += n * shape.row_bytes;
@@ -306,13 +368,13 @@ static bool upload_tensor_parallel(const SafetensorsModel& model, const Placemen
 
   for (int d = 0; d < 2; ++d) {
     if (requests[d].empty()) continue;
-    if (cudaSetDevice(d) != cudaSuccess) return fail("cudaSetDevice failed");
-    DeviceUploader uploader({}, d);
+    if (cudaSetDevice(devs[d]) != cudaSuccess) return fail("cudaSetDevice failed");
+    DeviceUploader uploader({}, devs[d]);
     uploader.upload(requests[d], nullptr);
   }
   if (streams[0] != nullptr) {
     for (int d = 0; d < 2; ++d) {
-      cudaSetDevice(d);
+      cudaSetDevice(devs[d]);
       cudaStreamDestroy(streams[d]);
     }
   }
@@ -360,7 +422,7 @@ std::string with_expert(const std::string& name, int expert) {
 }
 
 bool upload_text_model(const std::filesystem::path& snapshot_dir, bool include_mtp, int experts_on_first,
-                       TextArena* out, std::string* error) {
+                       TextArena* out, std::string* error, int primary_device, int secondary_device) {
   auto fail = [&](const std::string& what) {
     if (error) *error = what;
     return false;
@@ -392,19 +454,27 @@ bool upload_text_model(const std::filesystem::path& snapshot_dir, bool include_m
   // The default the parser gives an empty string: the expert split, per the 2026-11-30 ruling (prefill 106.4
   // ms/block against the mixed layout's 283.2 at 251k, and the only layout that fits a 32 GB pair with a desktop
   // on one card). The tensor-parallel names stay reachable.
-  PlacementMode mode = PlacementMode::ExpertParallel;
+  // Default placement is True Megatron TP (`tp-megatron`, 80x 2048-float rounds, unified pp + tg + MTP spec).
+  // Explicit QWEN35MOE_SPLIT_MODE=ep|tp|tp-in|tp-output|tp-megatron|layer overrides cleanly.
+  PlacementMode mode = PlacementMode::TensorParallelMegatron;
   if (const char* text = std::getenv("QWEN35MOE_SPLIT_MODE")) {
     const std::optional<PlacementMode> parsed = parse_placement_mode(text);
-    if (!parsed) return fail("QWEN35MOE_SPLIT_MODE: expected ep, tp, tp-in, tp-output or layer, got " + std::string(text));
+    if (!parsed) {
+      return fail("QWEN35MOE_SPLIT_MODE: expected ep, tp, tp-in, tp-output, tp-megatron or layer, got " +
+                  std::string(text));
+    }
     mode = *parsed;
   }
+
+  int devs[2] = {0, 1};
+  if (!resolve_device_pair(primary_device, secondary_device, devs, error)) return false;
 
   std::string plan_error;
   const auto planned = plan_placement(sizes, &plan_error, mode);
   if (!planned) return fail("placement: " + plan_error);
   const PlacementPlan& plan = *planned;
   if (mode != PlacementMode::ExpertParallel) {
-    return upload_tensor_parallel(*model, plan, include_mtp, out, error);
+    return upload_tensor_parallel(*model, plan, include_mtp, devs, out, error);
   }
 
   // Model area size: the planner lays the model slots out from 0, so the area ends at the last slot's end.
@@ -468,11 +538,11 @@ bool upload_text_model(const std::filesystem::path& snapshot_dir, bool include_m
     ci.weights_span[1] = mirror_probe;
     for (int d = 0; d < 2; ++d) {
       std::size_t free_b = 0, total_b = 0;
-      if (cudaSetDevice(d) != cudaSuccess || cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
-        return fail("cannot query the free memory of device " + std::to_string(d));
+      if (cudaSetDevice(devs[d]) != cudaSuccess || cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
+        return fail("cannot query the free memory of device " + std::to_string(devs[d]));
       }
       ci.free_span[d] = std::uint64_t(free_b);
-      ci.reserve_span[d] = capacity_reserve(d);
+      ci.reserve_span[d] = capacity_reserve(devs[d]);
     }
     const CapacityDecision dec = resolve_capacity(ci, capacity_request("QWEN35MOE_CTK"),
                                                   capacity_request("QWEN35MOE_CT_V"), capacity_max_pos());
@@ -502,15 +572,15 @@ bool upload_text_model(const std::filesystem::path& snapshot_dir, bool include_m
     fit.packed_bytes = packed_expert_bytes;
     for (int d = 0; d < kSpans; ++d) {
       std::size_t free_b = 0, total_b = 0;
-      if (cudaSetDevice(d) != cudaSuccess || cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
-        return fail("cannot query the free memory of device " + std::to_string(d));
+      if (cudaSetDevice(devs[d]) != cudaSuccess || cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
+        return fail("cannot query the free memory of device " + std::to_string(devs[d]));
       }
       const std::uint64_t reserve = kWorkspaceBytes + capacity_kv_bytes_on_span(decision_cache.kv_total, d) +
-                                    capacity_reserve(d);
+                                    capacity_reserve(devs[d]);
       const std::uint64_t weights = d == 0 ? model_bytes + dense_bytes : mirror_bytes;
       const std::uint64_t needed = weights + reserve;
       fit.room[d] = std::uint64_t(free_b) > needed ? std::uint64_t(free_b) - needed : 0;
-      fit.bandwidth[d] = device_bandwidth(d);
+      fit.bandwidth[d] = device_bandwidth(devs[d]);
     }
     decision = plan_expert_split(fit);
     if (!decision.fits) {
@@ -578,12 +648,12 @@ bool upload_text_model(const std::filesystem::path& snapshot_dir, bool include_m
   arena.split_policy.experts_on_first = split;
   for (int d = 0; d < kSpans; ++d) {
     DeviceSpan span;
-    span.cuda_device = d;
+    span.cuda_device = devs[d];
     span.bytes = std::max<std::uint64_t>(cursor[d], 1);  // both spans exist so span indices stay stable
-    if (cudaSetDevice(d) != cudaSuccess) return fail("cudaSetDevice failed");
+    if (cudaSetDevice(devs[d]) != cudaSuccess) return fail("cudaSetDevice failed");
     if (cudaMalloc(&span.device, span.bytes) != cudaSuccess) {
-      return fail("cudaMalloc of " + std::to_string(span.bytes >> 20) + " MiB on device " + std::to_string(d) +
-                  " failed");
+      return fail("cudaMalloc of " + std::to_string(span.bytes >> 20) + " MiB on device " +
+                  std::to_string(devs[d]) + " failed");
     }
     arena.spans.push_back(span);
   }
@@ -639,8 +709,8 @@ bool upload_text_model(const std::filesystem::path& snapshot_dir, bool include_m
   double seconds = 0;
   for (int d = 0; d < kSpans; ++d) {
     if (requests[d].empty()) continue;
-    if (cudaSetDevice(d) != cudaSuccess) return fail("cudaSetDevice failed");
-    DeviceUploader uploader({}, d);
+    if (cudaSetDevice(devs[d]) != cudaSuccess) return fail("cudaSetDevice failed");
+    DeviceUploader uploader({}, devs[d]);
     const UploadStats stats = uploader.upload(requests[d], nullptr);
     arena.tensors += int(requests[d].size());
     arena.uploaded_bytes += stats.bytes;

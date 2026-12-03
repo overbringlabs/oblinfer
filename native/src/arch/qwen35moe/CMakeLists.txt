@@ -122,6 +122,19 @@ ingine_cuda_target(qwen35moe_collective)
 target_include_directories(qwen35moe_collective PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(qwen35moe_collective PRIVATE qwen35moe_data CUDA::cudart)
 
+# Serving entry point (apps/serve binds ingine::model::make_generator): built only when this pack
+# is THE selected pack — one model library per server binary (INGINE_ARCH_PACK convention).
+if(INGINE_ARCH_PACK STREQUAL "qwen35moe")
+  add_library(ingine_model STATIC model/generator.cpp)
+  ingine_cuda_target(ingine_model)
+  target_include_directories(ingine_model PUBLIC ${CMAKE_CURRENT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/include)
+  target_link_libraries(ingine_model PUBLIC
+    qwen35moe_decoder qwen35moe_mtp qwen35moe_mtp_kernels qwen35moe_prefill qwen35moe_prefill_attn
+    qwen35moe_batch qwen35moe_moe qwen35moe_attn qwen35moe_uploader qwen35moe_placement
+    qwen35moe_capacity qwen35moe_names
+    ingine_core ingine_kernels_gdn ingine_kernels_quant ingine_kernels_dense_ops CUDA::cudart)
+endif()
+
 # Prefill-width full attention: a whole chunk of query rows (64..512) against the layer's cache in one pass,
 # causal inside the chunk, with the decode path's split-K combine for the widths that cannot fill the card on
 # query tiles alone. Standalone like the verify-width pack: nothing under model/ or kernels/moe includes it.

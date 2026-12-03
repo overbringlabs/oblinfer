@@ -343,8 +343,21 @@ std::vector<Delta> merge_deltas(const std::vector<Delta>& deltas) {
 // ---- ChatFormat -----------------------------------------------------------------------------------------------
 
 ChatFormat ChatFormat::load(const std::filesystem::path& model_dir) {
+  std::string tmpl_src;
+  const auto jinja_path = model_dir / "chat_template.jinja";
+  if (std::filesystem::exists(jinja_path)) {
+    tmpl_src = read_file(jinja_path);
+  } else {
+    const Json cfg = Json::parse(read_file(model_dir / "tokenizer_config.json"));
+    const Json* ct = get(cfg, "chat_template");
+    if (!ct || !ct->is_string()) {
+      throw std::runtime_error("cannot open " + jinja_path.string() +
+                               " and tokenizer_config.json has no string 'chat_template'");
+    }
+    tmpl_src = ct->get<std::string>();
+  }
   auto data = std::make_shared<detail::FormatData>(detail::FormatData{
-      Tokenizer::load(model_dir), JinjaTemplate(read_file(model_dir / "chat_template.jinja"))});
+      Tokenizer::load(model_dir), JinjaTemplate(tmpl_src)});
   const Tokenizer& tok = data->tokenizer;
   if (!has_special(tok, MESSAGE_MODEL)) {
     data->plain = true;
@@ -456,7 +469,7 @@ RenderedPrompt ChatFormat::render(const Json& messages, const Json& tools, const
   context["messages"] = std::move(msgs);
   context["tools"] = std::move(tool_schemas);
   context["documents"] = nullptr;
-  context["add_generation_prompt"] = false;
+  context["add_generation_prompt"] = data_->plain;
   context["reasoning_effort"] = effort;
 
   RenderedPrompt prompt;

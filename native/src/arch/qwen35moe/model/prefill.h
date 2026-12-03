@@ -27,7 +27,7 @@ class MtpDrafter;
 // Prompt rows one pass over the weights covers. QWEN35MOE_PREFILL_CHUNK overrides it, clamped to
 // [BATCH_MAX, Decoder::kPrefillRows]. 256 is where the grouped expert block pays: 128 x top-8 pairs
 // already reach every expert of a layer, so a wider chunk buys the dense side nothing and costs latency.
-inline constexpr int kPrefillChunk = 256;
+inline constexpr int kPrefillChunk = 512;
 
 // Ingests ids[0..n-1] at pos..pos+n-1. `logit_rows` are prompt row indices (0-based inside `ids`) whose logits
 // are wanted; `logits` receives them in the order given, VOCAB floats each, and is resized for that. An empty
