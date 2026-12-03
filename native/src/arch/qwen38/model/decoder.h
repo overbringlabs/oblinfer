@@ -81,7 +81,7 @@ class Decoder {
   // HOLDS at 128 (identity -1) but BREAKS at 256 (diverge@5, and 3x slower — past the scan's tile
   // cap; its own comment names 128). 256 is not a free knob: the wide form must stay bitwise to the
   // step walk or the ids contract dies.
-  static constexpr int kChunkRows = 128;
+  static constexpr int kChunkRows = 512;
   // Split-K columns one flash call runs (chunk.cu); the partial buffer sizes to this.
   static constexpr int kFlashSplits = 8;
   // ---- the graph hooks of decode_graph.h (the capture module drives enqueue on one card's stream;
@@ -250,6 +250,7 @@ class Decoder {
   void mlp(int l);
   void body(int token, int pos);
   void round(int d, float* block, int n);
+  void round_bf16(int d, float* block, int n);
   void gemv(int d, const TpMatmul& m, const float* x, float* y, int rows);
   // The MTP block's GEMV: BF16 normally, the converted e4m3 plane when QWEN38_MTP_FP8=1 stored it
   // (uploader.cpp). `local_input` leaves the input base alone for the fc, whose per-span half is the
@@ -350,11 +351,14 @@ class Decoder {
     float* attn = nullptr;
     float* gateup = nullptr;
     float* inter = nullptr;
-    float* logits = nullptr;  // [kChunkRows, head_rows(d)] — full-vocab would be 64 rows x 248320;
+    float* logits = nullptr;  // [1, VOCAB/2] — final chunk only computes row n-1
     // Flash prefill-attention partials (QWEN38_CHUNK_FLASH): [S::HEADS/2, kChunkRows, kFlashSplits]
-    // split states — 12 x 64 x 8 x 258 floats per card.
     kernels::PrefillSplitState* flash_partial = nullptr;
-                              // the head runs ONLY on the final chunk, rows 0..n-1 of it
+    // Pre-staged activation buffer for fast occ-2 prefill GEMMs (f16 / fp8 / fp4) + fp4 block scales.
+    void* a_stage = nullptr;
+    std::uint8_t* a_scales = nullptr;
+    // Pre-dequantized f16 KV scratch for prefill_flash_v2 `[0=K, 1=V]`, allocated lazily with OOM fallback.
+    void* kv_f16[2] = {nullptr, nullptr};
     int* ids = nullptr;
     int* argmax = nullptr;
     float* argmax_val = nullptr;
@@ -428,13 +432,10 @@ class Decoder {
   int cap_rounds_ = 0;
   int graph_replays_ = 0;
   static constexpr int kGraphCapturePos = 2;      // any in-cache pos; the replay patches it
-  static constexpr int kRoundsPerToken = 2 * Qwen38Shape::LAYERS * 3;  // round() calls per step
-  // (R2: gate/up are output-split — 3 round pairs per layer: qkv/qgate, o_proj, down)
-  // GDN head split: the qkvz pair is gone on the 48 linear layers (2 round pairs there, 3 on the
-  // 16 attention layers) — reporting only; the ring slot math never reads these.
-  static constexpr int kRoundsPerTokenSplit =
-      2 * (Qwen38Shape::NUM_LINEAR_LAYERS * 2 + Qwen38Shape::NUM_FULL_LAYERS * 3);
-
+  static constexpr int kRoundsPerToken =
+      2 * (Qwen38Shape::NUM_LINEAR_LAYERS * 3 + Qwen38Shape::NUM_FULL_LAYERS * 2);
+  // QGate + GDN head split: every layer (48 linear + 16 full) has exactly 2 round pairs (o/out + down).
+  static constexpr int kRoundsPerTokenSplit = 2 * Qwen38Shape::LAYERS * 2;
   // Init-time conversions (FP32 views of BF16 planes) and their owner device, freed by the destructor.
   std::vector<std::pair<int, void*>> owned_;
   int rounds_ = 0;

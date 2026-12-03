@@ -170,20 +170,22 @@ __device__ __forceinline__ float kv_at(const void* base, KvType type, std::size_
 
 __global__ void kv_store_bf16_kernel(DecodeAttnArgs args) {
   // The grid is the cache's own KV heads, so a cache holding one of them stores one row.
-  const int h = args.kv_head_base + int(blockIdx.x);
+  const int slot = int(blockIdx.x);
+  const int h = args.kv_stride_heads == args.kv_heads ? slot : (args.kv_head_base + slot);
   const int d = threadIdx.x;
-  if (h >= ATTN_KV_HEADS || d >= kDim) return;
-  const std::size_t at = (std::size_t(args.pos - args.pos_begin) * args.kv_heads + int(blockIdx.x)) * kDim + d;
+  if (h >= args.kv_stride_heads || d >= kDim) return;
+  const std::size_t at = (std::size_t(args.pos - args.pos_begin) * args.kv_heads + slot) * kDim + d;
   static_cast<__nv_bfloat16*>(args.k_cache)[at] = __float2bfloat16(args.k_new[h * kDim + d]);
   static_cast<__nv_bfloat16*>(args.v_cache)[at] = __float2bfloat16(args.v_new[h * kDim + d]);
 }
 
 // q8_0 store: one warp per 32-value block, so the block scale and its 32 values never leave the warp.
 __global__ __launch_bounds__(256) void kv_store_q8_kernel(DecodeAttnArgs args) {
-  const int h = args.kv_head_base + int(blockIdx.x);
+  const int slot = int(blockIdx.x);
+  const int h = args.kv_stride_heads == args.kv_heads ? slot : (args.kv_head_base + slot);
   const int warp = threadIdx.x >> 5;
   const int lane = threadIdx.x & 31;
-  if (h >= ATTN_KV_HEADS || warp >= kDim / KV_BLOCK) return;
+  if (h >= args.kv_stride_heads || warp >= kDim / KV_BLOCK) return;
   const int base_d = warp * KV_BLOCK;
   const int src = h * kDim + base_d + lane;
   const std::size_t at = (std::size_t(args.pos - args.pos_begin) * args.kv_heads + int(blockIdx.x)) * kDim + base_d;
@@ -214,10 +216,11 @@ __global__ __launch_bounds__(256) void kv_store_q8_kernel(DecodeAttnArgs args) {
 // the block's sixteen bytes leave in one coalesced store. The high half-warp contributes 0 to the max, which
 // cannot change a maximum of absolute values.
 __global__ __launch_bounds__(256) void kv_store_q4_kernel(DecodeAttnArgs args) {
-  const int h = args.kv_head_base + int(blockIdx.x);
+  const int slot = int(blockIdx.x);
+  const int h = args.kv_stride_heads == args.kv_heads ? slot : (args.kv_head_base + slot);
   const int warp = threadIdx.x >> 5;
   const int lane = threadIdx.x & 31;
-  if (h >= ATTN_KV_HEADS || warp >= kDim / KV_BLOCK) return;
+  if (h >= args.kv_stride_heads || warp >= kDim / KV_BLOCK) return;
   const int base_d = warp * KV_BLOCK;
   const bool packs = lane < KV_BLOCK / 2;
   float k0 = 0.0f, k1 = 0.0f, v0 = 0.0f, v1 = 0.0f;
@@ -264,7 +267,8 @@ __global__ __launch_bounds__(kDim) void decode_kernel(DecodeAttnArgs args) {
   // q for this head in registers: this lane covers dims lane, lane + 32, ... lane + 224.
   float q_reg[8];
 #pragma unroll
-  for (int i = 0; i < 8; ++i) q_reg[i] = args.q[h * kDim + lane + i * 32];
+  const int qh = args.q_stride_heads == args.head_count ? int(blockIdx.x) : h;
+  for (int i = 0; i < 8; ++i) q_reg[i] = args.q[qh * kDim + lane + i * 32];
 
   if (threadIdx.x == 0) {
     run_max = -INFINITY;
@@ -335,7 +339,7 @@ __global__ __launch_bounds__(kDim) void decode_kernel(DecodeAttnArgs args) {
     __syncthreads();
   }
 
-  args.out[h * kDim + d] = acc / run_sum;
+  args.out[qh * kDim + d] = acc / run_sum;
 }
 
 // Mixed K/V types: the first half of the block stores K, the second half V, each in its own format. Only used
@@ -343,10 +347,11 @@ __global__ __launch_bounds__(kDim) void decode_kernel(DecodeAttnArgs args) {
 __global__ __launch_bounds__(512) void kv_store_mixed_kernel(DecodeAttnArgs args) {
   const int half = threadIdx.x / 256;
   const int t = threadIdx.x % 256;
-  const int h = args.kv_head_base + int(blockIdx.x);
+  const int slot = int(blockIdx.x);
+  const int h = args.kv_stride_heads == args.kv_heads ? slot : (args.kv_head_base + slot);
   const int warp = t >> 5;
   const int lane = t & 31;
-  if (h >= ATTN_KV_HEADS) return;
+  if (h >= args.kv_stride_heads) return;
   // decode_kv_store never launches this for a position outside the band, so the row is always in range.
   const int row = args.pos - args.pos_begin;
   const float* src = half == 0 ? args.k_new : args.v_new;
@@ -568,8 +573,9 @@ __global__ __launch_bounds__(kDim) void decode_split_kernel(DecodeAttnArgs args)
   SplitHeadState<HPAIR> st;
 #pragma unroll
   for (int hh = 0; hh < HPAIR; ++hh) {
+    const int qh = args.q_stride_heads == args.head_count ? (int(blockIdx.x) * HPAIR + hh) : (h0 + hh);
 #pragma unroll
-    for (int i = 0; i < kLaneDims; ++i) st.q[hh][i] = args.q[(h0 + hh) * kDim + d0 + i] * kScoreScale;
+    for (int i = 0; i < kLaneDims; ++i) st.q[hh][i] = args.q[qh * kDim + d0 + i] * kScoreScale;
     st.m[hh] = -INFINITY;
     st.l[hh] = 0.0f;
 #pragma unroll
@@ -687,7 +693,8 @@ __global__ __launch_bounds__(kDim) void combine_splits_kernel(DecodeAttnArgs arg
   }
   if (d == 0) shared_max = l;  // reuse the shared slot for the denominator
   __syncthreads();
-  args.out[h * kDim + d] = acc / shared_max;
+  const int oh = args.q_stride_heads == args.head_count ? h_local : h;
+  args.out[oh * kDim + d] = acc / shared_max;
 }
 
 }  // namespace

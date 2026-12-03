@@ -18,8 +18,8 @@ __device__ __forceinline__ float warp_sum(float v) {
 // One block per head; blocks 0..NORM_HEADS-1 are q, the rest are k.
 __global__ __launch_bounds__(kThreads) void norm_rope_kernel(NormRopeArgs args) {
   const int h = blockIdx.x;
-  const bool is_q = h < NORM_HEADS;
-  float* x = is_q ? args.q + std::size_t(h) * NORM_HEAD_DIM : args.k + std::size_t(h - NORM_HEADS) * NORM_HEAD_DIM;
+  const bool is_q = h < args.q_heads;
+  float* x = is_q ? args.q + std::size_t(h) * NORM_HEAD_DIM : args.k + std::size_t(h - args.q_heads) * NORM_HEAD_DIM;
   const float* weight = is_q ? args.q_weight : args.k_weight;
   const int d = threadIdx.x;
 
@@ -73,7 +73,8 @@ __global__ void output_gate_kernel(OutputGateArgs args) {
 
 cudaError_t qk_norm_rope(NormRopeArgs args, cudaStream_t stream) {
   if (!args.q || !args.k || !args.q_weight || !args.k_weight) return cudaErrorInvalidValue;
-  norm_rope_kernel<<<NORM_HEADS + NORM_KV_HEADS, kThreads, 0, stream>>>(args);
+  if (args.q_heads < 0 || args.kv_heads < 0 || (args.q_heads + args.kv_heads) <= 0) return cudaErrorInvalidValue;
+  norm_rope_kernel<<<args.q_heads + args.kv_heads, kThreads, 0, stream>>>(args);
   return cudaGetLastError();
 }
 
@@ -164,6 +165,72 @@ cudaError_t silu_mul(float* out, const float* g, const float* u, int n, cudaStre
 cudaError_t axpy(float* y, const float* x, float a, int n, cudaStream_t stream) {
   if (!y || !x || n <= 0) return cudaErrorInvalidValue;
   axpy_kernel<<<(n + 255) / 256, 256, 0, stream>>>(y, x, a, n);
+  return cudaGetLastError();
+}
+
+namespace {
+
+__global__ __launch_bounds__(256) void split_q_gate_rows_kernel(const float* __restrict__ qgate,
+                                                                float* __restrict__ q, float* __restrict__ gate,
+                                                                int n, int heads, int head_dim, int qgate_stride) {
+  const int per_row = heads * head_dim;
+  const int i = blockIdx.x * 256 + threadIdx.x;
+  if (i >= n * per_row) return;
+  const int t = i / per_row;
+  const int j = i - t * per_row;
+  const int h = j / head_dim;
+  const int d = j - h * head_dim;
+  const float* src = qgate + std::size_t(t) * qgate_stride + std::size_t(h) * (2 * head_dim);
+  q[std::size_t(t) * per_row + j] = src[d];
+  gate[std::size_t(t) * per_row + j] = src[head_dim + d];
+}
+
+__global__ __launch_bounds__(256) void output_gate_rows_kernel(float* __restrict__ x, const float* __restrict__ gate,
+                                                               int n, int count, int x_stride, int gate_stride) {
+  const int i = blockIdx.x * 256 + threadIdx.x;
+  if (i >= n * count) return;
+  const int t = i / count;
+  const int j = i - t * count;
+  const float g = gate[std::size_t(t) * gate_stride + j];
+  x[std::size_t(t) * x_stride + j] *= 1.0f / (1.0f + __expf(-g));
+}
+
+__global__ __launch_bounds__(256) void silu_mul_rows_kernel(float* __restrict__ out, const float* __restrict__ gateup,
+                                                            int n, int half_inter, int out_stride, int out_col_off,
+                                                            int gu_stride) {
+  const int i = blockIdx.x * 256 + threadIdx.x;
+  if (i >= n * half_inter) return;
+  const int t = i / half_inter;
+  const int j = i - t * half_inter;
+  const float* gu = gateup + std::size_t(t) * gu_stride;
+  const float v = gu[j];
+  out[std::size_t(t) * out_stride + out_col_off + j] = (v / (1.0f + __expf(-v))) * gu[half_inter + j];
+}
+
+}  // namespace
+
+cudaError_t split_q_gate_rows(const float* qgate, float* q, float* gate, int n, int heads, int head_dim,
+                              int qgate_stride, cudaStream_t stream) {
+  if (!qgate || !q || !gate || n <= 0 || heads <= 0 || head_dim <= 0) return cudaErrorInvalidValue;
+  const int total = n * heads * head_dim;
+  split_q_gate_rows_kernel<<<(total + 255) / 256, 256, 0, stream>>>(qgate, q, gate, n, heads, head_dim, qgate_stride);
+  return cudaGetLastError();
+}
+
+cudaError_t output_gate_rows(float* x, const float* gate, int n, int count, int x_stride, int gate_stride,
+                             cudaStream_t stream) {
+  if (!x || !gate || n <= 0 || count <= 0) return cudaErrorInvalidValue;
+  const int total = n * count;
+  output_gate_rows_kernel<<<(total + 255) / 256, 256, 0, stream>>>(x, gate, n, count, x_stride, gate_stride);
+  return cudaGetLastError();
+}
+
+cudaError_t silu_mul_rows(float* out, const float* gateup, int n, int half_inter, int out_stride, int out_col_off,
+                          int gu_stride, cudaStream_t stream) {
+  if (!out || !gateup || n <= 0 || half_inter <= 0) return cudaErrorInvalidValue;
+  const int total = n * half_inter;
+  silu_mul_rows_kernel<<<(total + 255) / 256, 256, 0, stream>>>(out, gateup, n, half_inter, out_stride, out_col_off,
+                                                                gu_stride);
   return cudaGetLastError();
 }
 

@@ -436,8 +436,10 @@ bool upload_checks(const qwen::TextArena& arena, const SafetensorsModel& model, 
                           "nvfp4 gate plane (output rows)");
   ok &= output_plane_case(arena, model, "model.language_model.layers.1.mlp.gate_proj.weight_scale",
                           "nvfp4 gate scale plane (output rows)");
-  ok &= input_plane_case(arena, model, "model.language_model.layers.3.self_attn.q_proj.weight",
-                         "fp8 q_proj plane");
+  ok &= output_plane_case(arena, model, "model.language_model.layers.3.self_attn.q_proj.weight",
+                          "fp8 q_proj plane (output rows)");
+  ok &= input_plane_case(arena, model, "model.language_model.layers.3.self_attn.o_proj.weight",
+                         "fp8 o_proj plane (input cols)");
   ok &= output_plane_case(arena, model, "lm_head.weight", "lm_head rows");
   ok &= replicated_case(arena, model, "model.language_model.embed_tokens.weight", 5120 * 2, "embed row");
   std::fflush(stdout);

@@ -1,8 +1,8 @@
 #include "arch/qwen38/kernels/batch/batch_gdn.h"
 
 #include <cmath>
+#include <cuda_bf16.h>
 #include <cstddef>
-
 #include "arch/qwen38/kernels/batch/batch_gemv.h"
 #include "kernels/gdn/conv.h"
 
@@ -338,6 +338,54 @@ __global__ __launch_bounds__(kNormThreads) void gated_norm_rows_kernel(const Gat
   args.x[base + d] = x * inv * args.weight[d] * silu(z);
 }
 
+
+// Fused bf16 in_proj_a + in_proj_b + gdn_gates: one 256-thread block per (head, row).
+__global__ __launch_bounds__(256) void gdn_ab_gates_rows_kernel(const GdnAbGatesRowsArgs args) {
+  const int head = int(blockIdx.x);
+  const int t = int(blockIdx.y);
+  const int tid = threadIdx.x;
+  const auto* wa = static_cast<const __nv_bfloat16*>(args.w_a) + std::size_t(head) * args.hidden;
+  const auto* wb = static_cast<const __nv_bfloat16*>(args.w_b) + std::size_t(head) * args.hidden;
+  const float* ht = args.h + std::size_t(t) * args.hidden;
+  float sa = 0.0f, sb = 0.0f;
+  for (int base = tid * 8; base < args.hidden; base += 256 * 8) {
+    const float4 x0 = *reinterpret_cast<const float4*>(ht + base);
+    const float4 x1 = *reinterpret_cast<const float4*>(ht + base + 4);
+    const uint4 a4 = *reinterpret_cast<const uint4*>(wa + base);
+    const uint4 b4 = *reinterpret_cast<const uint4*>(wb + base);
+    auto dot8 = [&](uint4 w) {
+      const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w.x));
+      const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w.y));
+      const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w.z));
+      const float2 f3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w.w));
+      return f0.x * x0.x + f0.y * x0.y + f1.x * x0.z + f1.y * x0.w + f2.x * x1.x + f2.y * x1.y + f3.x * x1.z +
+             f3.y * x1.w;
+    };
+    sa += dot8(a4);
+    sb += dot8(b4);
+  }
+  sa = warp_sum(sa);
+  sb = warp_sum(sb);
+  __shared__ float wsa[8], wsb[8];
+  if ((tid & 31) == 0) {
+    wsa[tid >> 5] = sa;
+    wsb[tid >> 5] = sb;
+  }
+  __syncthreads();
+  if (tid == 0) {
+    float ta = 0.0f, tb = 0.0f;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) {
+      ta += wsa[w];
+      tb += wsb[w];
+    }
+    const std::size_t at = std::size_t(t) * args.heads + head;
+    args.beta[at] = 1.0f / (1.0f + __expf(-tb));
+    const float xv = ta + args.dt_bias[head];
+    const float sp = xv > 20.0f ? xv : __logf(1.0f + __expf(xv));
+    args.g[at] = -__expf(args.a_log[head]) * sp;
+  }
+}
 }  // namespace
 
 cudaError_t gdn_recurrent_steps(const GdnStepsArgs& args, cudaStream_t stream) {
@@ -379,7 +427,8 @@ cudaError_t gdn_recurrent_chunk(const GdnStepsArgs& args, cudaStream_t stream) {
 
 cudaError_t conv_silu_steps(const ConvStepsArgs& args, cudaStream_t stream) {
   if (!args.x || !args.weight || !args.history || !args.y) return cudaErrorInvalidValue;
-  if (args.conv_dim <= 0 || args.n < 1 || args.n > BATCH_MAX) return cudaErrorInvalidValue;
+  const int max_n = args.snaps ? BATCH_MAX : GDN_CHUNK_MAX;
+  if (args.conv_dim <= 0 || args.n < 1 || args.n > max_n) return cudaErrorInvalidValue;
   const int blocks = (args.conv_dim + kConvThreads - 1) / kConvThreads;
   ConvStepsArgs a2 = args;
   if (!a2.snap_end) a2.snap_end = a2.snaps ? a2.n - 1 : 0;
@@ -392,7 +441,7 @@ cudaError_t gather_qkv_rows(const GatherQkvRowsArgs& args, cudaStream_t stream) 
   if (args.key_heads <= 0 || args.key_dim <= 0 || args.value_heads <= 0 || args.value_dim <= 0) {
     return cudaErrorInvalidValue;
   }
-  if (args.rows < 1 || args.rows > BATCH_MAX) return cudaErrorInvalidValue;
+  if (args.rows < 1 || args.rows > GDN_CHUNK_MAX) return cudaErrorInvalidValue;
   if (args.value_heads % args.key_heads) return cudaErrorInvalidValue;
   const int total = args.rows * (2 * args.key_heads * args.key_dim + args.value_heads * args.value_dim);
   gather_qkv_rows_kernel<<<(total + 255) / 256, 256, 0, stream>>>(args);
@@ -400,7 +449,7 @@ cudaError_t gather_qkv_rows(const GatherQkvRowsArgs& args, cudaStream_t stream) 
 }
 
 cudaError_t gdn_gates_rows(const GdnGatesRowsArgs& args, cudaStream_t stream) {  if (!args.a || !args.b || !args.dt_bias || !args.a_log || !args.beta || !args.g) return cudaErrorInvalidValue;
-  if (args.heads <= 0 || args.rows < 1 || args.rows > BATCH_MAX) return cudaErrorInvalidValue;
+  if (args.heads <= 0 || args.rows < 1 || args.rows > GDN_CHUNK_MAX) return cudaErrorInvalidValue;
   const int total = args.heads * args.rows;
   gdn_gates_rows_kernel<<<(total + 127) / 128, 128, 0, stream>>>(args);
   return cudaGetLastError();
@@ -408,10 +457,21 @@ cudaError_t gdn_gates_rows(const GdnGatesRowsArgs& args, cudaStream_t stream) { 
 
 cudaError_t gated_norm_rows(const GatedNormRowsArgs& args, cudaStream_t stream) {
   if (!args.x || !args.z || !args.weight) return cudaErrorInvalidValue;
-  if (args.heads <= 0 || args.v_dim != kNormThreads || args.rows < 1 || args.rows > BATCH_MAX) {
+  if (args.heads <= 0 || args.v_dim != kNormThreads || args.rows < 1 || args.rows > GDN_CHUNK_MAX) {
     return cudaErrorInvalidValue;
   }
   gated_norm_rows_kernel<<<args.rows * args.heads, kNormThreads, 0, stream>>>(args);
+  return cudaGetLastError();
+}
+
+cudaError_t gdn_ab_gates_rows(const GdnAbGatesRowsArgs& args, cudaStream_t stream) {
+  if (!args.w_a || !args.w_b || !args.h || !args.dt_bias || !args.a_log || !args.beta || !args.g) {
+    return cudaErrorInvalidValue;
+  }
+  if (args.heads <= 0 || args.hidden <= 0 || (args.hidden & 7) != 0 || args.rows < 1 || args.rows > GDN_CHUNK_MAX) {
+    return cudaErrorInvalidValue;
+  }
+  gdn_ab_gates_rows_kernel<<<dim3(args.heads, args.rows), 256, 0, stream>>>(args);
   return cudaGetLastError();
 }
 

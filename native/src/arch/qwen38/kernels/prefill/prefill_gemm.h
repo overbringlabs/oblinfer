@@ -75,13 +75,27 @@ struct PrefillGemmArgs {
   // in_proj_b). 0 picks it from how few blocks the shape would launch, a positive value pins the number of
   // splits, a negative value switches it off. Ignored when `rows` or `y_stride` is wider than PREFILL_N_TILE.
   int split_k = 0;
-  // The checkpoint's per-tensor `input_scale`, used by Fp4Mma only: the activation quantizer divides by it and
-  // the epilogue multiplies it back together with the weight tensor scale. The fp32 and fp16 forms take
-  // activations at full precision and ignore it.
+  // Optional pre-converted activation buffer for the fast occ-2 tensor-core paths:
+  //   MmaF16 -> __half[m, cols] (from prefill_stage_f16)
+  //   Fp8Mma -> uint8_t e4m3[m, cols] (from prefill_stage_fp8; a_scale = 1/quant_scale)
+  //   Fp4Mma -> uint8_t packed e2m1[m, cols/2] + a_scales uint8_t ue4m3[m, cols/16] (from prefill_stage_fp4)
+  // When null, prefill_gemm converts activations on the fly inside the kernel.
+  const void* a_staged = nullptr;
+  const std::uint8_t* a_scales = nullptr;
+  // The checkpoint's per-tensor `input_scale`, used by Fp4Mma/Fp8Mma when a_staged is null (or as the
+  // dequant scale multiplier `a_scale` when a_staged is set: output *= scale * input_scale).
   float input_scale = 1.0f;
 };
 
 cudaError_t prefill_gemm(const PrefillGemmArgs& args, cudaStream_t stream);
+
+// Pre-stage [m, cols] FP32 activations once so multiple projections sharing x (gate+up, qkv+z, q+k+v)
+// avoid redundant FP32 reads and conversions across every output-row CTA.
+cudaError_t prefill_stage_f16(const float* x, void* dst_f16, int m, int cols, int x_stride, cudaStream_t stream);
+cudaError_t prefill_stage_fp8(const float* x, std::uint8_t* dst_fp8, int m, int cols, int x_stride, float inv_scale,
+                              cudaStream_t stream);
+cudaError_t prefill_stage_fp4(const float* x, std::uint8_t* dst_fp4, std::uint8_t* dst_scales, int m, int cols,
+                              int x_stride, float inv_scale, cudaStream_t stream);
 
 // Tile shape, for the cost model and the benchmark: output rows x K columns staged per block, tokens per
 // block, and the cells that blocks walk.

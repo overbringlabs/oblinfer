@@ -92,9 +92,6 @@ SplitAxis axis_of(const TensorName& n, bool gdn_split) {
     }
   }
   switch (n.projection) {
-    case Projection::QProj:
-    case Projection::KProj:
-    case Projection::VProj:
     case Projection::OProj:
     case Projection::InQkv:
     case Projection::InZ:
@@ -102,6 +99,13 @@ SplitAxis axis_of(const TensorName& n, bool gdn_split) {
     case Projection::DownProj:
     case Projection::MtpFc:
       return SplitAxis::Input;
+    case Projection::QProj:
+    case Projection::KProj:
+    case Projection::VProj:
+      // QGate head split: card d owns Q heads [d*HEADS/2, (d+1)*HEADS/2) and KV heads
+      // [d*KV_HEADS/2, (d+1)*KV_HEADS/2) at full columns — matching o_proj's Input column half
+      // exactly and deleting the qgate exchange round on all 16 full layers + MTP.
+      return SplitAxis::Output;
     case Projection::GateProj:
     case Projection::UpProj:
       // R2 (reviews/20261201): gate/up land on the Output axis — whole rows [d*INTER/2, (d+1)*INTER/2)

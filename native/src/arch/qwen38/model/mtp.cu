@@ -141,10 +141,12 @@ void MtpDrafter::qkv_card(int d, int i) {
   Decoder::Acts& a = dec.acts_[d];
   const Decoder::TpLayer& t = dec.layers_[S::LAYERS];
   const cudaStream_t st = dec.stream(d);
+  constexpr int QPR = Q_PROJ_ROWS / 2;
+  constexpr int KVD = S::KV_DIM / 2;
   check(dense::rms_norm(a.x, t.input_norm[d], a.h, S::HIDDEN, EPS, st), "mtp input norm");
-  dec.mtp_gemv(d, t.q_proj, a.h, a.qgate, Q_PROJ_ROWS);
-  dec.mtp_gemv(d, t.k_proj, a.h, a.qgate + Q_PROJ_ROWS, S::KV_DIM);
-  dec.mtp_gemv(d, t.v_proj, a.h, a.qgate + Q_PROJ_ROWS + S::KV_DIM, S::KV_DIM);
+  dec.mtp_gemv(d, t.q_proj, a.h, a.qgate, QPR);
+  dec.mtp_gemv(d, t.k_proj, a.h, a.qgate + QPR, KVD);
+  dec.mtp_gemv(d, t.v_proj, a.h, a.qgate + QPR + KVD, KVD);
   (void)i;
 }
 
@@ -155,30 +157,34 @@ void MtpDrafter::mixer_card(int d, int i, int pos) {
   PerSpan& sp = span_[d];
   const Decoder::TpLayer& t = dec.layers_[S::LAYERS];
   const cudaStream_t st = dec.stream(d);
+  constexpr int QPR = Q_PROJ_ROWS / 2;
+  constexpr int KVD = S::KV_DIM / 2;
+  constexpr int QH = S::HEADS / 2;
+  constexpr int KVH = S::KV_HEADS / 2;
 
   attn::SplitQGateArgs split;
   split.qgate = a.qgate;
   split.q = a.q;
   split.gate = a.gate;
-  split.heads = S::HEADS;
+  split.heads = QH;
   split.head_dim = HEAD_DIM;
   check(attn::split_q_gate(split, st), "mtp split q/gate");
 
   attn::NormRopeArgs rope;
   rope.q = a.q;
-  rope.k = a.qgate + Q_PROJ_ROWS;
+  rope.k = a.qgate + QPR;
   rope.q_weight = t.q_norm[d];
   rope.k_weight = t.k_norm[d];
   rope.pos = pos + i;
   rope.eps = EPS;
+  rope.q_heads = QH;
+  rope.kv_heads = KVH;
   check(attn::qk_norm_rope(rope, st), "mtp norm rope");
 
-  // The drafter's own BF16 cache, positions shared with the trunk; rejected rows are overwritten by
-  // the next chain (the plane is indexed by position, monotonicity is not required of it).
   attn::DecodeAttnArgs da;
   da.q = a.q;
-  da.k_new = a.qgate + Q_PROJ_ROWS;
-  da.v_new = a.qgate + Q_PROJ_ROWS + S::KV_DIM;
+  da.k_new = a.qgate + QPR;
+  da.v_new = a.qgate + QPR + KVD;
   da.k_cache = sp.kv_k;
   da.v_cache = sp.kv_v;
   da.kv_type_k = attn::KvType::Q8_0;
@@ -186,10 +192,12 @@ void MtpDrafter::mixer_card(int d, int i, int pos) {
   da.out = a.attn;
   da.pos = pos + i;
   da.max_pos = max_pos_;
-  da.head_begin = d * (S::HEADS / 2);
-  da.head_count = S::HEADS / 2;
-  da.kv_heads = 2;
-  da.kv_head_base = d * 2;
+  da.head_begin = d * QH;
+  da.head_count = QH;
+  da.kv_heads = KVH;
+  da.kv_head_base = d * KVH;
+  da.q_stride_heads = QH;
+  da.kv_stride_heads = KVH;
   da.partial = nullptr;
   da.splits = 0;
   check(attn::decode_kv_store(da, st), "mtp kv store");
@@ -199,9 +207,9 @@ void MtpDrafter::mixer_card(int d, int i, int pos) {
   check(attn::decode_combine(da, st), "mtp attn combine");
 
   attn::OutputGateArgs gate;
-  gate.x = a.attn + std::size_t(d) * (S::HEADS / 2) * HEAD_DIM;
-  gate.gate = a.gate + std::size_t(d) * (S::HEADS / 2) * HEAD_DIM;
-  gate.count = (S::HEADS / 2) * HEAD_DIM;
+  gate.x = a.attn;
+  gate.gate = a.gate;
+  gate.count = QH * HEAD_DIM;
   check(attn::output_gate(gate, st), "mtp output gate");
 
   dec.mtp_gemv(d, t.o_proj, a.attn, a.y, S::HIDDEN);
@@ -274,7 +282,9 @@ bool MtpDrafter::fill_cache_batch(const int* tokens, const float* hidden, int n,
   }
   Decoder& dec = *dec_;
   const Decoder::TpLayer& t = dec.layers_[S::LAYERS];
-  const int WQ = Q_PROJ_ROWS + 2 * S::KV_DIM;
+  constexpr int KVD = S::KV_DIM / 2;
+  constexpr int KVH = S::KV_HEADS / 2;
+  constexpr int WKV = 2 * KVD;
   try {
     // Diagnostic knob: QWEN38_FILL_TILE=1 forces scalar-width tiles, isolating batched-kernel stride
     // effects from the per-row math (localization for the prefill11 plane gate).
@@ -335,13 +345,12 @@ bool MtpDrafter::fill_cache_batch(const int* tokens, const float* hidden, int n,
         dec.use(d);
         dec.round(d, span_[d].fx, tile * S::HIDDEN);  // the fc's pair sum, same round the chain runs
       }
-      // input norm, then k/v/q at tile width. NOT dec.gb(): that helper branches nvfp4-vs-fp8 (the trunk's
-      // plane formats), while the MTP matrices are bf16 when QWEN38_MTP_FP8=0 — reading bf16 bytes through
-      // the fp8 path garbled every cache row (LSB probe, 2026-11-30). Mirror mtp_gemv's three-way format
-      // choice at batch width, with the same span shift and local-input semantics.
+      // QGate Output head split: k_proj and v_proj are card-local, and fill_cache_batch ONLY stores
+      // K/V into the drafter cache — q_proj, fq allreduce, and split_q_gate are all skipped!
       for (int d = 0; d < 2; ++d) {
         PerSpan& sp = span_[d];
         dec.use(d);
+        Decoder::Acts& a = dec.acts_[d];
         const cudaStream_t st = dec.stream(d);
         check(kernels::rms_norm_rows(sp.fx, t.input_norm[d], sp.fn, tile, S::HIDDEN, EPS, st), "mtp fill norm");
         auto mbatch = [&](const Decoder::TpMatmul& m, float* y, int yoff, int rows) {
@@ -356,8 +365,8 @@ bool MtpDrafter::fill_cache_batch(const int* tokens, const float* hidden, int n,
             g.cols = m.span_cols;
             g.n = tile;
             g.x_stride = S::HIDDEN;
-            g.y_stride = WQ;
-            check(kernels::fp8_gemv_batch(g, st), "mtp fill qkv fp8");
+            g.y_stride = WKV;
+            check(kernels::fp8_gemv_batch(g, st), "mtp fill kv fp8");
           } else {
             kernels::Bf16GemvBatchArgs g;
             g.w = reinterpret_cast<const __nv_bfloat16*>(m.w[d]);
@@ -367,46 +376,30 @@ bool MtpDrafter::fill_cache_batch(const int* tokens, const float* hidden, int n,
             g.cols = m.span_cols;
             g.n = tile;
             g.x_stride = S::HIDDEN;
-            g.y_stride = WQ;
-            check(kernels::bf16_gemv_batch(g, st), "mtp fill qkv bf16");
+            g.y_stride = WKV;
+            check(kernels::bf16_gemv_batch(g, st), "mtp fill kv bf16");
           }
         };
-        mbatch(t.q_proj, sp.fq, 0, Q_PROJ_ROWS);
-        mbatch(t.k_proj, sp.fq, Q_PROJ_ROWS, S::KV_DIM);
-        mbatch(t.v_proj, sp.fq, Q_PROJ_ROWS + S::KV_DIM, S::KV_DIM);
-      }
-      for (int d = 0; d < 2; ++d) {
-        dec.use(d);
-        dec.round(d, span_[d].fq, tile * WQ);
-      }
-      // Per row the store is the chain's own path minus everything the cache rows don't read: the
-      // q/gate split and norm+rope on the row's qgate, then the plane store. No attention, no MLP,
-      // no head: those outputs feed nothing for a prompt row.
-      for (int d = 0; d < 2; ++d) {
-        PerSpan& sp = span_[d];
-        dec.use(d);
-        Decoder::Acts& a = dec.acts_[d];
-        const cudaStream_t st = dec.stream(d);
+        // Store k rows in sp.fq[0..tile*KVD) and v rows in sp.fq[tile*KVD..2*tile*KVD) contiguous!
+        mbatch(t.k_proj, sp.fq, 0, KVD);
+        mbatch(t.v_proj, sp.fq, KVD, KVD);
         for (int i = 0; i < tile; ++i) {
-          attn::SplitQGateArgs sq;
-          sq.qgate = sp.fq + std::size_t(i) * WQ;
-          sq.q = a.q;
-          sq.gate = a.gate;
-          sq.heads = S::HEADS;
-          sq.head_dim = HEAD_DIM;
-          check(attn::split_q_gate(sq, st), "mtp fill split");
+          float* krow = sp.fq + std::size_t(i) * WKV;
+          float* vrow = krow + KVD;
           attn::NormRopeArgs rp;
           rp.q = a.q;
-          rp.k = sp.fq + std::size_t(i) * WQ + Q_PROJ_ROWS;
+          rp.k = krow;
           rp.q_weight = t.q_norm[d];
           rp.k_weight = t.k_norm[d];
           rp.pos = pos + done + i;
           rp.eps = EPS;
+          rp.q_heads = 0;
+          rp.kv_heads = KVH;
           check(attn::qk_norm_rope(rp, st), "mtp fill rope");
           attn::DecodeAttnArgs da;
           da.q = a.q;
-          da.k_new = sp.fq + std::size_t(i) * WQ + Q_PROJ_ROWS;
-          da.v_new = sp.fq + std::size_t(i) * WQ + Q_PROJ_ROWS + S::KV_DIM;
+          da.k_new = krow;
+          da.v_new = vrow;
           da.k_cache = sp.kv_k;
           da.v_cache = sp.kv_v;
           da.kv_type_k = attn::KvType::Q8_0;
@@ -416,8 +409,10 @@ bool MtpDrafter::fill_cache_batch(const int* tokens, const float* hidden, int n,
           da.max_pos = max_pos_;
           da.head_begin = d * (S::HEADS / 2);
           da.head_count = S::HEADS / 2;
-          da.kv_heads = 2;
-          da.kv_head_base = d * 2;
+          da.kv_heads = KVH;
+          da.kv_head_base = d * KVH;
+          da.q_stride_heads = S::HEADS / 2;
+          da.kv_stride_heads = KVH;
           da.partial = nullptr;
           da.splits = 0;
           check(attn::decode_kv_store(da, st), "mtp fill store");
@@ -507,9 +502,7 @@ bool MtpDrafter::draft_chain(const int* tokens, const float* const* hidden0, int
 
       qkv_card(0, i);
       qkv_card(1, i);
-      dec.use(0); dec.round(0, dec.acts_[0].qgate, Q_PROJ_ROWS + 2 * S::KV_DIM);
-      dec.use(1); dec.round(1, dec.acts_[1].qgate, Q_PROJ_ROWS + 2 * S::KV_DIM);
-
+      // QGate Output head split: no qgate exchange round here!
       mixer_card(0, i, pos);
       mixer_card(1, i, pos);
       dec.use(0); dec.round(0, dec.acts_[0].y, S::HIDDEN);

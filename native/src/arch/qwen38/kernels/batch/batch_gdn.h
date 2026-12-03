@@ -107,6 +107,21 @@ struct GdnGatesRowsArgs {
 };
 cudaError_t gdn_gates_rows(const GdnGatesRowsArgs& args, cudaStream_t stream);
 
+// Fused bf16 in_proj_a + in_proj_b + gdn_gates over n = 1..GDN_CHUNK_MAX rows (1 launch per layer).
+struct GdnAbGatesRowsArgs {
+  const void* w_a = nullptr;       // __nv_bfloat16 [heads, hidden]
+  const void* w_b = nullptr;       // __nv_bfloat16 [heads, hidden]
+  const float* h = nullptr;        // [rows, hidden]
+  const float* dt_bias = nullptr;  // [heads]
+  const float* a_log = nullptr;    // [heads]
+  float* beta = nullptr;           // [rows, heads]
+  float* g = nullptr;              // [rows, heads]
+  int heads = 0;
+  int hidden = 0;
+  int rows = 0;
+};
+cudaError_t gdn_ab_gates_rows(const GdnAbGatesRowsArgs& args, cudaStream_t stream);
+
 // x_row = rms_norm(x_row, weight) * silu(z_row) per value head, one block per (position, head).
 struct GatedNormRowsArgs {
   float* x = nullptr;             // [rows, heads * v_dim], updated in place

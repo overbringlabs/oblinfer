@@ -274,6 +274,10 @@ bool Decoder::init(const TextArena& arena, int max_pos, std::string* error) {
             !build_matmul(lp.slots, p + "self_attn.o_proj", Projection::OProj, S::HIDDEN, S::Q_DIM,
                           &t.o_proj, error, bf16))
           return false;
+        // QGate Output head split: card d computes its local Q/K/V head half directly into compact
+        // [HEADS/2, D] buffers, so o_proj reads from offset 0 on both cards.
+        t.o_proj.span_begin[0] = 0;
+        t.o_proj.span_begin[1] = 0;
         t.q_norm[0] = f32_on(lp.slots, p + "self_attn.q_norm", Projection::QNorm, true, 0, error);
         t.q_norm[1] = f32_on(lp.slots, p + "self_attn.q_norm", Projection::QNorm, true, 1, error);
         t.k_norm[0] = f32_on(lp.slots, p + "self_attn.k_norm", Projection::KNorm, true, 0, error);
@@ -424,7 +428,7 @@ bool Decoder::init(const TextArena& arena, int max_pos, std::string* error) {
     // LIN_CONV_DIM + LIN_VALUE_DIM_TOT = 16384 floats/row, sized off the chunk width not the batch.
     // Pinned: kDefaultSlots x 2 directions x this width x 4B = ~25 MB (the pre-split formula sized
     // the deleted gateup round and said 7.5 MB on a 62 GB host — both stale, L5 review 2026-12-01).
-    const int ring_cols = kChunkRows * (S::LIN_CONV_DIM + S::LIN_VALUE_DIM_TOT);
+    const int ring_cols = kChunkRows * (gdn_split_ ? S::HIDDEN : (S::LIN_CONV_DIM + S::LIN_VALUE_DIM_TOT));
     if (!ring_.init(dev0_, dev1_, ring_cols, ExchangeRing::kDefaultSlots, &ring_error)) {
       if (error) *error = ring_error;
       return false;
@@ -507,6 +511,22 @@ void Decoder::round(int d, float* block, int n) {
   const int slot = seq % ring_.slots();
   check(ring_.post_sum(d, slot, block, block, n, stream(d)), "exchange round");
   if (step_trace_) std::printf("[round] card %d slot %d n %d\n", d, slot, n), std::fflush(stdout);
+  if (!capturing_) ++rounds_;
+}
+
+void Decoder::round_bf16(int d, float* block, int n) {
+  if (nocoll_) return;
+  static const bool bf16_on = [] {
+    const char* e = std::getenv("QWEN38_BF16_WIRE");
+    return !(e && e[0] == '0');
+  }();
+  const int seq = capturing_ ? cap_rounds_++ : rounds_ / 2;
+  const int slot = seq % ring_.slots();
+  const bool use_bf16 = bf16_on && n >= 32 * S::HIDDEN;
+  check(use_bf16 ? ring_.post_sum_bf16(d, slot, block, block, n, stream(d))
+                 : ring_.post_sum(d, slot, block, block, n, stream(d)),
+        "exchange round bf16");
+  if (step_trace_) std::printf("[round] card %d slot %d n %d bf16=%d\n", d, slot, n, int(use_bf16)), std::fflush(stdout);
   if (!capturing_) ++rounds_;
 }
 
@@ -612,40 +632,47 @@ void Decoder::gdn_body_card(int d, int l, int lin) {
 void Decoder::attn_proj_card(int d, int l) {
   const TpLayer& t = layers_[l];
   const Acts& a = acts_[d];
-  gemv(d, t.q_proj, a.h, a.qgate, Q_PROJ_ROWS);
-  gemv(d, t.k_proj, a.h, a.qgate + Q_PROJ_ROWS, S::KV_DIM);
-  gemv(d, t.v_proj, a.h, a.qgate + Q_PROJ_ROWS + S::KV_DIM, S::KV_DIM);
-  round(d, a.qgate, Q_PROJ_ROWS + 2 * S::KV_DIM);
+  constexpr int QPR = Q_PROJ_ROWS / 2;
+  constexpr int KVD = S::KV_DIM / 2;
+  gemv(d, t.q_proj, a.h, a.qgate, QPR);
+  gemv(d, t.k_proj, a.h, a.qgate + QPR, KVD);
+  gemv(d, t.v_proj, a.h, a.qgate + QPR + KVD, KVD);
 }
 
 void Decoder::attn_body_card(int d, int l, int pos, int cache, GraphCapture* cap) {
   const TpLayer& t = layers_[l];
   Acts& a = acts_[d];
   const cudaStream_t st = stream(d);
+  constexpr int QPR = Q_PROJ_ROWS / 2;
+  constexpr int KVD = S::KV_DIM / 2;
+  constexpr int QH = S::HEADS / 2;
+  constexpr int KVH = S::KV_HEADS / 2;
 
   attn::SplitQGateArgs split;
   split.qgate = a.qgate;
   split.q = a.q;
   split.gate = a.gate;
-  split.heads = S::HEADS;
+  split.heads = QH;
   split.head_dim = HEAD_DIM;
   check(attn::split_q_gate(split, st), "split q/gate");
 
   attn::NormRopeArgs rope;
   rope.q = a.q;
-  rope.k = a.qgate + Q_PROJ_ROWS;
+  rope.k = a.qgate + QPR;
   rope.q_weight = t.q_norm[d];
   rope.k_weight = t.k_norm[d];
   rope.pos = pos;
   rope.eps = EPS;
+  rope.q_heads = QH;
+  rope.kv_heads = KVH;
   if (cap != nullptr) cap->begin(st);
   check(attn::qk_norm_rope(rope, st), "qk norm rope");
   if (cap != nullptr) cap->end(st, &rope, sizeof(rope), offsetof(attn::NormRopeArgs, pos));
 
   attn::DecodeAttnArgs dec;
   dec.q = a.q;
-  dec.k_new = a.qgate + Q_PROJ_ROWS;
-  dec.v_new = a.qgate + Q_PROJ_ROWS + S::KV_DIM;
+  dec.k_new = a.qgate + QPR;
+  dec.v_new = a.qgate + QPR + KVD;
   dec.k_cache = a.kv_k[cache];
   dec.v_cache = a.kv_v[cache];
   dec.kv_type_k = kv_type_k_;
@@ -653,12 +680,12 @@ void Decoder::attn_body_card(int d, int l, int pos, int cache, GraphCapture* cap
   dec.out = a.attn;
   dec.pos = pos;
   dec.max_pos = max_pos_;
-  dec.head_begin = d * (S::HEADS / 2);
-  dec.head_count = S::HEADS / 2;
-  dec.kv_heads = 2;
-  dec.kv_head_base = d * 2;
-  // Flash decode: store, split into attn_splits_ columns (one wave per card), merge. Empty columns
-  // write the neutral state, so no zeroing is needed between positions.
+  dec.head_begin = d * QH;
+  dec.head_count = QH;
+  dec.kv_heads = KVH;
+  dec.kv_head_base = d * KVH;
+  dec.q_stride_heads = QH;
+  dec.kv_stride_heads = KVH;
   dec.partial = nullptr;
   dec.splits = 0;
   if (cap != nullptr) cap->begin(st);
@@ -669,13 +696,12 @@ void Decoder::attn_body_card(int d, int l, int pos, int cache, GraphCapture* cap
   if (cap != nullptr) cap->begin(st);
   check(attn::decode_split(dec, dec.splits, st), "attn split");
   if (cap != nullptr) cap->end(st, &dec, sizeof(dec), offsetof(attn::DecodeAttnArgs, pos));
-  // The combine reads only the partial columns, never the position: no window around it.
   check(attn::decode_combine(dec, st), "attn combine");
 
   attn::OutputGateArgs gate;
-  gate.x = a.attn + std::size_t(d) * (S::HEADS / 2) * HEAD_DIM;
-  gate.gate = a.gate + std::size_t(d) * (S::HEADS / 2) * HEAD_DIM;
-  gate.count = (S::HEADS / 2) * HEAD_DIM;
+  gate.x = a.attn;
+  gate.gate = a.gate;
+  gate.count = QH * HEAD_DIM;
   check(attn::output_gate(gate, st), "output gate");
 
   gemv(d, t.o_proj, a.attn, a.y, S::HIDDEN);
@@ -1210,7 +1236,20 @@ bool Decoder::step_batch(const int* ids, int n, int pos, int* next, std::string*
     const int vdim_tot = gs ? S::LIN_VALUE_DIM_TOT / 2 : S::LIN_VALUE_DIM_TOT;
     const int WQKV = gs ? (S::LIN_CONV_DIM + S::LIN_VALUE_DIM_TOT) / 2
                         : S::LIN_CONV_DIM + S::LIN_VALUE_DIM_TOT;
-    constexpr int WQGATE = Q_PROJ_ROWS + 2 * S::KV_DIM;
+    constexpr int QPR = Q_PROJ_ROWS / 2;
+    constexpr int KVD = S::KV_DIM / 2;
+    constexpr int QH = S::HEADS / 2;
+    constexpr int KVH = S::KV_HEADS / 2;
+    constexpr int WQGATE = QPR + 2 * KVD;
+
+    const bool fused_ring = (S::HIDDEN == 5120);
+    auto round_add_norm = [&](int d, const float* partial, float* x, const float* nw, float* norm_out) {
+      const int seq = rounds_ / 2;
+      const int slot = seq % ring_.slots();
+      check(ring_.post_sum_add_rmsnorm_rows(d, slot, partial, x, nw, norm_out, n, EPS, stream(d)),
+            "b fused round+add+norm");
+      ++rounds_;
+    };
 
     for (int d = 0; d < 2; ++d) {
       use(d);
@@ -1218,44 +1257,37 @@ bool Decoder::step_batch(const int* ids, int n, int pos, int* next, std::string*
             "ids stage");
       check(kernels::embedding_rows(embed_[d], batch_[d].ids, batch_[d].x, n, S::HIDDEN, stream(d)),
             "batch embed");
+      if (fused_ring) {
+        check(kernels::rms_norm_rows(batch_[d].x, layers_[0].input_norm[d], batch_[d].h, n, S::HIDDEN, EPS,
+                                     stream(d)),
+              "b input norm 0");
+      }
     }
 
     int lin = 0;
     for (int l = 0; l < S::LAYERS; ++l) {
       const TpLayer& t = layers_[l];
       const bool full = is_full_layer(l);
-      for (int d = 0; d < 2; ++d) {
-        use(d);
-        check(kernels::rms_norm_rows(batch_[d].x, t.input_norm[d], batch_[d].h, n, S::HIDDEN, EPS,
-                                     stream(d)), "b input norm");
-      }
-      if (full) {
+      if (!fused_ring) {
         for (int d = 0; d < 2; ++d) {
           use(d);
-          Decoder::BatchActs& b = batch_[d];
-          gb(d, t.q_proj, b.h, S::HIDDEN, b.qgate, WQGATE, Q_PROJ_ROWS, n);
-          gb(d, t.k_proj, b.h, S::HIDDEN, b.qgate + Q_PROJ_ROWS, WQGATE, S::KV_DIM, n);
-          gb(d, t.v_proj, b.h, S::HIDDEN, b.qgate + Q_PROJ_ROWS + S::KV_DIM, WQGATE, S::KV_DIM, n);
+          check(kernels::rms_norm_rows(batch_[d].x, t.input_norm[d], batch_[d].h, n, S::HIDDEN, EPS,
+                                       stream(d)), "b input norm");
         }
-        use(0); round(0, batch_[0].qgate, n * WQGATE);
-        use(1); round(1, batch_[1].qgate, n * WQGATE);
+      }
+      if (full) {
         const int cache = l / FULL_ATTENTION_INTERVAL;
         for (int d = 0; d < 2; ++d) {
           use(d);
           Decoder::BatchActs& b = batch_[d];
           const cudaStream_t st = stream(d);
-          qgate_gather_kernel<<<(n * 2 * S::KV_DIM + 255) / 256, 256, 0, st>>>(
-              b.qgate, b.kn, b.vn, n, WQGATE, Q_PROJ_ROWS, S::KV_DIM);
+          gb(d, t.q_proj, b.h, S::HIDDEN, b.qgate, WQGATE, QPR, n);
+          gb(d, t.k_proj, b.h, S::HIDDEN, b.qgate + QPR, WQGATE, KVD, n);
+          gb(d, t.v_proj, b.h, S::HIDDEN, b.qgate + QPR + KVD, WQGATE, KVD, n);
+          qgate_gather_kernel<<<(n * 2 * KVD + 255) / 256, 256, 0, st>>>(
+              b.qgate, b.kn, b.vn, n, WQGATE, QPR, KVD);
           check(cudaGetLastError(), "qgate gather");
-          attn::SplitQGateArgs sp;
-          sp.heads = S::HEADS;
-          sp.head_dim = HEAD_DIM;
-          for (int j = 0; j < n; ++j) {
-            sp.qgate = b.qgate + std::size_t(j) * WQGATE;
-            sp.q = b.q + std::size_t(j) * S::Q_DIM;
-            sp.gate = b.gate + std::size_t(j) * S::Q_DIM;
-            check(attn::split_q_gate(sp, st), "b split");
-          }
+          check(attn::split_q_gate_rows(b.qgate, b.q, b.gate, n, QH, HEAD_DIM, WQGATE, st), "b split");
           kernels::QkNormRopeRowsArgs rope;
           rope.q = b.q;
           rope.k = b.kn;
@@ -1264,6 +1296,8 @@ bool Decoder::step_batch(const int* ids, int n, int pos, int* next, std::string*
           rope.pos0 = pos;
           rope.n = n;
           rope.eps = EPS;
+          rope.q_heads = QH;
+          rope.kv_heads = KVH;
           check(kernels::qk_norm_rope_rows(rope, st), "b rope rows");
           kernels::BatchAttnArgs ba;
           ba.q = b.q;
@@ -1276,28 +1310,27 @@ bool Decoder::step_batch(const int* ids, int n, int pos, int* next, std::string*
           ba.out = b.attn;
           ba.pos0 = pos;
           ba.max_pos = max_pos_;
-          ba.head_begin = d * (S::HEADS / 2);
-          ba.head_count = S::HEADS / 2;
-          ba.kv_heads = 2;
-          ba.kv_head_base = d * 2;
+          ba.head_begin = d * QH;
+          ba.head_count = QH;
+          ba.kv_heads = KVH;
+          ba.kv_head_base = d * KVH;
+          ba.q_stride_heads = QH;
+          ba.kv_stride_heads = KVH;
           ba.partial = b.bpartial;
           ba.n = n;
-          // Deep (mma-shaped) verifies stream ~3x fewer grid-x blocks, so their column wave uses the deep
-          // count; everything else keeps the decode wave. The predicate is the kernel's own (batch_attn.h).
           ba.splits = kernels::batch_verify_wants_mma(ba) ? attn_splits_deep_ : attn_splits_;
-          // Store of the n rows, the split-K verify and its combine, one call (batch_attn.cu).
           check(kernels::batch_attention(ba, st), "b attention");
-          attn::OutputGateArgs og;
-          og.count = (S::HEADS / 2) * HEAD_DIM;
-          for (int j = 0; j < n; ++j) {
-            og.x = b.attn + std::size_t(j) * S::Q_DIM + std::size_t(d) * (S::HEADS / 2) * HEAD_DIM;
-            og.gate = b.gate + std::size_t(j) * S::Q_DIM + std::size_t(d) * (S::HEADS / 2) * HEAD_DIM;
-            check(attn::output_gate(og, st), "b outgate");
-          }
-          gb(d, t.o_proj, b.attn, S::Q_DIM, b.y, S::HIDDEN, S::HIDDEN, n);
+          check(attn::output_gate_rows(b.attn, b.gate, n, QH * HEAD_DIM, QH * HEAD_DIM, QH * HEAD_DIM, st),
+                "b outgate");
+          gb(d, t.o_proj, b.attn, QH * HEAD_DIM, b.y, S::HIDDEN, S::HIDDEN, n);
         }
-        use(0); round(0, batch_[0].y, n * S::HIDDEN);
-        use(1); round(1, batch_[1].y, n * S::HIDDEN);
+        if (fused_ring) {
+          use(0); round_add_norm(0, batch_[0].y, batch_[0].x, t.post_norm[0], batch_[0].h2);
+          use(1); round_add_norm(1, batch_[1].y, batch_[1].x, t.post_norm[1], batch_[1].h2);
+        } else {
+          use(0); round(0, batch_[0].y, n * S::HIDDEN);
+          use(1); round(1, batch_[1].y, n * S::HIDDEN);
+        }
         if (std::getenv("QWEN38_CHUNK_DUMP")) dump_layers("batch", 100 + l, batch_[0].y, pos, n, dev0_);
       } else {
         for (int d = 0; d < 2; ++d) {
@@ -1315,26 +1348,18 @@ bool Decoder::step_batch(const int* ids, int n, int pos, int* next, std::string*
           use(d);
           Decoder::BatchActs& b = batch_[d];
           const cudaStream_t st = stream(d);
-          kernels::Bf16GemvBatchArgs ga;
-          ga.w = t.in_a[d];
-          ga.x = b.h;
-          ga.y = b.a;
-          ga.rows = vheads;
-          ga.cols = S::HIDDEN;  // in_a/in_b keep full columns (row split at most, under the flag)
-          ga.n = n;
-          ga.x_stride = S::HIDDEN;
-          ga.y_stride = vheads;
-          check(kernels::bf16_gemv_batch(ga, st), "b in_a");
-          kernels::Bf16GemvBatchArgs gbb;
-          gbb.w = t.in_b[d];
-          gbb.x = b.h;
-          gbb.y = b.b;
-          gbb.rows = vheads;
-          gbb.cols = S::HIDDEN;
-          gbb.n = n;
-          gbb.x_stride = S::HIDDEN;
-          gbb.y_stride = vheads;
-          check(kernels::bf16_gemv_batch(gbb, st), "b in_b");
+          kernels::GdnAbGatesRowsArgs ab;
+          ab.w_a = t.in_a[d];
+          ab.w_b = t.in_b[d];
+          ab.h = b.h;
+          ab.dt_bias = t.dt_bias[d];
+          ab.a_log = t.a_log[d];
+          ab.beta = b.beta;
+          ab.g = b.g;
+          ab.heads = vheads;
+          ab.hidden = S::HIDDEN;
+          ab.rows = n;
+          check(kernels::gdn_ab_gates_rows(ab, st), "b ab gates");
           kernels::ConvStepsArgs conv;
           conv.x = b.qkvz;
           conv.x_stride = WQKV;
@@ -1359,16 +1384,6 @@ bool Decoder::step_batch(const int* ids, int n, int pos, int* next, std::string*
           gg.qkv_stride = convd;
           gg.grouped = false;
           check(kernels::gather_qkv_rows(gg, st), "b gather qkv");
-          kernels::GdnGatesRowsArgs gates;
-          gates.a = b.a;
-          gates.b = b.b;
-          gates.dt_bias = t.dt_bias[d];
-          gates.a_log = t.a_log[d];
-          gates.beta = b.beta;
-          gates.g = b.g;
-          gates.heads = vheads;
-          gates.rows = n;
-          check(kernels::gdn_gates_rows(gates, st), "b gates");
           kernels::GdnStepsArgs step;
           step.q = b.gq;
           step.k = b.gk;
@@ -1395,56 +1410,77 @@ bool Decoder::step_batch(const int* ids, int n, int pos, int* next, std::string*
           check(kernels::gated_norm_rows(norm, st), "b gated norm");
           gb(d, t.out_proj, b.gout, vdim_tot, b.y, S::HIDDEN, S::HIDDEN, n);
         }
-        use(0); round(0, batch_[0].y, n * S::HIDDEN);
-        use(1); round(1, batch_[1].y, n * S::HIDDEN);
+        if (fused_ring) {
+          use(0); round_add_norm(0, batch_[0].y, batch_[0].x, t.post_norm[0], batch_[0].h2);
+          use(1); round_add_norm(1, batch_[1].y, batch_[1].x, t.post_norm[1], batch_[1].h2);
+        } else {
+          use(0); round(0, batch_[0].y, n * S::HIDDEN);
+          use(1); round(1, batch_[1].y, n * S::HIDDEN);
+        }
         ++lin;
       }
-      for (int d = 0; d < 2; ++d) {
-        use(d);
-        Decoder::BatchActs& b = batch_[d];
-        // one n*HIDDEN axpy == n row axpys on contiguous slabs, bitwise (M6, L6 review)
-        check(attn::axpy(b.x, b.y, 1.0f, std::size_t(n) * S::HIDDEN, stream(d)), "b attn residual");
-        check(kernels::rms_norm_rows(b.x, t.post_norm[d], b.h2, n, S::HIDDEN, EPS, stream(d)), "b post norm");
+      if (!fused_ring) {
+        for (int d = 0; d < 2; ++d) {
+          use(d);
+          Decoder::BatchActs& b = batch_[d];
+          check(attn::axpy(b.x, b.y, 1.0f, std::size_t(n) * S::HIDDEN, stream(d)), "b attn residual");
+          check(kernels::rms_norm_rows(b.x, t.post_norm[d], b.h2, n, S::HIDDEN, EPS, stream(d)), "b post norm");
+        }
       }
-      // MLP (R2 output-split gate/up): each card computes its row-half locally (pitch INTERMEDIATE:
-      // gate at +0, up at +ihalf), the product block lands at down's input-span columns, and the
-      // gateup exchange pair is gone. Down keeps its own round.
       const int ihalf = S::INTERMEDIATE / 2;
       for (int d = 0; d < 2; ++d) {
         use(d);
         Decoder::BatchActs& b = batch_[d];
-        gb(d, t.gate, b.h2, S::HIDDEN, b.gateup, S::INTERMEDIATE, ihalf, n);
-        gb(d, t.up, b.h2, S::HIDDEN, b.gateup + ihalf, S::INTERMEDIATE, ihalf, n);
-      }
-      for (int d = 0; d < 2; ++d) {
-        use(d);
-        Decoder::BatchActs& b = batch_[d];
         const cudaStream_t st = stream(d);
-        for (int j = 0; j < n; ++j) {
-          check(attn::silu_mul(b.inter + std::size_t(j) * S::INTERMEDIATE + d * ihalf,
-                               b.gateup + std::size_t(j) * S::INTERMEDIATE,
-                               b.gateup + std::size_t(j) * S::INTERMEDIATE + ihalf,
-                               ihalf, st), "b silu");
+        if (t.gate.nvfp4() && t.up.nvfp4() && (S::HIDDEN % 512 == 0)) {
+          kernels::Nvfp4GateUpSiluBatchArgs gu;
+          gu.gw = t.gate.w[d];
+          gu.gs = t.gate.s[d];
+          gu.gscale = t.gate.scale;
+          gu.uw = t.up.w[d];
+          gu.us = t.up.s[d];
+          gu.uscale = t.up.scale;
+          gu.x = b.h2;
+          gu.y = b.inter + d * ihalf;
+          gu.rows = ihalf;
+          gu.cols = S::HIDDEN;
+          gu.n = n;
+          gu.x_stride = S::HIDDEN;
+          gu.y_stride = S::INTERMEDIATE;
+          check(kernels::nvfp4_gate_up_silu_batch(gu, st), "b gate+up+silu");
+        } else {
+          gb(d, t.gate, b.h2, S::HIDDEN, b.gateup, S::INTERMEDIATE, ihalf, n);
+          gb(d, t.up, b.h2, S::HIDDEN, b.gateup + ihalf, S::INTERMEDIATE, ihalf, n);
+          check(attn::silu_mul_rows(b.inter, b.gateup, n, ihalf, S::INTERMEDIATE, d * ihalf, S::INTERMEDIATE, st),
+                "b silu");
         }
         gb(d, t.down, b.inter, S::INTERMEDIATE, b.y, S::HIDDEN, S::HIDDEN, n);
       }
-      use(0); round(0, batch_[0].y, n * S::HIDDEN);
-      use(1); round(1, batch_[1].y, n * S::HIDDEN);
-      for (int d = 0; d < 2; ++d) {
-        use(d);
-        // one n*HIDDEN axpy == n row axpys on contiguous slabs, bitwise (M6, L6 review)
-        check(attn::axpy(batch_[d].x, batch_[d].y, 1.0f, std::size_t(n) * S::HIDDEN, stream(d)),
-              "b mlp residual");
+      if (fused_ring) {
+        const float* nw0 = (l + 1 < S::LAYERS) ? layers_[l + 1].input_norm[0] : final_norm_[0];
+        const float* nw1 = (l + 1 < S::LAYERS) ? layers_[l + 1].input_norm[1] : final_norm_[1];
+        use(0); round_add_norm(0, batch_[0].y, batch_[0].x, nw0, batch_[0].h);
+        use(1); round_add_norm(1, batch_[1].y, batch_[1].x, nw1, batch_[1].h);
+      } else {
+        use(0); round(0, batch_[0].y, n * S::HIDDEN);
+        use(1); round(1, batch_[1].y, n * S::HIDDEN);
+        for (int d = 0; d < 2; ++d) {
+          use(d);
+          check(attn::axpy(batch_[d].x, batch_[d].y, 1.0f, std::size_t(n) * S::HIDDEN, stream(d)),
+                "b mlp residual");
+        }
       }
       if (std::getenv("QWEN38_CHUNK_DUMP")) dump_layers("batch", l, batch_[0].x, pos, n, dev0_);
     }
 
-    // Final norm, the batched head, per-row argmax with values, one readback pair, host merge.
+    // Final norm (already done by fused_ring's last down round!), batched head, argmax, host merge.
     for (int d = 0; d < 2; ++d) {
       use(d);
       Decoder::BatchActs& b = batch_[d];
       const cudaStream_t st = stream(d);
-      check(kernels::rms_norm_rows(b.x, final_norm_[d], b.h, n, S::HIDDEN, EPS, st), "b final norm");
+      if (!fused_ring) {
+        check(kernels::rms_norm_rows(b.x, final_norm_[d], b.h, n, S::HIDDEN, EPS, st), "b final norm");
+      }
       kernels::Nvfp4GemvBatchArgs g;
       g.w = head_.w[d];
       g.scales = head_.s[d];

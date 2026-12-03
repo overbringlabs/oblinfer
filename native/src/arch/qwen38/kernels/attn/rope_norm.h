@@ -28,6 +28,8 @@ struct NormRopeArgs {
   const float* k_weight = nullptr;    // [NORM_HEAD_DIM]
   int pos = 0;
   float eps = 1e-6f;
+  int q_heads = NORM_HEADS;
+  int kv_heads = NORM_KV_HEADS;
 };
 
 cudaError_t qk_norm_rope(NormRopeArgs args, cudaStream_t stream);
@@ -61,5 +63,13 @@ void output_gate_cpu(OutputGateArgs args);
 cudaError_t silu_mul(float* out, const float* g, const float* u, int n, cudaStream_t stream);
 // y[i] += a * x[i].
 cudaError_t axpy(float* y, const float* x, float a, int n, cudaStream_t stream);
+
+// Wide-chunk batched helpers (1 launch for n = 1..512 rows instead of n per-row launches).
+cudaError_t split_q_gate_rows(const float* qgate, float* q, float* gate, int n, int heads, int head_dim,
+                              int qgate_stride, cudaStream_t stream);
+cudaError_t output_gate_rows(float* x, const float* gate, int n, int count, int x_stride, int gate_stride,
+                             cudaStream_t stream);
+cudaError_t silu_mul_rows(float* out, const float* gateup, int n, int half_inter, int out_stride, int out_col_off,
+                          int gu_stride, cudaStream_t stream);
 
 }  // namespace ingine::arch::qwen38::kernels

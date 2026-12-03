@@ -68,6 +68,8 @@ struct BatchAttnArgs {
   int kv_head_base = 0;
   int head_begin = 0;
   int head_count = ATTN_HEADS;
+  int q_stride_heads = ATTN_HEADS;
+  int kv_stride_heads = ATTN_KV_HEADS;
   BatchSplitState* partial = nullptr;  // [head_count, splits]; required (this path is always split-K)
   int splits = 1;
   int n = 0;                       // 1..BATCH_MAX
@@ -118,6 +120,8 @@ struct QkNormRopeRowsArgs {
   int pos0 = 0;
   int n = 0;
   float eps = 1e-6f;
+  int q_heads = ATTN_HEADS;
+  int kv_heads = ATTN_KV_HEADS;
 };
 cudaError_t qk_norm_rope_rows(const QkNormRopeRowsArgs& args, cudaStream_t stream);
 

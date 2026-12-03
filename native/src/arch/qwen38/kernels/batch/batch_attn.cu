@@ -275,8 +275,8 @@ template <KvType TYPE>
 __global__ __launch_bounds__(kDim) void batch_kv_store_kernel(const BatchAttnArgs args, int side) {
   const int t = blockIdx.x / args.kv_heads;
   const int h_slot = blockIdx.x % args.kv_heads;
-  const int h = args.kv_head_base + h_slot;
-  const float* in = (side == 0 ? args.k_new : args.v_new) + std::size_t(t) * kNewRow + h * kDim;
+  const int h = args.kv_stride_heads == args.kv_heads ? h_slot : (args.kv_head_base + h_slot);
+  const float* in = (side == 0 ? args.k_new : args.v_new) + (std::size_t(t) * args.kv_stride_heads + h) * kDim;
   void* dst = side == 0 ? args.k_cache : args.v_cache;
   const int pos = args.pos0 + t;
   if (pos < args.pos_begin || pos >= args.pos_begin + args.cache_rows) return;
@@ -386,7 +386,8 @@ __global__ __launch_bounds__(kDim, 2) void batch_verify_kernel(const BatchAttnAr
   const int tq = dead ? args.n - 1 : t;  // a dead stream reads a live query so no load leaves the block
 #pragma unroll
   for (int hh = 0; hh < PAIR; ++hh) {
-    const float* qp = args.q + (std::size_t(tq) * ATTN_HEADS + h0 + hh) * kDim + d0;
+    const int qh = args.q_stride_heads == args.head_count ? (h_local + hh) : (h0 + hh);
+    const float* qp = args.q + (std::size_t(tq) * args.q_stride_heads + qh) * kDim + d0;
 #pragma unroll
     for (int j = 0; j < kLaneDims; ++j) s.q[hh][j] = qp[j];
     s.m[hh] = -INFINITY;
@@ -787,7 +788,8 @@ __global__ __launch_bounds__(kDim, 1) void batch_verify4_kernel(const BatchAttnA
   const int tq = dead ? args.n - 1 : t;  // a dead stream reads a live query so no load leaves the block
 #pragma unroll
   for (int hh = 0; hh < PAIR; ++hh) {
-    const float* qp = args.q + (std::size_t(tq) * ATTN_HEADS + h0 + hh) * kDim + d0;
+    const int qh = args.q_stride_heads == args.head_count ? (h_local + hh) : (h0 + hh);
+    const float* qp = args.q + (std::size_t(tq) * args.q_stride_heads + qh) * kDim + d0;
 #pragma unroll
     for (int j = 0; j < kLaneDims4; ++j) s.q[hh][j] = qp[j];
     s.m[hh] = -INFINITY;
@@ -959,7 +961,8 @@ __global__ __launch_bounds__(kDim) void batch_verify_mma_kernel(const BatchAttnA
   for (int u = 0; u < kMmaRows / kWarps; ++u) {
     const int r = warp * (kMmaRows / kWarps) + u;
     const int h = r >> 2, q = r & 3;
-    const float* qp = args.q + (std::size_t(q <= qpad ? q : qpad) * ATTN_HEADS + h0 + h) * kDim + lane * 8;
+    const int qh = args.q_stride_heads == args.head_count ? (hbase + h) : (h0 + h);
+    const float* qp = args.q + (std::size_t(q <= qpad ? q : qpad) * args.q_stride_heads + qh) * kDim + lane * 8;
     float v[8];
 #pragma unroll
     for (int i = 0; i < 8; ++i) v[i] = qp[i] * 0.0625f;
@@ -1176,7 +1179,8 @@ __global__ __launch_bounds__(kDim) void batch_combine_kernel(const BatchAttnArgs
       acc += double(base[s].acc[t * kDim + d]) * double(exp_fast(base[s].m[t] - s_max));
     }
   }
-  args.out[(std::size_t(t) * ATTN_HEADS + h) * kDim + d] = float(acc / double(s_total));
+  const int oh = args.q_stride_heads == args.head_count ? h_local : h;
+  args.out[(std::size_t(t) * args.q_stride_heads + oh) * kDim + d] = float(acc / double(s_total));
 }
 
 // One band's merge of its own columns, written as a state instead of a normalised output, so the host can join
@@ -1223,9 +1227,9 @@ __global__ __launch_bounds__(kDim) void batch_band_states_kernel(const BatchAttn
 __global__ __launch_bounds__(ATTN_HEAD_DIM) void qk_norm_rope_rows_kernel(const QkNormRopeRowsArgs args) {
   const int t = blockIdx.y;
   const int h = blockIdx.x;
-  const bool is_q = h < ATTN_HEADS;
-  float* x = is_q ? args.q + (std::size_t(t) * ATTN_HEADS + h) * ATTN_HEAD_DIM
-                  : args.k + (std::size_t(t) * ATTN_KV_HEADS + (h - ATTN_HEADS)) * ATTN_HEAD_DIM;
+  const bool is_q = h < args.q_heads;
+  float* x = is_q ? args.q + (std::size_t(t) * args.q_heads + h) * ATTN_HEAD_DIM
+                  : args.k + (std::size_t(t) * args.kv_heads + (h - args.q_heads)) * ATTN_HEAD_DIM;
   const float* weight = is_q ? args.q_weight : args.k_weight;
   const int d = threadIdx.x;
 
@@ -1509,8 +1513,9 @@ cudaError_t batch_attention(const BatchAttnArgs& in, cudaStream_t stream) {
 
 cudaError_t qk_norm_rope_rows(const QkNormRopeRowsArgs& args, cudaStream_t stream) {
   if (!args.q || !args.k || !args.q_weight || !args.k_weight) return cudaErrorInvalidValue;
-  if (args.n < 1 || args.n > BATCH_MAX) return cudaErrorInvalidValue;
-  const dim3 grid(ATTN_HEADS + ATTN_KV_HEADS, args.n);
+  if (args.n < 1 || args.n > 512) return cudaErrorInvalidValue;
+  if (args.q_heads < 0 || args.kv_heads < 0 || (args.q_heads + args.kv_heads) <= 0) return cudaErrorInvalidValue;
+  const dim3 grid(args.q_heads + args.kv_heads, args.n);
   qk_norm_rope_rows_kernel<<<grid, ATTN_HEAD_DIM, 0, stream>>>(args);
   return cudaGetLastError();
 }

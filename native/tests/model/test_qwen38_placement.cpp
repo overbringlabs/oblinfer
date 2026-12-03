@@ -171,12 +171,10 @@ int main(int argc, char** argv) {
     CHECK(plan->total_bytes_span[0] == plan->total_bytes_span[1]);
     CHECK(plan->model_bytes_span[0] == plan->model_bytes_span[1]);
     CHECK(plan->gdn_state_bytes_span[0] == plan->gdn_state_bytes_span[1]);
-    // One cross-card sum per split matmul: the GDN out_proj on 48 linear layers (48), the attention
-    // quartet on 16 trunk layers plus the MTP block (68), the down_proj on 64 layers plus MTP (65),
-    // and mtp.fc on the native variant only (+1). gate/up left the count when R2 moved them to the
-    // Output split (reviews/20261201), and the GDN trio left two members with QWEN38_GDN_SPLIT=1.
-    CHECK(plan->reductions == (grafted ? 277 : 278));
-    // The vision tower is classified and skipped, never placed.
+    // One cross-card sum per Input-split matmul: GDN in_qkv/in_z/out_proj on 48 linear layers (144),
+    // full-attn o_proj on 16 trunk layers + MTP (17; q/k/v are Output head-split), down_proj on 64
+    // layers + MTP (65), and mtp.fc on native (+1) => 226 grafted / 227 native.
+    CHECK(plan->reductions == (grafted ? 226 : 227));
     CHECK(plan->skipped_vision == 2);
     // Per-layer slot counts: a linear layer carries 29 tensors (FP8 GDN projections) or 32
     // (NVFP4), a full layer 28, the MTP block 11 grafted / 15 native.
@@ -227,16 +225,21 @@ int main(int argc, char** argv) {
         std::span<const qwen::TensorSize>(sizes->data(), sizes->size()), &error, true);
     CHECK(plan.has_value());
     CHECK(plan->total_bytes_span[0] == plan->total_bytes_span[1]);
-    CHECK(plan->reductions == (grafted ? 277 - 96 : 278 - 96));
+    CHECK(plan->reductions == (grafted ? 226 - 96 : 227 - 96));
     for (const qwen::LayerPlan& lp : plan->layers) {
-      if (lp.layer % 4 == 3 || lp.layer == qwen::Qwen38Shape::LAYERS) continue;  // not a GDN layer
       auto axis = [&lp](qwen::Projection pr) {
         for (const qwen::TensorSlot& s : lp.slots)
           if (s.parsed.projection == pr && s.parsed.artifact == qwen::Artifact::Weight) return s.axis;
-        std::fprintf(stderr, "placement(%d): GDN projection slot missing\n", int(pr));
+        std::fprintf(stderr, "placement(%d): projection slot missing\n", int(pr));
         std::exit(1);
       };
-      CHECK(axis(qwen::Projection::InQkv) == qwen::SplitAxis::OutputHead);
+      if (lp.layer % 4 == 3 || lp.layer == qwen::Qwen38Shape::LAYERS) {
+        CHECK(axis(qwen::Projection::QProj) == qwen::SplitAxis::Output);
+        CHECK(axis(qwen::Projection::KProj) == qwen::SplitAxis::Output);
+        CHECK(axis(qwen::Projection::VProj) == qwen::SplitAxis::Output);
+        CHECK(axis(qwen::Projection::OProj) == qwen::SplitAxis::Input);
+        continue;
+      }
       CHECK(axis(qwen::Projection::Conv1d) == qwen::SplitAxis::OutputHead);
       CHECK(axis(qwen::Projection::InZ) == qwen::SplitAxis::Output);
       CHECK(axis(qwen::Projection::InA) == qwen::SplitAxis::Output);

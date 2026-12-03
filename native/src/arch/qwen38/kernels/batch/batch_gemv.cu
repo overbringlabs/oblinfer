@@ -215,13 +215,192 @@ __global__ __launch_bounds__(kThreads) void bf16_gemv_batch_kernel(const Bf16Gem
   }
 }
 
+// Fast vectorized NVFP4 GEMV (16 cols/lane = 512 cols/warp step, uint2 weight + uint16_t e4m3x2 scale + float4 x).
+// 4 warps/block, RPW rows/warp (4 at n=1, 2 at n=2..8).
+template <int N, int RPW>
+__global__ __launch_bounds__(kThreads) void nvfp4_gemv_vec16_kernel(const Nvfp4GemvBatchArgs args) {
+  INGINE_BATCH_E2M1_TABLE(s_lut, kThreads);
+  const int row0 = blockIdx.x * (kWarps * RPW) + (threadIdx.x >> 5) * RPW;
+  const int lane = threadIdx.x & 31;
+  const int c0 = lane * 16;
+  const int cols = args.cols;
+  const int xs = args.x_stride ? args.x_stride : cols;
+  const int ys = args.y_stride ? args.y_stride : args.rows;
+  const std::uint8_t* w[RPW];
+  const std::uint8_t* s[RPW];
+#pragma unroll
+  for (int r = 0; r < RPW; ++r) {
+    w[r] = args.w + std::size_t(row0 + r) * (cols >> 1);
+    s[r] = args.scales + std::size_t(row0 + r) * (cols >> 4);
+  }
+  float acc[RPW][N];
+#pragma unroll
+  for (int r = 0; r < RPW; ++r)
+#pragma unroll
+    for (int t = 0; t < N; ++t) acc[r][t] = 0.0f;
+
+  for (int c = c0; c < cols; c += 512) {
+    float4 x0[N], x1[N], x2[N], x3[N];
+#pragma unroll
+    for (int t = 0; t < N; ++t) {
+      const float4* xp = reinterpret_cast<const float4*>(args.x + std::size_t(t) * xs + c);
+      x0[t] = xp[0];
+      x1[t] = xp[1];
+      x2[t] = xp[2];
+      x3[t] = xp[3];
+    }
+#pragma unroll
+    for (int r = 0; r < RPW; ++r) {
+      const uint2 wd = *reinterpret_cast<const uint2*>(w[r] + (c >> 1));
+      const float block = bd::e4m3_decode(s[r][c >> 4]);
+      std::uint32_t d0[4], d1[4];
+      bd::deq4w(wd.x, lut, d0);
+      bd::deq4w(wd.y, lut, d1);
+      const float2 w0 = bd::halves(d0[0]), w1 = bd::halves(d0[1]), w2 = bd::halves(d0[2]), w3 = bd::halves(d0[3]);
+      const float2 w4 = bd::halves(d1[0]), w5 = bd::halves(d1[1]), w6 = bd::halves(d1[2]), w7 = bd::halves(d1[3]);
+#pragma unroll
+      for (int t = 0; t < N; ++t) {
+        float part = w0.x * x0[t].x + w0.y * x0[t].y + w1.x * x0[t].z + w1.y * x0[t].w;
+        part += w2.x * x1[t].x + w2.y * x1[t].y + w3.x * x1[t].z + w3.y * x1[t].w;
+        part += w4.x * x2[t].x + w4.y * x2[t].y + w5.x * x2[t].z + w5.y * x2[t].w;
+        part += w6.x * x3[t].x + w6.y * x3[t].y + w7.x * x3[t].z + w7.y * x3[t].w;
+        acc[r][t] = fmaf(block, part, acc[r][t]);
+      }
+    }
+  }
+#pragma unroll
+  for (int r = 0; r < RPW; ++r) {
+#pragma unroll
+    for (int t = 0; t < N; ++t) {
+      const float total = bd::warp_sum(acc[r][t]);
+      if (lane == 0) args.y[std::size_t(t) * ys + row0 + r] = total * args.scale;
+    }
+  }
+}
+
+// Fast vectorized FP8 GEMV (16 cols/lane = 512 cols/warp step, uint4 weight + float4 x).
+template <int N, int RPW>
+__global__ __launch_bounds__(kThreads) void fp8_gemv_vec16_kernel(const Fp8GemvBatchArgs args) {
+  const int row0 = blockIdx.x * (kWarps * RPW) + (threadIdx.x >> 5) * RPW;
+  const int lane = threadIdx.x & 31;
+  const int c0 = lane * 16;
+  const int cols = args.cols;
+  const int xs = args.x_stride ? args.x_stride : cols;
+  const int ys = args.y_stride ? args.y_stride : args.rows;
+  const std::uint8_t* w[RPW];
+#pragma unroll
+  for (int r = 0; r < RPW; ++r) w[r] = args.w + std::size_t(row0 + r) * cols;
+
+  float acc[RPW][N];
+#pragma unroll
+  for (int r = 0; r < RPW; ++r)
+#pragma unroll
+    for (int t = 0; t < N; ++t) acc[r][t] = 0.0f;
+
+  for (int c = c0; c < cols; c += 512) {
+    float4 x0[N], x1[N], x2[N], x3[N];
+#pragma unroll
+    for (int t = 0; t < N; ++t) {
+      const float4* xp = reinterpret_cast<const float4*>(args.x + std::size_t(t) * xs + c);
+      x0[t] = xp[0];
+      x1[t] = xp[1];
+      x2[t] = xp[2];
+      x3[t] = xp[3];
+    }
+#pragma unroll
+    for (int r = 0; r < RPW; ++r) {
+      const uint4 wd = *reinterpret_cast<const uint4*>(w[r] + c);
+      const float2 w0 = bd::e4m3x2_decode(static_cast<std::uint16_t>(wd.x & 0xffffu));
+      const float2 w1 = bd::e4m3x2_decode(static_cast<std::uint16_t>(wd.x >> 16));
+      const float2 w2 = bd::e4m3x2_decode(static_cast<std::uint16_t>(wd.y & 0xffffu));
+      const float2 w3 = bd::e4m3x2_decode(static_cast<std::uint16_t>(wd.y >> 16));
+      const float2 w4 = bd::e4m3x2_decode(static_cast<std::uint16_t>(wd.z & 0xffffu));
+      const float2 w5 = bd::e4m3x2_decode(static_cast<std::uint16_t>(wd.z >> 16));
+      const float2 w6 = bd::e4m3x2_decode(static_cast<std::uint16_t>(wd.w & 0xffffu));
+      const float2 w7 = bd::e4m3x2_decode(static_cast<std::uint16_t>(wd.w >> 16));
+#pragma unroll
+      for (int t = 0; t < N; ++t) {
+        acc[r][t] += w0.x * x0[t].x + w0.y * x0[t].y + w1.x * x0[t].z + w1.y * x0[t].w;
+        acc[r][t] += w2.x * x1[t].x + w2.y * x1[t].y + w3.x * x1[t].z + w3.y * x1[t].w;
+        acc[r][t] += w4.x * x2[t].x + w4.y * x2[t].y + w5.x * x2[t].z + w5.y * x2[t].w;
+        acc[r][t] += w6.x * x3[t].x + w6.y * x3[t].y + w7.x * x3[t].z + w7.y * x3[t].w;
+      }
+    }
+  }
+#pragma unroll
+  for (int r = 0; r < RPW; ++r) {
+#pragma unroll
+    for (int t = 0; t < N; ++t) {
+      const float total = bd::warp_sum(acc[r][t]);
+      if (lane == 0) args.y[std::size_t(t) * ys + row0 + r] = total * args.scale;
+    }
+  }
+}
+
+// Fused NVFP4 gate + up + SiLU(gate)*up: 16 cols/lane, 4 warps/block, 1 row/warp (both gate & up per warp).
+template <int N>
+__global__ __launch_bounds__(kThreads) void nvfp4_gate_up_silu_kernel(const Nvfp4GateUpSiluBatchArgs args) {
+  INGINE_BATCH_E2M1_TABLE(s_lut, kThreads);
+  const int row = blockIdx.x * kWarps + (threadIdx.x >> 5);
+  if (row >= args.rows) return;
+  const int lane = threadIdx.x & 31;
+  const int c0 = lane * 16;
+  const int cols = args.cols;
+  const int xs = args.x_stride ? args.x_stride : cols;
+  const int ys = args.y_stride ? args.y_stride : args.rows;
+  const std::uint8_t* gw = args.gw + std::size_t(row) * (cols >> 1);
+  const std::uint8_t* gs = args.gs + std::size_t(row) * (cols >> 4);
+  const std::uint8_t* uw = args.uw + std::size_t(row) * (cols >> 1);
+  const std::uint8_t* us = args.us + std::size_t(row) * (cols >> 4);
+
+  float ag[N], au[N];
+#pragma unroll
+  for (int t = 0; t < N; ++t) ag[t] = au[t] = 0.0f;
+
+  for (int c = c0; c < cols; c += 512) {
+    const uint2 gwd = *reinterpret_cast<const uint2*>(gw + (c >> 1));
+    const uint2 uwd = *reinterpret_cast<const uint2*>(uw + (c >> 1));
+    const float gblk = bd::e4m3_decode(gs[c >> 4]);
+    const float ublk = bd::e4m3_decode(us[c >> 4]);
+    std::uint32_t gd0[4], gd1[4], ud0[4], ud1[4];
+    bd::deq4w(gwd.x, lut, gd0);
+    bd::deq4w(gwd.y, lut, gd1);
+    bd::deq4w(uwd.x, lut, ud0);
+    bd::deq4w(uwd.y, lut, ud1);
+    const float2 gw0 = bd::halves(gd0[0]), gw1 = bd::halves(gd0[1]), gw2 = bd::halves(gd0[2]), gw3 = bd::halves(gd0[3]);
+    const float2 gw4 = bd::halves(gd1[0]), gw5 = bd::halves(gd1[1]), gw6 = bd::halves(gd1[2]), gw7 = bd::halves(gd1[3]);
+    const float2 uw0 = bd::halves(ud0[0]), uw1 = bd::halves(ud0[1]), uw2 = bd::halves(ud0[2]), uw3 = bd::halves(ud0[3]);
+    const float2 uw4 = bd::halves(ud1[0]), uw5 = bd::halves(ud1[1]), uw6 = bd::halves(ud1[2]), uw7 = bd::halves(ud1[3]);
+#pragma unroll
+    for (int t = 0; t < N; ++t) {
+      const float4* xp = reinterpret_cast<const float4*>(args.x + std::size_t(t) * xs + c);
+      const float4 x0 = xp[0], x1 = xp[1], x2 = xp[2], x3 = xp[3];
+      float pg = gw0.x * x0.x + gw0.y * x0.y + gw1.x * x0.z + gw1.y * x0.w;
+      pg += gw2.x * x1.x + gw2.y * x1.y + gw3.x * x1.z + gw3.y * x1.w;
+      pg += gw4.x * x2.x + gw4.y * x2.y + gw5.x * x2.z + gw5.y * x2.w;
+      pg += gw6.x * x3.x + gw6.y * x3.y + gw7.x * x3.z + gw7.y * x3.w;
+      float pu = uw0.x * x0.x + uw0.y * x0.y + uw1.x * x0.z + uw1.y * x0.w;
+      pu += uw2.x * x1.x + uw2.y * x1.y + uw3.x * x1.z + uw3.y * x1.w;
+      pu += uw4.x * x2.x + uw4.y * x2.y + uw5.x * x2.z + uw5.y * x2.w;
+      pu += uw6.x * x3.x + uw6.y * x3.y + uw7.x * x3.z + uw7.y * x3.w;
+      ag[t] = fmaf(gblk, pg, ag[t]);
+      au[t] = fmaf(ublk, pu, au[t]);
+    }
+  }
+#pragma unroll
+  for (int t = 0; t < N; ++t) {
+    const float g = bd::warp_sum(ag[t]) * args.gscale;
+    const float u = bd::warp_sum(au[t]) * args.uscale;
+    if (lane == 0) args.y[std::size_t(t) * ys + row] = (g / (1.0f + __expf(-g))) * u;
+  }
+}
+
 __global__ __launch_bounds__(kThreads) void silu_mul_batch_kernel(float* g, const float* u, int total) {
   const int i = blockIdx.x * kThreads + threadIdx.x;
   if (i >= total) return;
   const float v = g[i];
   g[i] = (v / (1.0f + __expf(-v))) * u[i];
 }
-
 // ---- row-wise passes ---- one block per row, the single-row kernel's arithmetic verbatim.
 
 __global__ __launch_bounds__(kThreads) void rms_norm_rows_kernel(const float* x, const float* weight, float* y,
@@ -328,6 +507,27 @@ cudaError_t fp8_gemv_batch(const Fp8GemvBatchArgs& args, cudaStream_t stream) {
   if (!args.w || !args.x || !args.y) return cudaErrorInvalidValue;
   if (args.rows <= 0 || args.n < 1 || args.n > BATCH_MAX) return cudaErrorInvalidValue;
   if (args.rows % kRowsPerBlock || args.cols % bd::kWarpCols) return cudaErrorInvalidValue;
+  const bool vec16 = (args.cols % 512 == 0) && ((reinterpret_cast<std::uintptr_t>(args.w) & 15u) == 0) &&
+                     ((reinterpret_cast<std::uintptr_t>(args.x) & 15u) == 0) &&
+                     ((args.x_stride ? args.x_stride : args.cols) % 4 == 0);
+  if (vec16) {
+    if (args.n == 1 && (args.rows % 16 == 0)) {
+      fp8_gemv_vec16_kernel<1, 4><<<args.rows / 16, kThreads, 0, stream>>>(args);
+      return cudaGetLastError();
+    }
+    const int blocks = args.rows / 8;
+    switch (args.n) {
+      case 1: fp8_gemv_vec16_kernel<1, 2><<<blocks, kThreads, 0, stream>>>(args); break;
+      case 2: fp8_gemv_vec16_kernel<2, 2><<<blocks, kThreads, 0, stream>>>(args); break;
+      case 3: fp8_gemv_vec16_kernel<3, 2><<<blocks, kThreads, 0, stream>>>(args); break;
+      case 4: fp8_gemv_vec16_kernel<4, 2><<<blocks, kThreads, 0, stream>>>(args); break;
+      case 5: fp8_gemv_vec16_kernel<5, 2><<<blocks, kThreads, 0, stream>>>(args); break;
+      case 6: fp8_gemv_vec16_kernel<6, 2><<<blocks, kThreads, 0, stream>>>(args); break;
+      case 7: fp8_gemv_vec16_kernel<7, 2><<<blocks, kThreads, 0, stream>>>(args); break;
+      default: fp8_gemv_vec16_kernel<8, 2><<<blocks, kThreads, 0, stream>>>(args); break;
+    }
+    return cudaGetLastError();
+  }
   const int blocks = args.rows / kRowsPerBlock;
   INGINE_BATCH_DISPATCH(fp8_gemv_batch_kernel, args.n, (reinterpret_cast<std::uintptr_t>(args.w) & 7u) == 0)
   return cudaGetLastError();
@@ -337,8 +537,46 @@ cudaError_t nvfp4_gemv_batch(const Nvfp4GemvBatchArgs& args, cudaStream_t stream
   if (!args.w || !args.scales || !args.x || !args.y) return cudaErrorInvalidValue;
   if (args.rows <= 0 || args.n < 1 || args.n > BATCH_MAX) return cudaErrorInvalidValue;
   if (args.rows % kRowsPerBlock || args.cols % bd::kWarpCols) return cudaErrorInvalidValue;
+  const bool vec16 = (args.cols % 512 == 0) && ((reinterpret_cast<std::uintptr_t>(args.w) & 7u) == 0) &&
+                     ((reinterpret_cast<std::uintptr_t>(args.x) & 15u) == 0) &&
+                     ((args.x_stride ? args.x_stride : args.cols) % 4 == 0);
+  if (vec16) {
+    if (args.n == 1 && (args.rows % 16 == 0)) {
+      nvfp4_gemv_vec16_kernel<1, 4><<<args.rows / 16, kThreads, 0, stream>>>(args);
+      return cudaGetLastError();
+    }
+    const int blocks = args.rows / 8;
+    switch (args.n) {
+      case 1: nvfp4_gemv_vec16_kernel<1, 2><<<blocks, kThreads, 0, stream>>>(args); break;
+      case 2: nvfp4_gemv_vec16_kernel<2, 2><<<blocks, kThreads, 0, stream>>>(args); break;
+      case 3: nvfp4_gemv_vec16_kernel<3, 2><<<blocks, kThreads, 0, stream>>>(args); break;
+      case 4: nvfp4_gemv_vec16_kernel<4, 2><<<blocks, kThreads, 0, stream>>>(args); break;
+      case 5: nvfp4_gemv_vec16_kernel<5, 2><<<blocks, kThreads, 0, stream>>>(args); break;
+      case 6: nvfp4_gemv_vec16_kernel<6, 2><<<blocks, kThreads, 0, stream>>>(args); break;
+      case 7: nvfp4_gemv_vec16_kernel<7, 2><<<blocks, kThreads, 0, stream>>>(args); break;
+      default: nvfp4_gemv_vec16_kernel<8, 2><<<blocks, kThreads, 0, stream>>>(args); break;
+    }
+    return cudaGetLastError();
+  }
   const int blocks = args.rows / kRowsPerBlock;
   INGINE_BATCH_DISPATCH(nvfp4_gemv_batch_kernel, args.n, (reinterpret_cast<std::uintptr_t>(args.w) & 3u) == 0)
+  return cudaGetLastError();
+}
+
+cudaError_t nvfp4_gate_up_silu_batch(const Nvfp4GateUpSiluBatchArgs& args, cudaStream_t stream) {
+  if (!args.gw || !args.gs || !args.uw || !args.us || !args.x || !args.y) return cudaErrorInvalidValue;
+  if (args.rows <= 0 || args.n < 1 || args.n > BATCH_MAX || (args.cols % 512) != 0) return cudaErrorInvalidValue;
+  const int blocks = (args.rows + kWarps - 1) / kWarps;
+  switch (args.n) {
+    case 1: nvfp4_gate_up_silu_kernel<1><<<blocks, kThreads, 0, stream>>>(args); break;
+    case 2: nvfp4_gate_up_silu_kernel<2><<<blocks, kThreads, 0, stream>>>(args); break;
+    case 3: nvfp4_gate_up_silu_kernel<3><<<blocks, kThreads, 0, stream>>>(args); break;
+    case 4: nvfp4_gate_up_silu_kernel<4><<<blocks, kThreads, 0, stream>>>(args); break;
+    case 5: nvfp4_gate_up_silu_kernel<5><<<blocks, kThreads, 0, stream>>>(args); break;
+    case 6: nvfp4_gate_up_silu_kernel<6><<<blocks, kThreads, 0, stream>>>(args); break;
+    case 7: nvfp4_gate_up_silu_kernel<7><<<blocks, kThreads, 0, stream>>>(args); break;
+    default: nvfp4_gate_up_silu_kernel<8><<<blocks, kThreads, 0, stream>>>(args); break;
+  }
   return cudaGetLastError();
 }
 
@@ -360,14 +598,14 @@ cudaError_t silu_mul_batch(float* g, const float* u, int count, cudaStream_t str
 
 cudaError_t rms_norm_rows(const float* x, const float* weight, float* y, int rows, int width, float eps,
                           cudaStream_t stream) {
-  if (!x || !weight || !y || rows < 1 || rows > BATCH_MAX || width <= 0) return cudaErrorInvalidValue;
+  if (!x || !weight || !y || rows < 1 || rows > 512 || width <= 0) return cudaErrorInvalidValue;
   rms_norm_rows_kernel<<<rows, kThreads, 0, stream>>>(x, weight, y, width, eps);
   return cudaGetLastError();
 }
 
 cudaError_t embedding_rows(const __nv_bfloat16* table, const int* row_ids, float* x, int rows, int width,
                            cudaStream_t stream) {
-  if (!table || !row_ids || !x || rows < 1 || rows > BATCH_MAX || width <= 0) return cudaErrorInvalidValue;
+  if (!table || !row_ids || !x || rows < 1 || rows > 512 || width <= 0) return cudaErrorInvalidValue;
   const dim3 grid((width + kThreads - 1) / kThreads, rows);
   embedding_rows_kernel<<<grid, kThreads, 0, stream>>>(table, row_ids, x, width);
   return cudaGetLastError();

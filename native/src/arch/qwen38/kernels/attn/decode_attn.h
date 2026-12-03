@@ -128,6 +128,9 @@ struct DecodeAttnArgs {
   // layout is then [rows, kv_heads, ATTN_HEAD_DIM], so the same index arithmetic serves both.
   int kv_heads = ATTN_KV_HEADS;
   int kv_head_base = 0;
+  // Compact per-card buffer strides under QGate Output split (defaults preserve full-width layout).
+  int q_stride_heads = ATTN_HEADS;
+  int kv_stride_heads = ATTN_KV_HEADS;
 };
 
 // Rows the cache pointers span: the band width when a band is set, otherwise the whole capacity. The scale

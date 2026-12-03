@@ -64,6 +64,16 @@ class ExchangeRing {
   // may be `partial`). The current device must be `card`'s, which the call checks: silently writing the
   // other card's slot is the one failure this API cannot let through.
   cudaError_t post_sum(int card, int slot, const float* partial, float* acc, int n, cudaStream_t stream);
+  // Half-width bf16 wire allreduce: packs 8 floats -> uint4 (16 B bf16) write-through over PCIe,
+  // unpacks peer uint4 and accumulates into fp32 acc. Halves prefill PCIe wire traffic.
+  cudaError_t post_sum_bf16(int card, int slot, const float* partial, float* acc, int n, cudaStream_t stream);
+  // Fused decode allreduce + residual add + RMSNorm for HIDDEN=5120 (640 threads x 2 float4 = 5120 exact).
+  // x += (partial + peer); norm_out = rms_norm(x, norm_w, eps). Kills 2 downstream launches per round.
+  cudaError_t post_sum_add_rmsnorm(int card, int slot, const float* partial, float* x, const float* norm_w,
+                                   float* norm_out, int n, float eps, cudaStream_t stream);
+  // Batched fused allreduce + residual add + RMSNorm over n_rows of 5120 floats (verify rows 1..8).
+  cudaError_t post_sum_add_rmsnorm_rows(int card, int slot, const float* partial, float* x, const float* norm_w,
+                                        float* norm_out, int n_rows, float eps, cudaStream_t stream);
 
   static constexpr int kDefaultSlots = 3;
 

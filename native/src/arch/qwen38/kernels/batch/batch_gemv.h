@@ -67,6 +67,25 @@ struct Nvfp4GemvBatchArgs {
 cudaError_t nvfp4_gemv_batch(const Nvfp4GemvBatchArgs& args, cudaStream_t stream);
 void nvfp4_gemv_batch_cpu(const Nvfp4GemvBatchArgs& args);
 
+// Fused NVFP4 MLP gate + up + SiLU(gate)*up over n = 1..BATCH_MAX rows: reads x once, writes directly
+// to out[t * y_stride + row] without touching a gateup intermediate buffer.
+struct Nvfp4GateUpSiluBatchArgs {
+  const std::uint8_t* gw = nullptr;
+  const std::uint8_t* gs = nullptr;
+  float gscale = 1.0f;
+  const std::uint8_t* uw = nullptr;
+  const std::uint8_t* us = nullptr;
+  float uscale = 1.0f;
+  const float* x = nullptr;
+  float* y = nullptr;
+  int rows = 0;
+  int cols = 0;
+  int n = 0;
+  int x_stride = 0;
+  int y_stride = 0;
+};
+cudaError_t nvfp4_gate_up_silu_batch(const Nvfp4GateUpSiluBatchArgs& args, cudaStream_t stream);
+
 struct Bf16GemvBatchArgs {
   const __nv_bfloat16* w = nullptr;  // [rows, cols]
   const float* x = nullptr;          // [n, cols] at stride `x_stride`
