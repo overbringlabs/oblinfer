@@ -6,14 +6,6 @@ A claim older than ~15 minutes with no matching fresh write is stale — delete 
 This file is a whiteboard, not a ledger.
 
 ```
-## agent: qwen38-ludicrous   since: 2026-12-03T21:00Z
-writing: native/src/arch/qwen38/**
-         native/tests/kernels/test_qwen38_*.cpp
-         native/tests/model/test_qwen38_*.cpp
-         knowledge/lean-agent-flow/plans/20261203_qwen38-ludicrous.md
-         knowledge/lean-agent-flow/{IN_FLIGHT.md,PROGRESS.md}
-next:    Wave 1: fast pre-staged cp.async/ldmatrix prefill GEMM (W4A16/W4A4 + W8A16/FP8 QMMA) + chunk 512 -> Wave 2: prefill_flash_v2 (group=6, 16-tok/warp) -> Wave 3: QGate head split + post_sum_bf16 + chunkwise WY GDN -> Wave 4: fast batch_gemv + fusions + dual-card CUDA graphs (decode+verify+MTP) -> Wave 5: supra & turbo head-to-head vs llama.cpp + serve stop-bug fix.
-aware:   qwen35moe/inkling/lfm3/nemotron_h foreign; GPU per-run via /tmp/gpu-run.sh on supra; turbo GPU0 desktop (~13.8 GB free) / GPU1 clean (~15.9 GB free); llama-swap outranks.
 ## agent: qwen35moe-chunk512-remtest   released 2026-12-03 ~18:30Z
 DONE. Audit item (B) = REAL GAIN. Layer mode: chunk 512 vs 256 -> pp +6.4% @258048 / +16% @32768 (f16),
 +7.4% / +19% (fp8); 512+fp8 = 3264 tok/s @258048 (+10.2% over today's 2962 control). Decode unchanged
