@@ -233,6 +233,64 @@ that exists. See `lessons_learned/20261204_ablate-before-extrapolating.md`.
    constants instead — it would overrun on the per-card 8/1 shape. Pre-existing, latent (the current test
    only exercises 16/2), left untouched; the new `qk_norm_rope_gated_cpu` drives its loops from `args`.
 
+## 0e. MEASURED — nsys per-kernel attribution (this supersedes every derived budget above)
+
+`nsys profile --cuda-graph-trace=node` **works with the dual-card graphs on** (supra, Nsight Systems
+2026.1.3, CUDA 13.3.73) — the inkling finding that node tracing breaks graph upload did **not** reproduce
+here; the graph captured normally (`splits=35 pos=32769, 30+30 pos-patched nodes`). `GEN=64`,
+`FAKE_DEPTH=32768`, `MAXPOS=262144`. Reports `supra:/tmp/nsys-A.{nsys-rep,sqlite}`.
+
+Total kernel time 494.7 ms over 63 tokens × 2 cards = **3.926 ms/token/card** against an unprofiled wall of
+4.070 ms → **96.5% GPU-busy**. There is almost no gap to reclaim; the step is kernel time.
+
+| bucket | ms/tok/card | share | bytes/tok/card | achieved | % of 896 GB/s |
+|---|---|---|---|---|---|
+| **MoE** (routed gate/up + down, shared, router) | **1.133** | **28.9%** | ~360 MB | **318 GB/s** | **35%** |
+| Dense projections (grouped + o/out_proj) | 0.917 | 23.4% | ~640 MB | 698 GB/s | **78%** |
+| Ring / allreduce (80 rounds) | 0.739 | 18.8% | 0.64 MB | n/a — latency | 9.07 µs/round, min 8.06 |
+| GDN recurrent + conv + norms | 0.497 | 12.7% | ~120 MB (state r+w ×2) | **305 GB/s** | **34%** |
+| Attention (split + combine + store + rope + gate) | 0.437 | 11.1% | ~181 MB @32k | 414 GB/s | 46% |
+| Head / misc (lm_head, argmax, embedding) | 0.204 | 5.2% | ~143 MB | — | — |
+| **total** | **3.926** | 100% | | | |
+
+Largest single kernels: `exchange_sum_add_rmsnorm` 0.726 ms (18.5%, 80 inst), `fp8_gemv_group<1>` 0.659 ms
+(16.8%, 40 inst @ 16.48 µs), `gdn_step_16_kernel` 0.394 ms (10.0%, 30 inst @ 12.91 µs),
+`split_gate_up_kernel` 0.375 ms (9.6%), `decode_split_kernel` 0.346 ms (8.8%, 10 inst @ 34.10 µs).
+
+### Fusion is exhausted
+
+**Every remaining small elementwise kernel in the step totals 0.141 ms = 3.6%.** `output_gate` 0.70 µs,
+`kv_store_q8` 0.74, `gated_norm` 0.98, `conv_silu` 1.01, `norm_rope_gated` 1.21, `meg_gdn_ab_gates` 1.40,
+`axpy` 0.60, `silu_mul_batch` 0.74. Wave 1 already took the two largest groups of them. Eliminating *all*
+of the rest — including the `output_gate`/`gated_norm` folds §0c still listed as survivors — is worth at
+most 3.6%, and realistically under 2% once the fused kernels still have to do the work. **Close this
+direction.** The §0c estimate of "~1.5 ms of dispatch overhead" was wrong by more than 10×: dispatch is not
+a separate cost at 96.5% GPU-busy, it is inside these kernel times.
+
+Also measured: **graphs are worth 15.7%** — arm B (`QWEN35MOE_GRAPH=0`, which falls back to the non-fused
+eager megatron path) ran 5.22 ms/token vs 4.51 ms under the same profiler.
+
+### The real levers, re-ranked from measurement
+
+| # | target | now | ceiling | prize | why it is slow |
+|---|---|---|---|---|---|
+| **1** | **`meg_shared_gate_up_kernel`** | 0.216 ms @ **109 GB/s** | ~500 GB/s | **+4.2%** | launched at **65 blocks** — a tenth of a 70-SM card. Grid is `<<<65,128>>>` in `meg_enqueue_card`. Pure occupancy |
+| **2** | **`router_select_kernel`** | 0.089 ms for a top-8-of-256 | ~0 | **+2.2%** | 2.20 µs to select 8 of 256 floats (1 KB). Pure latency; fold into `router_logits_kernel`, which already has the logits in registers |
+| **3** | **`gdn_step_16_kernel`** | 0.394 ms @ **305 GB/s** | ~700 GB/s | **+5.4%** | `dim3(16,4)` = 64 blocks × **32 threads** = 2048 threads/card; memory-level parallelism is the limit, not bytes. **Shared code** (`native/src/kernels/gdn/gdn.cu`), so it needs cross-pack care |
+| **4** | `split_gate_up` / `split_down` | 0.620 ms @ 511/392 GB/s | ~700 GB/s | **+3-4%** | NVFP4 dequant through a 256-entry shared LUT, `kExpertThreads = 128` |
+| — | dense projections | 0.917 ms @ **698 GB/s (78%)** | — | **none** | at the roofline. **Do not touch** |
+| — | ring rounds | 0.739 ms, min 8.06 µs/round | — | small | 80 is the Megatron minimum and the handshake floor is PCIe, not payload (flat in size). Removing the wire entirely is only worth 0.43 ms (§0b) and is not available in TP |
+
+Levers 1+2 are **pack-local, cheap, and bitwise-safe** (grid widening that only partitions rows, and folding
+a select into the kernel that produced the logits). Together ~**+6.4%**, roughly 6× wave 1, for less work.
+Lever 3 is the biggest single item but lives in shared code.
+
+**Method note:** every ranking in §0c was derived; this one is measured, and it inverts the order. The
+bucket I called "dense GEMV + GDN + norms + lm_head + **dispatch**" (2.25-2.52 ms) was really
+dense 0.917 + GDN 0.497 + head 0.204 + small elementwise 0.141 ≈ 1.76 ms, with the difference being
+attribution error in the ablation (SKIP_ATTN also removes the qkv projections, which live in the dense
+bucket). Ablation localises a bucket; only a profiler splits it.
+
 ## 1. The decode step, decomposed
 
 > **Superseded by §0.** The two-parameter model in §0 (3.85 ms floor + KV at 648 GB/s) fits both measured
