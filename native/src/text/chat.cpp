@@ -271,12 +271,14 @@ Json normalize_effort(const Json& effort) {
 // Inkling (not plain) keeps the full EFFORT_LEVELS vocabulary and is passed through untouched.
 Json clamp_effort(const Json& effort, bool plain) {
   if (!plain || effort.is_null()) return effort;
+  // EFFORT_LEVELS is a C array (chat.h), so take its extent directly rather than assuming .size().
+  constexpr std::size_t kLevels = sizeof(EFFORT_LEVELS) / sizeof(EFFORT_LEVELS[0]);
   double rank = -1.0;  // position on the documented none..max scale; -1 = unrecognised
   if (effort.is_number()) {
-    rank = effort.get<double>() * double(EFFORT_LEVELS.size() - 1);
+    rank = effort.get<double>() * double(kLevels - 1);
   } else if (effort.is_string()) {
     const std::string& key = effort.get_ref<const std::string&>();
-    for (std::size_t i = 0; i < EFFORT_LEVELS.size(); ++i) {
+    for (std::size_t i = 0; i < kLevels; ++i) {
       if (key == EFFORT_LEVELS[i]) {
         rank = double(i);
         break;
