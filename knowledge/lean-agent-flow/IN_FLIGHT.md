@@ -205,3 +205,14 @@ R-20261203-02 landed. 1 KILL, 3 KILL, 2 REWORK. No GPU, no engine edits.
 R-20261203-03 + L-20261203-04. Acceptance is text (not depth); spec not bitwise-plain; decode at
 the memory wall. Lookup drafter landed env-gated, default off. Cards FREE.
 ```
+
+```
+## agent: llama-pp-seam   since: 2026-12-04T00:5xZ
+writing: knowledge/lean-agent-flow/todo/20261204_llama-pp-progress-seam.md (new)
+         knowledge/lean-agent-flow/TODO.md (one row)
+         knowledge/lean-agent-flow/IN_FLIGHT.md (own block)
+next:    file a parked TODO for the deferred prompt-progress seam; no code, no GPU.
+aware:   vision-impl, qwen35moe-headroom-docs and the qwen38/qwen35moe perf claims are live — I touch none of
+         their paths. TODO.md is free of claims at 00:51Z (qwen38-headroom-docs released).
+gpu-window: none.
+```
