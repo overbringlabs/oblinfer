@@ -90,8 +90,8 @@ INGINE_* (shared: HOP_* for inkling, not here).
    k2 `e91d700c090ad803` (unchanged — F16 and FAST are bitwise-identical at 2k),
    mid greedy `d8353bf9b4341940` (F16 arm: `bfc61d62dfe3f38c`; the pre-2026-12-04 `af5b3b64f791e945`
    was already stale), ses-117k greedy `4504c839c6d008c2` (F16 arm: `1b950e93a46cbbf2`).
-   **tail (`ids-tail56.bin`) has not been re-run under FAST** — its banked `eec29f86c214d266` is the
-   F16/split-on value and needs one run before it can be trusted as a FAST anchor.
+   tail under FAST is `6c444531fbeee6ad` (its F16/split-on value was `eec29f86c214d266`) — measured
+   2026-12-04, spec == greedy.
    At gen=64 all four windows give spec == greedy, `first diverge: -1`, ALL PASS in both modes. At
    **gen=512** the F16 arm FAILS (spec diverges from its own greedy at index 209) while FAST passes —
    so long-generation rows must state their gen length, and `QWEN38_CHUNK_MODE` must be stated too.

@@ -75,6 +75,23 @@ emits at depth, and every banked anchor moves (re-anchored in
    queued, not skipped, and this decision should not be treated as fully gated until they land.
    `model_qwen38_placement` and the `kernels_*` units are mode-independent and already green.
 
+## Gate status — updated after the follow-up runs
+
+The two gates that were outstanding when this ruling was written have now run under
+FAST-as-default, and both are green:
+
+- `model_qwen38_load`: **rc=0, 23 PASS / 0 FAIL**, and the b-load greedy ids anchor is **exact**
+  (`2739 1822 363 313 198 262 737 307 514 198 262 8611 53029 2031 77 8`).
+- `model_qwen38_chunk_audit`: **rc=0**, `seeds batch=70243 chunk=70243 MATCH`.
+- `text_qwen38_tokenizer`: 15 checks / 0 failures (needs `QWEN38_SNAPSHOT`, else it silently skips).
+- tail window under FAST: `greedy=6c444531fbeee6ad spec=6c444531fbeee6ad`, spec == greedy. The F16-era
+  `eec29f86c214d266` is therefore superseded; handover §5 carries both.
+
+Still outstanding, and unchanged: no real-model PPL/KL instrument for this pack (T-20261204-04), and
+the static activation scales remain unverified against real per-layer amax. Separately, serving
+qwen38 at all currently 500s unless the client sends `temperature: 0` — T-20261204-09, unrelated to
+this flip but it blocks the end-to-end confirmation of it.
+
 ## Rollback
 
 `QWEN38_CHUNK_MODE=F16`. One env var, no rebuild, and it is the arm all pre-2026-12-04 parity rows

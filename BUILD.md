@@ -219,23 +219,57 @@ Two operational notes:
   `/tmp/supra-gpu.lock`, so the lock reads free while 14.7 GB is resident and a qwen38 boot dies with
   `cudaMalloc of 11226 MiB on device 0 failed`.
 
-Levers to buy real headroom, priced at 262k:
+**262,144 BOOTS BUT CANNOT SERVE — measured, not budgeted.** `oblinfer --engine --max-ctx 262144
+--second-gpu 1 --spec --temperature 0` comes up healthy in ~12-30 s holding **15,078 MiB/card of
+16,303** (weights 11,226 + KV 3,328 + Acts ~77 + CUDA context ~447), leaving ~1,225 MiB. Then *every*
+generation fails:
 
-| lever | MiB/card saved | cost / risk |
+```
+500 {"error":{"message":"generation failed: std::runtime_error:
+     qwen38 prefill: batch scratch alloc: out of memory"}}
+```
+
+So the KV cache is **not** what blocks 262k — the **prefill/batch scratch** is, and it is allocated
+lazily on the first request, after the KV cache has already taken the memory. The three blocks that
+do not fit in ~1,225 MiB, per card:
+
+| block | MiB/card | where |
 |---|---|---|
-| **`embed_tokens`: vocab-split or FP8** | **−621** | It is 2.543 GB **replicated** (1,242 MiB/card, from the load gate's `2544198656 replicated`) — 7.6% of the card for a BF16 lookup table, while `lm_head` is already NVFP4 *and* vocab-split. Lowest-risk lever here; vocab-parallel embedding costs one extra reduce per token (~10 µs against 128 already). |
-| `kChunkRows` 512 → 256 above some depth | −131 | ~6% pp (qwen35moe measured 512 vs 256 = +6.4% pp @258k). Could be depth-conditional. |
-| Cap `kv_f16` deliberately above ~128k | −512 | Makes the v2→v1 prefill cliff explicit and under your control instead of allocation-order-dependent. |
-| K `q8_0` → `q4_0` | −1,024 | **Last resort.** K feeds the softmax score directly, so error is exponentiated — the same mechanism W-20261204-01 rejects for the projection planes. V is already q4_0 because it is a payload, not a score input. |
+| `kv_f16` pre-dequant scratch (K and V) | 512 | `prefill_kv_f16_bytes(max_pos, 2)` = `max_pos × 1024 B`, `chunk.cu:145` |
+| `b.gsnaps` spec rollback ring | 302 | `NUM_LINEAR_LAYERS(48) × kSnapWin(4) × 24×128×128` floats, `decoder.cu:1103` |
+| `ChunkActs` + the rest of batch scratch | ~275 | `chunk.cu` CH_AL fields + `flash_partial` + `b.csnaps` |
+| **total** | **~1,089** | against ~1,225 free — and it OOMs anyway, so fragmentation takes the rest |
 
-Recommended: quantize or vocab-split `embed_tokens`. It buys ~620 MiB/card — turning ~100 MiB of
-margin into ~720 MiB, enough to keep `prefill_flash_v2` alive at 262,144 — without touching K
-precision or the chunk width.
+This is why llama.cpp reaches 262,144 on the same hardware and this engine does not: it is not a KV
+budget problem, it is that ~1.1 GB of *scratch* is sized off `max_pos` and allocated on top of a KV
+cache already sized for the full context.
 
-**Not yet confirmed end-to-end:** booting the *server* at `--max-ctx 262144` and serving a real
-prompt. The decode ladder proves weights + KV + context fit; the prefill scratch on top is the
-~100 MiB question. The probe is staged at `/home/tisaak/qwen38-par/serve-ctx-test.sh` and needs a GPU
-window (the owner's `ingine-serve` held both cards when this was written).
+**Levers, priced at 262k per card** — any one of the top three should make it serve:
+
+| lever | MiB/card | cost / risk |
+|---|---|---|
+| **`embed_tokens` vocab-split or FP8** | **−621** | It is 2.543 GB **replicated** (1,242 MiB/card — 7.6% of a card for a BF16 lookup table, while `lm_head` is already NVFP4 *and* vocab-split). Lowest risk; vocab-parallel embedding costs one extra reduce per token (~10 µs against 128 already). |
+| **Cap `kv_f16` by depth** | −512 | It is already OOM-safe (`chunk.cu:145-158` frees and clears the error) and `chunk.cu:479` then drops `prefill_flash_v2` for v1 MMA — but that fallback is *silent*, so today you lose pp without any log line. Making the cap explicit and depth-based costs pp predictably instead of by allocation luck. |
+| **`kSnapWin` 4 → 2 at deep ctx** | −151 | `decoder.h:295` notes accepts beyond the window already fall back to checkpoint+replay, so this degrades gracefully *by design*. Costs some spec acceptance at depth. |
+| `--no-spec` at 262k | −302 | Drops `gsnaps` entirely, and with it the +25.7% spec advantage over the llama.cpp bar. |
+| `kChunkRows` 512 → 256 above some depth | −131 | ~6% pp (qwen35moe measured 512 vs 256 = +6.4% pp @258k). |
+| K `q8_0` → `q4_0` | −1,024 | **Last resort.** K feeds the softmax score directly, so error is exponentiated — the mechanism W-20261204-01 rejects for the projection planes. V is already q4_0 because it is a payload, not a score input. |
+
+Recommended: `embed_tokens` + an explicit depth cap on `kv_f16`. Together that is ~1,133 MiB/card,
+turning a −1,089 MiB shortfall into real headroom, without touching K precision, the chunk width, or
+spec decode.
+
+**Two flags you must pass regardless:**
+
+- `--max-ctx 262144`. The flag defaults to **65536** (`apps/serve/main.cpp:69`) and serve always
+  passes a value, so the qwen38 generator's own 262144 fallback never fires.
+- `--temperature 0`. The checkpoint's `generation_config.json` publishes `temperature: 1.0`, serve
+  adopts it as the default for requests that omit it (`main.cpp:49-53` → `openai.cpp:255`), and the
+  qwen38 generator is greedy-only — so a stock OpenAI client gets **HTTP 500**. T-20261204-09.
+
+**Servable ceiling today: 131,072** (the handover records a working 131k serve; the decode ladder
+above reaches 262,136 because `model_qwen38_bench` never allocates prefill scratch). The gap between
+those two numbers *is* the scratch problem.
 
 ### turbo — 2× RTX 5060 Ti 16 GB, asymmetric
 
