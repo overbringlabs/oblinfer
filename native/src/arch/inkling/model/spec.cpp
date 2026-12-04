@@ -167,9 +167,13 @@ void SpecLoop::generate(std::int32_t token, int max_new_tokens, const Sampling& 
   // suffix that occurred earlier proposes the tokens that followed it. Proposals go through the same verify
   // and equality acceptance as DSpark's, so a wrong proposal costs the round, never correctness. When no
   // suffix matches, DSpark's drafts stand.
-  // Off by default: measured +21% tok/s at 250k on repeat-heavy code and -20% at 8k (it displaces DSpark's
-  // better drafts). OBLINFER_LOOKUP=1 opts in unconditionally; =2 opts into the adaptive policy (the
-  // previous round's verify record decides which drafter keeps the next one).
+  // Off by default. The "+21% at 250k / -20% at 8k" anchor is R-20261203-03's own text and is not
+  // comparable across corpora. Measured per corpus at 51e141c (serving profile, --tokens 512, 3 processes
+  // per cell): on ctx250k_same.txt OBLINFER_LOOKUP=2 is -28.6% (70-SM pair) / -29.3% (36-SM pair) — on
+  // that corpus DSpark alone reaches 5.54-5.63 tok/verify and the lookup rounds accept less (3.38-3.55), so
+  // the design's kill condition (mixed-corpus acceptance below DSpark-only) is met at depth; prose8k misses
+  // the <=2% bar on the 70-SM pair (-4.8%). =1 opts in unconditionally; =2 opts into the adaptive policy
+  // (the previous round's verify record decides which drafter keeps the next one).
   const int lookup_mode = [] {
     const char* e = std::getenv("OBLINFER_LOOKUP");
     return e ? std::atoi(e) : 0;
