@@ -2,9 +2,10 @@
 // 8 KV heads, head dim 128. One launch covers `head_count` of the KV heads against this device's cache shard
 // (a KV-head split runs one launch per device); q, rel, proj and out are addressed by absolute head.
 //
-// Design. A CTA owns one KV head and 128 query rows of the chunk, rows ordered (token, head of the GQA group):
+// Design. A CTA owns one KV head and BR query rows of the chunk (BR = NW*16, default NW=8 -> 128;
+// OBLINFER_PREFILL_ATTN_BR), rows ordered (token, head of the GQA group):
 // row R is token R / 3, head 3 g + R % 3, so all of them read the same keys and values and every key/value
-// tile in shared memory serves 128 rows. 8 warps of 16 rows. Q (BF16) stays in registers as m16n8k16 A
+// tile in shared memory serves BR rows. NW warps of 16 rows. Q (BF16) stays in registers as m16n8k16 A
 // fragments. Per 64-key tile: S = Q K^T with BF16 MMA and FP32 accumulation (BF16 values are exact, as in
 // flex's TF32 dots), scale 1/sqrt(128), relative bias rel_logits[t, h, d] for distances d < 1024, mask
 // (causal, window, empty slots), online softmax in FP32 (base 2), P = FP16(p * 2^15) (an FP16 / TF32 10-bit
@@ -22,6 +23,8 @@
 #include "kernels/prefill/prefill.h"
 
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <stdexcept>
 namespace oblinfer::kernels::prefill {
 namespace {
@@ -29,8 +32,18 @@ namespace {
 constexpr int D = kHeadDim;   // 128
 constexpr int DCH = D / 8;    // 16-byte chunks per 16-bit row
 constexpr int BK = kAttnKeyTile;
-constexpr int NWARPS = 8, NT = NWARPS * 32, BR = NWARPS * 16;  // 128 query rows per CTA
 constexpr int GQA = kHeads / kKvHeads;
+
+// Query tile: NW warps of 16 rows -> NT threads, BR query rows per CTA. OBLINFER_PREFILL_ATTN_BR picks the
+// arm from {128, 160, 192}; __launch_bounds__(NT, 1) caps registers at 65536/NT (256/204/170), so BR=256
+// (NW=16, cap 128) cannot hold the persistent qf+o+sc arrays without spilling and is not implemented.
+// Smem is BR-independent (the key tile BK, not the query tile, sizes it).
+// DESIGN GATE (20261204, nvcc 13.5 sm_120a -O3 -Xptxas -v): NW=8 is spill-free (242-255 regs, identical
+// allocation to the pre-template kernel). NW=10 and NW=12 SPILL in every {BF16,FP8}x{full,sliding} arm
+// (ptxas pins 168 regs and spills 100-392 B stores / 80-476 B loads per thread) — the live peak exceeds
+// even the NW=10 cap. Both rungs therefore ship unflipped: the default stays 128, and 160/192 are
+// experimental env-only arms (WS-P1 kill condition; an o-accumulator restructure would be needed to fit).
+constexpr int kAttnBrDefault = 128;
 constexpr int GATE_COL = kHeads * kHeadDim;                       // 3072
 constexpr int SINK_COL = 2 * kHeads * kHeadDim + kHeads * kRel;   // 6528
 constexpr float kScale = 0.08838834764831845f;                    // 128 ** -0.5
@@ -48,15 +61,19 @@ struct Smem {
   int nlist;
 };
 
-template <bool FP8>
+template <bool FP8, int NW>
 struct KvRegs {
-  static constexpr int N = FP8 ? 2 : 4;  // 16-byte loads per thread per matrix
+  static constexpr int NT = NW * 32;
+  static constexpr int NVEC = BK * D / (FP8 ? 16 : 8);  // 16-byte vectors of K (and V) per tile
+  static constexpr int N = (NVEC + NT - 1) / NT;        // 16-byte loads per thread per matrix
+  // NT need not divide NVEC; the load/store loops guard the ragged tail.
   uint4 k[N], v[N];
   int kp;
 };
 
-template <bool FP8, bool EXPLICIT>
-__device__ __forceinline__ void load_tile(const AttnParams& p, int g, int j0, KvRegs<FP8>& r) {
+template <bool FP8, bool EXPLICIT, int NW>
+__device__ __forceinline__ void load_tile(const AttnParams& p, int g, int j0, KvRegs<FP8, NW>& r) {
+  constexpr int NT = NW * 32;
   const int tid = threadIdx.x;
   const int CC = p.cache_heads * D;  // channels of a key / value row on this device
   if constexpr (FP8) {
@@ -65,6 +82,8 @@ __device__ __forceinline__ void load_tile(const AttnParams& p, int g, int j0, Kv
 #pragma unroll
     for (int i = 0; i < r.N; ++i) {
       const int id = tid + i * NT, row = id >> 3, c = id & 7;
+      if constexpr (r.N * NT > r.NVEC)
+        if (id >= r.NVEC) continue;
       const int j = j0 + row;
       if (j < p.L) {
         const size_t off = size_t(j) * CC + g * D + c * 16;
@@ -80,6 +99,8 @@ __device__ __forceinline__ void load_tile(const AttnParams& p, int g, int j0, Kv
 #pragma unroll
     for (int i = 0; i < r.N; ++i) {
       const int id = tid + i * NT, row = id >> 4, c = id & 15;
+      if constexpr (r.N * NT > r.NVEC)
+        if (id >= r.NVEC) continue;
       const int j = j0 + row;
       if (j < p.L) {
         const size_t off = size_t(j) * CC + g * D + c * 8;
@@ -97,13 +118,16 @@ __device__ __forceinline__ void load_tile(const AttnParams& p, int g, int j0, Kv
 
 __device__ __forceinline__ uint32_t bf16x2_to_half2(uint32_t u) { return pack_half2(bf_lo(u), bf_hi(u)); }
 
-template <bool FP8, bool EXPLICIT>
-__device__ __forceinline__ void store_tile(Smem& s, int buf, const KvRegs<FP8>& r) {
+template <bool FP8, bool EXPLICIT, int NW>
+__device__ __forceinline__ void store_tile(Smem& s, int buf, const KvRegs<FP8, NW>& r) {
+  constexpr int NT = NW * 32;
   const int tid = threadIdx.x;
   if constexpr (FP8) {
 #pragma unroll
     for (int i = 0; i < r.N; ++i) {
       const int id = tid + i * NT, row = id >> 3, c = id & 7;
+      if constexpr (r.N * NT > r.NVEC)
+        if (id >= r.NVEC) continue;
       const uint32_t kw[4] = {r.k[i].x, r.k[i].y, r.k[i].z, r.k[i].w};
       const uint32_t vw[4] = {r.v[i].x, r.v[i].y, r.v[i].z, r.v[i].w};
       uint4 k0, k1, v0, v1;
@@ -124,6 +148,8 @@ __device__ __forceinline__ void store_tile(Smem& s, int buf, const KvRegs<FP8>& 
 #pragma unroll
     for (int i = 0; i < r.N; ++i) {
       const int id = tid + i * NT, row = id >> 4, c = id & 15;
+      if constexpr (r.N * NT > r.NVEC)
+        if (id >= r.NVEC) continue;
       uint4 k, v;
       k.x = bf16x2_to_half2(r.k[i].x); k.y = bf16x2_to_half2(r.k[i].y);
       k.z = bf16x2_to_half2(r.k[i].z); k.w = bf16x2_to_half2(r.k[i].w);
@@ -138,8 +164,9 @@ __device__ __forceinline__ void store_tile(Smem& s, int buf, const KvRegs<FP8>& 
   }
 }
 
-template <bool FP8, bool EXPLICIT>
-__global__ void __launch_bounds__(NT, 1) attn_kernel(const AttnParams p) {
+template <bool FP8, bool EXPLICIT, int NW>
+__global__ void __launch_bounds__(NW * 32, 1) attn_kernel(const AttnParams p) {
+  constexpr int NT = NW * 32, BR = NW * 16;
   extern __shared__ __align__(128) unsigned char smem_raw[];
   Smem& s = *reinterpret_cast<Smem*>(smem_raw);
   const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
@@ -216,17 +243,17 @@ __global__ void __launch_bounds__(NT, 1) attn_kernel(const AttnParams p) {
   for (int i = 0; i < D / 8; ++i) o[i][0] = o[i][1] = o[i][2] = o[i][3] = 0.f;
   float m[2] = {-INFINITY, -INFINITY}, l[2] = {0.f, 0.f};
 
-  KvRegs<FP8> regs;
+  KvRegs<FP8, NW> regs;
   if (ntiles > 0) {
-    load_tile<FP8, EXPLICIT>(p, g_local, tile_at(0) * BK, regs);
-    store_tile<FP8, EXPLICIT>(s, 0, regs);
+    load_tile<FP8, EXPLICIT, NW>(p, g_local, tile_at(0) * BK, regs);
+    store_tile<FP8, EXPLICIT, NW>(s, 0, regs);
   }
   __syncthreads();
 
 #pragma unroll 1
   for (int i = 0; i < ntiles; ++i) {
     const int kt = tile_at(i), buf = i & 1;
-    if (i + 1 < ntiles) load_tile<FP8, EXPLICIT>(p, g_local, tile_at(i + 1) * BK, regs);
+    if (i + 1 < ntiles) load_tile<FP8, EXPLICIT, NW>(p, g_local, tile_at(i + 1) * BK, regs);
 
     // tile class (uniform over the CTA)
     int kmin, kmax;
@@ -261,7 +288,7 @@ __global__ void __launch_bounds__(NT, 1) attn_kernel(const AttnParams p) {
         mma_f16(sc[2 * np + 1], qf[kk], b[np][2], b[np][3]);
       }
     }
-    if (i + 1 < ntiles) store_tile<FP8, EXPLICIT>(s, buf ^ 1, regs);
+    if (i + 1 < ntiles) store_tile<FP8, EXPLICIT, NW>(s, buf ^ 1, regs);
 
     // ---- scores (log2 units), bias, mask
     float rmax[2] = {m[0], m[1]};
@@ -365,13 +392,14 @@ __global__ void __launch_bounds__(NT, 1) attn_kernel(const AttnParams p) {
   }
 }
 
-template <bool FP8, bool EXPLICIT>
+template <bool FP8, bool EXPLICIT, int NW>
 void launch(const AttnParams& p, cudaStream_t stream) {
-  const cudaError_t attr = cudaFuncSetAttribute(attn_kernel<FP8, EXPLICIT>,
+  constexpr int NT = NW * 32, BR = NW * 16;
+  const cudaError_t attr = cudaFuncSetAttribute(attn_kernel<FP8, EXPLICIT, NW>,
                                                 cudaFuncAttributeMaxDynamicSharedMemorySize, int(sizeof(Smem)));
   if (attr != cudaSuccess) throw std::runtime_error("prefill attention: shared memory attribute failed");
   const dim3 grid((GQA * p.T + BR - 1) / BR, p.head_count);
-  attn_kernel<FP8, EXPLICIT><<<grid, NT, sizeof(Smem), stream>>>(p);
+  attn_kernel<FP8, EXPLICIT, NW><<<grid, NT, sizeof(Smem), stream>>>(p);
 }
 
 // ---- sliding-visit key rows
@@ -421,6 +449,41 @@ __global__ void bounds_kernel(const int* __restrict__ kpos, int L, int4* __restr
   if (lane == 0) bounds[tile] = make_int4(lo, hi, valid == BK ? 1 : 0, valid > 0 ? 1 : 0);
 }
 
+// OBLINFER_PREFILL_ATTN_BR ∈ {128, 160, 192} picks the query tile; unset or invalid uses kAttnBrDefault.
+// 160/192 spill (see the gate note on kAttnBrDefault): correct but unproven arms for A/B, not defaults.
+// Logged once per process — the arm changes the grid shape and the KV re-read traffic, so it belongs in
+// the receipt next to the other run knobs.
+int prefill_attn_br() {
+  static const int br = [] {
+    const char* e = std::getenv("OBLINFER_PREFILL_ATTN_BR");
+    int v = e ? std::atoi(e) : 0;
+    if (v != 128 && v != 160 && v != 192) v = kAttnBrDefault;
+    std::fprintf(stderr, "[inkling] INFO prefill attention query tile: BR=%d%s\n", v,
+                 e ? "" : " (default; OBLINFER_PREFILL_ATTN_BR=128|160|192)");
+    std::fflush(stderr);
+    return v;
+  }();
+  return br;
+}
+
+template <bool FP8>
+void dispatch(const AttnParams& p, bool expl, cudaStream_t stream) {
+  switch (prefill_attn_br()) {
+    case 192:
+      if (expl) launch<FP8, true, 12>(p, stream);
+      else launch<FP8, false, 12>(p, stream);
+      break;
+    case 160:
+      if (expl) launch<FP8, true, 10>(p, stream);
+      else launch<FP8, false, 10>(p, stream);
+      break;
+    default:
+      if (expl) launch<FP8, true, 8>(p, stream);
+      else launch<FP8, false, 8>(p, stream);
+      break;
+  }
+}
+
 }  // namespace
 
 void attention(const AttnParams& p, cudaStream_t stream) {
@@ -432,13 +495,8 @@ void attention(const AttnParams& p, cudaStream_t stream) {
   const bool expl = p.kpos != nullptr;
   if (expl && (!p.bounds || (p.L + BK - 1) / BK > kAttnMaxTiles))
     throw std::invalid_argument("prefill attention: explicit keys need bounds and at most 64 tiles");
-  if (p.kv_fp8) {
-    if (expl) launch<true, true>(p, stream);
-    else launch<true, false>(p, stream);
-  } else {
-    if (expl) launch<false, true>(p, stream);
-    else launch<false, false>(p, stream);
-  }
+  if (p.kv_fp8) dispatch<true>(p, expl, stream);
+  else dispatch<false>(p, expl, stream);
 }
 
 void ring_gather(const __nv_bfloat16* k_ring, const __nv_bfloat16* v_ring, const int64_t* ring_pos, int pos0, int T,
