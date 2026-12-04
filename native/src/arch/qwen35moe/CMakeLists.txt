@@ -60,6 +60,7 @@ target_link_libraries(qwen35moe_decoder PUBLIC qwen35moe_uploader qwen35moe_moe 
                                             qwen35moe_prefill qwen35moe_prefill_attn
                                             oblinfer_kernels_gdn
                                             oblinfer_kernels_quant oblinfer_kernels_dense_ops oblinfer_core
+                                            oblinfer_qwen3vl_vision
                       PRIVATE qwen35moe_data CUDA::cudart)
 
 # Verify-width (n-token) kernels of the S8 verify path: batched dense GEMVs, deduplicated routed experts,
@@ -96,7 +97,7 @@ add_library(qwen35moe_mtp OBJECT model/mtp.cu)
 oblinfer_cuda_target(qwen35moe_mtp)
 target_include_directories(qwen35moe_mtp PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(qwen35moe_mtp PUBLIC qwen35moe_mtp_kernels qwen35moe_attn qwen35moe_moe
-                      oblinfer_kernels_dense_ops oblinfer_kernels_quant oblinfer_core
+                      oblinfer_kernels_dense_ops oblinfer_kernels_quant oblinfer_core oblinfer_qwen3vl_vision
                       PRIVATE qwen35moe_data CUDA::cudart)
 
 # DFlash block-diffusion drafter (TODO 06): the per-row passes over a 16-position block and the block-mask
@@ -132,7 +133,8 @@ if(OBLINFER_ARCH_PACK STREQUAL "qwen35moe")
     qwen35moe_decoder qwen35moe_mtp qwen35moe_mtp_kernels qwen35moe_prefill qwen35moe_prefill_attn
     qwen35moe_batch qwen35moe_moe qwen35moe_attn qwen35moe_uploader qwen35moe_placement
     qwen35moe_capacity qwen35moe_names
-    oblinfer_core oblinfer_kernels_gdn oblinfer_kernels_quant oblinfer_kernels_dense_ops CUDA::cudart)
+    oblinfer_core oblinfer_kernels_gdn oblinfer_kernels_quant oblinfer_kernels_dense_ops
+    oblinfer_qwen3vl_vision oblinfer_image CUDA::cudart)
 endif()
 
 # Prefill-width full attention: a whole chunk of query rows (64..512) against the layer's cache in one pass,

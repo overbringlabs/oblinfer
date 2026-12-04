@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "arch/qwen38/kernels/batch/attn_mma.cuh"
+#include "vision/qwen3vl/mrope.h"
 
 namespace oblinfer::arch::qwen38::kernels {
 namespace {
@@ -1252,7 +1253,9 @@ __global__ __launch_bounds__(ATTN_HEAD_DIM) void qk_norm_rope_rows_kernel(const 
 
   constexpr int kPairs = ROTARY_DIM / 2;
   if (d < kPairs) {
-    const float angle = float(args.pos0 + t) * powf(ROTARY_THETA, -2.0f * float(d) / float(ROTARY_DIM));
+    const int pos_i =
+        args.pos_t ? vision::qwen3vl::imrope_pos(d, args.pos_t[t], args.pos_h[t], args.pos_w[t]) : args.pos0 + t;
+    const float angle = float(pos_i) * powf(ROTARY_THETA, -2.0f * float(d) / float(ROTARY_DIM));
     const float c = cosf(angle), s = sinf(angle);
     const float x0 = x[d];
     const float x1 = x[d + kPairs];

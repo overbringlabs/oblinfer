@@ -12,7 +12,10 @@
 // matmul whole), so `tp` loads and verifies but must not be stepped through the decoder yet. See the TODO on the
 // warning this prints at load.
 //
-// Vision tensors are not uploaded: the text path never reads them, and they cost 0.9 GB.
+// Vision tensors are not uploaded here: the text path never reads them, and they cost 0.9 GB. The shared
+// vision/qwen3vl tower loads them on its own device; `vision_reserve_bytes` (vision on, span 1) keeps the
+// capacity ladder from spending the VRAM that tower will later take, so a vision-enabled boot degrades KV
+// at load time deterministically instead of failing the first image request.
 #pragma once
 
 #include <cstdint>
@@ -75,7 +78,8 @@ struct TextArena {
 std::uint64_t device_bandwidth(int cuda_device);
 
 bool upload_text_model(const std::filesystem::path& snapshot_dir, bool include_mtp, int experts_on_first,
-                       TextArena* out, std::string* error, int primary_device = -1, int secondary_device = -1);
+                       TextArena* out, std::string* error, int primary_device = -1, int secondary_device = -1,
+                       std::uint64_t vision_reserve_bytes = 0);
 
 void free_text_arena(TextArena* arena);
 

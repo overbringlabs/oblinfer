@@ -17,6 +17,8 @@
 #include "core/safetensors.h"
 #include "kernels/dense/dense_ops.h"
 #include "kernels/quant/gemv.h"
+#include "vision/qwen3vl/kernels.h"
+#include "vision/qwen3vl/mrope.h"
 
 namespace oblinfer::arch::qwen35moe {
 namespace {
@@ -325,7 +327,9 @@ __global__ __launch_bounds__(kFillThreads) void mtp_gemv_rows_kernel(const __nv_
 // qk_norm_rope's k half, one block a (row, kv head), at position pos0 + row: the same per-head RMSNorm, the same
 // partial rotary on the leading 64 of 256 dims, and the same angle expression, so a row is the row.
 __global__ __launch_bounds__(HEAD_DIM) void mtp_k_norm_rope_kernel(float* k, const float* weight, int pos0,
-                                                                   float eps) {
+                                                                   float eps, const int* pt = nullptr,
+                                                                   const int* ph = nullptr,
+                                                                   const int* pw = nullptr) {
   const int r = blockIdx.x;
   const int h = blockIdx.y;
   float* x = k + (std::size_t(r) * KV_HEADS + h) * HEAD_DIM;
@@ -349,7 +353,7 @@ __global__ __launch_bounds__(HEAD_DIM) void mtp_k_norm_rope_kernel(float* k, con
   __syncthreads();
 
   if (d < attn::ROTARY_DIM / 2) {
-    const int pos = pos0 + r;
+    const int pos = pt ? vision::qwen3vl::imrope_pos(d, pt[r], ph[r], pw[r]) : pos0 + r;
     const float angle = float(pos) * powf(attn::ROTARY_THETA, -2.0f * float(d) / float(attn::ROTARY_DIM));
     const float c = cosf(angle), s = sinf(angle);
     const float x0 = x[d];
@@ -447,6 +451,10 @@ void MtpDrafter::release() {
   }
   if (ids_) cudaFree(ids_);
   ids_ = nullptr;
+  if (fill_vstage_) cudaFree(fill_vstage_);
+  fill_vstage_ = nullptr;
+  if (fill_pos_stage_) cudaFree(fill_pos_stage_);
+  fill_pos_stage_ = nullptr;
   if (argmax_) cudaFree(argmax_);
   argmax_ = nullptr;
   if (argmax_part_val_) cudaFree(argmax_part_val_);
@@ -914,7 +922,7 @@ bool MtpDrafter::forward(int token, const __nv_bfloat16* hidden, int pos, float*
     rope.k = k_;
     rope.q_weight = n_.q;
     rope.k_weight = n_.k;
-    rope.pos = pos;
+    rope.pos = pos + rope_delta_;  // the draft's angle position; its cache slot stays `pos` (dec.pos below)
     rope.eps = EPS;
     check(attn::qk_norm_rope(rope, s), "qk norm rope");
     mark(1);
@@ -1355,6 +1363,7 @@ bool MtpDrafter::fill_cache(const int* tokens, const float* hidden, int n, int p
     for (int i = 0; i < n; ++i) {
       const int token = tokens[i];
       if (token < 0 || token >= VOCAB) {
+        // This path has no vision-row override; the prefill hands image windows to fill_cache_batch instead.
         *error = "fill_cache: token " + std::to_string(token) + " outside the vocabulary";
         return false;
       }
@@ -1372,13 +1381,19 @@ bool MtpDrafter::fill_cache(const int* tokens, const float* hidden, int n, int p
   }
 }
 
-bool MtpDrafter::fill_cache_batch(const int* tokens, const float* hidden, int n, int pos, std::string* error) {
+bool MtpDrafter::fill_cache_batch(const int* tokens, const float* hidden, int n, int pos, std::string* error,
+                                  const std::int32_t* pos_t, const std::int32_t* pos_h, const std::int32_t* pos_w,
+                                  std::span<const vision::qwen3vl::VisionChunkSlice> vision_slices) {
   if (!weights_ || !stream_) {
     *error = "not initialised";
     return false;
   }
   if (!tokens || !hidden) {
     *error = "tokens and hidden rows are required";
+    return false;
+  }
+  if ((pos_t == nullptr) != (pos_h == nullptr) || (pos_t == nullptr) != (pos_w == nullptr)) {
+    *error = "fill_cache_batch: pos_t/pos_h/pos_w must be given together";
     return false;
   }
   if (n < 1) {
@@ -1394,7 +1409,11 @@ bool MtpDrafter::fill_cache_batch(const int* tokens, const float* hidden, int n,
              " outside [0, " + std::to_string(max_pos_) + ")";
     return false;
   }
+  // Image placeholder ids are negative (image::token_id): they embed as the vision token row, which the
+  // caller's `vision_slices` then overwrite with the tower's features, and their K rotates with the 3-D
+  // MRoPE axes the caller hands in. Text (all ids >= 0, no arrays) is bitwise the previous path.
   for (int i = 0; i < n; ++i) {
+    if (!vision_slices.empty() && tokens[i] < 0) continue;
     if (tokens[i] < 0 || tokens[i] >= VOCAB) {
       *error = "fill_cache_batch: token " + std::to_string(tokens[i]) + " at row " + std::to_string(i) +
                " outside the vocabulary";
@@ -1403,11 +1422,25 @@ bool MtpDrafter::fill_cache_batch(const int* tokens, const float* hidden, int n,
   }
   const cudaStream_t s = stream_;
   const dim3 embed_grid((HIDDEN + 255) / 256, 1, 1);
+  std::vector<int> safe;
   try {
     check(cudaSetDevice(device_), "set device");
+    if (!vision_slices.empty() && !fill_vstage_)
+      check(cudaMalloc(reinterpret_cast<void**>(&fill_vstage_), std::size_t(kFillTokens) * HIDDEN * 2),
+            "fill vision staging");
+    if (pos_t && !fill_pos_stage_)
+      check(cudaMalloc(reinterpret_cast<void**>(&fill_pos_stage_), std::size_t(3) * kFillTokens * sizeof(int)),
+            "fill mrope staging");
     for (int t0 = 0; t0 < n; t0 += kFillTokens) {
       const int rows = std::min(kFillTokens, n - t0);
-      check(cudaMemcpyAsync(fill_.ids, tokens + t0, std::size_t(rows) * sizeof(int), cudaMemcpyHostToDevice, s),
+      const int* tile_ids = tokens + t0;
+      if (!vision_slices.empty()) {
+        safe.assign(tokens + t0, tokens + t0 + rows);
+        for (int& v : safe)
+          if (v < 0) v = int(IMAGE_TOKEN_ID);
+        tile_ids = safe.data();
+      }
+      check(cudaMemcpyAsync(fill_.ids, tile_ids, std::size_t(rows) * sizeof(int), cudaMemcpyHostToDevice, s),
             "fill ids");
 
       // The two pre-fc norms, straight into the halves of one [rows, 2 * HIDDEN] buffer: `e_n` and `h_n` of the
@@ -1415,6 +1448,19 @@ bool MtpDrafter::fill_cache_batch(const int* tokens, const float* hidden, int n,
       dim3 grid(embed_grid.x, unsigned(rows));
       mtp_embed_rows_kernel<<<grid, 256, 0, s>>>(embed_tokens_, fill_.ids, fill_.e, HIDDEN);
       check(cudaGetLastError(), "fill embedding");
+      for (const vision::qwen3vl::VisionChunkSlice& sl : vision_slices) {
+        const int begin = std::max(0, sl.row_in_chunk - t0);
+        const int end = std::min(rows, sl.row_in_chunk + sl.count - t0);
+        if (end <= begin) continue;
+        // Tile row `begin` is window row t0 + begin, i.e. slice row (t0 + begin - row_in_chunk).
+        const std::size_t src_row = std::size_t(t0 + begin - sl.row_in_chunk);
+        check(cudaMemcpyAsync(fill_vstage_, sl.src_host + src_row * HIDDEN,
+                              std::size_t(end - begin) * HIDDEN * 2, cudaMemcpyHostToDevice, s),
+              "fill vision rows");
+        vision::qwen3vl::put_vision_rows(fill_vstage_, end - begin, HIDDEN,
+                                         fill_.e + std::size_t(begin) * HIDDEN, s);
+        check(cudaGetLastError(), "fill vision rows put");
+      }
       mtp_norm_rows_kernel<<<rows, kFillNormThreads, 0, s>>>(fill_.e, n_.embed, fill_.cat, HIDDEN, 2 * HIDDEN, EPS);
       check(cudaGetLastError(), "fill embedding norm");
       mtp_norm_rows_rounded_kernel<<<rows, kFillNormThreads, 0, s>>>(hidden + std::size_t(t0) * HIDDEN,
@@ -1433,7 +1479,18 @@ bool MtpDrafter::fill_cache_batch(const int* tokens, const float* hidden, int n,
       mtp_gemv_rows(w_.v_proj, fill_.h, fill_.v, KV_DIM, HIDDEN, HIDDEN, KV_DIM, rows, s);
 
       dim3 k_grid(unsigned(rows), KV_HEADS);
-      mtp_k_norm_rope_kernel<<<k_grid, HEAD_DIM, 0, s>>>(fill_.k, n_.k, pos + t0, EPS);
+      // The caller's arrays are HOST memory: stage this tile's window to the device before the kernel reads it.
+      const int* kpt = nullptr, *kph = nullptr, *kpw = nullptr;
+      if (pos_t) {
+        int* ps = fill_pos_stage_;
+        check(cudaMemcpyAsync(ps, pos_t + t0, std::size_t(rows) * 4, cudaMemcpyHostToDevice, s), "fill pos_t");
+        check(cudaMemcpyAsync(ps + kFillTokens, pos_h + t0, std::size_t(rows) * 4, cudaMemcpyHostToDevice, s),
+              "fill pos_h");
+        check(cudaMemcpyAsync(ps + 2 * kFillTokens, pos_w + t0, std::size_t(rows) * 4, cudaMemcpyHostToDevice, s),
+              "fill pos_w");
+        kpt = ps, kph = ps + kFillTokens, kpw = ps + 2 * kFillTokens;
+      }
+      mtp_k_norm_rope_kernel<<<k_grid, HEAD_DIM, 0, s>>>(fill_.k, n_.k, pos + t0, EPS, kpt, kph, kpw);
       check(cudaGetLastError(), "fill k norm rope");
       mtp_kv_store_rows_kernel<<<rows * kernels::ATTN_KV_HEADS, 2 * HEAD_DIM, 0, s>>>(
           fill_.k, fill_.v, k_cache_, v_cache_, pos + t0, max_pos_);

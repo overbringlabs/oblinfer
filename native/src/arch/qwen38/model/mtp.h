@@ -22,9 +22,12 @@
 // unchanged). This module is eager-only until Phase 4-C graphs it.
 #pragma once
 
+#include <span>
 #include <string>
 
 #include <cuda_runtime.h>
+
+#include "vision/qwen3vl/mrope.h"
 
 namespace oblinfer::arch::qwen38 {
 
@@ -62,7 +65,15 @@ class MtpDrafter {
   // tile width so the plane traffic falls with the tile; the chain's sequential rounds/residuals that only
   // attention outputs need are skipped entirely. Positions may be any monotonic ingest order; the plane is
   // indexed by position. Returns the tile loop's first failure. (kMtpFillRows = 8: the trunk's chunk width.)
-  bool fill_cache_batch(const int* tokens, const float* hidden, int n, int pos, std::string* error);
+  bool fill_cache_batch(const int* tokens, const float* hidden, int n, int pos, std::string* error,
+                        const std::int32_t* pos_t = nullptr, const std::int32_t* pos_h = nullptr,
+                        const std::int32_t* pos_w = nullptr,
+                        std::span<const vision::qwen3vl::VisionChunkSlice> vision_slices = {});
+
+  // Multimodal RoPE: draft angles at `pos + delta` (chain positions), cache rows keep `pos` (set once
+  // per generate() call; 0 = text, paths bitwise unchanged).
+  void set_rope_delta(int delta) { rope_delta_ = delta; }
+  int rope_delta() const { return rope_delta_; }
 
   // The chain's row-0 h' buffer per span: after a draft_chain call, reading these device pointers
   // (in sync order) yields the last row's mtp.norm output — the hidden input the next self-fed
@@ -120,6 +131,9 @@ class MtpDrafter {
 
   Decoder* dec_ = nullptr;
   int max_pos_ = 0;
+  int rope_delta_ = 0;                  // decode-time MRoPE angle shift for draft angles (0 = text)
+  int* fill_pos_[2] = {nullptr, nullptr};      // [3, kMtpFill * 64] device MRoPE staging per span
+  __nv_bfloat16* fill_rows_[2] = {nullptr, nullptr};  // [kMtpFill * 64, HIDDEN] device row staging per span
   PerSpan span_[2];
   int* ids_pinned_ = nullptr;   // [2, kChainMax] ids and values of both halves, read once per chain
   float* vals_pinned_ = nullptr;

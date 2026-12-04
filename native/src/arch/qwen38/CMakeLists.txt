@@ -71,7 +71,7 @@ add_library(qwen38_decoder OBJECT model/decoder.cu model/decode_graph.cu model/m
 oblinfer_cuda_target(qwen38_decoder)
 target_include_directories(qwen38_decoder PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(qwen38_decoder PUBLIC qwen38_uploader qwen38_collective qwen38_attn qwen38_batch qwen38_prefill
-  oblinfer_kernels_gdn oblinfer_kernels_quant oblinfer_kernels_dense_ops
+  oblinfer_kernels_gdn oblinfer_kernels_quant oblinfer_kernels_dense_ops oblinfer_qwen3vl_vision
   PRIVATE qwen38_data CUDA::cudart)
 
 # Serving entry point (apps/serve binds oblinfer::model::make_generator): built only when this pack
@@ -82,7 +82,8 @@ if(OBLINFER_ARCH_PACK STREQUAL "qwen38")
   target_include_directories(oblinfer_model PUBLIC ${CMAKE_CURRENT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/include)
   target_link_libraries(oblinfer_model PUBLIC qwen38_decoder qwen38_prefill qwen38_batch qwen38_uploader
     qwen38_collective qwen38_attn qwen38_placement qwen38_names
-    oblinfer_core oblinfer_kernels_gdn oblinfer_kernels_quant oblinfer_kernels_dense_ops CUDA::cudart)
+    oblinfer_core oblinfer_kernels_gdn oblinfer_kernels_quant oblinfer_kernels_dense_ops
+    oblinfer_qwen3vl_vision CUDA::cudart)
 endif()
 
 # NVFP4 decode GEMV variants beside the shared quant unit: the constant-LUT decode (V2), the same decode

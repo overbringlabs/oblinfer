@@ -88,7 +88,27 @@ class Loader {
 
 }  // namespace
 
-VisionWeights load_vision_weights(const std::filesystem::path& model_dir, cudaStream_t stream) {
+namespace {
+
+// Makes `device` current for the scope (the tower may live on the second GPU while the caller runs on the
+// first). cudaMalloc/cudaFree and every launch obey the current device, so the whole encode path is wrapped.
+struct BindDevice {
+  explicit BindDevice(int device) {
+    CUDA_CHECK(cudaGetDevice(&saved));
+    if (saved != device) CUDA_CHECK(cudaSetDevice(device));
+  }
+  ~BindDevice() { (void)cudaSetDevice(saved); }
+  BindDevice(const BindDevice&) = delete;
+  BindDevice& operator=(const BindDevice&) = delete;
+
+ private:
+  int saved = 0;
+};
+
+}  // namespace
+
+VisionWeights load_vision_weights(const std::filesystem::path& model_dir, cudaStream_t stream, int device) {
+  const BindDevice bind(device);
   const SafetensorsModel m(model_dir);
   if (!m.contains("model.visual.proj_out.weight")) {
     throw std::runtime_error("the checkpoint in " + model_dir.string() + " has no vision tower (model.visual.*)");
@@ -139,8 +159,35 @@ VisionWeights load_vision_weights(const std::filesystem::path& model_dir, cudaSt
   return w;
 }
 
-VisionEncoder::VisionEncoder(const std::filesystem::path& model_dir, cudaStream_t stream)
-    : stream_(stream), weights_(load_vision_weights(model_dir, stream)) {}
+VisionEncoder::VisionEncoder(const std::filesystem::path& model_dir, cudaStream_t stream, int device)
+    : stream_(stream) {
+  if (device < 0) {
+    CUDA_CHECK(cudaGetDevice(&device_));
+  } else {
+    device_ = device;
+  }
+  const BindDevice bind(device_);
+  if (!stream_) {  // self-contained tower: its own non-blocking stream on its own device
+    CUDA_CHECK(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking));
+    owns_stream_ = true;
+  }
+  // Score chunking sized to what the tower's card can spare beside the resident weights (the primary card
+  // runs the whole language model; the second one holds experts/KV shards only).
+  std::size_t free_b = 0, total_b = 0;
+  CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
+  score_bytes_ = std::clamp<std::size_t>(free_b / 6, std::size_t(32) << 20, std::size_t(256) << 20);
+  gemm_ = std::make_unique<kernels::prefill::Gemm>();  // the cuBLASLt handle belongs to device_
+  weights_ = load_vision_weights(model_dir, stream_, device_);
+}
+
+VisionEncoder::~VisionEncoder() {
+  const BindDevice bind(device_);
+  if (stream_ && owns_stream_) CUDA_CHECK(cudaStreamSynchronize(stream_));
+  gemm_.reset();
+  weights_.storage.clear();  // cudaFree with the owning device current
+  if (stream_ && owns_stream_) cudaStreamDestroy(stream_);
+  if (bounce_) cudaFreeHost(bounce_);
+}
 
 namespace {
 
@@ -186,6 +233,7 @@ std::size_t VisionEncoder::workspace_bytes(int height, int width) const {
 
 DeviceBuffer VisionEncoder::encode(const std::uint8_t* rgb, int height, int width) {
   if (!rgb || height < 1 || width < 1) throw std::invalid_argument("VisionEncoder::encode: empty image");
+  const BindDevice bind(device_);  // every DeviceBuffer below allocates on the tower's device
   const int rows = (height + vk::TILE - 1) / vk::TILE, cols = (width + vk::TILE - 1) / vk::TILE;
   const Layout L = layout(height, width, score_bytes_);
   const int Sp = L.Sp;
@@ -208,7 +256,7 @@ DeviceBuffer VisionEncoder::encode(const std::uint8_t* rgb, int height, int widt
   // patches -> patch embedding + position embeddings, class token in front, ln_pre
   CUDA_CHECK(cudaMemcpyAsync(pixels, rgb, std::size_t(height) * width * 3, cudaMemcpyHostToDevice, s));
   vk::patchify(pixels, height, width, rows, cols, big16, Sp, s);
-  gemm_.run(big16, vk::PATCH_DIM, w.patch_w, vk::PATCH_DIM, y, H, true, Sp, H, vk::PATCH_DIM, s);
+  gemm_->run(big16, vk::PATCH_DIM, w.patch_w, vk::PATCH_DIM, y, H, true, Sp, H, vk::PATCH_DIM, s);
   vk::embed_assemble(y, w.pos, w.cls, rows, cols, h, Sp, s);
   if (observer) observer(-1, h, L.S);
   vk::layernorm(h, w.ln_pre_w, w.ln_pre_b, Sp, h, true, s);
@@ -221,7 +269,7 @@ DeviceBuffer VisionEncoder::encode(const std::uint8_t* rgb, int height, int widt
     const VisionLayer& l = w.layers[std::size_t(i)];
     // h += ls1 * out_proj(attention(ln1(h)))
     vk::layernorm(h, l.ln1_w, l.ln1_b, Sp, xb, false, s);
-    gemm_.run(xb, H, l.wqkv, H, big32, 3 * H, true, Sp, 3 * H, H, s);
+    gemm_->run(xb, H, l.wqkv, H, big32, 3 * H, true, Sp, 3 * H, H, s);
     vk::qkv_post(big32, l.bqkv, w.inv_freq, rows, cols, Sp, q, k, vt, s);
     for (int head = 0; head < vk::HEADS; ++head) {
       const __nv_bfloat16* qh = q + std::size_t(head) * Sp * vk::HEAD_DIM;
@@ -229,31 +277,55 @@ DeviceBuffer VisionEncoder::encode(const std::uint8_t* rgb, int height, int widt
       const __nv_bfloat16* vth = vt + std::size_t(head) * vk::HEAD_DIM * Sp;
       for (int q0 = 0; q0 < Sp; q0 += L.Qc) {
         const int Q = std::min(L.Qc, Sp - q0);
-        gemm_.run(qh + std::size_t(q0) * vk::HEAD_DIM, vk::HEAD_DIM, kh, vk::HEAD_DIM, scores, Sp, true, Q, Sp,
+        gemm_->run(qh + std::size_t(q0) * vk::HEAD_DIM, vk::HEAD_DIM, kh, vk::HEAD_DIM, scores, Sp, true, Q, Sp,
                   vk::HEAD_DIM, s);
         vk::softmax_rows(scores, Q, Sp, L.S, scale, probs, s);
-        gemm_.run(probs, Sp, vth, Sp, attn + std::size_t(q0) * H + head * vk::HEAD_DIM, H, false, Q, vk::HEAD_DIM, Sp,
+        gemm_->run(probs, Sp, vth, Sp, attn + std::size_t(q0) * H + head * vk::HEAD_DIM, H, false, Q, vk::HEAD_DIM, Sp,
                   s);
       }
     }
-    gemm_.run(attn, H, l.wo, H, y, H, true, Sp, H, H, s);
+    gemm_->run(attn, H, l.wo, H, y, H, true, Sp, H, H, s);
     vk::bias_scale_residual(y, l.bo, l.ls1, Sp, h, s);
     // h += ls2 * c_proj(gelu(c_fc(ln2(h))))
     vk::layernorm(h, l.ln2_w, l.ln2_b, Sp, xb, false, s);
-    gemm_.run(xb, H, l.fc, H, big32, vk::MLP_DIM, true, Sp, vk::MLP_DIM, H, s);
+    gemm_->run(xb, H, l.fc, H, big32, vk::MLP_DIM, true, Sp, vk::MLP_DIM, H, s);
     vk::bias_act(big32, l.bfc, Sp, vk::MLP_DIM, true, big16, s);
-    gemm_.run(big16, vk::MLP_DIM, l.proj, vk::MLP_DIM, y, H, true, Sp, H, vk::MLP_DIM, s);
+    gemm_->run(big16, vk::MLP_DIM, l.proj, vk::MLP_DIM, y, H, true, Sp, H, vk::MLP_DIM, s);
     vk::bias_scale_residual(y, l.bproj, l.ls2, Sp, h, s);
     if (observer) observer(i, h, L.S);
   }
 
   // merger: a tile's four patch states side by side -> proj_in -> GELU -> proj_out
   vk::merge_rows(h, L.N, L.Np, big16, s);
-  gemm_.run(big16, vk::MERGED, w.proj_in, vk::MERGED, big32, vk::MERGED, true, L.Np, vk::MERGED, vk::MERGED, s);
+  gemm_->run(big16, vk::MERGED, w.proj_in, vk::MERGED, big32, vk::MERGED, true, L.Np, vk::MERGED, vk::MERGED, s);
   vk::bias_act(big32, nullptr, L.Np, vk::MERGED, true, big16, s);
-  gemm_.run(big16, vk::MERGED, w.proj_out, vk::MERGED, out.p, VISION_OUT, false, L.Np, VISION_OUT, vk::MERGED, s);
+  gemm_->run(big16, vk::MERGED, w.proj_out, vk::MERGED, out.p, VISION_OUT, false, L.Np, VISION_OUT, vk::MERGED, s);
   CUDA_CHECK(cudaStreamSynchronize(s));  // the workspace is released on return
   return out;
+}
+
+DeviceBuffer VisionEncoder::encode_to_device(const std::uint8_t* rgb, int height, int width, int dst_device,
+                                             cudaStream_t dst_stream) {
+  DeviceBuffer src = encode(rgb, height, width);  // returns synchronized on device_
+  if (dst_device < 0 || dst_device == device_) return src;
+  // No P2P between the pair: bounce the (small) rows through pinned host memory.
+  const std::size_t bytes = src.bytes;
+  if (bytes > bounce_bytes_) {
+    if (bounce_) cudaFreeHost(bounce_);
+    CUDA_CHECK(cudaMallocHost(&bounce_, bytes));
+    bounce_bytes_ = bytes;
+  }
+  {
+    const BindDevice bind(device_);
+    CUDA_CHECK(cudaMemcpyAsync(bounce_, src.p, bytes, cudaMemcpyDeviceToHost, stream_));
+    CUDA_CHECK(cudaStreamSynchronize(stream_));
+    src = DeviceBuffer();  // free the tower-side copy with its device current
+  }
+  const BindDevice bind(dst_device);
+  DeviceBuffer dst(bytes);
+  CUDA_CHECK(cudaMemcpyAsync(dst.p, bounce_, bytes, cudaMemcpyHostToDevice, dst_stream));
+  CUDA_CHECK(cudaStreamSynchronize(dst_stream));  // so bounce_ is reusable for the next image
+  return dst;
 }
 
 }  // namespace oblinfer::model

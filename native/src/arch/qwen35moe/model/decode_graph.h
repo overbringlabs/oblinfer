@@ -72,6 +72,9 @@ struct DecodeGraphPosNode {
   // the replay rebuilds the list without knowing the scalar's value.
   std::vector<void*> extra;
   std::size_t offset = 0;         // where the position sits inside bytes
+  // Multimodal RoPE: a rope node replays at `pos + rope_delta` (the position the angle must take), while every
+  // KV-cache/attention node keeps the raw `pos` (the slot index). 0 delta => identical to before images.
+  bool is_rope = false;
 };
 
 // One captured memcpy node whose host destination is the caller's. The verify step ends with the n greedy ids
@@ -95,7 +98,7 @@ class DecodeGraphCapture {
   // what the caller asked.
   void begin(cudaStream_t stream);
   void end(cudaStream_t stream, const void* args, std::size_t size, std::size_t pos_offset,
-           const int* counts = nullptr, int expected = 0);
+           const int* counts = nullptr, int expected = 0, bool is_rope = false);
 
   // Call around the copy that carries the step's output rows to the caller's array. Nothing is patched here;
   // the node and the params it was recorded with are kept for the per-replay destination rewrite.
@@ -160,7 +163,7 @@ bool decode_graph_build(DecodeGraph* g, Decoder& dec, int splits, std::string* e
 // Writes the step inputs, repoints every captured position at `pos` and replays the step. Enqueue-only: the
 // caller reads the logits back afterwards. Rewriting a live executable is not defined, so the caller must have
 // drained the previous replay on `g->stream` before this call.
-bool decode_graph_run(DecodeGraph* g, int token, int pos, std::string* error);
+bool decode_graph_run(DecodeGraph* g, int token, int pos, std::string* error, int rope_delta = 0);
 
 // Captures one n-token verify step of `dec` at `pos`: the n positions through the trunk, the final norm, the
 // head, the argmax and the copy of its n ints out. Returns false with the reason when the step cannot be
@@ -169,7 +172,8 @@ bool decode_graph_build_batch(DecodeGraph* g, Decoder& dec, int n, int pos, std:
 
 // Patches `pos`, stages the n token ids into the device block the embedding node reads, points the output copy
 // at `next_tokens` and replays. Enqueue-only; the caller drains `g->stream` before reading `next_tokens`.
-bool decode_graph_run_batch(DecodeGraph* g, const int* ids, int n, int pos, int* next_tokens, std::string* error);
+bool decode_graph_run_batch(DecodeGraph* g, const int* ids, int n, int pos, int* next_tokens, std::string* error,
+                            int rope_delta = 0);
 
 void decode_graph_free(DecodeGraph* g);
 

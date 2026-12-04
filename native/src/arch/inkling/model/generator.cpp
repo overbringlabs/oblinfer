@@ -82,8 +82,28 @@ class EngineGenerator final : public Generator {
     checkpoint_drafter_ = carved(rt_.checkpoint_bytes());
     checkpoint_logits_ = checkpoint_drafter_ + (drafter_ ? carved(drafter_->checkpoint_bytes()) : 0);
     checkpoint_ = DeviceBuffer(checkpoint_logits_ + logits_.bytes);
-    // the vision tower's weights are resident: loaded before the park budget below is measured
-    if (options.vision) vision_ = std::make_unique<VisionEncoder>(options.model_dir, rt_.stream());
+    // the vision tower's weights are resident: loaded before the park budget below is measured.
+    // On the dual-GPU shapes the card with more free memory hosts it (at 262k the primary sits at
+    // ~0.7 GB free, the second card ~5 GB): the rows then bounce over pinned host into the primary.
+    if (options.vision) {
+      int vdev = rt_.device();
+      cudaStream_t vstream = rt_.stream();
+      if (rt_.second_device()) {
+        std::size_t f0 = 0, t0 = 0, f1 = 0, t1 = 0;
+        CUDA_CHECK(cudaSetDevice(rt_.device()));
+        CUDA_CHECK(cudaMemGetInfo(&f0, &t0));
+        CUDA_CHECK(cudaSetDevice(rt_.second_device()->device));
+        CUDA_CHECK(cudaMemGetInfo(&f1, &t1));
+        CUDA_CHECK(cudaSetDevice(rt_.device()));
+        if (f1 > f0) {
+          vdev = rt_.second_device()->device;
+          vstream = nullptr;  // the encoder creates its own stream on its device
+        }
+      }
+      vision_ = std::make_unique<VisionEncoder>(options.model_dir, vstream, vdev);
+      std::fprintf(stderr, "[inkling] vision tower on GPU %d (%.0f MB weights)\n", vdev,
+                   double(vision_->weight_bytes()) / (1024.0 * 1024.0));
+    }
     CUDA_CHECK(cudaStreamSynchronize(rt_.stream()));
     if (options.park_mb < 0) {  // leave room for the workspaces a long prefill adds later
       std::size_t free = 0, total = 0;
@@ -319,7 +339,8 @@ class EngineGenerator final : public Generator {
       for (; next_image < images.size() && std::size_t(images[next_image].pos) < s + std::size_t(T); ++next_image) {
         const PromptImage& image = images[next_image];
         const auto t = std::chrono::steady_clock::now();
-        DeviceBuffer out = vision_->encode(image.rgb->data(), image.height, image.width);
+        DeviceBuffer out = vision_->encode_to_device(image.rgb->data(), image.height, image.width, rt_.device(),
+                                                     stream);
         // encode() returns with the stream idle: the rows of images that ended before this chunk have been read
         while (!encoded.empty() && std::size_t(encoded.front().image->pos + encoded.front().image->tokens()) <= s) {
           encoded.pop_front();

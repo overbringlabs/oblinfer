@@ -201,6 +201,8 @@ class Runtime {
   Runtime& operator=(const Runtime&) = delete;
 
   const RuntimeOptions& options() const { return options_; }
+  // The CUDA device this runtime runs on (options_.device; the clean-x8 card on mixed pairs).
+  int device() const { return device_; }
   // The second device opened for options.second_gpu (expert parallelism), or null with one device.
   const DeviceContext* second_device() const { return second_device_.get(); }
   // Some layer keeps its experts on the second device: its visits hop, and the hop is a child graph node of

@@ -26,6 +26,7 @@
 #include "arch/qwen38/model/collective.h"
 #include "arch/qwen38/model/decode_graph.h"
 #include "arch/qwen38/model/uploader.h"
+#include "vision/qwen3vl/mrope.h"
 
 namespace oblinfer::arch::qwen38 {
 
@@ -65,14 +66,22 @@ class Decoder {
   // first step() after the prompt. With a drafter (P1), each chunk additionally fills the drafter's
   // cache rows from the chunk's own residual tile — the same rows draft_chain would have stored.
   bool prefill(const int* ids, int len, int pos, int* next, std::string* error);
-  bool prefill(const int* ids, int len, int pos, int* next, MtpDrafter* drafter, std::string* error);
+  // Vision (multimodal RoPE) form: host arrays of 3-D rope positions for the window (null = text, bitwise
+  // path unchanged) and the tower's pinned BF16 embedding rows for the image-token positions.
+  bool prefill(const int* ids, int len, int pos, int* next, MtpDrafter* drafter, std::string* error,
+               const std::int32_t* pos_t = nullptr, const std::int32_t* pos_h = nullptr,
+               const std::int32_t* pos_w = nullptr,
+               std::span<const vision::qwen3vl::VisionChunkSlice> vision_slices = {});
 
   // Phase 5 P3b: one wide chunk (1..kChunkRows rows) of teacher-forced tokens through the whole trunk,
   // dense spans on the prefill-width tile GEMM (kernels/prefill), GDN through the chunk scan (one state
   // pass per layer), attention in 8-row sub-blocks so a chunk's rows are causal within it. The batched
   // verify kernel caps at BATCH_MAX rows by its partial layout; the sub-block loop is the sibling pack's
   // answer, kept until the flash port replaces it. Eager, like step_batch.
-  bool step_chunk(const int* ids, int n, int pos, int* next, std::string* error);
+  bool step_chunk(const int* ids, int n, int pos, int* next, std::string* error,
+                  const std::int32_t* pos_t = nullptr, const std::int32_t* pos_h = nullptr,
+                  const std::int32_t* pos_w = nullptr,
+                  std::span<const vision::qwen3vl::VisionChunkSlice> vision_slices = {});
   // The chunk's trunk residual rows [n, HIDDEN] on one span (the drafter fill's hidden feed).
   const float* chunk_residual(int d) const { return chunk_[d].x; }
 
@@ -95,6 +104,11 @@ class Decoder {
   const float* step_residual(int d) const { return plain_via_batch_ ? batch_[d].x : acts_[d].x; }
   bool plain_via_batch_ = false;  // set by step() at both returns
   int max_pos() const { return max_pos_; }
+
+  // Multimodal RoPE: after an image-bearing prompt, decode/verify rope angles use `pos + rope_delta`
+  // while KV slots stay at `pos`. Set once per generate() call; 0 = text (bitwise path unchanged).
+  void set_rope_delta(int delta) { rope_delta_ = delta; }
+  int rope_delta() const { return rope_delta_; }
   int capture_pos() const { return kGraphCapturePos; }
   int graph_device(int d) const { return d == 0 ? dev0_ : dev1_; }
   cudaStream_t graph_stream(int d) const { return stream(d); }
@@ -122,6 +136,11 @@ class Decoder {
   // checkpoint the GDN/conv state before a verify, restore on rejection. KV needs neither: positions
   // rewind and the next verify overwrites the rejected rows.
   bool ensure_checkpoint(std::string* error);
+  // Boot-time probe for the vision tower's placement (model/generator.cpp): the batch scratch is the
+  // pack's biggest lazy allocation (allocated on the first wide prefill); claiming it before the tower
+  // loads makes the boot decision deterministic - the tower either fits what is left or the pack
+  // degrades to text-only at start-up, never mid-request.
+  bool ensure_batch_scratch(std::string* error);
   void checkpoint_gdn();
   void restore_gdn();
   // 4-D: with per-row snapshots written by step_batch, rollback to "state after accepted row a" is
@@ -133,6 +152,7 @@ class Decoder {
   // written by the coming prefill before any read (the same overwrite discipline the spec replay
   // path relies on), so they are left alone. Sizes follow the gdn_* helpers (card under the split).
   bool reset_states(std::string* error);
+
   // One card's whole step, enqueued in the same relative order the eager per-card calls produce. The
   // three position-bearing launches register their nodes with `cap`. Never switches the device and
   // never syncs: the caller holds the capture window and the device this card owns.
@@ -313,7 +333,6 @@ class Decoder {
     int* next_host = nullptr;    // pinned [2, 8] ids and vals
     float* next_val_host = nullptr;
   };
-  bool ensure_batch_scratch(std::string* error);
   // Phase 4-C rollback state: a second copy of the GDN recurrent + conv state per span, checkpointed
   // before a speculative verify and restored on rejection (the trunk KV needs no copy — positions
   // rewind and the next verify overwrites the stale rows).
@@ -360,6 +379,10 @@ class Decoder {
     std::uint8_t* a_scales = nullptr;
     // Pre-dequantized f16 KV scratch for prefill_flash_v2 `[0=K, 1=V]`, allocated lazily with OOM fallback.
     void* kv_f16[2] = {nullptr, nullptr};
+    int* pos_t = nullptr;            // [kChunkRows] MRoPE axes (chunk-row indexed)
+    int* pos_h = nullptr;
+    int* pos_w = nullptr;
+    __nv_bfloat16* vision_rows = nullptr;  // [kChunkRows, HIDDEN] staging for the tower's rows
     int* ids = nullptr;
     int* argmax = nullptr;
     float* argmax_val = nullptr;
@@ -376,6 +399,12 @@ class Decoder {
 
   const TextArena* arena_ = nullptr;
   int max_pos_ = 0;
+  int rope_delta_ = 0;  // decode-time MRoPE angle shift (set_rope_delta; 0 for text)
+  bool chunk_mrope_ = false;  // the current step_chunk window carries 3-D positions + vision rows
+  std::span<const vision::qwen3vl::VisionChunkSlice> chunk_slices_;
+  std::vector<int> safe_ids_;  // host scratch: chunk ids with image placeholders sanitized
+  void ensure_chunk_vision();  // lazily allocate the chunk MRoPE arrays and row staging on both spans
+  void chunk_inject_vision(int n);  // stage chunk_slices_ rows into chunk_[d].x (no-op for text)
   int dev0_ = 0;
   int dev1_ = 1;
   cudaStream_t s0_ = nullptr;  // card 0 runs on the legacy default stream; s1_ carries card 1

@@ -87,7 +87,7 @@
     "second_gpu": 1,
     "expert_split": 64,
     "kv_split": true,
-    "no_vision": true,
+    "no_vision": false,
     "park_mb": 0,
     "model_id": "inkling-2-mini-abliterated"
   },

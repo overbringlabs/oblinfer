@@ -63,7 +63,8 @@ void GraphCapture::begin(cudaStream_t stream) {
   open_ = true;
 }
 
-void GraphCapture::end(cudaStream_t stream, const void* args, std::size_t size, std::size_t pos_offset) {
+void GraphCapture::end(cudaStream_t stream, const void* args, std::size_t size, std::size_t pos_offset,
+                       bool is_rope) {
   if (!open_) throw std::runtime_error("no capture window is open");
   open_ = false;
   std::size_t after = 0;
@@ -101,6 +102,7 @@ void GraphCapture::end(cudaStream_t stream, const void* args, std::size_t size, 
   pn.bytes.assign(static_cast<const char*>(p.kernelParams[0]),
                   static_cast<const char*>(p.kernelParams[0]) + size);
   pn.offset = pos_offset;
+  pn.is_rope = is_rope;
   pos_nodes_.push_back(std::move(pn));
 }
 
@@ -174,14 +176,15 @@ namespace {
 
 // Rewrites the position inside every argument the capture registered. Returns false with the reason
 // on the first node that refuses the patch, which is what tells the caller to drop the graph.
-bool patch_positions(CardGraph* g, int pos, std::string* error) {
+bool patch_positions(CardGraph* g, int pos, std::string* error, int rope_delta) {
   for (std::size_t idx = 0; idx < g->pos_nodes.size(); ++idx) {
     auto& node = g->pos_nodes[idx];
     if (node.offset + sizeof(pos) > node.bytes.size()) {
       if (error) *error = "the captured argument is shorter than its position field";
       return false;
     }
-    std::memcpy(node.bytes.data() + node.offset, &pos, sizeof(pos));
+    const int write = node.is_rope ? pos + rope_delta : pos;
+    std::memcpy(node.bytes.data() + node.offset, &write, sizeof(write));
     void* kp = node.bytes.data();  // the array only has to outlive this call
     cudaKernelNodeParams p = node.params;
     p.kernelParams = &kp;
@@ -201,15 +204,16 @@ bool patch_positions(CardGraph* g, int pos, std::string* error) {
 
 }  // namespace
 
-bool qwen_graph_patch_positions(CardGraph* g, int pos, std::string* error) {
+bool qwen_graph_patch_positions(CardGraph* g, int pos, std::string* error, int rope_delta) {
   if (!g || !g->exec) {
     if (error) *error = "no captured graph";
     return false;
   }
-  return patch_positions(g, pos, error);
+  return patch_positions(g, pos, error, rope_delta);
 }
 
-bool qwen_graph_run(CardGraph* g, Decoder& dec, int card, int token, int pos, std::string* error) {
+bool qwen_graph_run(CardGraph* g, Decoder& dec, int card, int token, int pos, std::string* error,
+                    int rope_delta) {
   const auto fail = [&](const std::string& what) {
     if (error) *error = what;
     return false;
@@ -217,7 +221,7 @@ bool qwen_graph_run(CardGraph* g, Decoder& dec, int card, int token, int pos, st
   if (!g || !g->exec) return fail("no captured step for this card");
   if (g->card != card) return fail("the captured step belongs to the other card");
   if (pos >= dec.max_pos()) return fail("the replay position leaves the cache");
-  if (!patch_positions(g, pos, error)) return false;
+  if (!patch_positions(g, pos, error, rope_delta)) return false;
   const cudaStream_t st = dec.graph_stream(card);
   const cudaError_t in = set_step_token(token, dec.token_dev(card), st);
   if (in != cudaSuccess) return fail(std::string("stage the step token: ") + cudaGetErrorString(in));

@@ -63,6 +63,8 @@ struct GraphPosNode {
   cudaKernelNodeParams params{};  // func, grid, block as captured; kernelParams rebuilt per replay
   std::vector<char> bytes;        // the captured argument, with the position rewritten in place
   std::size_t offset = 0;         // where the position sits inside bytes
+  // Multimodal RoPE: rope nodes replay at `pos + rope_delta`; KV/attention nodes keep `pos` (cache slot).
+  bool is_rope = false;
 };
 
 // Collects, while a capture is open, the nodes a replay must patch. Every method throws
@@ -75,7 +77,7 @@ class GraphCapture {
   // checks its recorded argument against `args` (first pointer member and the position int), so a
   // kernel that dropped out of the capture — or a second node nobody asked for — cannot pass unnoticed.
   void begin(cudaStream_t stream);
-  void end(cudaStream_t stream, const void* args, std::size_t size, std::size_t pos_offset);
+  void end(cudaStream_t stream, const void* args, std::size_t size, std::size_t pos_offset, bool is_rope = false);
 
   std::vector<GraphPosNode> take_pos_nodes() { return std::move(pos_nodes_); }
   int pos_nodes() const { return int(pos_nodes_.size()); }
@@ -106,8 +108,9 @@ bool qwen_graph_build(CardGraph* g, Decoder& dec, int card, std::string* error);
 // Repoints every captured position at `pos`, stages the token id into the device int the embedding
 // node reads, and replays. Enqueue-only: the caller drains the card's stream and reads the pinned
 // argmax pair afterwards. The decoder's current device must be this card's.
-bool qwen_graph_run(CardGraph* g, Decoder& dec, int card, int token, int pos, std::string* error);
-bool qwen_graph_patch_positions(CardGraph* g, int pos, std::string* error);
+bool qwen_graph_run(CardGraph* g, Decoder& dec, int card, int token, int pos, std::string* error,
+                    int rope_delta = 0);
+bool qwen_graph_patch_positions(CardGraph* g, int pos, std::string* error, int rope_delta = 0);
 
 void qwen_graph_free(CardGraph* g);
 

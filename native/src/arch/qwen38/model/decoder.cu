@@ -689,7 +689,7 @@ void Decoder::attn_body_card(int d, int l, int pos, int cache, GraphCapture* cap
   rope.k = a.qgate + QPR;
   rope.q_weight = t.q_norm[d];
   rope.k_weight = t.k_norm[d];
-  rope.pos = pos;
+  rope.pos = pos + rope_delta_;
   rope.eps = EPS;
   rope.q_heads = QH;
   rope.kv_heads = KVH;
@@ -1188,6 +1188,7 @@ bool Decoder::restore_gdn_row(int a) {
 }
 
 bool Decoder::reset_states(std::string* error) {
+  rope_delta_ = 0;  // a cold conversation has no image-shifted rope
   // Cold-turn reset (model/generator.cpp): zero the recurrent state on both spans; card-sized under
   // the GDN split (gdn_state_f/gdn_conv_f), full otherwise. KV/drafter rows are overwritten by the
   // next prefill before any read - untouched here.
@@ -1295,7 +1296,7 @@ void Decoder::enqueue_batch_card(int d, int n, int pos, int splits, bool use_mma
       rope.k = b.kn;
       rope.q_weight = t.q_norm[d];
       rope.k_weight = t.k_norm[d];
-      rope.pos0 = pos;
+      rope.pos0 = pos + rope_delta_;
       rope.n = n;
       rope.eps = EPS;
       rope.q_heads = QH;
@@ -1521,7 +1522,7 @@ bool Decoder::batch_graph_run(std::array<CardGraph, 2>* pair, const int* ids, in
     for (int d = 0; d < 2; ++d) {
       use(d);
       std::string perr;
-      if (!qwen_graph_patch_positions(&(*pair)[std::size_t(d)], pos, &perr))
+      if (!qwen_graph_patch_positions(&(*pair)[std::size_t(d)], pos, &perr, rope_delta_))
         throw StepError("batch graph patch: " + perr);
       const cudaStream_t st = stream(d);
       check(cudaMemcpyAsync(batch_[d].ids, ids, n * sizeof(int), cudaMemcpyHostToDevice, st), "bg ids");
@@ -1632,7 +1633,7 @@ bool Decoder::step_batch(const int* ids, int n, int pos, int* next, std::string*
           rope.k = b.kn;
           rope.q_weight = t.q_norm[d];
           rope.k_weight = t.k_norm[d];
-          rope.pos0 = pos;
+          rope.pos0 = pos + rope_delta_;
           rope.n = n;
           rope.eps = EPS;
           rope.q_heads = QH;
@@ -1886,9 +1887,9 @@ bool Decoder::step(int token, int pos, int* next_token, std::string* error) {
       }
       if (use_graph_) {
         use(0);
-        if (!qwen_graph_run(&graphs_[0], *this, 0, token, pos, error)) return false;
+        if (!qwen_graph_run(&graphs_[0], *this, 0, token, pos, error, rope_delta_)) return false;
         use(1);
-        if (!qwen_graph_run(&graphs_[1], *this, 1, token, pos, error)) return false;
+        if (!qwen_graph_run(&graphs_[1], *this, 1, token, pos, error, rope_delta_)) return false;
         use(0);
         ++graph_replays_;
         graphed = true;

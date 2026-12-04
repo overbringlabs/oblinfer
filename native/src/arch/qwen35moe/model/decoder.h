@@ -12,6 +12,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <span>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -32,6 +33,7 @@
 #include "arch/qwen35moe/model/collective.h"
 #include "arch/qwen35moe/model/decode_graph.h"
 #include "arch/qwen35moe/model/uploader.h"
+#include "vision/qwen3vl/mrope.h"
 
 namespace oblinfer::arch::qwen35moe {
 
@@ -45,6 +47,12 @@ class Decoder {
   // `max_pos` bounds both the KV caches and the positions the router may see.
   bool init(const TextArena& arena, int max_pos, std::string* error);
   int primary_device() const { return dev0_; }
+
+  // Multimodal RoPE: after a prompt containing images, the rope angle of a decode position is
+  // `pos + rope_delta` while its KV slot stays `pos`. The generator sets it once per prompt (0 = text-only,
+  // every path bitwise unchanged) and clears it on reset_linear_state.
+  void set_rope_delta(int delta) { rope_delta_ = delta; }
+  int rope_delta() const { return rope_delta_; }
 
   // Runs one token at `pos` (0-based, strictly increasing) and writes the greedy next token.
   bool step(int token, int pos, int* next_token, std::string* error);
@@ -93,8 +101,13 @@ class Decoder {
   // chunk state's cost is linear in it (the largest buffer, the tp grouped-MoE stage, is 12,288 floats a row).
   // The default chunk stays at kPrefillChunk; QWEN35MOE_PREFILL_CHUNK selects up to this.
   static constexpr int kPrefillRows = 512;
+  // Vision (multimodal RoPE) form: `pos_t/h/w` are host arrays of n 3-D rope positions (null = the plain
+  // scalar path, bitwise unchanged); `vision_slices` names the pinned BF16 [HIDDEN] rows of the tower that
+  // replace the embedding of the image-token rows. Both are consumed inside this call only.
   bool step_chunk_ingest(const int* ids, int n, int pos, const int* head_rows, int head_count, float* logits,
-                         std::string* error);
+                         std::string* error, const std::int32_t* pos_t = nullptr, const std::int32_t* pos_h = nullptr,
+                         const std::int32_t* pos_w = nullptr,
+                         std::span<const vision::qwen3vl::VisionChunkSlice> vision_slices = {});
   // Logits of position t of the last step_batch (VOCAB values), or null when they were not kept: the block
   // reads back one argmax per position, and the full logits only under QWEN35MOE_BATCH_LOGITS=1.
   const float* batch_logits(int t) const;
@@ -596,12 +609,13 @@ class Decoder {
   void body(int token, int pos, bool captured);
   // Wraps a launch whose by-value argument carries the position: a plain call when not capturing.
   template <typename Args, typename Launch>
-  void at(const Args& args, std::size_t pos_offset, Launch&& launch);
+  void at(const Args& args, std::size_t pos_offset, Launch&& launch, bool is_rope = false);
   // The same for a launch that appends several nodes with different argument lists, which the batch attention
   // does: two store kernels take the struct plus a side, the verify kernel takes the struct alone. `counts` names
   // each node's argument count, in launch order.
   template <typename Args, typename Launch>
-  void at_multi(const Args& args, std::size_t pos_offset, const int* counts, int expected, Launch&& launch);
+  void at_multi(const Args& args, std::size_t pos_offset, const int* counts, int expected, Launch&& launch,
+                bool is_rope = false);
   // Stream-ordered equivalents of the synchronous CUDA calls. A cudaMemset or cudaMemcpy issued during a
   // capture enqueues nothing and reports no error, so the captured path must not use them.
   void clear(void* p, std::size_t bytes);
@@ -678,6 +692,14 @@ class Decoder {
   int active_span_ = 0;  // which logical role the last layer ran on
   int layer_span_[LAYERS + MTP_LAYERS] = {};  // the logical span that owns each layer
   bool layer_split_ = false;
+  // Multimodal RoPE state (see set_rope_delta): the decode-time angle shift, and the per-chunk MRoPE arrays
+  // and vision embedding slices armed by step_chunk_ingest for the duration of one call.
+  int rope_delta_ = 0;
+  bool chunk_mrope_ = false;
+  std::span<const vision::qwen3vl::VisionChunkSlice> chunk_slices_;
+  std::vector<int> safe_ids_;  // host scratch: ids with image placeholders sanitized, [kPrefillRows]
+  void ensure_chunk_vision();  // the MRoPE arrays and BF16 row staging on every chunk card (lazy, first image)
+  void chunk_inject_vision();  // stage chunk_slices_ into ca_[d].x on the cards that hold the chunk's rows
 
   int dev0_ = 0;
   int dev1_ = 1;
@@ -929,6 +951,12 @@ class Decoder {
     int* ids = nullptr;              // [n, ROUTER_TOP_K]
     float* weights = nullptr;        // [n, ROUTER_TOP_K]
     int* dev_ids = nullptr;          // [n]
+    // Vision chunk scratch, allocated with the first image-bearing prefill (null until then, zero cost for
+    // text): the 3-D rope positions of the chunk's rows and the staged BF16 embedding rows.
+    int* pos_t = nullptr;            // [kPrefillRows]
+    int* pos_h = nullptr;
+    int* pos_w = nullptr;
+    __nv_bfloat16* vision_rows = nullptr;  // [kPrefillRows, HIDDEN]
   };
   // The expert-parallel chunk's grouped-expert scratch, one set per card, and its hop slot.
   struct ChunkMoeCard {

@@ -23,16 +23,46 @@ int chunk_rows() {
   return std::clamp(rows, kernels::BATCH_MAX, Decoder::kPrefillRows);
 }
 
+// Re-express the caller's image slices (row_in_chunk relative to ids[0]) for a window of rows [from, to),
+// clamped and shifted. Text runs pass an empty span and get an empty one back.
+std::vector<vision::qwen3vl::VisionChunkSlice> slice_window(
+    std::span<const vision::qwen3vl::VisionChunkSlice> slices, int from, int to) {
+  std::vector<vision::qwen3vl::VisionChunkSlice> out;
+  for (const vision::qwen3vl::VisionChunkSlice& sl : slices) {
+    const int begin = std::max(from, sl.row_in_chunk);
+    const int end = std::min(to, sl.row_in_chunk + sl.count);
+    if (end <= begin) continue;
+    vision::qwen3vl::VisionChunkSlice w;
+    w.row_in_chunk = begin - from;
+    w.count = end - begin;
+    w.src_host = sl.src_host + std::size_t(begin - sl.row_in_chunk) * HIDDEN;
+    out.push_back(w);
+  }
+  return out;
+}
+
 // The drafter's cache rows a chunk makes fillable. Row q is (token q, trunk residual q - 1), so the chunk that
 // ingested position q holds every row's hidden state but its first: chunk row j is the residual of position
 // pos + start + j, which is what row pos + start + j + 1 reads. The first row of the chunk (and row 0 of a
 // prompt) reads the residual the pass already holds — the previous chunk's last, or, at the very start, its own
 // row, which is the unscored seed the acceptance harness has always used.
 bool fill_drafter_chunk(MtpDrafter& drafter, const int* ids, int start, int rows, int pos, const float* prev,
-                        const float* residuals, std::string* error) {
+                        const float* residuals, std::string* error, const std::int32_t* pos_t,
+                        const std::int32_t* pos_h, const std::int32_t* pos_w,
+                        std::span<const vision::qwen3vl::VisionChunkSlice> slices) {
   const float* first = prev ? prev : residuals;
-  if (!drafter.fill_cache_batch(ids + start, first, 1, pos + start, error)) return false;
-  if (rows > 1 && !drafter.fill_cache_batch(ids + start + 1, residuals, rows - 1, pos + start + 1, error)) {
+  // Row windows: the seed row is ids[start]; the batch is ids[start+1 .. start+rows), so the vision arrays
+  // and slices shift by one between the two calls (empty slices and null arrays on a text run do nothing).
+  if (!drafter.fill_cache_batch(ids + start, first, 1, pos + start, error, pos_t ? pos_t + start : nullptr,
+                                pos_h ? pos_h + start : nullptr, pos_w ? pos_w + start : nullptr,
+                                slice_window(slices, start, start + 1))) {
+    return false;
+  }
+  if (rows > 1 && !drafter.fill_cache_batch(ids + start + 1, residuals, rows - 1, pos + start + 1, error,
+                                            pos_t ? pos_t + start + 1 : nullptr,
+                                            pos_h ? pos_h + start + 1 : nullptr,
+                                            pos_w ? pos_w + start + 1 : nullptr,
+                                            slice_window(slices, start + 1, start + rows))) {
     return false;
   }
   return true;
@@ -41,7 +71,9 @@ bool fill_drafter_chunk(MtpDrafter& drafter, const int* ids, int start, int rows
 }  // namespace
 
 bool prefill(Decoder& decoder, const int* ids, int n, int pos, const std::vector<int>& logit_rows,
-             std::vector<float>* logits, std::string* error, MtpDrafter* drafter) {
+             std::vector<float>* logits, std::string* error, MtpDrafter* drafter, const std::int32_t* pos_t,
+             const std::int32_t* pos_h, const std::int32_t* pos_w,
+             std::span<const vision::qwen3vl::VisionChunkSlice> vision_slices) {
   try {
     if (!logits) throw std::runtime_error("prefill: null logits");
     if (n < 0) throw std::runtime_error("prefill: negative length");
@@ -86,7 +118,8 @@ bool prefill(Decoder& decoder, const int* ids, int n, int pos, const std::vector
       // The first block of a prompt that starts at position 0 is ingested by the token path itself, so the
       // prompt's first cache rows are the per-token run's to the last byte and the state gate anchors on them.
       // Eight steps, ~6 ms each on the two-card box; a chunk past them is compared on its own.
-      if (pos == 0 && start == 0 && n > kernels::BATCH_MAX) {
+      // A multimodal prompt skips it: step() carries scalar positions and cannot place an image at row 4.
+      if (pos == 0 && start == 0 && n > kernels::BATCH_MAX && pos_t == nullptr) {
         for (int t = 0; t < kernels::BATCH_MAX; ++t) {
           int next = 0;
           if (!decoder.step(ids[t], pos + t, &next, error)) return false;
@@ -132,8 +165,12 @@ bool prefill(Decoder& decoder, const int* ids, int n, int pos, const std::vector
       }
       const int count = static_cast<int>(local.size());
       if (count > 0) staged.resize(std::size_t(count) * VOCAB);
+      // step_chunk_ingest wants the arrays sliced to this chunk: the same rows window [start, start + rows).
+      const auto chunk_slices = slice_window(vision_slices, start, start + rows);
       if (!decoder.step_chunk_ingest(ids + start, rows, pos + start, count > 0 ? local.data() : nullptr, count,
-                                     count > 0 ? staged.data() : nullptr, error)) {
+                                     count > 0 ? staged.data() : nullptr, error,
+                                     pos_t ? pos_t + start : nullptr, pos_h ? pos_h + start : nullptr,
+                                     pos_w ? pos_w + start : nullptr, chunk_slices)) {
         return false;
       }
       for (int j = 0; j < count; ++j) {
@@ -146,7 +183,9 @@ bool prefill(Decoder& decoder, const int* ids, int n, int pos, const std::vector
         if (cudaDeviceSynchronize() != cudaSuccess) throw std::runtime_error("prefill: drafter feed sync");
         const float* residuals = decoder.chunk_residual_dev(0);
         if (!residuals) throw std::runtime_error("prefill: the chunk left no residual rows");
-        if (!fill_drafter_chunk(*drafter, ids, start, rows, pos, first, residuals, error)) return false;
+        if (!fill_drafter_chunk(*drafter, ids, start, rows, pos, first, residuals, error, pos_t, pos_h, pos_w,
+                                vision_slices))
+          return false;
         if (cudaMemcpy(prev, residuals + std::size_t(rows - 1) * HIDDEN, std::size_t(HIDDEN) * sizeof(float),
                        cudaMemcpyDeviceToDevice) != cudaSuccess) {
           throw std::runtime_error("prefill: drafter feed previous-row copy");
@@ -163,13 +202,14 @@ bool prefill(Decoder& decoder, const int* ids, int n, int pos, const std::vector
 }
 
 bool prefill_last(Decoder& decoder, const int* ids, int n, int pos, std::vector<float>* logits,
-                  std::string* error, MtpDrafter* drafter) {
+                  std::string* error, MtpDrafter* drafter, const std::int32_t* pos_t, const std::int32_t* pos_h,
+                  const std::int32_t* pos_w, std::span<const vision::qwen3vl::VisionChunkSlice> vision_slices) {
   if (n <= 0) {
     if (error) *error = "prefill_last: empty prompt";
     return false;
   }
   const std::vector<int> last{n - 1};
-  return prefill(decoder, ids, n, pos, last, logits, error, drafter);
+  return prefill(decoder, ids, n, pos, last, logits, error, drafter, pos_t, pos_h, pos_w, vision_slices);
 }
 
 }  // namespace oblinfer::arch::qwen35moe

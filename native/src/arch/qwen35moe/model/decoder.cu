@@ -21,6 +21,8 @@
 #include "kernels/gdn/gates.h"
 #include "kernels/gdn/gdn.h"
 #include "kernels/quant/gemv.h"
+#include "vision/qwen3vl/kernels.h"
+#include "vision/qwen3vl/mrope.h"
 
 namespace oblinfer::arch::qwen35moe {
 namespace {
@@ -835,8 +837,12 @@ __global__ __launch_bounds__(128) void chunk_gated_norm_kernel(float* x, const f
 }
 
 // Per-head RMSNorm and partial rotary for `n` rows: the batch kernel with the position its row carries.
+// With the multimodal arrays (pt/ph/pw, chunk-row indexed) each pair d turns with its MRoPE axis instead
+// of the scalar pos0 + t; null arrays keep the text path bitwise identical.
 __global__ __launch_bounds__(kernels::ATTN_HEAD_DIM) void chunk_rope_kernel(float* q, float* k, const float* q_weight,
-                                                                  const float* k_weight, int pos0, float eps) {
+                                                                  const float* k_weight, int pos0, float eps,
+                                                                  const int* pt = nullptr, const int* ph = nullptr,
+                                                                  const int* pw = nullptr) {
   const int t = blockIdx.y;
   const int h = blockIdx.x;
   const bool is_q = h < kernels::ATTN_HEADS;
@@ -864,7 +870,8 @@ __global__ __launch_bounds__(kernels::ATTN_HEAD_DIM) void chunk_rope_kernel(floa
 
   constexpr int kPairs = ROTARY_DIM / 2;
   if (d < kPairs) {
-    const float angle = float(pos0 + t) * powf(ROPE_THETA, -2.0f * float(d) / float(ROTARY_DIM));
+    const int pos_i = pt ? vision::qwen3vl::imrope_pos(d, pt[t], ph[t], pw[t]) : pos0 + t;
+    const float angle = float(pos_i) * powf(ROPE_THETA, -2.0f * float(d) / float(ROTARY_DIM));
     const float c = cosf(angle), s = sinf(angle);
     const float x0 = x[d];
     const float x1 = x[d + kPairs];
@@ -894,7 +901,8 @@ __global__ void megatron_split_q_gate_rows_kernel(const float* __restrict__ qgat
 // `kv_heads` K heads (at kv_begin) inside [n, HEADS/KV_HEADS, HEAD_DIM] buffers.
 __global__ __launch_bounds__(kernels::ATTN_HEAD_DIM) void megatron_rope_chunk_kernel(
     float* q, float* k, const float* q_weight, const float* k_weight, int pos0, float eps, int head_begin,
-    int q_heads, int kv_begin, int kv_heads) {
+    int q_heads, int kv_begin, int kv_heads, const int* pt = nullptr, const int* ph = nullptr,
+    const int* pw = nullptr) {
   const int t = blockIdx.y;
   const int h = blockIdx.x;
   const bool is_q = h < q_heads;
@@ -919,7 +927,8 @@ __global__ __launch_bounds__(kernels::ATTN_HEAD_DIM) void megatron_rope_chunk_ke
   __syncthreads();
   constexpr int kPairs = ROTARY_DIM / 2;
   if (d < kPairs) {
-    const float angle = float(pos0 + t) * powf(ROPE_THETA, -2.0f * float(d) / float(ROTARY_DIM));
+    const int pos_i = pt ? vision::qwen3vl::imrope_pos(d, pt[t], ph[t], pw[t]) : pos0 + t;
+    const float angle = float(pos_i) * powf(ROPE_THETA, -2.0f * float(d) / float(ROTARY_DIM));
     const float c = cosf(angle), s = sinf(angle);
     const float x0 = x[d];
     const float x1 = x[d + kPairs];
@@ -1547,6 +1556,15 @@ Decoder::~Decoder() {
     cudaFree(chunk_head_1_);
     chunk_head_1_ = nullptr;
     cudaSetDevice(dev0_);
+  }
+  // Vision chunk scratch (decoder.h ChunkActs), allocated lazily with the first image-bearing prefill.
+  for (int d = 0; d < 2; ++d) {
+    cudaSetDevice(d == 0 ? dev0_ : dev1_);
+    for (int* p : {ca_[d].pos_t, ca_[d].pos_h, ca_[d].pos_w}) {
+      if (p) cudaFree(p);
+    }
+    if (ca_[d].vision_rows) cudaFree(ca_[d].vision_rows);
+    ca_[d] = ChunkActs{};
   }
   for (int d = 0; d < 2; ++d) {
     if (!meg_experts_[d]) continue;
@@ -2406,26 +2424,26 @@ void Decoder::linear_layer(int l) {
 // A by-value kernel argument is frozen when the capture ends, so a launch whose argument carries the position
 // has to be found in the graph and rewritten before every replay. Outside a capture this is the plain launch.
 template <typename Args, typename Launch>
-void Decoder::at(const Args& args, std::size_t pos_offset, Launch&& launch) {
+void Decoder::at(const Args& args, std::size_t pos_offset, Launch&& launch, bool is_rope) {
   if (!cap_) {
     launch();
     return;
   }
   cap_->begin(s_);
   launch();
-  cap_->end(s_, &args, sizeof(args), pos_offset);
+  cap_->end(s_, &args, sizeof(args), pos_offset, nullptr, 0, is_rope);
 }
 
 template <typename Args, typename Launch>
 void Decoder::at_multi(const Args& args, std::size_t pos_offset, const int* counts, int expected,
-                       Launch&& launch) {
+                       Launch&& launch, bool is_rope) {
   if (!cap_) {
     launch();
     return;
   }
   cap_->begin(s_);
   launch();
-  cap_->end(s_, &args, sizeof(args), pos_offset, counts, expected);
+  cap_->end(s_, &args, sizeof(args), pos_offset, counts, expected, is_rope);
 }
 
 void Decoder::clear(void* p, std::size_t bytes) {
@@ -2503,9 +2521,10 @@ void Decoder::full_layer(int l, int pos) {
   rope.k = k_;
   rope.q_weight = f32(p + "q_norm.weight", true);
   rope.k_weight = f32(p + "k_norm.weight", true);
-  rope.pos = pos;
+  rope.pos = pos + rope_delta_;
   rope.eps = EPS;
-  at(rope, offsetof(attn::NormRopeArgs, pos), [&] { check(attn::qk_norm_rope(rope, s_), "qk norm rope"); });
+  at(rope, offsetof(attn::NormRopeArgs, pos),
+     [&] { check(attn::qk_norm_rope(rope, s_), "qk norm rope"); }, true);
 
   attn::DecodeAttnArgs dec;
   dec.q = q_attn_;
@@ -3407,6 +3426,7 @@ void Decoder::log_route(int l, int pos0, int rows, const int* ids_dev, const flo
 }
 
 bool Decoder::reset_linear_state(std::string* error) {
+  rope_delta_ = 0;  // a cold conversation has no image-shifted rope
   try {
     const std::size_t state = std::size_t(NUM_LINEAR_LAYERS) * LIN_VALUE_HEADS * LIN_KEY_DIM * LIN_VALUE_DIM * 4;
     const std::size_t conv = std::size_t(NUM_LINEAR_LAYERS) * (CONV_K - 1) * LIN_CONV_DIM * 4;
@@ -3669,11 +3689,11 @@ void Decoder::batch_full_layer(int l, int pos, int n) {
   rope.k = ba_.k;
   rope.q_weight = f32(p + "q_norm.weight", true);
   rope.k_weight = f32(p + "k_norm.weight", true);
-  rope.pos0 = pos;
+  rope.pos0 = pos + rope_delta_;
   rope.n = n;
   rope.eps = EPS;
   at(rope, offsetof(kernels::QkNormRopeRowsArgs, pos0),
-     [&] { check(kernels::qk_norm_rope_rows(rope, s_), "batch qk norm rope"); });
+     [&] { check(kernels::qk_norm_rope_rows(rope, s_), "batch qk norm rope"); }, true);
 
   const KvBands& bands = kv_bands_[slot];
   const Mixer mixer{ba_.q, ba_.k, ba_.v, ba_.attn, ba_.partial};
@@ -4932,7 +4952,9 @@ void Decoder::chunk_full_layer(int l, int pos, int n) {
     // The rope reads each row's position, so a shard starts at the position its first row has.
     chunk_rope_kernel<<<dim3(HEADS + KV_HEADS, s.rows), HEAD_DIM, 0, st>>>(
         a.q + at * Q_DIM, a.k + at * KV_DIM, chunk_f32(p + "q_norm.weight", true, d),
-        chunk_f32(p + "k_norm.weight", true, d), pos + s.row_begin, EPS);
+        chunk_f32(p + "k_norm.weight", true, d), pos + s.row_begin, EPS,
+        chunk_mrope_ ? a.pos_t + s.row_begin : nullptr, chunk_mrope_ ? a.pos_h + s.row_begin : nullptr,
+        chunk_mrope_ ? a.pos_w + s.row_begin : nullptr);
     check(cudaGetLastError(), "chunk qk norm rope");
   }
 
@@ -5294,6 +5316,7 @@ void Decoder::chunk_trunk(const int* ids, int n, int pos) {
   chunk_embedding_kernel<<<dim3((HIDDEN + kChunkThreads - 1) / kChunkThreads, n), kChunkThreads, 0, s_>>>(
       embed, a.dev_ids, a.x, HIDDEN);
   check(cudaGetLastError(), "chunk embedding");
+  chunk_inject_vision();  // no-op on text chunks
   if (balanced) {
     // Card 1's rows of the residual stream start from the same embedding rows; the table stays on card 0.
     const std::size_t at = std::size_t(s1.row_begin);
@@ -5613,7 +5636,8 @@ void Decoder::tp_chunk_full_layer(int l, int pos, int n) {
       megatron_split_q_gate_rows_kernel<<<(split_total + 255) / 256, 256, 0, st>>>(a.qgate, a.q, a.gate, n, per_card,
                                                                                    d * per_card);
       megatron_rope_chunk_kernel<<<dim3(per_card + 1, n), HEAD_DIM, 0, st>>>(
-          a.q, a.k, t.q_norm[d], t.k_norm[d], pos, EPS, d * per_card, per_card, d, 1);
+          a.q, a.k, t.q_norm[d], t.k_norm[d], pos, EPS, d * per_card, per_card, d, 1,
+          chunk_mrope_ ? a.pos_t : nullptr, chunk_mrope_ ? a.pos_h : nullptr, chunk_mrope_ ? a.pos_w : nullptr);
       check(cudaGetLastError(), "meg chunk qk norm rope");
       if (chunk_attn_flash_ && n >= kernels::PREFILL_TILE_Q) {
         const Mixer m{a.q, a.k, a.v, a.attn, nullptr};
@@ -5697,7 +5721,10 @@ void Decoder::tp_chunk_full_layer(int l, int pos, int n) {
       split.head_dim = HEAD_DIM;
       check(attn::split_q_gate(split, st), "tp chunk split q gate");
       chunk_rope_kernel<<<dim3(HEADS + KV_HEADS, n), HEAD_DIM, 0, st>>>(a.q, a.k, t.q_norm[d], t.k_norm[d], pos,
-                                                                      EPS);
+                                                                      EPS,
+                                                                      chunk_mrope_ ? a.pos_t : nullptr,
+                                                                      chunk_mrope_ ? a.pos_h : nullptr,
+                                                                      chunk_mrope_ ? a.pos_w : nullptr);
       check(cudaGetLastError(), "tp chunk qk norm rope");
       if (chunk_attn_flash_ && n >= kernels::PREFILL_TILE_Q) {
         // One KV head over the whole position range on this card, the eight query heads that group onto it: the
@@ -5746,7 +5773,10 @@ void Decoder::tp_chunk_full_layer(int l, int pos, int n) {
     split.heads = n * HEADS;
     split.head_dim = HEAD_DIM;
     check(attn::split_q_gate(split, s_), "tp chunk split q gate");
-    chunk_rope_kernel<<<dim3(HEADS + KV_HEADS, n), HEAD_DIM, 0, s_>>>(a.q, a.k, t.q_norm[0], t.k_norm[0], pos, EPS);
+    chunk_rope_kernel<<<dim3(HEADS + KV_HEADS, n), HEAD_DIM, 0, s_>>>(a.q, a.k, t.q_norm[0], t.k_norm[0], pos, EPS,
+                                                                     chunk_mrope_ ? a.pos_t : nullptr,
+                                                                     chunk_mrope_ ? a.pos_h : nullptr,
+                                                                     chunk_mrope_ ? a.pos_w : nullptr);
     check(cudaGetLastError(), "tp chunk qk norm rope");
     if (chunk_attn_flash_ && n >= kernels::PREFILL_TILE_Q) {
       // The cache stayed whole on card 0, so both KV heads are here and the mixer writes every query head.
@@ -5986,6 +6016,7 @@ void Decoder::tp_chunk_trunk(const int* ids, int n, int pos) {
         tp_embed_[d], ca_[d].dev_ids, ca_[d].x, HIDDEN);
     check(cudaGetLastError(), "tp chunk embedding");
   }
+  chunk_inject_vision();  // no-op on text chunks
 
   for (int l = 0; l < LAYERS; ++l) {
     const TpLayer& t = tp_layers_[l];
@@ -6128,8 +6159,50 @@ void Decoder::chunk_head_rows(const float* x, const int* rows, int count, float*
   read_back(logits, chunk_head_, std::size_t(count) * VOCAB * 4);
 }
 
+void Decoder::ensure_chunk_vision() {
+  // kPrefillRows x (4 + 4 + 4 + HIDDEN*2) bytes per card: ~6 KB + 2 MB staging — allocated once, at the
+  // first image-bearing chunk, never on a text run.
+  const int rows = kPrefillRows;
+  const int spans = (tp_ || dense_mirror_ || layer_split_) ? 2 : 1;
+  for (int d = 0; d < spans; ++d) {
+    ChunkActs& a = ca_[d];
+    if (a.pos_t) continue;
+    check(cudaSetDevice(layer_split_ ? phys_[d] : (d == 0 ? dev0_ : dev1_)), "chunk vision alloc device");
+    a.pos_t = static_cast<int*>(alloc(std::size_t(rows) * 4));
+    a.pos_h = static_cast<int*>(alloc(std::size_t(rows) * 4));
+    a.pos_w = static_cast<int*>(alloc(std::size_t(rows) * 4));
+    a.vision_rows = static_cast<__nv_bfloat16*>(alloc(std::size_t(rows) * HIDDEN * 2));
+  }
+  check(cudaSetDevice(dev0_), "chunk vision alloc restore");
+}
+
+void Decoder::chunk_inject_vision() {
+  // Replace the embedding rows the image placeholders produced with the tower's features, on both cards'
+  // copies of the chunk's residual (called right after the embedding kernel, before any x migration).
+  if (chunk_slices_.empty()) return;
+  const int spans = (tp_ || dense_mirror_ || layer_split_) ? 2 : 1;
+  for (int d = 0; d < spans; ++d) {
+    ChunkActs& a = ca_[d];
+    check(cudaSetDevice(layer_split_ ? phys_[d] : (d == 0 ? dev0_ : dev1_)), "chunk inject device");
+    const cudaStream_t st = d == 0 ? s_ : s1_;
+    for (const vision::qwen3vl::VisionChunkSlice& sl : chunk_slices_) {
+      if (sl.count <= 0) continue;
+      check(cudaMemcpyAsync(a.vision_rows, sl.src_host, std::size_t(sl.count) * HIDDEN * 2,
+                            cudaMemcpyHostToDevice, st),
+            "chunk vision rows in");
+      vision::qwen3vl::put_vision_rows(a.vision_rows, sl.count, HIDDEN,
+                                       a.x + std::size_t(sl.row_in_chunk) * HIDDEN, st);
+      check(cudaGetLastError(), "chunk vision rows put");
+    }
+  }
+  check(cudaSetDevice(dev0_), "chunk inject restore");
+}
+
 bool Decoder::step_chunk_ingest(const int* ids, int n, int pos, const int* head_rows, int head_count,
-                                float* logits, std::string* error) {
+                                float* logits, std::string* error, const std::int32_t* pos_t,
+                                const std::int32_t* pos_h, const std::int32_t* pos_w,
+                                std::span<const vision::qwen3vl::VisionChunkSlice> vision_slices) {
+  const bool vision = pos_t != nullptr || !vision_slices.empty();
   try {
     if (!ids) throw std::runtime_error("step_chunk_ingest: null ids");
     if (n < 1 || n > kPrefillRows)
@@ -6145,11 +6218,13 @@ bool Decoder::step_chunk_ingest(const int* ids, int n, int pos, const int* head_
       throw std::runtime_error("step_chunk_ingest: positions " + std::to_string(pos) + ".." +
                                std::to_string(pos + n - 1) + " leave the cache");
     }
+    if (vision && pos_t == nullptr) throw std::runtime_error("step_chunk_ingest: vision rows without positions");
     check(cudaSetDevice(dev0_), "set device 0");
     last_pos_ = pos + n - 1;
     chunk_last_ = true;
     chunk_last_rows_ = n;
     if (tp_ && tp_output_) {
+      if (vision) throw std::runtime_error("step_chunk_ingest: vision needs a chunked layout, not tp-output");
       // The output-axis layout has no chunked form: the per-token path, with the head it cannot avoid.
       if (!tp_batch_serial_reported_) {
         std::fprintf(stderr, "[qwen35moe] prefill: the output-axis layout ingests one token at a time\n");
@@ -6170,7 +6245,41 @@ bool Decoder::step_chunk_ingest(const int* ids, int n, int pos, const int* head_
     s_ = nullptr;
     cap_ = nullptr;
     ensure_chunk();
-    chunk_trunk(ids, n, pos);
+    // Vision: stage the 3-D rope positions and the sanitized ids onto every card that runs a chunk kernel,
+    // and arm the chunk rope launches. Text runs never touch any of this (bitwise path unchanged).
+    const int* use_ids = ids;
+    if (vision) {
+      ensure_chunk_vision();
+      safe_ids_.assign(ids, ids + n);
+      for (int i = 0; i < n; ++i)
+        if (safe_ids_[std::size_t(i)] < 0) safe_ids_[std::size_t(i)] = int(IMAGE_TOKEN_ID);
+      use_ids = safe_ids_.data();
+      chunk_slices_ = vision_slices;
+      chunk_mrope_ = true;
+    }
+    struct Disarm {
+      Decoder* self;
+      bool armed;
+      ~Disarm() {
+        if (armed) {
+          self->chunk_mrope_ = false;
+          self->chunk_slices_ = {};
+        }
+      }
+    } disarm{this, vision};
+    if (vision) {
+      const int spans = (tp_ || dense_mirror_ || layer_split_) ? 2 : 1;
+      for (int d = 0; d < spans; ++d) {
+        check(cudaSetDevice(layer_split_ ? phys_[d] : (d == 0 ? dev0_ : dev1_)), "chunk vision device");
+        const cudaStream_t st = d == 0 ? s_ : s1_;
+        ChunkActs& a = ca_[d];
+        check(cudaMemcpyAsync(a.pos_t, pos_t, std::size_t(n) * 4, cudaMemcpyHostToDevice, st), "chunk pos_t");
+        check(cudaMemcpyAsync(a.pos_h, pos_h, std::size_t(n) * 4, cudaMemcpyHostToDevice, st), "chunk pos_h");
+        check(cudaMemcpyAsync(a.pos_w, pos_w, std::size_t(n) * 4, cudaMemcpyHostToDevice, st), "chunk pos_w");
+      }
+      check(cudaSetDevice(dev0_), "chunk host ids device 0");
+    }
+    chunk_trunk(use_ids, n, pos);
     if (head_count == 0) return true;
     // The final norm wrote the trunk's tail into the last layer's owner card's set.
     chunk_head_rows(ca_[chunk_set(0)].h, head_rows, head_count, logits);
@@ -6279,7 +6388,7 @@ bool Decoder::step_batch(const int* ids, int n, int pos, int* next_tokens, std::
       std::string why;
       s_ = graph->stream;
       cap_ = nullptr;
-      if (!decode_graph_run_batch(graph, ids, n, pos, next_tokens, &why))
+      if (!decode_graph_run_batch(graph, ids, n, pos, next_tokens, &why, rope_delta_))
         throw std::runtime_error("verify step graph replay: " + why);
       check(cudaStreamSynchronize(graph->stream), "verify step sync");
     } else {
@@ -6817,7 +6926,7 @@ bool Decoder::step(int token, int pos, int* next_token, std::string* error) {
       // legacy stream, which shares no ordering with it.
       s_ = graph->stream;
       cap_ = nullptr;
-      if (!decode_graph_run(graph, token, pos, &why)) throw std::runtime_error("step graph replay: " + why);
+      if (!decode_graph_run(graph, token, pos, &why, rope_delta_)) throw std::runtime_error("step graph replay: " + why);
     } else if (tp_) {
       s_ = nullptr;
       cap_ = nullptr;
@@ -7598,7 +7707,7 @@ void Decoder::tp_full_layer(int l, int pos) {
       rope.k = a.k + std::size_t(d) * HEAD_DIM;
       rope.q_weight = t.q_norm[d];
       rope.k_weight = t.k_norm[d];
-      rope.pos = pos;
+      rope.pos = pos + rope_delta_;
       rope.eps = EPS;
       rope.q_heads = per_card;
       rope.kv_heads = 1;
@@ -7682,9 +7791,10 @@ void Decoder::tp_full_layer(int l, int pos) {
     rope.k = const_cast<float*>(k_new);
     rope.q_weight = t.q_norm[0];
     rope.k_weight = t.k_norm[0];
-    rope.pos = pos;
+    rope.pos = pos + rope_delta_;
     rope.eps = EPS;
-    at(rope, offsetof(attn::NormRopeArgs, pos), [&] { check(attn::qk_norm_rope(rope, s_), "tp qk norm rope"); });
+    at(rope, offsetof(attn::NormRopeArgs, pos),
+       [&] { check(attn::qk_norm_rope(rope, s_), "tp qk norm rope"); }, true);
 
     const KvBands& bands = kv_bands_[l / FULL_ATTENTION_INTERVAL];
     attn::DecodeAttnArgs dec;
@@ -7738,7 +7848,7 @@ void Decoder::tp_full_layer(int l, int pos) {
       rope.k = k_new;
       rope.q_weight = t.q_norm[d];
       rope.k_weight = t.k_norm[d];
-      rope.pos = pos;
+      rope.pos = pos + rope_delta_;
       rope.eps = EPS;
       check(attn::qk_norm_rope(rope, st), "tp qk norm rope");
 
@@ -8155,13 +8265,13 @@ void Decoder::meg_enqueue_card(int d, int pos, cudaStream_t st, DecodeGraphCaptu
       rope.k = a.k + std::size_t(d) * HEAD_DIM;
       rope.q_weight = t.q_norm[d];
       rope.k_weight = t.k_norm[d];
-      rope.pos = pos;
+      rope.pos = pos + rope_delta_;
       rope.eps = EPS;
       rope.q_heads = kPerCard;
       rope.kv_heads = 1;
       cap->begin(st);
       check(attn::qk_norm_rope(rope, st), "meg graph qk norm rope");
-      cap->end(st, &rope, sizeof(rope), offsetof(attn::NormRopeArgs, pos), nullptr, 1);
+      cap->end(st, &rope, sizeof(rope), offsetof(attn::NormRopeArgs, pos), nullptr, 1, true);
 
       attn::DecodeAttnArgs dec;
       dec.q = a.q_attn;
@@ -8863,7 +8973,7 @@ void Decoder::tp_batch_full_layer(int l, int pos, int n) {
       rope.k = a.k;
       rope.q_weight = t.q_norm[d];
       rope.k_weight = t.k_norm[d];
-      rope.pos0 = pos;
+      rope.pos0 = pos + rope_delta_;
       rope.n = n;
       rope.eps = EPS;
       check(kernels::qk_norm_rope_rows(rope, st), "tp batch qk norm rope");
@@ -8912,7 +9022,7 @@ void Decoder::tp_batch_full_layer(int l, int pos, int n) {
     rope.k = a.k;
     rope.q_weight = t.q_norm[0];
     rope.k_weight = t.k_norm[0];
-    rope.pos0 = pos;
+    rope.pos0 = pos + rope_delta_;
     rope.n = n;
     rope.eps = EPS;
     check(kernels::qk_norm_rope_rows(rope, s_), "tp batch qk norm rope");
@@ -9322,7 +9432,7 @@ void Decoder::meg_batch_full_layer(int l, int pos, int n) {
     rope.k = a.k;
     rope.q_weight = t.q_norm[d];
     rope.k_weight = t.k_norm[d];
-    rope.pos0 = pos;
+    rope.pos0 = pos + rope_delta_;
     rope.n = n;
     rope.eps = EPS;
     rope.q_heads = kPerCard;
@@ -9563,14 +9673,14 @@ void Decoder::meg_batch_enqueue_card(int d, int n, int pos, cudaStream_t st, Dec
       rope.k = a.k;
       rope.q_weight = t.q_norm[d];
       rope.k_weight = t.k_norm[d];
-      rope.pos0 = pos;
+      rope.pos0 = pos + rope_delta_;
       rope.n = n;
       rope.eps = EPS;
       rope.q_heads = kPerCard;
       rope.kv_heads = 1;
       if (cap) cap->begin(st);
       check(kernels::qk_norm_rope_rows(rope, st), "meg bgraph rope");
-      if (cap) cap->end(st, &rope, sizeof(rope), offsetof(kernels::QkNormRopeRowsArgs, pos0), nullptr, 1);
+      if (cap) cap->end(st, &rope, sizeof(rope), offsetof(kernels::QkNormRopeRowsArgs, pos0), nullptr, 1, true);
       kernels::BatchAttnArgs dec;
       dec.q = a.q;
       dec.k_new = a.k;

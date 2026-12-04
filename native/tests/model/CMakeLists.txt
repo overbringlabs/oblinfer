@@ -106,6 +106,22 @@ oblinfer_add_test(NAME model_qwen35moe_step_batch SOURCES test_qwen35moe_step_ba
                      oblinfer_kernels_quant oblinfer_kernels_dense_ops oblinfer_core CUDA::cudart
                 GPU MODEL TIMEOUT 3600)
 
+# Image input through the full qwen35moe generator: shared tower on the freer card, MRoPE prefill, rope_delta
+# decode/spec, prefix reuse around images, multi-chunk images. Needs QWEN35MOE_SNAPSHOT and two cards with room.
+if(OBLINFER_ARCH_PACK STREQUAL "qwen35moe" AND TARGET oblinfer_serve)
+  oblinfer_add_test(NAME model_qwen35moe_vision_generate SOURCES test_qwen35moe_vision_generate.cpp
+                    LIBS oblinfer_model oblinfer_serve oblinfer_qwen3vl_vision
+                    GPU MODEL TIMEOUT 3600)
+endif()
+
+# Image input through the full qwen38 generator: shared tower on the freer span, MRoPE chunk prefill,
+# rope_delta decode/spec/graphs, reuse around images. Needs QWEN38_SNAPSHOT and two sm_120 cards with room.
+if(OBLINFER_ARCH_PACK STREQUAL "qwen38" AND TARGET oblinfer_serve)
+  oblinfer_add_test(NAME model_qwen38_vision_generate SOURCES test_qwen38_vision_generate.cpp
+                    LIBS oblinfer_model oblinfer_serve oblinfer_qwen3vl_vision
+                    GPU MODEL TIMEOUT 3600)
+endif()
+
 # DFlash block-diffusion drafter: the loader's refusals and its 64-byte sample check on a synthetic checkpoint
 # the test writes itself, the block mask against a written-out 4x10 matrix, and the whole 6-layer forward against
 # an FP64 host reference over four draft calls. With QWEN35MOE_DFLASH_SNAPSHOT (and QWEN35MOE_SNAPSHOT for the

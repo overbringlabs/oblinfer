@@ -125,6 +125,11 @@ struct QkNormRopeRowsArgs {
   float eps = 1e-6f;
   int q_heads = ATTN_HEADS;
   int kv_heads = ATTN_KV_HEADS;
+  // Multimodal RoPE (chunk prefill over an image-bearing window): row t's pair d turns with the axis
+  // imrope_pos(d, pos_t[t], pos_h[t], pos_w[t]) selects. All null = the scalar pos0 + t (bitwise before).
+  const int* pos_t = nullptr;
+  const int* pos_h = nullptr;
+  const int* pos_w = nullptr;
 };
 cudaError_t qk_norm_rope_rows(const QkNormRopeRowsArgs& args, cudaStream_t stream);
 

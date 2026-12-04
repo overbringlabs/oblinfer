@@ -15,9 +15,8 @@
 #include <span>
 #include <vector>
 
-#ifdef __CUDACC__
+#include <cuda_bf16.h>
 #include <cuda_runtime.h>
-#endif
 
 namespace oblinfer::vision::qwen3vl {
 

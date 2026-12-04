@@ -79,6 +79,28 @@ get here".
 
 ## Last completed
 
+- 2026-12-04: **vision LANDED for all three packs** (agent vision-impl, plan `plans/20261204_vision-support.md`,
+  phases 0+2 `40da3e1`, phase 3 `ab11339`, this commit). Shared `oblinfer_qwen3vl_vision` tower (27L Qwen3.5 ViT,
+  out 2048/5120 from `merger.linear_fc2`) + `ImageSpec`/smart-resize/bicubic serving layer + 3-D MRoPE prefill and
+  scalar `rope_delta` decode/graphs/MTP in `qwen35moe` and `qwen38`; `inkling` tower moved to GPU1 with pinned-host
+  row bounce and `runtime-manifest.json` flipped `no_vision: false`.
+  VRAM-vs-system-RAM ruling (operator question): tower lives in **VRAM on the freer card**, weights sourced from the
+  mmap'd safetensors (zero permanent host RAM; supra's 16 GB host is already committed). Non-vision cost: zero
+  runtime, capacity only — `qwen35moe` prices 2,048 MiB into span 1's ladder (262k then deterministically degrades
+  KV Q8_0->Q4_0 at load; measured: the graph capture pool, ~1.6 GiB, does not coexist with Q8_0 + tower); `qwen38`
+  pre-claims its batch scratch before loading the tower so the boot decision is deterministic (serve ceiling on
+  2x16 GB is 65536, not 131072 — measured, text-side too).
+  Gates (supra + turbo): `model_qwen35moe_vision_generate` 26/26 (spec+plain: colours, OCR, 2-image order, 2916-row
+  multi-chunk, cold-contract + scaffold-bounded reuse assertions); `model_qwen38_vision_generate` ALL PASS incl.
+  cross-turn **reuse with the image inside the reused prefix (0 re-encode)**; serve `vision_smoke.py` 19/19 on both
+  Qwen packs and on inkling **at 262k with `--long 200000`** (image after 199k text answered correctly); text
+  regressions `step_batch`/`mtp_accept` PASS (supra) and `spec_depth` streamhash `ac24b41eacc5a6b3` exact.
+  Cross-pack template finding: Qwen3.6-35B renders completed assistant turns WITHOUT the `enable_thinking=false`
+  scaffold (reuse across turns cold by construction — transformers does the same), DaisyRose renders it on EVERY
+  turn (reuse works); the gates assert each pack's honest contract. Bugs the gates caught and their fixes are
+  recorded in the plan §10 (host-pointer pos arrays read on device; pinned cursor element-vs-byte overrun; wide-fill
+  pos staging).
+
 - 2026-12-04: **full rebrand `ingine` → `oblinfer`** (follows the binary rename: `ingine-serve` became
   `oblinfer`, plus `oblinfer-bench`/`-validate`/`-hop` in 34da8d9). This sweep renames the rest: `ingine::`
   namespaces → `oblinfer::`, all library/CMake targets (`ingine_core`… → `oblinfer_core`…) including the

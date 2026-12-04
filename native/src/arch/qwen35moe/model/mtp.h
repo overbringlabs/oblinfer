@@ -45,6 +45,7 @@
 #include "arch/qwen35moe/kernels/mtp/mtp_attn.h"
 #include "arch/qwen35moe/model/decoder.h"
 #include "arch/qwen35moe/model/model_data.h"
+#include "vision/qwen3vl/mrope.h"
 
 namespace oblinfer::arch::qwen35moe {
 
@@ -184,7 +185,10 @@ class MtpDrafter {
   // experts and the head that follow the store are not run at all. A prompt tile therefore reads `fc`, `k_proj`
   // and `v_proj` once for all of its rows and nothing else. `tokens` and `hidden` have fill_cache's layout, and
   // most callers hand a whole prefill chunk over at once.
-  bool fill_cache_batch(const int* tokens, const float* hidden, int n, int pos, std::string* error);
+  bool fill_cache_batch(const int* tokens, const float* hidden, int n, int pos, std::string* error,
+                        const std::int32_t* pos_t = nullptr, const std::int32_t* pos_h = nullptr,
+                        const std::int32_t* pos_w = nullptr,
+                        std::span<const vision::qwen3vl::VisionChunkSlice> vision_slices = {});
 
   // The logits row the last draft's argmax came from, on the device [VOCAB].
   const float* logits() const { return logits_; }
@@ -203,6 +207,10 @@ class MtpDrafter {
   const void* v_cache() const { return v_cache_; }
   MtpKvType kv_type() const { return kv_type_; }
   int max_pos() const { return max_pos_; }
+  // Multimodal RoPE: after an image-bearing prompt, the drafter's own rope angles sit at `pos + delta`
+  // (its cache rows keep the `pos` slot index), mirroring the trunk. 0 = text, paths bitwise unchanged.
+  void set_rope_delta(int delta) { rope_delta_ = delta; }
+  int rope_delta() const { return rope_delta_; }
   // Base of the weight block and the inventory inside it, in load order; a borrowed block (init_from_arena) has
   // its tensors in two runs of the trunk arena, so the offsets are relative to the first of them.
   const void* weights() const { return weights_; }
@@ -293,6 +301,9 @@ class MtpDrafter {
   int device_ = -1;
   int sm_count_ = 0;
   int max_pos_ = 0;
+  int rope_delta_ = 0;                    // multimodal rope shift for the draft angles (set_rope_delta)
+  __nv_bfloat16* fill_vstage_ = nullptr;  // [kFillTokens, HIDDEN] pinned->device staging for vision rows
+  int* fill_pos_stage_ = nullptr;         // [3, kFillTokens] device staging for the tile's MRoPE axes
   MtpKvType kv_type_ = MtpKvType::Q4_0;
   cudaStream_t stream_ = nullptr;
   cudaEvent_t events_[8] = {};

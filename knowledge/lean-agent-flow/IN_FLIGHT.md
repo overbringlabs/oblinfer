@@ -7,16 +7,18 @@ This file is a whiteboard, not a ledger.
 
 ```
 ## agent: vision-impl   since: 2026-12-04T~now (plan P-20261204-01, order: qwen35moe -> qwen38 -> inkling)
-writing: tools/qwen3vl_vision_oracle.py
-         native/include/ingine/generator.h, native/src/image/**, native/src/text/chat.cpp,
-         native/src/serve/**, native/apps/serve/main.cpp, tools/vision_smoke.py,
-         native/src/vision/qwen3vl/** (new lib), native/CMakeLists.txt, native/tests/**
-         native/src/arch/qwen35moe/** (uploader/decoder/prefill/mtp/generator/model_data),
-         later: native/src/arch/qwen38/**, native/src/arch/inkling/model/vision.*, generator.cpp,
-         runtime-manifest.json (only at Gate 1 green)
-next:    Phase 0 oracle -> Phase 2 shared serving -> Phase 3 qwen3vl lib -> Phase 4 qwen35moe gate
-aware:   qwen35moe-p1-remnant block is stale (2026-12-03); nemotron_h decoder.cu dirty = foreign, untouched.
-gpu-window: supra build+gates per-run via /tmp/gpu-run.sh; turbo for qwen38 later; FIFO.
+landed:  40da3e1 phase 0+2 (oracle tool + shared image/serve layer, CPU gates green, bicubic bitwise=torch)
+         ab11339 phase 3 (oblinfer_qwen3vl_vision: kernels ALL PASS, model gate PASS vs BOTH checkpoints)
+in flight: qwen35moe phase 4 (turbo + supra build-q35srv): mrope/chunk rope/mtp fill/graph is_rope/rope_delta
+           wired; generator Prompt path done; 2 host-crash bugs found by gate + fixed (host pos arrays now
+           staged device-side; pinned off element-vs-byte). Re-running gates: q38 on turbo (/tmp/q38v2.log),
+           q35moe sanitizer still on supra (/tmp/vs2.log, pre-fix binary — will rerun after).
+writing: native/src/arch/{qwen35moe,qwen38,inkling}/** (files above), native/tests/{model,vision,image,vision}/**,
+         tools/{qwen3vl_vision_oracle.py,vision_smoke.py}, runtime-manifest.json (only after inkling gate),
+         knowledge/lean-agent-flow/{IN_FLIGHT.md,PROGRESS.md,plans/20261204_vision-support.md (amendments)}
+done also: inkling phase-1 CODE (vision.h/cpp device+encode_to_device, generator GPU-choice, runtime.h
+           device(); build-inkling + targets compile) — supra gate + manifest flip PENDING.
+gpu-window: supra per-run via /tmp/gpu-run.sh; turbo free after gates; llama-swap outranks everywhere.
 ```
 
 ```

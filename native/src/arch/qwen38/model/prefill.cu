@@ -19,12 +19,32 @@
 
 namespace oblinfer::arch::qwen38 {
 
+namespace {
+// Re-express image slices (row_in_chunk relative to ids[0]) for a window [from, to), clamped and shifted.
+std::vector<vision::qwen3vl::VisionChunkSlice> slice_window(
+    std::span<const vision::qwen3vl::VisionChunkSlice> slices, int from, int to) {
+  std::vector<vision::qwen3vl::VisionChunkSlice> out;
+  for (const vision::qwen3vl::VisionChunkSlice& sl : slices) {
+    const int begin = std::max(from, sl.row_in_chunk);
+    const int end = std::min(to, sl.row_in_chunk + sl.count);
+    if (end <= begin) continue;
+    vision::qwen3vl::VisionChunkSlice w;
+    w.row_in_chunk = begin - from;
+    w.count = end - begin;
+    w.src_host = sl.src_host + std::size_t(begin - sl.row_in_chunk) * Qwen38Shape::HIDDEN;
+    out.push_back(w);
+  }
+  return out;
+}
+}  // namespace
+
 bool Decoder::prefill(const int* ids, int len, int pos, int* next, std::string* error) {
   return prefill(ids, len, pos, next, nullptr, error);
 }
 
-bool Decoder::prefill(const int* ids, int len, int pos, int* next, MtpDrafter* drafter,
-                      std::string* error) {
+bool Decoder::prefill(const int* ids, int len, int pos, int* next, MtpDrafter* drafter, std::string* error,
+                      const std::int32_t* pos_t, const std::int32_t* pos_h, const std::int32_t* pos_w,
+                      std::span<const vision::qwen3vl::VisionChunkSlice> vision_slices) {
   if (!ids || !next) {
     if (error) *error = "prefill: null argument";
     return false;
@@ -78,11 +98,14 @@ bool Decoder::prefill(const int* ids, int len, int pos, int* next, MtpDrafter* d
     // QWEN38_CHUNK_FORCE: route even <=8-row chunks through step_chunk (width-8 bisection: if this
     // diverges where step_batch is proven, the bug is in step_chunk's body, not in wide widths).
     const bool force = std::getenv("QWEN38_CHUNK_FORCE") != nullptr;
-    const bool wide = n > kBatchMax || force;
+    const bool wide = n > kBatchMax || force || pos_t != nullptr;  // vision windows cannot run step_batch
     if (wide) {
       // P3b wide ingest: tile-GEMM spans + chunk GDN scan. The head runs only on the final chunk.
       int seed_row = -1;
-      if (!step_chunk(ids + p, n, pos + p, p + n >= len ? &seed_row : nullptr, error)) return false;
+      if (!step_chunk(ids + p, n, pos + p, p + n >= len ? &seed_row : nullptr, error,
+                      pos_t ? pos_t + p : nullptr, pos_h ? pos_h + p : nullptr, pos_w ? pos_w + p : nullptr,
+                      slice_window(vision_slices, p, p + n)))
+        return false;
       if (p + n >= len) {
         scratch[0] = seed_row;  // continuation of the prompt's last row
         last = 0;
@@ -133,7 +156,11 @@ bool Decoder::prefill(const int* ids, int len, int pos, int* next, MtpDrafter* d
       } facc;
       const auto ft0 = std::chrono::steady_clock::now();
       if (n > fstart && !drafter->fill_cache_batch(ids + p + fstart, hs + fstart * Qwen38Shape::HIDDEN,
-                                                   n - fstart, pos + p + fstart, error))
+                                                   n - fstart, pos + p + fstart, error,
+                                                   pos_t ? pos_t + p + fstart : nullptr,
+                                                   pos_h ? pos_h + p + fstart : nullptr,
+                                                   pos_w ? pos_w + p + fstart : nullptr,
+                                                   slice_window(vision_slices, p + fstart, p + n)))
         return false;
       if (ftime) {
         fill_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ft0).count();

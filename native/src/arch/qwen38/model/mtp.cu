@@ -9,6 +9,8 @@
 #include "arch/qwen38/kernels/prefill/prefill_gemm.h"
 #include "arch/qwen38/model/decoder.h"
 #include "kernels/dense/dense_ops.h"
+#include "vision/qwen3vl/kernels.h"
+#include "vision/qwen3vl/mrope.h"
 
 namespace oblinfer::arch::qwen38 {
 namespace {
@@ -46,6 +48,15 @@ void MtpDrafter::release() {
       if (p) cudaFree(p);
     }
     span_[d] = PerSpan{};
+  }
+  if (fill_pos_[0] || fill_pos_[1] || fill_rows_[0] || fill_rows_[1]) {
+    for (int d = 0; d < 2; ++d) {
+      check(cudaSetDevice(devs[d]), "drafter free vision staging");
+      if (fill_pos_[d]) cudaFree(fill_pos_[d]);
+      if (fill_rows_[d]) cudaFree(fill_rows_[d]);
+      fill_pos_[d] = nullptr;
+      fill_rows_[d] = nullptr;
+    }
   }
   if (ids_pinned_) {
     check(cudaSetDevice(devs[0]), "drafter free pinned");
@@ -176,7 +187,7 @@ void MtpDrafter::mixer_card(int d, int i, int pos) {
   rope.k = a.qgate + QPR;
   rope.q_weight = t.q_norm[d];
   rope.k_weight = t.k_norm[d];
-  rope.pos = pos + i;
+  rope.pos = pos + i + rope_delta_;  // draft angle position; the cache slot stays pos + i (da.pos)
   rope.eps = EPS;
   rope.q_heads = QH;
   rope.kv_heads = KVH;
@@ -261,8 +272,9 @@ void MtpDrafter::close_card(int d, int i) {
 // Row-window snapshot/restore per plane: values rows [pos, pos+n) at the plane base, their scale
 // rows at voff + pos*32 — two compact D2D copies each, ~2 KB total. snap_pos binds the window to a
 // round; a restore for a different round is a no-op.
-bool MtpDrafter::fill_cache_batch(const int* tokens, const float* hidden, int n, int pos,
-                                  std::string* error) {
+bool MtpDrafter::fill_cache_batch(const int* tokens, const float* hidden, int n, int pos, std::string* error,
+                                  const std::int32_t* pos_t, const std::int32_t* pos_h, const std::int32_t* pos_w,
+                                  std::span<const vision::qwen3vl::VisionChunkSlice> vision_slices) {
   if (!dec_) {
     *error = "MtpDrafter: not initialised";
     return false;
@@ -271,11 +283,18 @@ bool MtpDrafter::fill_cache_batch(const int* tokens, const float* hidden, int n,
     *error = "MtpDrafter: bad fill call";
     return false;
   }
+  if ((pos_t == nullptr) != (pos_h == nullptr) || (pos_t == nullptr) != (pos_w == nullptr)) {
+    *error = "MtpDrafter: pos_t/pos_h/pos_w must be given together";
+    return false;
+  }
   if (pos < 0 || pos + n > max_pos_) {
     *error = "MtpDrafter: positions outside the drafter cache";
     return false;
   }
+  // With vision_slices the placeholder ids are legal: they embed as the vision token row and the caller's
+  // slices then replace those rows with the tower's features (text runs never see negatives).
   for (int i = 0; i < n; ++i) {
+    if (!vision_slices.empty() && tokens[i] < 0) continue;
     if (tokens[i] < 0 || tokens[i] >= VOCAB) {
       *error = "MtpDrafter: fill token outside the vocabulary";
       return false;
@@ -286,11 +305,44 @@ bool MtpDrafter::fill_cache_batch(const int* tokens, const float* hidden, int n,
   constexpr int KVD = S::KV_DIM / 2;
   constexpr int KVH = S::KV_HEADS / 2;
   constexpr int WKV = 2 * KVD;
+  std::vector<int> safe_ids;
   try {
+    if (!vision_slices.empty() || pos_t) {
+      for (int d = 0; d < 2; ++d) {
+        if (!fill_pos_[d]) {
+          dec.use(d);
+          check(cudaMalloc(reinterpret_cast<void**>(&fill_pos_[d]), std::size_t(3) * kMtpFill * 64 * sizeof(int)),
+                "mtp fill pos staging");
+          check(cudaMalloc(reinterpret_cast<void**>(&fill_rows_[d]),
+                           std::size_t(kMtpFill * 64) * S::HIDDEN * 2),
+                "mtp fill row staging");
+        }
+      }
+      dec.use(0);
+    }
+    if (pos_t) {
+      // The kernel reads device arrays: stage the window's 3 axes per span once.
+      const std::size_t ab = std::size_t(n) * sizeof(int);
+      for (int d = 0; d < 2; ++d) {
+        dec.use(d);
+        const cudaStream_t st = dec.stream(d);
+        check(cudaMemcpyAsync(fill_pos_[d], pos_t, ab, cudaMemcpyHostToDevice, st), "mtp fill pos t");
+        check(cudaMemcpyAsync(fill_pos_[d] + kMtpFill * 64, pos_h, ab, cudaMemcpyHostToDevice, st), "mtp fill pos h");
+        check(cudaMemcpyAsync(fill_pos_[d] + 2 * kMtpFill * 64, pos_w, ab, cudaMemcpyHostToDevice, st),
+              "mtp fill pos w");
+      }
+      dec.use(0);
+    }
+    if (!vision_slices.empty()) {
+      safe_ids.assign(tokens, tokens + n);
+      for (int& v : safe_ids)
+        if (v < 0) v = int(IMAGE_TOKEN_ID);
+      tokens = safe_ids.data();
+    }
     // Diagnostic knob: QWEN38_FILL_TILE=1 forces scalar-width tiles, isolating batched-kernel stride
     // effects from the per-row math (localization for the prefill11 plane gate).
     const char* env_tile = std::getenv("QWEN38_FILL_TILE");
-    if (n >= 32 && !env_tile) {
+    if ((n >= 32 || pos_t) && !env_tile) {
       if (!dec.ensure_chunk_scratch(error)) return false;
       const kernels::PrefillWeight wt =
           dec.mtp_fp8_ ? kernels::PrefillWeight::Fp8 : kernels::PrefillWeight::Bf16;
@@ -302,6 +354,19 @@ bool MtpDrafter::fill_cache_batch(const int* tokens, const float* hidden, int n,
           check(cudaMemcpyAsync(c.ids, tokens, std::size_t(n) * sizeof(int), cudaMemcpyHostToDevice, st),
                 "mtp fill wide ids");
           check(kernels::embedding_rows(dec.embed_[0], c.ids, c.h, n, S::HIDDEN, st), "mtp fill wide embed");
+          // Vision windows: overwrite the placeholder embedding rows with the tower's features (the
+          // slice rows are relative to this window; d == 0 owns the embedding half).
+          for (const vision::qwen3vl::VisionChunkSlice& sl : vision_slices) {
+            const int begin = std::max(0, sl.row_in_chunk);
+            const int end = std::min(n, sl.row_in_chunk + sl.count);
+            if (end <= begin) continue;
+            check(cudaMemcpyAsync(fill_rows_[0], sl.src_host + std::size_t(begin - sl.row_in_chunk) * S::HIDDEN,
+                                  std::size_t(end - begin) * S::HIDDEN * 2, cudaMemcpyHostToDevice, st),
+                  "mtp fill vision rows");
+            vision::qwen3vl::put_vision_rows(fill_rows_[0], end - begin, S::HIDDEN,
+                                             c.h + std::size_t(begin) * S::HIDDEN, st);
+            check(cudaGetLastError(), "mtp fill vision rows put");
+          }
           check(kernels::rms_norm_rows(c.h, dec.mtp_.pre_fc_embedding[0], c.h, n, S::HIDDEN, EPS, st),
                 "mtp fill wide pre-norm e");
         } else {
@@ -367,6 +432,9 @@ bool MtpDrafter::fill_cache_batch(const int* tokens, const float* hidden, int n,
         rp.eps = EPS;
         rp.q_heads = 0;
         rp.kv_heads = KVH;
+        rp.pos_t = pos_t ? fill_pos_[d] : nullptr;
+        rp.pos_h = pos_t ? fill_pos_[d] + kMtpFill * 64 : nullptr;
+        rp.pos_w = pos_t ? fill_pos_[d] + 2 * kMtpFill * 64 : nullptr;
         check(kernels::qk_norm_rope_rows(rp, st), "mtp fill wide rope");
         kernels::PrefillAttnArgs fa;
         fa.q = c.q;

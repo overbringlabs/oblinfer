@@ -166,7 +166,8 @@ bool plane_shape(const SafetensorsRef& ref, const TensorSplit& split, PlaneShape
 // slice of every row, so its source rows are staged through pinned memory once and each span takes its own
 // columns with one pitched copy per run.
 static bool upload_tensor_parallel(const SafetensorsModel& model, const PlacementPlan& plan, bool include_mtp,
-                                   const int devs[2], TextArena* out, std::string* error) {
+                                   const int devs[2], TextArena* out, std::string* error,
+                                   std::uint64_t vision_reserve_bytes = 0) {
   auto fail = [&](const std::string& what) {
     if (error) *error = what;
     return false;
@@ -191,8 +192,10 @@ static bool upload_tensor_parallel(const SafetensorsModel& model, const Placemen
         std::size_t free_b = 0, total_b = 0;
         if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) return false;
         const std::uint64_t kv_here = even_kv ? kv_total / 2 : (d == 0 ? kv_first : kv_total - kv_first);
+        // The shared vision tower lives on span 1 (the non-MTP card): price it into that span's fit.
         const std::uint64_t need = std::max<std::uint64_t>(plan.total_bytes_span[std::size_t(d)], 1) +
-                                   kWorkspaceBytes + kv_here + capacity_reserve(devs[d]);
+                                   kWorkspaceBytes + kv_here + capacity_reserve(devs[d]) +
+                                   (d == 1 ? vision_reserve_bytes : 0);
         if (need > std::uint64_t(free_b)) {
           *fail_span = d;
           *need_out = need;
@@ -422,7 +425,8 @@ std::string with_expert(const std::string& name, int expert) {
 }
 
 bool upload_text_model(const std::filesystem::path& snapshot_dir, bool include_mtp, int experts_on_first,
-                       TextArena* out, std::string* error, int primary_device, int secondary_device) {
+                       TextArena* out, std::string* error, int primary_device, int secondary_device,
+                       std::uint64_t vision_reserve_bytes) {
   auto fail = [&](const std::string& what) {
     if (error) *error = what;
     return false;
@@ -474,7 +478,7 @@ bool upload_text_model(const std::filesystem::path& snapshot_dir, bool include_m
   if (!planned) return fail("placement: " + plan_error);
   const PlacementPlan& plan = *planned;
   if (mode != PlacementMode::ExpertParallel) {
-    return upload_tensor_parallel(*model, plan, include_mtp, devs, out, error);
+    return upload_tensor_parallel(*model, plan, include_mtp, devs, out, error, vision_reserve_bytes);
   }
 
   // Model area size: the planner lays the model slots out from 0, so the area ends at the last slot's end.
@@ -576,7 +580,7 @@ bool upload_text_model(const std::filesystem::path& snapshot_dir, bool include_m
         return fail("cannot query the free memory of device " + std::to_string(devs[d]));
       }
       const std::uint64_t reserve = kWorkspaceBytes + capacity_kv_bytes_on_span(decision_cache.kv_total, d) +
-                                    capacity_reserve(devs[d]);
+                                    capacity_reserve(devs[d]) + (d == 1 ? vision_reserve_bytes : 0);
       const std::uint64_t weights = d == 0 ? model_bytes + dense_bytes : mirror_bytes;
       const std::uint64_t needed = weights + reserve;
       fit.room[d] = std::uint64_t(free_b) > needed ? std::uint64_t(free_b) - needed : 0;

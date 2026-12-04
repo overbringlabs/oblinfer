@@ -16,8 +16,11 @@
 // Rows are contiguous in position: ids[0] sits at `pos`, ids[n-1] at pos + n - 1.
 #pragma once
 
+#include <span>
 #include <string>
 #include <vector>
+
+#include "vision/qwen3vl/mrope.h"
 
 namespace oblinfer::arch::qwen35moe {
 
@@ -39,11 +42,16 @@ inline constexpr int kPrefillChunk = 512;
 // first (row 0 reads its own residual) and each chunk's first row (which reads the previous chunk's last
 // residual); both are filled from the row the pass already holds, so the warm-up costs the trunk no extra work.
 bool prefill(Decoder& decoder, const int* ids, int n, int pos, const std::vector<int>& logit_rows,
-             std::vector<float>* logits, std::string* error, MtpDrafter* drafter = nullptr);
+             std::vector<float>* logits, std::string* error, MtpDrafter* drafter = nullptr,
+             const std::int32_t* pos_t = nullptr, const std::int32_t* pos_h = nullptr,
+             const std::int32_t* pos_w = nullptr,
+             std::span<const vision::qwen3vl::VisionChunkSlice> vision_slices = {});
 
 // The common case: ingest the prompt and keep the last row's logits, which is the distribution a request
 // samples its first token from.
 bool prefill_last(Decoder& decoder, const int* ids, int n, int pos, std::vector<float>* logits,
-                  std::string* error, MtpDrafter* drafter = nullptr);
+                  std::string* error, MtpDrafter* drafter = nullptr, const std::int32_t* pos_t = nullptr,
+                  const std::int32_t* pos_h = nullptr, const std::int32_t* pos_w = nullptr,
+                  std::span<const vision::qwen3vl::VisionChunkSlice> vision_slices = {});
 
 }  // namespace oblinfer::arch::qwen35moe

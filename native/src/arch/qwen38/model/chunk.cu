@@ -12,6 +12,7 @@
 #include "arch/qwen38/kernels/batch/batch_gdn.h"
 #include "arch/qwen38/kernels/batch/batch_gemv.h"
 #include "arch/qwen38/kernels/prefill/prefill_gemm.h"
+#include "vision/qwen3vl/kernels.h"
 
 #include <algorithm>
 #include <cstring>
@@ -179,11 +180,48 @@ bool Decoder::ensure_chunk_scratch(std::string* error) {
   return true;
 }
 
-bool Decoder::step_chunk(const int* ids, int n, int pos, int* next, std::string* error) {
+bool Decoder::step_chunk(const int* ids, int n, int pos, int* next, std::string* error, const std::int32_t* pos_t,
+                         const std::int32_t* pos_h, const std::int32_t* pos_w,
+                         std::span<const vision::qwen3vl::VisionChunkSlice> vision_slices) {
   try {
     if (!ids || n < 1 || n > kChunkRows) throw std::runtime_error("step_chunk: bad arguments");
     if (pos < 0 || pos + n > max_pos_) throw std::runtime_error("step_chunk: positions leave the cache");
     if (capturing_) throw std::runtime_error("step_chunk: not while capturing");
+    if ((pos_t == nullptr) != (pos_h == nullptr) || (pos_t == nullptr) != (pos_w == nullptr))
+      throw std::runtime_error("step_chunk: pos_t/pos_h/pos_w must be given together");
+
+    // Vision: sanitize the placeholder ids, arm the chunk rope with the 3-D axes, and stage the tower's
+    // rows over the image embeddings right after the embedding kernel. Text runs stay untouched.
+    const bool vision = pos_t != nullptr || !vision_slices.empty();
+    const int* ids_in = ids;
+    struct Disarm {
+      Decoder* self;
+      bool armed;
+      ~Disarm() {
+        if (armed) {
+          self->chunk_mrope_ = false;
+          self->chunk_slices_ = {};
+        }
+      }
+    } disarm{this, vision};
+    if (vision) {
+      if (pos_t == nullptr) throw std::runtime_error("step_chunk: vision rows without positions");
+      ensure_chunk_vision();
+      safe_ids_.assign(ids, ids + n);
+      for (int i = 0; i < n; ++i)
+        if (safe_ids_[std::size_t(i)] < 0) safe_ids_[std::size_t(i)] = int(IMAGE_TOKEN_ID);
+      ids_in = safe_ids_.data();
+      chunk_slices_ = vision_slices;
+      chunk_mrope_ = true;
+      for (int d = 0; d < 2; ++d) {
+        const cudaStream_t st = stream(d);
+        ChunkActs& c = chunk_[d];
+        chk(cudaMemcpyAsync(c.pos_t, pos_t, std::size_t(n) * 4, cudaMemcpyHostToDevice, st), "chunk pos_t");
+        chk(cudaMemcpyAsync(c.pos_h, pos_h, std::size_t(n) * 4, cudaMemcpyHostToDevice, st), "chunk pos_h");
+        chk(cudaMemcpyAsync(c.pos_w, pos_w, std::size_t(n) * 4, cudaMemcpyHostToDevice, st), "chunk pos_w");
+      }
+      use(0);
+    }
 
     static const bool ctime = std::getenv("QWEN38_CHUNK_TIME") != nullptr;
     static cudaEvent_t eA, eB;
@@ -337,9 +375,10 @@ bool Decoder::step_chunk(const int* ids, int n, int pos, int* next, std::string*
 
     for (int d = 0; d < 2; ++d) {
       use(d);
-      chk(cudaMemcpyAsync(chunk_[d].ids, ids, n * sizeof(int), cudaMemcpyHostToDevice, stream(d)), "chunk ids");
+      chk(cudaMemcpyAsync(chunk_[d].ids, ids_in, n * sizeof(int), cudaMemcpyHostToDevice, stream(d)), "chunk ids");
       chk(kernels::embedding_rows(embed_[d], chunk_[d].ids, chunk_[d].x, n, S::HIDDEN, stream(d)), "chunk embed");
     }
+    chunk_inject_vision(n);  // no-op on text chunks
 
     const bool spans_gb = std::getenv("QWEN38_CHUNK_SPANS_GB") != nullptr;
     const bool gdn_off = std::getenv("QWEN38_CHUNK_GDN_STEPS") != nullptr;
@@ -413,6 +452,9 @@ bool Decoder::step_chunk(const int* ids, int n, int pos, int* next, std::string*
           rope.eps = EPS;
           rope.q_heads = QH;
           rope.kv_heads = KVH;
+          rope.pos_t = chunk_mrope_ ? c.pos_t : nullptr;
+          rope.pos_h = chunk_mrope_ ? c.pos_h : nullptr;
+          rope.pos_w = chunk_mrope_ ? c.pos_w : nullptr;
           chk(kernels::qk_norm_rope_rows(rope, st), "chunk rope");
           if (chunk_flash) {
             kernels::PrefillAttnArgs fa;
@@ -689,6 +731,53 @@ bool Decoder::step_chunk(const int* ids, int n, int pos, int* next, std::string*
     if (error) *error = e.what();
     return false;
   }
+}
+
+void Decoder::ensure_chunk_vision() {
+  // [kChunkRows] ints x3 + BF16 rows once per span; tracked in owned_, freed with the rest.
+  const int CR = kChunkRows;
+  for (int d = 0; d < 2; ++d) {
+    if (chunk_[d].pos_t) continue;
+    cudaSetDevice(d == 0 ? dev0_ : dev1_);
+    void* p[4] = {nullptr, nullptr, nullptr, nullptr};
+    bool ok = true;
+    ok = ok && cudaMalloc(&p[0], std::size_t(CR) * 4) == cudaSuccess;
+    ok = ok && cudaMalloc(&p[1], std::size_t(CR) * 4) == cudaSuccess;
+    ok = ok && cudaMalloc(&p[2], std::size_t(CR) * 4) == cudaSuccess;
+    ok = ok && cudaMalloc(&p[3], std::size_t(CR) * S::HIDDEN * 2) == cudaSuccess;
+    if (!ok) {
+      for (void* q : p)
+        if (q) cudaFree(q);
+      cudaSetDevice(dev0_);
+      throw std::runtime_error("chunk vision scratch alloc");
+    }
+    for (void* q : p) owned_.push_back({d == 0 ? dev0_ : dev1_, q});
+    chunk_[d].pos_t = static_cast<int*>(p[0]);
+    chunk_[d].pos_h = static_cast<int*>(p[1]);
+    chunk_[d].pos_w = static_cast<int*>(p[2]);
+    chunk_[d].vision_rows = static_cast<__nv_bfloat16*>(p[3]);
+  }
+  cudaSetDevice(dev0_);
+}
+
+void Decoder::chunk_inject_vision(int n) {
+  if (chunk_slices_.empty()) return;
+  for (int d = 0; d < 2; ++d) {
+    cudaSetDevice(d == 0 ? dev0_ : dev1_);
+    const cudaStream_t st = stream(d);
+    ChunkActs& c = chunk_[d];
+    for (const vision::qwen3vl::VisionChunkSlice& sl : chunk_slices_) {
+      if (sl.count <= 0 || sl.row_in_chunk >= n) continue;
+      const int count = std::min(sl.count, n - sl.row_in_chunk);
+      chk(cudaMemcpyAsync(c.vision_rows, sl.src_host, std::size_t(count) * S::HIDDEN * 2, cudaMemcpyHostToDevice,
+                          st),
+          "chunk vision rows in");
+      vision::qwen3vl::put_vision_rows(c.vision_rows, count, S::HIDDEN,
+                                       c.x + std::size_t(sl.row_in_chunk) * S::HIDDEN, st);
+      chk(cudaGetLastError(), "chunk vision rows put");
+    }
+  }
+  cudaSetDevice(dev0_);
 }
 
 }  // namespace oblinfer::arch::qwen38

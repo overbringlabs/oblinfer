@@ -18,12 +18,16 @@
 #include "arch/qwen38/model/decoder.h"
 #include "arch/qwen38/model/mtp.h"
 #include "arch/qwen38/model/uploader.h"
+#include "core/safetensors.h"
+#include "vision/qwen3vl/encoder.h"
+#include "vision/qwen3vl/mrope.h"
 
 #include <cuda_runtime.h>
 
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -64,11 +68,48 @@ class Qwen38Generator final : public Generator {
         throw std::runtime_error("qwen38 generator: stash alloc failed");
       }
     }
+    // The shared Qwen3.5 tower (out_hidden 5120) on the span with more free VRAM: card 0 carries the
+    // MTP drafter, so span 1 usually wins. Loaded eagerly: a vision-enabled boot either has the tower
+    // or degrades to text-only at start-up, never mid-conversation. The batch scratch is claimed first:
+    // it is the pack's biggest lazy allocation (several GB across both spans), and the tower must fit in
+    // what is genuinely left, not in the space the scratch would have taken on the first prefill.
+    if (options.vision && arena_.spans.size() >= 2) {
+      try {
+        std::string scratch_error;
+        if (!dec_->ensure_batch_scratch(&scratch_error))
+          std::fprintf(stderr, "[qwen38] batch scratch pre-claim failed (%s)\n", scratch_error.c_str());
+        const SafetensorsModel probe(options.model_dir);
+        if (probe.contains("model.visual.patch_embed.proj.weight")) {
+          int vdev = span_device(arena_, 1);
+          std::size_t f0 = 0, f1 = 0, tot = 0;
+          if (cudaSetDevice(span_device(arena_, 0)) == cudaSuccess) cudaMemGetInfo(&f0, &tot);
+          if (cudaSetDevice(span_device(arena_, 1)) == cudaSuccess) cudaMemGetInfo(&f1, &tot);
+          if (f0 > f1) vdev = span_device(arena_, 0);
+          vision_ = std::make_unique<vision::qwen3vl::Encoder>(options.model_dir, vdev);
+          if (vision_->out_hidden_size() != S::HIDDEN)
+            throw std::runtime_error("vision tower out_hidden " + std::to_string(vision_->out_hidden_size()) +
+                                     " != text hidden " + std::to_string(S::HIDDEN));
+          std::fprintf(stderr, "[qwen38] vision tower loaded on GPU %d (%.0f MiB weights, out %d)\n",
+                       vision_->device(), double(vision_->weight_bytes()) / (1024.0 * 1024.0),
+                       vision_->out_hidden_size());
+          std::fflush(stderr);
+        }
+      } catch (const std::exception& e) {
+        vision_.reset();
+        std::fprintf(stderr, "oblinfer: qwen38 vision tower unavailable (%s) - serving text only\n", e.what());
+        std::fflush(stderr);
+      }
+    }
     cudaSetDevice(span_device(arena_, 0));
     cudaGetLastError();
   }
 
   ~Qwen38Generator() override {
+    vision_.reset();  // frees on its own device; before the arena goes away
+    if (vision_pin_) {
+      cudaFreeHost(vision_pin_);
+      vision_pin_ = nullptr;
+    }
     dr_.reset();
     dec_.reset();  // device views die before the arena they point into
     for (int d = 0; d < 2; ++d)
@@ -82,6 +123,64 @@ class Qwen38Generator final : public Generator {
   GenerateStats generate(std::span<const int32_t> prompt, int max_new_tokens, const Sampling& sampling,
                          std::span<const int32_t> stop_ids,
                          const std::function<bool(std::span<const int32_t>)>& on_tokens) override {
+    return run(prompt, {}, max_new_tokens, sampling, stop_ids, on_tokens);
+  }
+
+  // The multimodal entry: MRoPE positions across the full prompt, lazy encode of the images the reused
+  // prefix does not cover, feature rows injected at the embedding step of every chunk that holds them.
+  GenerateStats generate(const Prompt& full_prompt, int max_new_tokens, const Sampling& sampling,
+                         std::span<const int32_t> stop_ids,
+                         const std::function<bool(std::span<const int32_t>)>& on_tokens) override {
+    if (full_prompt.images.empty())
+      return run(full_prompt.ids, {}, max_new_tokens, sampling, stop_ids, on_tokens);
+    return run(full_prompt.ids, full_prompt.images, max_new_tokens, sampling, stop_ids, on_tokens);
+  }
+
+  bool supports_images() const override { return vision_ != nullptr; }
+  ImageSpec image_spec() const override {
+    ImageSpec spec;
+    spec.placeholder_token_id = qwen::IMAGE_TOKEN_ID;
+    spec.placeholder_token_name = "<" "|vision_start" "|><" "|vision_end" "|>";
+    spec.tile_size = vision::qwen3vl::TILE;  // 16-patch x 2-merge
+    spec.max_tokens_cap = 16384;
+    spec.min_pixels = 65536;      // preprocessor_config.json shortest_edge
+    spec.max_pixels = 16777216;   // longest_edge
+    spec.resize_mode = ImageResizeMode::Qwen3SmartBicubic;
+    return spec;
+  }
+
+ private:
+  // Sorted, non-overlapping, inside the prompt, negatives exactly the image tokens (inkling's contract).
+  int check_images(const std::span<const int32_t>& prompt, const std::span<const PromptImage>& images) const {
+    if (!images.empty() && !vision_)
+      throw std::invalid_argument("the prompt has images but the vision tower is not loaded (RuntimeOptions::vision)");
+    const std::int64_t n = std::int64_t(prompt.size());
+    std::int64_t end = 0, tokens = 0;
+    for (const PromptImage& image : images) {
+      if (!image.rgb || image.height < 1 || image.width < 1 ||
+          image.rgb->size() != std::size_t(image.height) * std::size_t(image.width) * 3) {
+        throw std::invalid_argument("a prompt image has no pixels or pixels of another size");
+      }
+      if (image.pos < end || std::int64_t(image.pos) + image.tokens() > n) {
+        throw std::invalid_argument("the prompt's images overlap, are out of order or lie outside the prompt");
+      }
+      end = std::int64_t(image.pos) + image.tokens();
+      tokens += image.tokens();
+    }
+    const std::int64_t negative =
+        std::count_if(prompt.begin(), prompt.end(), [](std::int32_t id) { return id < 0; });
+    bool covered = negative == tokens;
+    for (const PromptImage& image : images) {
+      for (int k = 0; covered && k < image.tokens(); ++k) covered = prompt[std::size_t(image.pos + k)] < 0;
+    }
+    if (!covered) throw std::invalid_argument("negative token ids of the prompt are not exactly its image tokens");
+    return int(tokens);
+  }
+
+ public:
+  GenerateStats run(std::span<const int32_t> prompt, std::span<const PromptImage> images, int max_new_tokens,
+                    const Sampling& sampling, std::span<const int32_t> stop_ids,
+                    const std::function<bool(std::span<const int32_t>)>& on_tokens) {
     if (sampling.temperature > 0.0f)
       throw std::invalid_argument("qwen38 generator v1 is greedy-only (set temperature=0)");
     GenerateStats st;
@@ -112,12 +211,71 @@ class Qwen38Generator final : public Generator {
     }
     st.reused_tokens = prefill_from;
 
+    // Negative ids without their images would index the embedding table outside the vocabulary.
+    if (images.empty()) {
+      for (std::size_t i = 0; i < prompt.size(); ++i) {
+        if (prompt[i] < 0)
+          throw std::invalid_argument("qwen38 generator: the prompt carries image token ids without its images");
+      }
+    }
+
+    // ---- multimodal: MRoPE plan over the full prompt, lazy encode past the reused prefix ----
+    vision::qwen3vl::MRoPEPlan mrope;
+    std::vector<vision::qwen3vl::VisionChunkSlice> slices;
+    if (!images.empty()) {
+      st.image_tokens = check_images(prompt, images);
+      std::vector<vision::qwen3vl::MRoPEImage> plan_imgs;
+      plan_imgs.reserve(images.size());
+      std::size_t need = 0;
+      for (const PromptImage& image : images) {
+        plan_imgs.push_back({image.pos, image.rows(), image.cols()});
+        if (image.pos + image.tokens() > int(prefill_from)) need += std::size_t(image.tokens()) * S::HIDDEN * 2;
+      }
+      mrope = vision::qwen3vl::compute_mrope_positions(int(prompt.size()), plan_imgs);
+      if (need > vision_pin_bytes_) {
+        if (vision_pin_) cudaFreeHost(vision_pin_);
+        if (cudaMallocHost(&vision_pin_, need) != cudaSuccess) {
+          vision_pin_ = nullptr;
+          vision_pin_bytes_ = 0;
+          throw std::runtime_error("qwen38 vision: pinned staging alloc failed");
+        }
+        vision_pin_bytes_ = need;
+      }
+      const auto tv = std::chrono::steady_clock::now();
+      std::size_t off = 0;
+      auto* pin = static_cast<__nv_bfloat16*>(vision_pin_);
+      for (const PromptImage& image : images) {
+        if (image.pos + image.tokens() <= int(prefill_from)) continue;  // encoded before; the ids prove it matches
+        int rows = 0;
+        const __nv_bfloat16* feats = vision_->encode_to_pinned(image.rgb->data(), image.height, image.width, &rows);
+        if (rows != image.tokens())
+          throw std::runtime_error("qwen38 vision: tower returned " + std::to_string(rows) + " rows for " +
+                                   std::to_string(image.tokens()) + " tokens");
+        std::memcpy(pin + off, feats, std::size_t(rows) * S::HIDDEN * 2);
+        vision::qwen3vl::VisionChunkSlice sl;
+        sl.row_in_chunk = image.pos - int(prefill_from);
+        sl.count = rows;
+        sl.src_host = pin + off;
+        slices.push_back(sl);
+        off += std::size_t(rows) * S::HIDDEN;  // off counts bf16 elements, not bytes
+        ++st.images_encoded;
+      }
+      st.vision_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - tv).count();
+    }
+    const bool vision_run = !images.empty();
+    const std::int32_t* mrope_t = vision_run ? mrope.pos_t.data() + prefill_from : nullptr;
+    const std::int32_t* mrope_h = vision_run ? mrope.pos_h.data() + prefill_from : nullptr;
+    const std::int32_t* mrope_w = vision_run ? mrope.pos_w.data() + prefill_from : nullptr;
+
     // --- ingest (wide-chunk prefill; fills the drafter cache rows for the prompt) ---
     const auto t0 = std::chrono::steady_clock::now();
     int seed = -1;
     if (!dec_->prefill(prompt.data() + prefill_from, int(prompt.size()) - prefill_from, prefill_from,
-                       &seed, dr_.get(), &error))
+                       &seed, dr_.get(), &error, mrope_t, mrope_h, mrope_w, slices))
       throw std::runtime_error("qwen38 prefill: " + error);
+    // Decode positions take the shifted rope angle; KV slots stay at kv_pos.
+    dec_->set_rope_delta(vision_run ? mrope.rope_delta : 0);
+    if (dr_) dr_->set_rope_delta(vision_run ? mrope.rope_delta : 0);
     cudaDeviceSynchronize();
     if (std::getenv("QWEN38_SERVE_TRACE")) {
       std::fprintf(stderr, "[qwen38-srv] prompt_len=%zu prefill_from=%d seed=%d tail=",
@@ -286,6 +444,9 @@ class Qwen38Generator final : public Generator {
   qwen::TextArena arena_;
   std::unique_ptr<qwen::Decoder> dec_;
   std::unique_ptr<qwen::MtpDrafter> dr_;
+  std::unique_ptr<vision::qwen3vl::Encoder> vision_;  // null: text-only (no tower or --no-vision)
+  void* vision_pin_ = nullptr;                        // growable pinned staging for the tower's rows
+  std::size_t vision_pin_bytes_ = 0;
   int max_ctx_ = 262144;
   std::vector<std::int32_t> stream_;  // every token the caches reflect (prompt + emitted)
   size_t live_len_ = 0;               // prefix of stream_ present in KV/GDN

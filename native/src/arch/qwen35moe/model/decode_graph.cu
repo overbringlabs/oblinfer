@@ -73,7 +73,7 @@ void DecodeGraphCapture::begin(cudaStream_t stream) {
 }
 
 void DecodeGraphCapture::end(cudaStream_t stream, const void* args, std::size_t size, std::size_t pos_offset,
-                             const int* counts, int expected) {
+                             const int* counts, int expected, bool is_rope) {
   if (!open_) throw std::runtime_error("no capture window is open");
   open_ = false;
   std::size_t after = 0;
@@ -115,6 +115,7 @@ void DecodeGraphCapture::end(cudaStream_t stream, const void* args, std::size_t 
     const int count = counts ? counts[i - window_] : 1;
     for (int k = 1; k < count; ++k) pn.extra.push_back(p.kernelParams[k]);
     pn.offset = pos_offset;
+    pn.is_rope = is_rope;
     pos_nodes_.push_back(std::move(pn));
   }
 }
@@ -254,13 +255,15 @@ namespace {
 
 // Rewrites the position inside every argument the capture registered. Returns false with the reason on the
 // first node that refuses the patch, which is what tells the caller to drop the graph and step eagerly.
-bool patch_positions(DecodeGraph* g, int pos, std::string* error) {
+bool patch_positions(DecodeGraph* g, int pos, std::string* error, int rope_delta = 0) {
   for (auto& node : g->pos_nodes) {
     if (node.offset + sizeof(pos) > node.bytes.size()) {
       if (error) *error = "the captured argument is shorter than its position field";
       return false;
     }
-    std::memcpy(node.bytes.data() + node.offset, &pos, sizeof(pos));
+    // Rope nodes take the multimodal-shifted angle position; KV/attention nodes the raw cache slot.
+    const int write = node.is_rope ? pos + rope_delta : pos;
+    std::memcpy(node.bytes.data() + node.offset, &write, sizeof(write));
     // The whole argument list is rebuilt: the struct from our own copy, then the node's own pointers for the
     // scalars a launch passed beside it.
     void* kp[4] = {node.bytes.data(), nullptr, nullptr, nullptr};
@@ -317,7 +320,8 @@ bool decode_graph_build_batch(DecodeGraph* g, Decoder& dec, int n, int pos, std:
   }
 }
 
-bool decode_graph_run_batch(DecodeGraph* g, const int* ids, int n, int pos, int* next_tokens, std::string* error) {
+bool decode_graph_run_batch(DecodeGraph* g, const int* ids, int n, int pos, int* next_tokens, std::string* error,
+                            int rope_delta) {
   const auto fail = [&](const std::string& what) {
     if (error) *error = what;
     return false;
@@ -342,7 +346,7 @@ bool decode_graph_run_batch(DecodeGraph* g, const int* ids, int n, int pos, int*
   return true;
 }
 
-bool decode_graph_run(DecodeGraph* g, int token, int pos, std::string* error) {
+bool decode_graph_run(DecodeGraph* g, int token, int pos, std::string* error, int rope_delta) {
   const auto fail = [&](const std::string& what) {
     if (error) *error = what;
     return false;
