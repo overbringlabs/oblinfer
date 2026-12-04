@@ -86,6 +86,21 @@ get here".
 
 ## Last completed
 
+- 2026-12-04: **Wave-3 execute-plan P-20261204-02 — six levers measured, zero quality-blind flips, one
+  default win (determinism).** Landed: PR-1 tile-rows opt-in (+0.21% vs +2% bar) · PR-2 BR ladder opt-in
+  (+5.54% pp @250k 70-SM *despite* ptxas-forced spills — N6 fuel) · PR-3 FP8 hop-return opt-in (speed
+  +3.4–8.9%, quality gate failed top-1 on BOTH rigs; rig-control showed the metric's own resolution is
+  ~1%) · PR-4 two-kernel KS key-split opt-in (**+13.34% plain / +18.75% served @250k 70-SM**, +4.6% on
+  36-SM; served 8k/32k −1–3% unattributable while RC1.5 open) · PR-5 adaptive lookup opt-in-only (the
+  design's +21% @250k premise MEASURED −28.6/−29.3% — corpus artifact killed it) · det FIX default ON
+  (deterministic GEMM algo choice turned out +1.9% FASTER @32k; `model_determinism` canary in default
+  ctest) · gate hygiene PR (first-ever spec_forced receipts; ep_spec made trustworthy via seed-pin
+  `15a89f8`) · det2/3 investigation closed rigorous-negative (7 mechanism classes eliminated; RC1.5
+  awaits a ≥24 GB window: split=128 no-hop test, then racecheck). Reviews: 0 bugs across PR-1..4.
+  Sweep receipts: R-20261204-05 (`reviews/20261204_inkling-wave3-sweep-rows.md`), rulings
+  D-20261204-05. Open: PR-6 go/no-go (owner), KS depth-gated auto-rule (owner), RC1.5 (window),
+  ep_spec-3/16 engine signal, N6 o-accumulator restructure.
+
 - 2026-12-04: `qwen35moe` **decode fusion wave 1 LANDED, bitwise-clean, +1.1% tg** (agent qwen35moe-fusion,
   R-20261204-02 §0c lever 1 → §0d; 2 subagents on `turbo/breek/qwen3.8-flash`, parent integrated/reviewed/measured).
   Two ADDITIVE kernel changes, no existing launcher or signature touched:
