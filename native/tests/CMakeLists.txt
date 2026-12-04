@@ -9,7 +9,7 @@
 #   concurrently: `ctest -L gpu` / `ctest -LE gpu` select or exclude them.
 #   Model-level tests (MODEL flag) carry the label `model` (they load real weights).
 
-# Model directory for model-level tests: -DOBLINFER_XTEST_MODEL_DIR=<dir>, else $OBLINFER_MODEL_DIR, else the
+# Model directory for model-level tests: -DOBLINFER_TEST_MODEL_DIR=<dir>, else $OBLINFER_MODEL_DIR, else the
 # installer's setting in ~/.config/oblinfer/env, else the installer's download location.
 set(_model_dir "$ENV{OBLINFER_MODEL_DIR}")
 if(NOT _model_dir AND EXISTS "$ENV{HOME}/.config/oblinfer/env")
@@ -22,6 +22,13 @@ if(NOT _model_dir)
   get_filename_component(_model_dir "${PROJECT_SOURCE_DIR}/../models/Inkling-2-Mini" ABSOLUTE)
 endif()
 set(OBLINFER_TEST_MODEL_DIR "${_model_dir}" CACHE PATH "Model directory for model-level tests")
+# A model gate without a checkpoint SKIPS (exit 77) instead of failing (lesson L-20261203-01: skipping must
+# be visible, not green). Say so at configure time when the resolved directory holds no weights.
+if(NOT EXISTS "${OBLINFER_TEST_MODEL_DIR}/mtp.safetensors")
+  message(STATUS "OBLINFER_TEST_MODEL_DIR=${OBLINFER_TEST_MODEL_DIR} has no mtp.safetensors: model-level "
+                 "tests SKIP (77), they are NOT green. Pass -DOBLINFER_TEST_MODEL_DIR=<dir> or export "
+                 "OBLINFER_MODEL_DIR before configuring.")
+endif()
 
 # oblinfer_add_test(NAME <name> SOURCES <src>... [LIBS <lib>...] [ARGS <arg>...] [LABELS <l>...]
 #                 [TIMEOUT <seconds>] [GPU] [MODEL] [ORACLE])

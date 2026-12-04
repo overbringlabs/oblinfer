@@ -14,6 +14,9 @@
 #include <string>
 #include <vector>
 
+#include "oblinfer/generator.h"  // RuntimeOptions + make_generator for generator_or_skip (header-only here;
+                                 // only full-model gates call it, so only they link the symbol)
+
 namespace oblinfer::test {
 
 inline constexpr int kSkip = 77;
@@ -54,6 +57,84 @@ inline std::string env_or_skip(const char* name) {
     return {};
   }
   return v;
+}
+
+// Two-GPU device profile + honest-skip helpers for the full-model gates. Inkling's checkpoint does not fit
+// one 16 GB card (reviews/20261204_head-ep-spec-defect.md §3.3, BUILD.md "Two-GPU operation is mandatory"):
+// gates that load it set the profile from OBLINFER_TEST_DEV / OBLINFER_TEST_DEV2 (pinned primary / second
+// CUDA device), defaulting to the freest card primary — BUILD.md's `--device 1 --second-gpu 0` on the
+// x8+x4 pair, where device 0 drives the desktop. A load that cannot fit must SKIP with a loud receipt
+// (exit 77), never terminate the process on the runtime's allocation CUDA_CHECK.
+
+// Free memory on a device in MiB, or -1 when it cannot be queried. Restores the current device and clears
+// the probe's error state so it cannot leak into a later CUDA_CHECK.
+inline long long free_mib(int device) {
+  int previous = 0;
+  if (cudaGetDevice(&previous) != cudaSuccess || cudaSetDevice(device) != cudaSuccess) return -1;
+  std::size_t bytes = 0, total = 0;
+  const bool ok = cudaMemGetInfo(&bytes, &total) == cudaSuccess;
+  if (cudaSetDevice(previous) != cudaSuccess) return -1;
+  cudaGetLastError();
+  return ok ? static_cast<long long>(bytes >> 20) : -1;
+}
+
+// The gate's two-GPU device profile. Returns false after printing a SKIP receipt when the pins are absent
+// or unusable; prints an INFO line naming the chosen devices and their free memory.
+inline bool choose_two_gpu_profile(int devices, int& primary, int& second) {
+  const auto pin = [](const char* name) {
+    const char* v = std::getenv(name);
+    return v && *v ? std::atoi(v) : -1;
+  };
+  const int p1 = pin("OBLINFER_TEST_DEV"), p2 = pin("OBLINFER_TEST_DEV2");
+  if ((p1 < 0) != (p2 < 0)) {
+    std::printf("SKIP: pin both devices or neither (OBLINFER_TEST_DEV=%d, OBLINFER_TEST_DEV2=%d)\n", p1, p2);
+    return false;
+  }
+  if (p1 >= 0) {
+    primary = p1, second = p2;  // an out-of-range or equal pin is caught below
+  } else {  // the two-GPU profile default: rank the cards by free memory, freest primary
+    long long best = -2, rest = -2;
+    primary = 0, second = devices > 1 ? 1 : 0;
+    for (int d = 0; d < devices; ++d) {
+      const long long f = free_mib(d);
+      if (f > best) {
+        rest = best, second = primary, best = f, primary = d;
+      } else if (f > rest) {
+        second = d;
+      }
+    }
+  }
+  if (primary < 0 || second < 0 || primary >= devices || second >= devices || primary == second) {
+    std::printf("SKIP: unusable two-GPU profile (device %d, second_gpu %d of %d devices; set both "
+                "OBLINFER_TEST_DEV and OBLINFER_TEST_DEV2)\n",
+                primary, second, devices);
+    return false;
+  }
+  std::printf("INFO: two-GPU profile: device %d (%lld MiB free) + second_gpu %d (%lld MiB free)\n", primary,
+              free_mib(primary), second, free_mib(second));
+  return true;
+}
+
+// True when a runtime_error is the runtime's CUDA allocation failure (its CUDA_CHECK embeds
+// cudaGetErrorString: "cudaErrorMemoryAllocation: out of memory device=N bytes=M").
+inline bool is_out_of_memory(const std::exception& e) {
+  const std::string what(e.what());
+  return what.find("out of memory") != std::string::npos || what.find("MemoryAllocation") != std::string::npos;
+}
+
+// Loads a generator, converting a load OOM into a clean skip: prints the receipt and exits with kSkip
+// (ctest's SKIP_RETURN_CODE), since the callers cannot unwind to `return kSkip` from here. Any other
+// exception propagates - a configuration or engine failure stays red.
+inline std::unique_ptr<model::Generator> generator_or_skip(const model::RuntimeOptions& o) {
+  try {
+    return model::make_generator(o);
+  } catch (const std::exception& e) {
+    if (!is_out_of_memory(e)) throw;
+    std::printf("SKIP: no VRAM for the two-GPU profile (device %d, second_gpu %d): %s\n", o.device,
+                o.second_gpu, e.what());
+    std::fflush(stdout);
+    std::exit(kSkip);
+  }
 }
 
 // Deterministic splitmix64-based generator.

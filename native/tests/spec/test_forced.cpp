@@ -1,6 +1,11 @@
 // Teacher-forced replay (Sampling::forced) with the full model: replaying a speculative greedy generation's
 // own output must emit exactly that output and repeat its rounds (same drafts, widths and acceptances: the
 // forced token after each accepted run is the target's argmax there); a plain generator replays it too.
+// Two GPUs on the 16 GB rigs (the model exceeds one card): the two-GPU device profile comes from
+// OBLINFER_TEST_DEV / OBLINFER_TEST_DEV2 (default: the freest card primary) and the serving expert split;
+// a load whose VRAM cannot fit skips with a loud receipt instead of OOM-aborting
+// (reviews/20261204_head-ep-spec-defect.md §Failure surface: single-device load, OOM at the same byte count
+// on both rigs, never green).
 #include "common/test_util.h"
 #include "oblinfer/generator.h"
 
@@ -43,21 +48,37 @@ model::GenerateStats run(model::Generator& gen, int tokens, const model::Samplin
 
 int main() {
   if (skip_without_gpu()) return kSkip;
-  const std::filesystem::path dir = OBLINFER_MODEL_DIR;
-  if (!std::filesystem::exists(dir / "mtp.safetensors")) {
-    std::printf("skip: no model in %s\n", dir.c_str());
+  int devices = 0;
+  OBLINFER_TEST_CUDA(cudaGetDeviceCount(&devices));
+  if (devices < 2) {
+    std::printf("skip: needs two CUDA devices (the model does not fit one 16 GB card), found %d\n", devices);
     return kSkip;
   }
+  const std::filesystem::path dir = OBLINFER_MODEL_DIR;
+  if (!std::filesystem::exists(dir / "mtp.safetensors")) {
+    std::printf("SKIP: model dir not set or incomplete - no mtp.safetensors in %s (configure the real "
+                "checkpoint with -DOBLINFER_TEST_MODEL_DIR=<dir>, or export OBLINFER_MODEL_DIR before "
+                "configuring)\n",
+                dir.c_str());
+    return kSkip;
+  }
+  int primary = 0, second = 0;
+  if (!choose_two_gpu_profile(devices, primary, second)) return kSkip;
   model::RuntimeOptions o;
   o.model_dir = dir;
   o.max_ctx = 8192;
   o.dense_fp8 = true;
   o.kv_fp8 = true;
+  // BUILD.md's serving profile on the 16 GB pairs: half of every layer's experts on the second device, so
+  // neither card needs the whole ~16.5 GB weight set.
+  o.device = primary;
+  o.second_gpu = second;
+  for (auto& s : o.expert_residency.split) s = model::LAYER_EXPERTS / 2;
   const int tokens = 160;
   std::vector<std::int32_t> greedy_out, out;
   {
     o.spec = true;
-    auto gen = model::make_generator(o);
+    auto gen = generator_or_skip(o);
     model::Sampling greedy;
     greedy.temperature = 0.f;
     const model::GenerateStats ref = run(*gen, tokens, greedy, greedy_out);
@@ -87,7 +108,7 @@ int main() {
   }
   {
     o.spec = false;
-    auto gen = model::make_generator(o);
+    auto gen = generator_or_skip(o);
     model::Sampling forced;
     forced.temperature = 1.f;
     forced.seed = 7;

@@ -1,7 +1,11 @@
 // Prompt checkpoints on the full model with speculative decoding (DSpark drafter + verify graphs): a follow-up
 // that restores the checkpoint of its prompt prefix generates exactly what the strict-prefix path generates
 // (same prefill chunk boundaries), greedy and sampled, with the generation between them longer than the
-// 1024-slot rings and crossing drafter context buckets. Needs the model (~22 GB of GPU memory).
+// 1024-slot rings and crossing drafter context buckets. Needs the model (~22 GB of GPU memory across the two
+// cards of a 16 GB pair): the two-GPU device profile comes from OBLINFER_TEST_DEV / OBLINFER_TEST_DEV2
+// (default: the freest card primary) with the serving expert split, and a load whose VRAM cannot fit skips
+// with a loud receipt instead of OOM-aborting (reviews/20261204_head-ep-spec-defect.md §Failure surface:
+// it set no second_gpu, OOMed on both rigs, never green).
 #include "common/test_util.h"
 #include "core/arena.h"
 #include "model/runtime.h"
@@ -17,18 +21,34 @@ using namespace oblinfer::model;
 
 int main() {
   if (oblinfer::test::skip_without_gpu()) return oblinfer::test::kSkip;
-  const std::filesystem::path dir = OBLINFER_MODEL_DIR;
-  if (!std::filesystem::exists(dir / "mtp.safetensors")) {
-    std::printf("skip: no model at %s\n", dir.c_str());
+  int devices = 0;
+  OBLINFER_TEST_CUDA(cudaGetDeviceCount(&devices));
+  if (devices < 2) {
+    std::printf("skip: needs two CUDA devices (the model does not fit one 16 GB card), found %d\n", devices);
     return oblinfer::test::kSkip;
   }
+  const std::filesystem::path dir = OBLINFER_MODEL_DIR;
+  if (!std::filesystem::exists(dir / "mtp.safetensors")) {
+    std::printf("SKIP: model dir not set or incomplete - no mtp.safetensors in %s (configure the real "
+                "checkpoint with -DOBLINFER_TEST_MODEL_DIR=<dir>, or export OBLINFER_MODEL_DIR before "
+                "configuring)\n",
+                dir.c_str());
+    return oblinfer::test::kSkip;
+  }
+  int primary = 0, second = 0;
+  if (!oblinfer::test::choose_two_gpu_profile(devices, primary, second)) return oblinfer::test::kSkip;
   RuntimeOptions opt;
   opt.model_dir = dir;
   opt.max_ctx = 8192;  // drafter buckets 1024, 2048, 4096, 8192
   opt.dense_fp8 = opt.kv_fp8 = opt.spec = true;
   opt.prefill_chunk = 512;
   opt.park_mb = 0;  // the checkpoint tests below see no parked conversations
-  auto gen = make_generator(opt);
+  // BUILD.md's serving profile on the 16 GB pairs: half of every layer's experts on the second device, so
+  // neither card needs the whole ~16.5 GB weight set.
+  opt.device = primary;
+  opt.second_gpu = second;
+  for (auto& s : opt.expert_residency.split) s = LAYER_EXPERTS / 2;
+  auto gen = oblinfer::test::generator_or_skip(opt);
 
   oblinfer::test::Rng rng(3);
   // a prompt of ordinary token ids (no special tokens), 900 long: generation crosses the 1024 bucket
@@ -98,7 +118,7 @@ int main() {
     const char* tag = spec ? "with spec" : "without spec";
     // the reference: each conversation alone
     opt.park_mb = 0;
-    gen = make_generator(opt);
+    gen = oblinfer::test::generator_or_skip(opt);
     const Out ra = run(a, 300, greedy), rb = run(b, 300, greedy);
     const std::vector<std::int32_t> fa = follow_up(a, ra), fb = follow_up(b, rb);
     run(a, 300, greedy);
@@ -113,7 +133,7 @@ int main() {
     gen.reset();
     for (const int mb : {2048, 300, 40}) {
       opt.park_mb = mb;
-      gen = make_generator(opt);
+      gen = oblinfer::test::generator_or_skip(opt);
       const Out oa = run(a, 300, greedy), ob = run(b, 300, greedy);
       Out ofa, ofb;
       if (mb == 300) {
@@ -143,7 +163,7 @@ int main() {
     // released, is prefilled again
     if (!spec) {
       opt.park_mb = 2048;
-      gen = make_generator(opt);
+      gen = oblinfer::test::generator_or_skip(opt);
       run(a, 300, greedy);
       run(b, 300, greedy);
       run(fa, 64, greedy);  // parks B, restores A (still parked too)

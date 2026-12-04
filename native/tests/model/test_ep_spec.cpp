@@ -5,6 +5,9 @@
 // through the chunked Prefiller, whose remote layers hop
 // their grouped expert GEMM, so this covers that path too.
 // Two GPUs and the whole checkpoint (~16.5 GB across both cards): skips (77) unless OBLINFER_RESIDENCY_TEST=1.
+// OBLINFER_TEST_DEV / OBLINFER_TEST_DEV2 pin the two-GPU device profile (default: the freest card primary,
+// BUILD.md's `--device 1 --second-gpu 0` on the asymmetric pair); a profile whose VRAM cannot fit the load
+// skips with a loud receipt instead of aborting (reviews/20261204_head-ep-spec-defect.md §3.3).
 #include "common/test_util.h"
 #include "oblinfer/generator.h"
 
@@ -45,13 +48,18 @@ model::GenerateStats run(model::Generator& gen, int tokens, std::vector<std::int
 }
 
 // The residency of the two-GPU runs: layers 19-23 keep their experts (4.55 GiB) on the second device.
-model::RuntimeOptions options(const std::filesystem::path& dir) {
+// The devices come from the gate's two-GPU profile (choose_two_gpu_profile), not from a constant: pinning
+// the primary to device 0 OOMed the whole-layer load deterministically on the rig whose device 0 drives the
+// desktop (the report's §3.3 - device 0 there has ~13.7 GB free against the ~12.6 GB primary shard plus KV,
+// contexts and pools).
+model::RuntimeOptions options(const std::filesystem::path& dir, int primary, int second) {
   model::RuntimeOptions o;
   o.model_dir = dir;
   o.max_ctx = 4096;
   o.dense_fp8 = true;
   o.kv_fp8 = true;
-  o.second_gpu = 1;
+  o.device = primary;
+  o.second_gpu = second;
   for (int l = 19; l < model::EXPERT_RESIDENCY_LAYERS; ++l) o.expert_residency.split[l] = 0;
   return o;
 }
@@ -72,23 +80,28 @@ int main() {
   }
   const std::filesystem::path dir = OBLINFER_MODEL_DIR;
   if (!std::filesystem::exists(dir / "mtp.safetensors")) {
-    std::printf("skip: no model at %s\n", dir.c_str());
+    std::printf("SKIP: model dir not set or incomplete - no mtp.safetensors in %s (configure the real "
+                "checkpoint with -DOBLINFER_TEST_MODEL_DIR=<dir>, or export OBLINFER_MODEL_DIR before "
+                "configuring)\n",
+                dir.c_str());
     return kSkip;
   }
+  int primary = 0, second = 0;
+  if (!choose_two_gpu_profile(devices, primary, second)) return kSkip;
 
   const int tokens = 16;
   std::vector<std::int32_t> spec_out, plain_out;
   model::GenerateStats spec;
   {
-    model::RuntimeOptions o = options(dir);
+    model::RuntimeOptions o = options(dir, primary, second);
     o.spec = true;
-    auto gen = model::make_generator(o);
+    auto gen = generator_or_skip(o);
     spec = run(*gen, tokens, spec_out);
   }
   {
-    model::RuntimeOptions o = options(dir);
+    model::RuntimeOptions o = options(dir, primary, second);
     o.spec = false;
-    auto gen = model::make_generator(o);
+    auto gen = generator_or_skip(o);
     run(*gen, tokens, plain_out);
   }
   auto show = [](const char* name, const std::vector<std::int32_t>& v) {
@@ -102,8 +115,16 @@ int main() {
 
   expect(spec_out.size() == std::size_t(tokens) && plain_out.size() == std::size_t(tokens),
          "both runs emit the token budget");
-  // a round emits the drafts it accepted plus one token
-  expect(spec.spec_rounds > 0 && spec.spec_rounds + spec.spec_accepted >= tokens,
+  // The accounting of SpecLoop::generate (native/src/arch/inkling/model/spec.cpp): `out` is seeded with the
+  // anchor itself (:154) and each round emits its accepted drafts + its one next token; the emit sits at the
+  // TOP of the loop while `++rounds; accepted += acc` sit at its bottom (:206-218 vs :330-331), so the round
+  // whose emit reaches the budget leaves through `break` uncounted. The counted rounds therefore account for
+  // every emitted token:  rounds + accepted + 1 == emitted,  with `>` only if that last round ran past the
+  // budget (its surplus is not emitted). The old check `rounds + accepted >= tokens` omitted the seed anchor:
+  // identically false on a budget-exact run (measured 15 == tokens - 1 in 4/4 runs of three binaries, the
+  // report's "second, independent defect") - unsatisfiable by construction, a test bug, never an engine
+  // signal. It still catches a loop that never counts its rounds.
+  expect(spec.spec_rounds > 0 && spec.spec_rounds + spec.spec_accepted + 1 >= int(spec_out.size()),
          "the speculative loop ran its rounds on the two-device verify step");
   int same = 0;
   for (std::size_t i = 0; i < spec_out.size() && i < plain_out.size(); ++i) same += spec_out[i] == plain_out[i];
