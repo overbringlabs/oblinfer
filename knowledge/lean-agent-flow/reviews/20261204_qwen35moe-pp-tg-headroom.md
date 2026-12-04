@@ -339,9 +339,20 @@ Options, cheapest first:
    placed per card. Saves ~1.15 GiB/card total. Needs a quality gate — the drafter's acceptance is the
    product, and `mtp.layers.0` is one layer, so the blast radius is bounded and measurable via E/accept rate.
 3. **Split or narrow the embedding.** `lm_head` is the same 248320×2048 shape, stored NVFP4 and vocab-split
-   at ratio 1.000, while the embedding is BF16 and replicated at 2.000. Vocab-splitting it costs one small
-   cross-card lookup per token (foldable into an existing ring round); Q8_0 costs 508 MiB/card of quality
-   risk on the *input* side, which is the worse place to spend it.
+   at ratio 1.000, while the embedding is BF16 and replicated at 2.000. **Correction: the asymmetry is not
+   unexplained — it is deliberate and documented.** `placement.cpp:80-84`: *"the embedding table and the head
+   -> whole: one table row and one argmax are single-value dependencies per token, so a split buys a
+   cross-card merge per token (a row broadcast, an argmax merge) that costs more than the ~1.2 GB of
+   duplication it saves, and no primitive here does either. Vocab splitting them is a follow-up that brings
+   its own primitive."* The head was later vocab-split in the megatron wave (`Role::Head → SplitAxis::Output`);
+   the embedding was not, because the row-broadcast primitive still does not exist. So this option is not a
+   one-line placement flip — it needs a new per-token primitive. Two notes on pricing it: the round it costs
+   is now measured at ~9 µs (0.22% of a 4.07 ms step), and a *cheaper* variant exists that needs no new
+   primitive — place the table on span 0 only (`bytes[1] = 0`, the LayerParallel shape) and let span 1
+   contribute zeros to one existing `exchange_sum` round, which yields card 0's row on both cards. That saves
+   the full 1,017 MiB on span 1 rather than 508 MiB on each, at the cost of one round per token and a memset.
+   Narrowing to Q8_0 instead saves ~477 MiB/card with no round, but spends precision on the *input* side,
+   which is the worse place to spend it.
 
 ## 0g. SHIPPED — the K8V4 rung the megatron preflight was missing
 

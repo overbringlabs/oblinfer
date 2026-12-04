@@ -498,8 +498,10 @@ static bool upload_tensor_parallel(const SafetensorsModel& model, const Placemen
       std::fprintf(stderr, "  %-14s %8d %11.3f %11.3f %7.3f  %s\n", kAccName[c], r.tensors, double(r.file) / 1e9,
                    double(r.placed) / 1e9, r.file ? double(r.placed) / double(r.file) : 0.0, axes);
     }
-    std::fprintf(stderr, "  %-14s %8d %11.3f %11.3f %7.3f  (per card %.3f GB; excess over file %.3f GB)\n", "TOTAL",
-                 tn, double(tf) / 1e9, double(tp) / 1e9, tf ? double(tp) / double(tf) : 0.0, double(tp) / 2 / 1e9,
+    // Not per card: the spans are deliberately unequal now (the Megatron MTP block is span-0-only), so a
+    // placed/2 figure describes neither card. The per-span MiB are on the placement line above.
+    std::fprintf(stderr, "  %-14s %8d %11.3f %11.3f %7.3f  (excess over file %.3f GB; per-span MiB above)\n",
+                 "TOTAL", tn, double(tf) / 1e9, double(tp) / 1e9, tf ? double(tp) / double(tf) : 0.0,
                  double(tp - tf) / 1e9);
     std::fflush(stderr);
   }

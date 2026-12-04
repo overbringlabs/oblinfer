@@ -219,8 +219,8 @@ void shape_for(const qwen::TensorName& key, std::vector<std::uint64_t>* shape, s
   *bytes = 4096;
 }
 
-std::vector<qwen::TensorSize> tp_checkpoint() {
-  std::vector<qwen::TensorSize> out = checkpoint(false);
+std::vector<qwen::TensorSize> tp_checkpoint(bool ornith = false) {
+  std::vector<qwen::TensorSize> out = checkpoint(ornith);
   for (qwen::TensorSize& tensor : out) {
     const auto key = qwen::parse_tensor_name(tensor.name);
     CHECK(key.has_value());
@@ -254,6 +254,62 @@ const qwen::TensorSlot* find(const qwen::PlacementPlan& plan, const std::string&
   }
   return nullptr;
 }
+
+// Walk every slot of a plan with the arena area it sits in, so a check can name both. A layer's slots come in the
+// order the arena lays them out: the model area, then each layer's dense slots and its expert block.
+template <class Fn>
+void for_each_slot(const qwen::PlacementPlan& plan, Fn fn) {
+  for (const auto& slot : plan.model) fn("model", slot);
+  for (const auto& lp : plan.layers) {
+    for (const auto& slot : lp.dense) fn("dense", slot);
+    for (const auto& slot : lp.experts.slots) fn("experts", slot);
+  }
+}
+
+// No gaps: both arenas rebuilt from the slots alone match the plan's totals exactly. The only slack is the
+// 256-byte plane alignment, and the rebuild applies it the same way, so these are equalities, not bounds. It
+// holds for a zero-byte plane too, which is the shape the layer split and the Megatron MTP block produce: an
+// area a span does not fill still starts where the plan says, and `QWEN35MOE_PLAN_CHECK` re-runs this at upload.
+void check_arena_rebuild(const qwen::PlacementPlan& plan) {
+  auto align256 = [](std::uint64_t v) { return (v + 255) / 256 * 256; };
+  for (int d = 0; d < 2; ++d) {
+    std::uint64_t cursor = 0;
+    for (const auto& slot : plan.model) cursor = align256(cursor) + slot.split.bytes[std::size_t(d)];
+    CHECK(cursor == plan.model_bytes_span[d]);
+    for (const auto& lp : plan.layers) {
+      const std::uint64_t area = align256(cursor);
+      cursor = area;
+      for (const auto& slot : lp.dense) cursor = align256(cursor) + slot.split.bytes[std::size_t(d)];
+      CHECK(cursor - area == lp.dense_bytes_span[d]);
+      if (!lp.has_experts) continue;
+      std::uint64_t stride = 0;
+      for (const auto& slot : lp.experts.slots) stride = align256(stride) + slot.split.bytes[std::size_t(d)];
+      // The planner aligns the pitch to 16 after the last slot (kernels walk base + e * stride with
+      // 16-byte loads, and a 4-byte scale artifact leaves the sum short); the rebuild applies the same rule.
+      stride = (stride + 15) / 16 * 16;
+      CHECK(stride == lp.experts.stride_span[d]);
+      CHECK(lp.experts.bytes_span[d] == stride * std::uint64_t(qwen::EXPERTS) ||
+            lp.experts.bytes_span[d] == stride);
+      cursor = align256(cursor) + lp.experts.bytes_span[d];
+    }
+    CHECK(cursor == plan.total_bytes_span[d]);
+  }
+}
+
+// A byte-count check that names the tensor it failed on. The placement being asserted is per plane, so a failure
+// has to say which tensor's plane went wrong, how big each span's came out, and what was wanted.
+#define CHECK_BYTES(cond, area, slot, got0, got1, want0, want1)                                     \
+  do {                                                                                               \
+    if (!(cond)) {                                                                                   \
+      std::fprintf(stderr,                                                                           \
+                   "%s:%d: check failed: %s\n  %s plane of %s: bytes %llu / %llu, expected %llu / "  \
+                   "%llu\n",                                                                         \
+                   __FILE__, __LINE__, #cond, (area), (slot),                                        \
+                   static_cast<unsigned long long>(got0), static_cast<unsigned long long>(got1),      \
+                   static_cast<unsigned long long>(want0), static_cast<unsigned long long>(want1));   \
+      std::exit(1);                                                                                  \
+    }                                                                                                \
+  } while (0)
 
 // One mode's plan checked against the same three questions: does every matmul tensor split on the promised
 // axis, is the rest whole, and does the arena cover every tensor with nothing unaccounted for.
@@ -338,31 +394,8 @@ int tensor_parallel_case(qwen::PlacementMode mode) {
   // would reduce 1 MB per token.
   CHECK(find(*plan, "lm_head.weight")->split.bytes[0] == 248320ull * 1024ull);
 
-  // No gaps: both arenas rebuilt from the slots alone match the plan's totals exactly. The only slack is the
-  // 256-byte plane alignment, and the rebuild applies it the same way, so these are equalities, not bounds.
-  auto align256 = [](std::uint64_t v) { return (v + 255) / 256 * 256; };
-  for (int d = 0; d < 2; ++d) {
-    std::uint64_t cursor = 0;
-    for (const auto& slot : plan->model) cursor = align256(cursor) + slot.split.bytes[std::size_t(d)];
-    CHECK(cursor == plan->model_bytes_span[d]);
-    for (const auto& lp : plan->layers) {
-      const std::uint64_t area = align256(cursor);
-      cursor = area;
-      for (const auto& slot : lp.dense) cursor = align256(cursor) + slot.split.bytes[std::size_t(d)];
-      CHECK(cursor - area == lp.dense_bytes_span[d]);
-      if (!lp.has_experts) continue;
-      std::uint64_t stride = 0;
-      for (const auto& slot : lp.experts.slots) stride = align256(stride) + slot.split.bytes[std::size_t(d)];
-      // The planner aligns the pitch to 16 after the last slot (kernels walk base + e * stride with
-      // 16-byte loads, and a 4-byte scale artifact leaves the sum short); the rebuild applies the same rule.
-      stride = (stride + 15) / 16 * 16;
-      CHECK(stride == lp.experts.stride_span[d]);
-      CHECK(lp.experts.bytes_span[d] == stride * std::uint64_t(qwen::EXPERTS) ||
-            lp.experts.bytes_span[d] == stride);
-      cursor = align256(cursor) + lp.experts.bytes_span[d];
-    }
-    CHECK(cursor == plan->total_bytes_span[d]);
-  }
+  // No gaps: both arenas rebuilt from the slots alone match the plan's totals exactly.
+  check_arena_rebuild(*plan);
   const std::uint64_t even = plan->total_bytes_span[0] > plan->total_bytes_span[1]
                                  ? plan->total_bytes_span[0] - plan->total_bytes_span[1]
                                  : plan->total_bytes_span[1] - plan->total_bytes_span[0];
@@ -376,6 +409,213 @@ int tensor_parallel_case(qwen::PlacementMode mode) {
   CHECK(with_experts.experts.stride_span[0] - half_stride <= with_experts.experts.slots.size() * 256);
   CHECK(with_experts.experts.stride_span[1] >= half_stride);
   CHECK(with_experts.experts.bytes_span[0] == with_experts.experts.stride_span[0] * std::uint64_t(qwen::EXPERTS));
+  return 0;
+}
+
+// ---------------------------------------------------------------- the MTP block's home (Megatron TP)
+//
+// The drafter runs on card 0 alone: mtp.h:129-137 (it reads card 0's embedding table, lm_head and hidden rows and
+// "the pair has no peer access", so "moving the drafter to card 1 is not an option"), and `init_from_arena` in
+// mtp.cu resolves every borrowed plane with `p.span == 0`. So under the Megatron layout the MTP block lives whole
+// on span 0 with a zero-byte plane on span 1, the shape the layer split already produces; replicating it spent
+// 1,646 MiB of a 16 GB card on bytes no kernel on card 1 reads. QWEN35MOE_MTP_SPAN0=0 is the A/B back to the old
+// placement, so both halves of the rule are checked here, and the check that nothing else moved is a diff of the
+// two plans.
+
+// The tensor's size in the fixture inventory, which is the whole plane span 0 has to hold.
+std::uint64_t file_bytes(const std::vector<qwen::TensorSize>& tensors, const std::string& name) {
+  for (const qwen::TensorSize& t : tensors) {
+    if (t.name == name) return t.bytes;
+  }
+  std::fprintf(stderr, "%s:%d: %s is not in the fixture inventory\n", __FILE__, __LINE__, name.c_str());
+  std::exit(1);
+}
+
+// (a) Every plane of the block: the tensor whole on span 0 and nothing on span 1, or with the opt-out the same
+// bytes twice. The block is never cut in two, so the axis stays Replicated and the extent fields stay the
+// tensor's own — that is what lets `span_layout` keep answering for a zero-byte plane, as it already does for a
+// layer-split one. Returns the bytes span 0 holds for the block and counts the planes it checked.
+std::uint64_t check_mtp_planes(const std::vector<qwen::TensorSize>& tensors, const qwen::PlacementPlan& plan,
+                               bool span0_only, int* checked) {
+  std::uint64_t block = 0;
+  *checked = 0;
+  for_each_slot(plan, [&](const char* area, const qwen::TensorSlot& slot) {
+    const auto key = qwen::parse_tensor_name(slot.source);
+    CHECK(key.has_value());
+    if (!key->mtp && key->layer != qwen::LAYERS) return;
+    const std::uint64_t whole = file_bytes(tensors, slot.source);
+    ++*checked;
+    CHECK(slot.split.axis == qwen::SplitAxis::Replicated);
+    CHECK(slot.split.count[0] == slot.split.count[1]);
+    CHECK(slot.split.begin[0] == 0 && slot.split.begin[1] == 0);
+    const std::uint64_t want[2] = {whole, span0_only ? 0 : whole};
+    CHECK_BYTES(slot.split.bytes[0] == want[0] && slot.split.bytes[1] == want[1], area, slot.source.c_str(),
+                slot.split.bytes[0], slot.split.bytes[1], want[0], want[1]);
+    block += slot.split.bytes[0];
+  });
+  CHECK(*checked > 0);
+  return block;
+}
+
+// The bytes each span's arena holds, summed over the slots. With the block on span 0 alone this is the plan's
+// totals without the plane alignment, so it is the exact form of the "span 1 is smaller by the block" claim.
+std::uint64_t span_content(const qwen::PlacementPlan& plan, int span) {
+  const std::size_t d = std::size_t(span);
+  std::uint64_t bytes = 0;
+  for_each_slot(plan, [&](const char*, const qwen::TensorSlot& s) { bytes += s.split.bytes[d]; });
+  return bytes;
+}
+
+int mtp_span0_case() {
+  const std::vector<qwen::TensorSize> tensors = tp_checkpoint();
+  std::string error;
+
+  // One plan per setting of the knob. `plan_placement` reads it once per call, not once per tensor, so both
+  // placements are reachable in one process without re-running the binary.
+  auto plan_with = [&](const char* opt_out) {
+    if (opt_out == nullptr) unsetenv("QWEN35MOE_MTP_SPAN0");
+    else setenv("QWEN35MOE_MTP_SPAN0", opt_out, 1);
+    auto made = qwen::plan_placement(tensors, &error, qwen::PlacementMode::TensorParallelMegatron);
+    if (!made) {
+      std::fprintf(stderr, "megatron plan failed (QWEN35MOE_MTP_SPAN0=%s): %s\n", opt_out ? opt_out : "(unset)",
+                   error.c_str());
+    }
+    CHECK(made.has_value());
+    CHECK(made->mode == qwen::PlacementMode::TensorParallelMegatron);
+    return made;
+  };
+  std::optional<qwen::PlacementPlan> replicated = plan_with("0");
+  std::optional<qwen::PlacementPlan> plan = plan_with(nullptr);
+
+  // (a) span 0 holds the block, span 1 holds nothing.
+  int checked = 0;
+  const std::uint64_t block = check_mtp_planes(tensors, *plan, true, &checked);
+  const int planes = checked;
+  CHECK(block > 0);
+
+  // (b) Span 1's arena is the smaller one, and by the block. Summed over the planes the two spans differ by
+  // exactly the block, because every other plane of this layout is either replicated or half of an even tensor,
+  // which is what the planner's odd-extent and odd-byte guards leave it. The arena totals add the 256-byte plane
+  // alignment: span 0 still pays it between the block's planes and span 1 no longer pays it at all, so the arena
+  // difference is the block plus at most that slack, never less.
+  CHECK(span_content(*plan, 0) - span_content(*plan, 1) == block);
+  CHECK(plan->total_bytes_span[1] < plan->total_bytes_span[0]);
+  const std::uint64_t delta = plan->total_bytes_span[0] - plan->total_bytes_span[1];
+  CHECK(delta >= block);
+  CHECK(delta - block < 256ull * std::size_t(planes + 4));
+  // The block's areas, which is what the card stops allocating: its dense slots and its expert block are empty on
+  // span 1, and the model area shrank by its glue.
+  const qwen::LayerPlan& mtp = layer(*plan, qwen::LAYERS);
+  CHECK(mtp.has_experts);
+  CHECK(mtp.dense_bytes_span[1] == 0);
+  CHECK(mtp.dense_bytes_span[0] > 0);
+  CHECK(mtp.experts.stride_span[1] == 0);
+  CHECK(mtp.experts.bytes_span[1] == 0);
+  CHECK(mtp.experts.bytes_span[0] > 0);
+  CHECK(plan->model_bytes_span[1] < plan->model_bytes_span[0]);
+  check_arena_rebuild(*plan);
+  std::printf("megatron MTP block: %d planes, %llu MiB on span 0, arenas %llu / %llu MiB\n", planes,
+              static_cast<unsigned long long>(block >> 20),
+              static_cast<unsigned long long>(plan->total_bytes_span[0] >> 20),
+              static_cast<unsigned long long>(plan->total_bytes_span[1] >> 20));
+
+  // (c) The tensors both cards read stay replicated, whole on each span: the embedding table (each card looks up
+  // its own `tp_embed_[d]`), the norms and the routers, and the head's 0-D scale.
+  for (const char* name : {"model.language_model.embed_tokens.weight",
+                           "model.language_model.layers.0.input_layernorm.weight",
+                           "model.language_model.layers.0.linear_attn.norm.weight",
+                           "model.language_model.layers.0.mlp.gate.weight",
+                           "model.language_model.layers.0.mlp.shared_expert_gate.weight",
+                           "model.language_model.layers.11.self_attn.q_norm.weight",
+                           "lm_head.weight_scale_2"}) {
+    const qwen::TensorSlot* slot = find(*plan, name);
+    if (slot == nullptr) {
+      std::fprintf(stderr, "%s:%d: the plan holds no slot for %s\n", __FILE__, __LINE__, name);
+      std::exit(1);
+    }
+    const std::uint64_t whole = file_bytes(tensors, name);
+    CHECK(slot->split.axis == qwen::SplitAxis::Replicated);
+    CHECK_BYTES(slot->split.bytes[0] == whole && slot->split.bytes[1] == whole, "model/trunk", name,
+                slot->split.bytes[0], slot->split.bytes[1], whole, whole);
+  }
+  // The vocabulary rule is unchanged too: the head is Output-split for the Megatron layout, not moved to one
+  // span, so card 1 still holds its half of it for the drafter's `peer_head_w`.
+  const qwen::TensorSlot* head = find(*plan, "lm_head.weight");
+  CHECK(head != nullptr);
+  CHECK(head->split.axis == qwen::SplitAxis::Output);
+  CHECK(head->split.bytes[1] > 0);
+
+  // (d) The opt-out restores the old placement, and the diff of the two plans is the proof that nothing else
+  // moved: the knob changes bytes, not layout, so the areas hold the same slots in the same order and every
+  // plane outside the block agrees on axis, extent, ranges and both byte counts.
+  int replicated_planes = 0;
+  const std::uint64_t replicated_block = check_mtp_planes(tensors, *replicated, false, &replicated_planes);
+  CHECK(replicated_planes == planes);
+  CHECK(replicated_block == block);
+  CHECK(replicated->total_bytes_span[0] == plan->total_bytes_span[0]);  // span 0 never changed
+  const std::uint64_t even = replicated->total_bytes_span[0] > replicated->total_bytes_span[1]
+                                 ? replicated->total_bytes_span[0] - replicated->total_bytes_span[1]
+                                 : replicated->total_bytes_span[1] - replicated->total_bytes_span[0];
+  CHECK(even <= 64ull << 20);  // the arenas were even by construction under the old placement
+  CHECK(span_content(*replicated, 0) == span_content(*replicated, 1));
+  check_arena_rebuild(*replicated);
+  int moved = 0;
+  auto diff = [&](const std::vector<qwen::TensorSlot>& shipped,
+                  const std::vector<qwen::TensorSlot>& opted_out) {
+    CHECK(shipped.size() == opted_out.size());
+    for (std::size_t i = 0; i < shipped.size(); ++i) {
+      const qwen::TensorSlot& y = shipped[i];    // the placement the pack ships
+      const qwen::TensorSlot& x = opted_out[i];  // QWEN35MOE_MTP_SPAN0=0
+      CHECK(y.source == x.source);
+      const auto key = qwen::parse_tensor_name(y.source);
+      CHECK(key.has_value());
+      CHECK(y.split.axis == x.split.axis);
+      CHECK(y.split.extent == x.split.extent);
+      CHECK(y.split.count[0] == x.split.count[0] && y.split.count[1] == x.split.count[1]);
+      CHECK(y.split.begin[0] == x.split.begin[0] && y.split.begin[1] == x.split.begin[1]);
+      CHECK(y.split.partial == x.split.partial);
+      if (!key->mtp && key->layer != qwen::LAYERS) {
+        CHECK_BYTES(y.split.bytes[0] == x.split.bytes[0] && y.split.bytes[1] == x.split.bytes[1], "outside MTP",
+                    y.source.c_str(), y.split.bytes[0], y.split.bytes[1], x.split.bytes[0], x.split.bytes[1]);
+        continue;
+      }
+      ++moved;
+      CHECK(y.split.bytes[0] == x.split.bytes[0]);  // span 0 held the whole tensor either way
+      CHECK(x.split.bytes[1] == x.split.bytes[0]);  // and the old placement held it on span 1 too
+    }
+  };
+  diff(plan->model, replicated->model);
+  CHECK(plan->layers.size() == replicated->layers.size());
+  for (std::size_t l = 0; l < plan->layers.size(); ++l) {
+    diff(plan->layers[l].dense, replicated->layers[l].dense);
+    diff(plan->layers[l].experts.slots, replicated->layers[l].experts.slots);
+  }
+  CHECK(moved == planes);
+  // Span 0's arena and every plane outside the block are identical, so the two totals can only differ by the
+  // block plus the alignment the block's areas stop paying on span 1.
+  CHECK(plan->total_bytes_span[1] < replicated->total_bytes_span[1]);
+
+  // The same rule for an export that numbers the MTP experts instead of packing them: a scale of a tensor that is
+  // not split has no axis to follow, so it is placed with its weight. Left to the artifact rule alone it would
+  // stay replicated, which is a plane on the card the block no longer lives on.
+  const std::vector<qwen::TensorSize> numbered = tp_checkpoint(true);
+  unsetenv("QWEN35MOE_MTP_SPAN0");
+  std::optional<qwen::PlacementPlan> ornith =
+      qwen::plan_placement(numbered, &error, qwen::PlacementMode::TensorParallelMegatron);
+  if (!ornith) std::fprintf(stderr, "megatron plan failed (numbered MTP): %s\n", error.c_str());
+  CHECK(ornith.has_value());
+  int numbered_planes = 0;
+  CHECK(check_mtp_planes(numbered, *ornith, true, &numbered_planes) > 0);
+  const qwen::TensorSlot* scale = find(*ornith, "mtp.layers.0.mlp.experts.0.gate_proj.weight_scale");
+  if (scale == nullptr) {
+    std::fprintf(stderr, "%s:%d: the numbered MTP block carries no gate_proj scale plane\n", __FILE__, __LINE__);
+    std::exit(1);
+  }
+  const std::uint64_t scale_bytes = file_bytes(numbered, scale->source);
+  CHECK_BYTES(scale->split.bytes[0] == scale_bytes && scale->split.bytes[1] == 0, "experts",
+              scale->source.c_str(), scale->split.bytes[0], scale->split.bytes[1], scale_bytes, 0);
+  CHECK(layer(*ornith, qwen::LAYERS).experts.bytes_span[1] == 0);
+  check_arena_rebuild(*ornith);
   return 0;
 }
 
@@ -558,6 +798,7 @@ int main() {
   tensor_parallel_case(qwen::PlacementMode::TensorParallelInput);
   tensor_parallel_case(qwen::PlacementMode::TensorParallelOutput);
   tensor_parallel_case(qwen::PlacementMode::TensorParallelMixed);
+  mtp_span0_case();
   other_shapes_case();
   mode_parse_case();
   replicated_layout_case();

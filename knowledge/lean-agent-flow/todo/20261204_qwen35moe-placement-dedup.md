@@ -31,6 +31,41 @@ same shapes in BF16 at 2 B/param and are copied whole to both cards.**
 
 ## Why it matters
 
+> **CORRECTED 2026-12-04, same session.** The first version of this section said removing "both
+> replications (−1314 MiB/card)" makes Q8V8 fit on turbo. That was derived from the *bench* footprint and is
+> wrong in three ways, all since measured or read out of the code:
+>
+> 1. **The MTP block is 1,646 MiB per card, not 806.** It is `Replicated`, so each card holds the *whole*
+>    1.683 GB, not half. 806 MiB was the average saving from *splitting* it; the saving from moving it to one
+>    span is the full 1,646 MiB on the span that drops it.
+> 2. **The arena reserves the MTP block whether or not it is filled.** Measured with
+>    `QWEN35MOE_BENCH_MTP=0` vs `=1`: the banner reports **`12059 + 12059 MiB` in both arms**, while the
+>    accounting reports 10.959 GB/card placed with MTP off vs 12.632 GB with it on. `plan.total_bytes_span`
+>    is computed by `placement.cpp`'s span cursor, which walks all `LAYERS + MTP_LAYERS` LayerPlans and does
+>    not know about the uploader's `include_mtp`; `cudaMalloc(span.bytes)` then takes the full amount. So
+>    **serving (`generator.cpp:214`, `include_mtp=false`) allocates ~1,646 MiB/card of arena space that is
+>    never written.**
+> 3. **Serving then allocates the MTP weights a second time.** `generator.cpp:249` calls
+>    `dr_->init(model_dir, head, max_ctx, kMtpKvDefault, dev0, …)` — the own-load path from `mtp.h:127`, not
+>    `init_from_arena`. So **card 0 pays for the MTP block twice**: once as dead reserved arena, once as the
+>    drafter's own ~1.69 GB.
+>
+> Corrected turbo budget (usable = nvidia-smi free − ~248 MiB CUDA context, the delta measured on supra where
+> the preflight reported 15685 MiB free of 15933 total): span0 = GPU1 ≈ 15,640 MiB usable, span1 = GPU0
+> (desktop) ≈ 12,726 MiB usable. Weights 12,059 MiB/card, workspace 512, Q8V8 KV @262144 1,360/card,
+> drafter weights 1,644 + drafter Q4_0 cache ~151, both on span 0.
+>
+> | state | span0 need | span1 need | verdict |
+> |---|---|---|---|
+> | today | 12059+512+1360+1644+151 = **15,726** | 12059+512+1360 = **13,931** | **fails on BOTH cards** (−86, −1,205) |
+> | + Fix 1 (MTP → span 0 only) | 15,726 | **12,285** | span1 ✓ (441 spare), span0 still −86 |
+> | + Fix 1 + Fix 2 (don't reserve unfilled MTP) | **14,082** | **12,285** | **both fit — Q8V8 @262144** |
+> | + Fix 1 + Fix 3 (serve borrows via `init_from_arena`) | **14,081** | **12,285** | both fit; matches the EP design |
+>
+> These are `[D]` derived from measured components, not a turbo run — the snapshot is not on turbo's disk.
+> Fix 2 and Fix 3 are alternatives to each other; Fix 3 is the design EP already uses, but it edits
+> `generator.cpp`, which another agent is concurrently modifying, so Fix 2 is the safer route.
+
 Turbo (2× 5060 Ti 16 GB, GPU0 desktop-loaded) at 262144, with `F` = 12,974 MiB free on the binding card and
 ~248 MiB of CUDA context → **~12,726 MiB usable**:
 
@@ -77,6 +112,30 @@ KV precision, which is what llama.cpp achieves on the same box.
 - **`upload_tensor_parallel` has no context ladder at all**: it degrades KV then fails, telling the operator
   to lower `--max-ctx` by hand. `resolve_capacity` (the EP path) does halve. Unifying them would make the
   megatron default degrade gracefully instead of refusing to boot.
+
+## Pre-existing bug found on the way (not caused by this work, not fixed here)
+
+**`SPLIT_MODE=layer` cannot borrow the drafter from its arena.** `placement.h:110-113`:
+
+```cpp
+inline int layer_parallel_owner(bool embedding_or_vision, bool head_or_mtp, int layer) noexcept {
+  if (head_or_mtp) return 1;                       // <-- MTP block goes to span 1
+  return layer >= LAYERS / 2 ? 1 : 0;
+}
+```
+
+but `mtp.cu:793-803` (`init_from_arena`) does `device_ = arena.spans[0].cuda_device` and resolves every
+plane through `placed_on`, which filters `p.span == 0`. So under LayerParallel the block sits on span 1 and
+the borrower looks only at span 0 — it fails with "the arena does not hold mtp.fc.weight". The parent
+verified both sides in source. Latent, not a regression: layer mode is not the shipped default and
+`init_from_arena` is reached only with `include_mtp=true`, which serving does not pass.
+
+It is also **evidence for span 0 being the MTP block's only workable home**, which is what Fix 1 now makes
+tp-megatron agree with — and the expert-parallel layout already does (`mtp.h:131-132`). The fix is one
+character in `layer_parallel_owner` (`return 1` → `return 0` for the mtp case), but it must not be bundled
+with this work: it changes the layer arena's layout and needs `model_qwen35moe_placement`'s layer cases plus
+a layer-mode drafter run, and `todo/20261201_qwen35moe-layer-mode-remaining.md` already tracks layer-mode
+gaps ("MTP tables on layer" is one of its four triggers). Cross-reference it there rather than fixing it here.
 
 ## Verification available
 

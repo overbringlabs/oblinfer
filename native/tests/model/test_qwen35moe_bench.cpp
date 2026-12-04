@@ -726,9 +726,19 @@ int main() {
   // Expert split: -1 keeps the uploader's free-memory choice; set QWEN35MOE_SPLIT to A/B a bandwidth split.
   const char* split_env = std::getenv("QWEN35MOE_SPLIT");
   const int split = split_env ? std::atoi(split_env) : -1;
+  // The serving path uploads the trunk WITHOUT the MTP block (`generator.cpp` passes include_mtp=false; the
+  // drafter is then loaded once, on the primary card). This bench defaults to include_mtp=true, so it
+  // over-reports the per-card footprint by the MTP block — which `plan_tensor_split` places whole on span 0
+  // under tp-megatron (`QWEN35MOE_MTP_SPAN0=0` restores the old both-cards replication). Note the arena is
+  // SIZED from the plan either way, so `include_mtp=false` still allocates the block's span-0 bytes and never
+  // fills them; the banner's MiB do not shrink with this flag, the accounting's placed bytes do. Set
+  // QWEN35MOE_BENCH_MTP=0 to measure the serving-equivalent placement; capacity conclusions drawn from the
+  // default do not describe the server.
+  const char* mtp_env = std::getenv("QWEN35MOE_BENCH_MTP");
+  const bool include_mtp = !mtp_env || std::string(mtp_env) != "0";
   qwen::TextArena arena;
   std::string error;
-  if (!qwen::upload_text_model(snapshot, true, split, &arena, &error)) {
+  if (!qwen::upload_text_model(snapshot, include_mtp, split, &arena, &error)) {
     std::printf("FAIL upload: %s\n", error.c_str());
     return 1;
   }
