@@ -45,6 +45,8 @@ question: What is pending
 | **inkling leftover nsys** | ⚪ | CLOSED: hop-return sub-batch default 8, +5.8% pp @250k (2572→2722). CS=16 still dead. | `todo/20261203_inkling-perf-nsys.md` |
 | **inkling decode verdict** | 🟡 | Decode at the memory wall (93.7 vs ~106 floor). DSpark +77% @8k, 0% @250k, and not bitwise-plain. Isaak decides: keep DSpark at depth, or plain when ctx > 128k. | `reviews/20261203_inkling-decode-acceptance.md` |
 | **inkling pp strikes** | ✅ | Executed 2026-12-03: compact return +17.4% pp @250k, KV 4/8 +5.6%, combined 2722→3336. ids bitwise for compaction. llama bar 2354 @3072 (engine 1.6×). | `reviews/20261203_inkling-pp-strikes-adversarial.md` |
+| **KS depth-gate (Wave-3b #1)** | 🟡 | Owner plan-only 2026-12-04 (D-20261204-05): auto KS=2 above ~128k ctx, KS=1 below — +13.34% plain / +18.75% served @250k measured; the served 8k/32k −1–3% clause is unattributable while RC1.5 lives, so the gate ships on depth, not on global default. Needs probe-site rule + short-depth confirm rows. | `decisions/20261204_wave3-levers-stay-opt-in.md` |
+| **PR-6 vocab-split lm_head** | ⚪ | Owner HOLD 2026-12-04. Revisit after the KS depth-gate lands (it moves the served baseline PR-6 must beat) or when RC1.5 closes on a ≥24 GB window. Own gain ~1.5–2% served, bitwise-safe math, most invasive write-set of the wave. | `plans/20261204_inkling-ludicrous3.md` §PR-6 |
 
 | **Prompt-progress seam (logging)** | ⚪ | Needs a `Generator` prefill callback (5 implementors, 8 files); cost nil — one throttled host callback per chunk, no CUDA sync. Unpark when no IN_FLIGHT claim names any pack `model/generator.cpp` and all four are clean. | `todo/20261204_llama-pp-progress-seam.md` |
 
