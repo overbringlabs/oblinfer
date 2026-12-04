@@ -117,9 +117,9 @@ struct AttnParams {
   int cache_heads = kKvHeads;
 };
 // flex.attend + the output gate of model._visit: scores (q.k)/sqrt(128) + rel bias (distance < 1024), masked,
-// softmax with the per-head sink folded in through the log-sum-exp. Q.K in BF16 MMA with FP32 accumulation
-// (exact products), probabilities in FP16 (scaled by 2^15) times FP16 values (exact for BF16/E4M3 values in
-// range), FP32 accumulation; FP32 softmax statistics.
+// softmax with the per-head sink folded in through the log-sum-exp. Q.K in FP16 MMA with FP32 accumulation
+// (Q and the staged keys convert BF16/E4M3 -> FP16 exactly, attention.cu); probabilities in FP16 (scaled by
+// 2^15) times FP16 values (exact for BF16/E4M3 values in range), FP32 accumulation; FP32 softmax statistics.
 void attention(const AttnParams& p, cudaStream_t stream);
 
 // ----------------------------------------------------------------------------------------- convolutions
@@ -161,9 +161,10 @@ struct MoeWork {
   int* pair_dst = nullptr;    // [T * 8] t * 8 + slot of each expert-sorted pair
   int* offs_split = nullptr;  // [1] pairs of experts < split (the 64/64 hop's owned-count boundary)
 };
-// (token, expert) pairs per grouped-GEMM tile: 32 for small chunks (few pairs per expert: deeper weight
-// prefetch), 64 otherwise. OBLINFER_MOE_TILE_ROWS (32, 64 or 128) overrides it (benchmarks; 128 halves
-// occupancy on the FP4 path — its SMEM exceeds the occ-2 budget).
+// (token, expert) pairs per grouped-GEMM tile: 32 for small chunks (T <= 512: few pairs per expert, deeper
+// weight prefetch), 64 otherwise. OBLINFER_MOE_TILE_ROWS (32, 64 or 128) overrides it (benchmarks; 128 halves
+// occupancy on both grouped paths — FP4 SMEM 56,320 B and MXFP8 99,328 B both exceed the 50,688 B occ-2
+// budget).
 int moe_tile_rows(int T);
 inline int moe_max_tiles(int T) { return (T * kTopK + moe_tile_rows(T) - 1) / moe_tile_rows(T) + kExperts; }
 // tile-list capacity for every chunk size up to max_T
@@ -221,14 +222,21 @@ void moe_rows_merge(__nv_bfloat16* down, const __nv_bfloat16* down_hi, const int
 void moe_rows_scatter(__nv_bfloat16* down, const __nv_bfloat16* compact, const int* pair_dst, int T,
                       int rank_base, cudaStream_t stream);
 // Shard partial-combine (64/64 EP): sum only slots whose expert lies in [ebase, eend) into [T, H].
-// FP16 output (14 MB for T=3072, 10-bit mantissa) cuts hop return 4x vs compact pairs; FP32 (28 MB) 2x.
+// FP16 output (14 MB for T=3072, 10-bit mantissa) cuts hop return 4x vs compact pairs; FP32 (28 MB) 2x;
+// FP8 E4M3 codes (7 MB + a [T] f32 per-row-scale plane) halves f16 further — the block-wide per-row amax
+// bounds the error to the E4M3 mantissa class (rel 2^-4 of the row max), gated as its own lossy rung.
 void moe_combine_shard_f32(const __nv_bfloat16* down, const float* wts, const int* idx, int T, int ebase, int eend,
                            float* out, cudaStream_t stream);
 void moe_combine_shard_f16(const __nv_bfloat16* down, const float* wts, const int* idx, int T, int ebase, int eend,
                            __half* out, cudaStream_t stream);
+// FP8 rung: codes [T, H] u8 (per-row amax/448 scale plane, scale[t] = amax > 0 ? amax / 448 : 1).
+void moe_combine_shard_fp8(const __nv_bfloat16* down, const float* wts, const int* idx, int T, int ebase, int eend,
+                           uint8_t* codes, float* scale, cudaStream_t stream);
 // Finish shard combine on GPU0: out[t, c] = bf16(sum0[t, c] + sum1[t, c]).
 void moe_combine_add_f16(const float* sum0, const __half* sum1, int T, __nv_bfloat16* out, cudaStream_t stream);
 void moe_combine_add_f32(const float* sum0, const float* sum1, int T, __nv_bfloat16* out, cudaStream_t stream);
+void moe_combine_add_fp8(const float* sum0, const uint8_t* codes, const float* scale, int T, __nv_bfloat16* out,
+                         cudaStream_t stream);
 
 // ------------------------------------------------------------------------------------------------ misc
 

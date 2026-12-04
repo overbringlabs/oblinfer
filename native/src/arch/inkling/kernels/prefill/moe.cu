@@ -173,11 +173,16 @@ void moe_rows_scatter(__nv_bfloat16* down, const __nv_bfloat16* compact, const i
   rows_scatter_kernel<<<(words + 255) / 256, 256, 0, stream>>>(down, compact, pair_dst, pairs, rank_base);
 }
 
-template <bool OUT_F16>
+// OUT_FP8: the FP8 E4M3 hop-return rung. After the FP32 shard fold the block holds the whole row (576
+// threads = 18 warps), so the per-row amax is a block-wide cross-warp reduce — the quant_fp8_rows_kernel
+// pattern (rows.cu: shuffle -> sm[warp] -> barrier -> warp-0 reduce -> broadcast scale/inv -> barrier ->
+// pack) adapted from 8 to 18 warps. Output: codes [T, H] u8 + scale [T] f32 (amax/448, or 1 for zero rows).
+template <bool OUT_F16, bool OUT_FP8 = false>
 __global__ void __launch_bounds__(kHidden / 4) combine_shard_kernel(const uint2* __restrict__ down,
                                                                     const float* __restrict__ wts,
                                                                     const int* __restrict__ idx, int ebase, int eend,
-                                                                    void* __restrict__ out) {
+                                                                    void* __restrict__ out,
+                                                                    float* __restrict__ scale) {
   const int t = blockIdx.x, c = threadIdx.x;
   float acc[4] = {0.f, 0.f, 0.f, 0.f};
 #pragma unroll
@@ -191,7 +196,31 @@ __global__ void __launch_bounds__(kHidden / 4) combine_shard_kernel(const uint2*
     acc[2] = __fadd_rn(acc[2], __fmul_rn(bf_lo(d.y), wk));
     acc[3] = __fadd_rn(acc[3], __fmul_rn(bf_hi(d.y), wk));
   }
-  if constexpr (OUT_F16) {
+  if constexpr (OUT_FP8) {
+    float amax = fmaxf(fmaxf(fabsf(acc[0]), fabsf(acc[1])), fmaxf(fabsf(acc[2]), fabsf(acc[3])));
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+    constexpr int kWarps = kHidden / 128;  // 576 threads / 32
+    __shared__ float sm[kWarps];
+    const int lane = c & 31, warp = c >> 5;
+    if (lane == 0) sm[warp] = amax;
+    __syncthreads();
+    if (warp == 0) {
+      amax = lane < kWarps ? sm[lane] : 0.f;
+#pragma unroll
+      for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+      if (lane == 0) {
+        sm[0] = amax > 0.f ? amax * (1.f / 448.f) : 1.f;
+        sm[1] = amax > 0.f ? 448.f / amax : 0.f;
+        scale[t] = sm[0];
+      }
+    }
+    __syncthreads();
+    const float inv = sm[1];
+    reinterpret_cast<uint32_t*>(out)[size_t(t) * (kHidden / 4) + c] =
+        uint32_t(f2e4m3(acc[0] * inv)) | (uint32_t(f2e4m3(acc[1] * inv)) << 8) |
+        (uint32_t(f2e4m3(acc[2] * inv)) << 16) | (uint32_t(f2e4m3(acc[3] * inv)) << 24);
+  } else if constexpr (OUT_F16) {
     reinterpret_cast<uint2*>(out)[size_t(t) * (kHidden / 4) + c] =
         make_uint2(pack_half2(acc[0], acc[1]), pack_half2(acc[2], acc[3]));
   } else {
@@ -199,14 +228,23 @@ __global__ void __launch_bounds__(kHidden / 4) combine_shard_kernel(const uint2*
   }
 }
 
-template <bool IN_F16>
+// IN_FP8: inverse of the shard rung — dequantize 4 E4M3 codes per thread by the row scale (exact, FP16
+// intermediate), then the same sum0 + sum1 add and BF16 rounding as the f16/f32 arms.
+template <bool IN_F16, bool IN_FP8 = false>
 __global__ void __launch_bounds__(256) combine_add_kernel(const float4* __restrict__ sum0, const void* __restrict__ sum1,
-                                                          int words, uint2* __restrict__ out) {
+                                                          int words, uint2* __restrict__ out,
+                                                          const float* __restrict__ scale) {
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= words) return;
   const float4 a = sum0[i];
   float4 b;
-  if constexpr (IN_F16) {
+  if constexpr (IN_FP8) {
+    const float s = scale[i / (kHidden / 4)];  // i is a float4-word index; H/4 words per row
+    const uint32_t q = reinterpret_cast<const uint32_t*>(sum1)[i];
+    const float2 lo = e4m3x2_to_float2(uint16_t(q & 0xffffu));
+    const float2 hi = e4m3x2_to_float2(uint16_t(q >> 16));
+    b = make_float4(lo.x * s, lo.y * s, hi.x * s, hi.y * s);
+  } else if constexpr (IN_F16) {
     const uint2 h = reinterpret_cast<const uint2*>(sum1)[i];
     const float2 lo = __half22float2(*reinterpret_cast<const __half2*>(&h.x));
     const float2 hi = __half22float2(*reinterpret_cast<const __half2*>(&h.y));
@@ -221,25 +259,39 @@ __global__ void __launch_bounds__(256) combine_add_kernel(const float4* __restri
 void moe_combine_shard_f32(const __nv_bfloat16* down, const float* wts, const int* idx, int T, int ebase, int eend,
                            float* out, cudaStream_t stream) {
   combine_shard_kernel<false><<<T, kHidden / 4, 0, stream>>>(reinterpret_cast<const uint2*>(down), wts, idx, ebase,
-                                                             eend, out);
+                                                             eend, out, nullptr);
 }
 
 void moe_combine_shard_f16(const __nv_bfloat16* down, const float* wts, const int* idx, int T, int ebase, int eend,
                            __half* out, cudaStream_t stream) {
   combine_shard_kernel<true><<<T, kHidden / 4, 0, stream>>>(reinterpret_cast<const uint2*>(down), wts, idx, ebase, eend,
-                                                            out);
+                                                            out, nullptr);
+}
+
+void moe_combine_shard_fp8(const __nv_bfloat16* down, const float* wts, const int* idx, int T, int ebase, int eend,
+                           uint8_t* codes, float* scale, cudaStream_t stream) {
+  combine_shard_kernel<false, true><<<T, kHidden / 4, 0, stream>>>(reinterpret_cast<const uint2*>(down), wts, idx,
+                                                                   ebase, eend, codes, scale);
 }
 
 void moe_combine_add_f16(const float* sum0, const __half* sum1, int T, __nv_bfloat16* out, cudaStream_t stream) {
   const int words = T * (kHidden / 4);
   combine_add_kernel<true><<<(words + 255) / 256, 256, 0, stream>>>(reinterpret_cast<const float4*>(sum0), sum1, words,
-                                                                    reinterpret_cast<uint2*>(out));
+                                                                    reinterpret_cast<uint2*>(out), nullptr);
 }
 
 void moe_combine_add_f32(const float* sum0, const float* sum1, int T, __nv_bfloat16* out, cudaStream_t stream) {
   const int words = T * (kHidden / 4);
   combine_add_kernel<false><<<(words + 255) / 256, 256, 0, stream>>>(reinterpret_cast<const float4*>(sum0), sum1, words,
-                                                                     reinterpret_cast<uint2*>(out));
+                                                                     reinterpret_cast<uint2*>(out), nullptr);
+}
+
+void moe_combine_add_fp8(const float* sum0, const uint8_t* codes, const float* scale, int T, __nv_bfloat16* out,
+                         cudaStream_t stream) {
+  const int words = T * (kHidden / 4);
+  combine_add_kernel<false, true><<<(words + 255) / 256, 256, 0, stream>>>(reinterpret_cast<const float4*>(sum0),
+                                                                           codes, words,
+                                                                           reinterpret_cast<uint2*>(out), scale);
 }
 
 }  // namespace oblinfer::kernels::prefill

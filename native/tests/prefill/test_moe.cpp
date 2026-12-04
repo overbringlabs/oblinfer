@@ -218,7 +218,8 @@ bool run(Rng& rng, int fmt, int T) {
 }
 
 // 64/64 compact return: the second shard's owned pairs (experts >= split) travel contiguously and are
-// scattered back by pair_dst. It must equal the full-row merge path, bit for bit.
+// scattered back by pair_dst. It must equal the full-row merge path, bit for bit. The shard partial-combine
+// arms (f32 / f16 / fp8) are checked against the exact slot-ordered combine here too.
 bool run_compact(Rng& rng, int fmt, int T) {
   std::printf("-- compact %s, T=%d\n", fmt == 0 ? "NVFP4" : "MXFP8", T);
   const int split = 5;  // experts [5, 10) play the second device's shard
@@ -317,6 +318,60 @@ bool run_compact(Rng& rng, int fmt, int T) {
   std::printf("%s shard combine f16: %zu/%zu diffs, %zu >4.0\n", p16 ? "PASS" : "FAIL", diff_f16,
               ref_o.size(), bad_f16);
   ok &= p32 && p16;
+
+  // FP8 rung (OBLINFER_HOP_RETURN=fp8): the shard partial sum returns as E4M3 codes + a per-row FP32 scale
+  // from a block-wide amax reduction (18 warps). Three checks:
+  // (1) block amax vs CPU amax: the kernel folds with the same __fadd_rn/__fmul_rn order as
+  //     moe_combine_shard_f32, so scale[t] == (amax > 0 ? amax * (1.f/448.f) : 1.f) is bit-exact against
+  //     the CPU amax of the downloaded f32 partial; any cross-warp reduce/broadcast bug breaks this first.
+  // (2) bounded E4M3 error. Derivation: row amax A = max_c |s|, code c8 = RN_e4m3(s * 448 / A); with
+  //     |v| = |448 s / A| <= 448, E4M3's 3 mantissa bits give ulp(v) = 2^(e-3) for v in [2^e, 2^(e+1)),
+  //     so a normal |v| >= 2^-6 rounds with |v - c8| <= ulp/2 <= |v| * 2^-4; subnormals have ulp = 2^-9,
+  //     |v - c8| <= 2^-10. Hence |v - c8| <= max(|v| * 2^-4, 2^-10) and after rescale by A/448:
+  //     |dq - s| <= max(|s| * 2^-4, A * 2^-10 / 448) per channel (mantissa class 2^-4 relative; the
+  //     per-row scale is what keeps the absolute floor at A * 2.2e-6, independent of |s|).
+  // (3) end-to-end bf16(sum0 + dq) vs the exact slot-ordered combine: the quant term <= A * 2^-4 plus
+  //     the BF16 rounding of both sides and the FP32 re-association of the split fold (2^-23 * sum|p|,
+  //     sum|p| <= ~40 here) -> bound A * 2^-4 + |ref| * 2^-8 + 2e-4.
+  const auto s1 = sum1_f32.download();
+  DeviceArray<uint8_t> codes(size_t(T) * H);
+  DeviceArray<float> hscale{size_t(T)};
+  DeviceArray<uint16_t> out_fp8(size_t(T) * H);
+  pk::moe_combine_shard_fp8(reinterpret_cast<const __nv_bfloat16*>(down_shard.get()), d_wts.get(), d_idx.get(),
+                            T, split, E, codes.get(), hscale.get(), nullptr);
+  pk::moe_combine_add_fp8(sum0.get(), codes.get(), hscale.get(), T, reinterpret_cast<__nv_bfloat16*>(out_fp8.get()),
+                          nullptr);
+  OBLINFER_TEST_CUDA(cudaDeviceSynchronize());
+  const auto got_codes = codes.download();
+  const auto got_scale = hscale.download();
+  const auto g_fp8 = out_fp8.download();
+  size_t bad_sc = 0, zero_rows = 0, bad_q = 0, bad_e2e = 0;
+  double worst_q = 0, worst_e2e = 0;
+  for (int t = 0; t < T; ++t) {
+    float A = 0.f;
+    for (int c = 0; c < H; ++c) A = std::max(A, std::fabs(s1[size_t(t) * H + c]));
+    const float sc_ref = A > 0.f ? A * (1.f / 448.f) : 1.f;
+    bad_sc += got_scale[t] != sc_ref;
+    zero_rows += A == 0.f;
+    const float inv = A > 0.f ? got_scale[t] : 0.f;
+    for (int c = 0; c < H; ++c) {
+      const float s = s1[size_t(t) * H + c];
+      const double err = std::fabs(double(e4m3_to_float(got_codes[size_t(t) * H + c])) * inv - double(s));
+      const double lim = std::max(std::fabs(double(s)) * 0.0625, double(A) * (1.0 / 448.0 / 1024.0)) + 1e-6;
+      if (err > lim) ++bad_q;
+      worst_q = std::max(worst_q, err / lim);
+      const double ref = bf16_val(ref_o[size_t(t) * H + c]);
+      const double e2e = std::fabs(bf16_val(g_fp8[size_t(t) * H + c]) - ref);
+      const double lim2 = double(A) * 0.0625 + std::fabs(ref) * (1.0 / 256.0) + 2e-4;
+      if (e2e > lim2) ++bad_e2e;
+      worst_e2e = std::max(worst_e2e, e2e / lim2);
+    }
+  }
+  const bool p8 = bad_sc == 0 && bad_q == 0 && bad_e2e == 0;
+  std::printf("%s shard combine fp8: %zu scale mismatches vs CPU amax (%zu zero rows exact), %zu quant-bound "
+              "fails (worst %.3f of bound), %zu e2e fails (worst %.3f of bound)\n",
+              p8 ? "PASS" : "FAIL", bad_sc, zero_rows, bad_q, worst_q, bad_e2e, worst_e2e);
+  ok &= p8;
   return ok;
 }
 
@@ -331,7 +386,11 @@ int main() {
   ok &= run(rng, 0, 9);
   ok &= run(rng, 0, 700);  // 64/128-row tiles (T > 512)
   ok &= run(rng, 1, 700);
+  ok &= run_compact(rng, 0, 9);
+  ok &= run_compact(rng, 1, 9);
   ok &= run_compact(rng, 0, 200);
+  ok &= run_compact(rng, 1, 200);
+  ok &= run_compact(rng, 0, 700);
   ok &= run_compact(rng, 1, 700);
 
   // Native sm_120a NVFP4 mxf4nvf4 pre-quantized wgemm vs BF16 wgemm RMS check (T=200)

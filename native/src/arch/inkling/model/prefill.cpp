@@ -35,7 +35,7 @@ namespace {
 
 constexpr int H = HIDDEN;
 
-// --kv-split: the second device's 3 full-attention KV heads and the proj columns of their query/rel/gate rows
+// --kv-split: the second device's 4 full-attention KV heads and the proj columns of their query/rel/gate rows
 constexpr int kVkHere = KV_HEADS - KV_SPLIT_SECOND_HEADS;  // 4
 constexpr int kVkThere = KV_SPLIT_SECOND_HEADS;            // 4
 constexpr int kVkQ = kVkThere * 3;                         // its 12 query heads
@@ -92,8 +92,10 @@ int hop_parts(int T) {
 // 64/64 hop return mode:
 //   f16   (default): GPU1 partial-combines its shard into FP16 [T, H] (14.16 MB @3072, 10-bit mantissa; 4x less wire)
 //   f32            : GPU1 partial-combines its shard into FP32 [T, H] (28.3 MB @3072; 2x less wire)
+//   fp8            : GPU1 partial-combines its shard into FP8 E4M3 codes [T, H] (7.08 MB @3072) + a [T] FP32
+//                    per-row amax/448 scale plane (12 kB) — half the f16 wire; lossy rung, own gate (WS-P5)
 //   exact          : return per-pair BF16 rows (56.6 MB compact or 113 MB full), slot-ordered combine on GPU0
-enum class HopReturn { F16, F32, Exact };
+enum class HopReturn { F16, F32, FP8, Exact };
 HopReturn hop_return_mode() {
   static const HopReturn mode = [] {
     if (const char* c = std::getenv("OBLINFER_HOP_COMPACT"); c && c[0] == '0') return HopReturn::Exact;
@@ -101,6 +103,7 @@ HopReturn hop_return_mode() {
       const std::string s(e);
       if (s == "exact" || s == "0") return HopReturn::Exact;
       if (s == "f32") return HopReturn::F32;
+      if (s == "fp8") return HopReturn::FP8;
       if (s == "f16") return HopReturn::F16;
     }
     return HopReturn::F16;
@@ -971,6 +974,8 @@ void Prefiller::expert_split_hop(const Experts& ex, int T, cudaStream_t stream) 
   //   f16 (default): GPU1 partial-combines its owned slots into FP16 [T, H] (14 MB @3072, 4x smaller than pairs),
   //                  GPU0 partial-combines its own into FP32 [T, H] while GPU1 copies back, then sums -> BF16.
   //   f32          : same with FP32 [T, H] (28 MB).
+  //   fp8          : same with FP8 E4M3 codes [T, H] + per-row scale [T] f32 (7 MB + 12 kB): plane layout is
+  //                  codes at the buffer base, scales at max_chunk * H (fits every return plane unchanged).
   //   exact        : returns per-pair BF16 rows (compact or full) and runs ordered slot combine on GPU0.
   if (second_ == nullptr) throw std::logic_error("expert_split_hop: this Prefiller has no second device");
   const int split = ex.split, there = EXPERTS - split;
@@ -1001,8 +1006,10 @@ void Prefiller::expert_split_hop(const Experts& ex, int T, cudaStream_t stream) 
   CUDA_CHECK(cudaEventRecord(hop_work_ready_, hop_copy_stream_));
 
   if (ret != HopReturn::Exact) {
-    const bool f16 = ret == HopReturn::F16;
-    const std::size_t rowb = std::size_t(H) * (f16 ? 2 : 4);
+    const bool f16 = ret == HopReturn::F16, fp8 = ret == HopReturn::FP8;
+    const std::size_t rowb = std::size_t(H) * (fp8 ? 1 : f16 ? 2 : 4);
+    // FP8 scale plane: fixed offset inside the C*H*4 return buffers (codes [0, C*H), scales [C*H, C*H + C*4))
+    const std::size_t sc_off = std::size_t(max_chunk_) * H;
     {
       const BindDevice bind(second_->device);
       __nv_bfloat16* x1 = static_cast<__nv_bfloat16*>(hop_hi_.buffers[0].p);
@@ -1038,7 +1045,10 @@ void Prefiller::expert_split_hop(const Experts& ex, int T, cudaStream_t stream) 
         pk::moe_gate_up(me1, x1, T, work1, act1, hop_stream_);
         pk::moe_down(me1, act1, T, work1, rows1, hop_stream_);
       }
-      if (f16) {
+      if (fp8) {
+        pk::moe_combine_shard_fp8(rows1, wts1, idx1, T, split, EXPERTS, static_cast<uint8_t*>(sum1),
+                                  reinterpret_cast<float*>(static_cast<char*>(sum1) + sc_off), hop_stream_);
+      } else if (f16) {
         pk::moe_combine_shard_f16(rows1, wts1, idx1, T, split, EXPERTS, static_cast<__half*>(sum1), hop_stream_);
       } else {
         pk::moe_combine_shard_f32(rows1, wts1, idx1, T, split, EXPERTS, static_cast<float*>(sum1), hop_stream_);
@@ -1050,6 +1060,9 @@ void Prefiller::expert_split_hop(const Experts& ex, int T, cudaStream_t stream) 
         if (rn == 0) continue;
         CUDA_CHECK(cudaMemcpyAsync(hostb + std::size_t(r0) * rowb, sum1b + std::size_t(r0) * rowb,
                                    std::size_t(rn) * rowb, cudaMemcpyDeviceToHost, hop_stream_));
+        if (fp8)  // the row-scale slice travels right behind it in the plane (same event covers both)
+          CUDA_CHECK(cudaMemcpyAsync(hostb + sc_off + std::size_t(r0) * 4, sum1b + sc_off + std::size_t(r0) * 4,
+                                     std::size_t(rn) * 4, cudaMemcpyDeviceToHost, hop_stream_));
         CUDA_CHECK(cudaEventRecord(hop_part_[p], hop_stream_));
       }
     }
@@ -1078,10 +1091,16 @@ void Prefiller::expert_split_hop(const Experts& ex, int T, cudaStream_t stream) 
       CUDA_CHECK(cudaStreamWaitEvent(hop_copy_stream_, hop_part_[p], 0));
       CUDA_CHECK(cudaMemcpyAsync(sum1_dst + std::size_t(r0) * rowb, hostb + std::size_t(r0) * rowb,
                                  std::size_t(rn) * rowb, cudaMemcpyHostToDevice, hop_copy_stream_));
+      if (fp8)
+        CUDA_CHECK(cudaMemcpyAsync(sum1_dst + sc_off + std::size_t(r0) * 4, hostb + sc_off + std::size_t(r0) * 4,
+                                   std::size_t(rn) * 4, cudaMemcpyHostToDevice, hop_copy_stream_));
     }
     CUDA_CHECK(cudaEventRecord(hop_work_ready_, hop_copy_stream_));
     CUDA_CHECK(cudaStreamWaitEvent(stream, hop_work_ready_, 0));
-    if (f16) {
+    if (fp8) {
+      pk::moe_combine_add_fp8(sum0, reinterpret_cast<const uint8_t*>(sum1_dst),
+                              reinterpret_cast<const float*>(sum1_dst + sc_off), T, moe_sum_, stream);
+    } else if (f16) {
       pk::moe_combine_add_f16(sum0, reinterpret_cast<const __half*>(sum1_dst), T, moe_sum_, stream);
     } else {
       pk::moe_combine_add_f32(sum0, reinterpret_cast<const float*>(sum1_dst), T, moe_sum_, stream);
