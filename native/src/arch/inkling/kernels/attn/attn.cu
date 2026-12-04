@@ -1418,6 +1418,12 @@ int ks_env() {
 // (B waits for A's grid either way) but less bandwidth-efficient — the timed sweep prices it, so the
 // AUTO choice stays under this ceiling; DecodeArgs::ks (tests) may force past it. Perf tuning and
 // logging only, never a correctness gate. The KS = 1 path keeps the cluster and is untouched.
+// Arm coupling: the budget is measured on the KS = 2 instantiation and applied to every KS arm, valid
+// only while the arms stay register/smem identical (the ptxas gate prints KS = 2 and KS = 4 side by
+// side); a divergent arm must be probed as itself, not through this one.
+// B's blocks are NOT in this budget: B is head_count zero-smem blocks that PDL starts during A's tail,
+// so a device exactly at CS * KS * head_count == slots runs B in the wave A is draining (the timed
+// sweep pays for that, the probe does not model it).
 template <int M, bool F8>
 int probe_ks(int heads) {
     int dev = 0, sms = 0, per_sm = 0;
@@ -1449,12 +1455,14 @@ int probe_ks_m(int M, int heads) {
     }
 }
 
-// cached per (device, M, F8, head slice); probed once per (M, F8) at first use, one summary line once
-// per process (the bench log records the operating point)
+// cached per (device, M, F8, head slice); probed once per (M, F8) at first use, one summary line per
+// (device, head slice) profile of the process (the bench log records the operating point of every
+// slice that runs, not just the first one observed: the ceiling is a function of BOTH the device and
+// the head count, and a --kv-split launch sees heads = 4 where a single-device one sees 8)
 int ks_probe_ceil(int M, bool f8, int heads) {
     static std::mutex mu;
     static std::array<int, size_t(kMaxKernelDevices) * MAXM * 2 * HKV + HKV> tab{};
-    static bool printed = false;
+    static std::array<bool, size_t(kMaxKernelDevices) * (HKV + 1)> printed{};
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= kMaxKernelDevices) {
         (void)cudaGetLastError();
@@ -1467,20 +1475,23 @@ int ks_probe_ceil(int M, bool f8, int heads) {
     int& slot = at(M, f8);
     if (slot == 0) {
         slot = f8 ? probe_ks_m<true>(M, heads) : probe_ks_m<false>(M, heads);
-        if (!printed) {
-            printed = true;
-            std::fprintf(stderr, "attn: OBLINFER_ATTN_KS=%d, single-wave ceiling (dev %d, heads %d): fp8",
-                         ks_env(), dev, heads);
+        bool& done = printed[size_t(dev) * (HKV + 1) + size_t(heads)];
+        if (!done) {
+            done = true;
+            // every M reads "ceiling>KS_eff": KS_eff is what the AUTO path launches, min(env, ceiling)
+            const int env = ks_env();
+            std::fprintf(stderr, "attn: OBLINFER_ATTN_KS=%d, single-wave ceiling>KS_eff (dev %d, heads %d): fp8",
+                         env, dev, heads);
             for (int m = 1; m <= MAXM; ++m) {
                 int& s = at(m, true);
                 if (s == 0) s = probe_ks_m<true>(m, heads);
-                std::fprintf(stderr, " %d", s);
+                std::fprintf(stderr, " %d>%d", s, s < env ? s : env);
             }
             std::fprintf(stderr, " | bf16");
             for (int m = 1; m <= MAXM; ++m) {
                 int& s = at(m, false);
                 if (s == 0) s = probe_ks_m<false>(m, heads);
-                std::fprintf(stderr, " %d", s);
+                std::fprintf(stderr, " %d>%d", s, s < env ? s : env);
             }
             std::fprintf(stderr, "\n");
         }

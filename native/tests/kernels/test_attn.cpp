@@ -4,10 +4,11 @@
 // 9000 (log scaling active) with BF16 and FP8 (E4M3) caches, plus every FP8 verify width M = 2..8 at
 // p0 = 4637 (a partial last 64-key tile). Checks the output, the new cache rows, ring positions and conv
 // states; full layers also rerun with random bytes in the rows at and after p0 + M (stale speculative
-// rows) and require identical output bits. The WS-T1 key-split matrix adds FULL layers at M = 1/4/8 x
-// BF16/FP8 x p0 = 3000/9000 x forced KS = 1/2/4 (identical inputs per arm, flips vs the KS = 1 baseline
-// bounded), sliding layers with KS forced (must clamp to the cluster path), and A -> B CUDA-graph
-// capture/replay cases through the PDL chain. Synthetic layer parameters; caches of 10016 rows.
+// rows) and require identical output bits. The WS-T1 key-split matrix adds FULL layers at every verify
+// width M = 1..8 x BF16/FP8 x p0 = 3000/9000 x forced KS = 1/2/4 (identical inputs per arm, flips vs
+// the KS = 1 baseline bounded), sliding layers with KS forced (must clamp to the cluster path: partial,
+// wrapped, and the widest stale ring), and A -> B CUDA-graph capture/replay cases through the PDL
+// chain. Synthetic layer parameters; caches of 10016 rows.
 // Ported model note: KS = 1 must stay bit-identical to the shipped kernel (kernels_bitlock covers the
 // default path; here the oracle tolerances cover all arms).
 #include "kernels/oracle.h"
@@ -394,12 +395,12 @@ int main() {
     ok &= run(rng, c);
   }
   // ---- WS-T1 key-split matrix: FULL layers, both cache dtypes, short (3000) and long (9000) depth,
-  // M = 1/4/8, forced KS = 1 (cluster), 2 and 4 (flat grid + reduce kernel). Identical inputs per arm
+  // every verify width M = 1..8, forced KS = 1 (cluster), 2 and 4 (flat grid + reduce kernel). Identical inputs per arm
   // (fixed seed per dtype/depth/M, the Rng is local to the arm loop) so the KS > 1 flips against the
   // KS = 1 baseline measure FP32 re-association only; the bound is the near-tie class, not parity.
   for (bool fp8 : {false, true})
     for (int p0 : {3000, 9000})
-      for (int M : {1, 4, 8}) {
+      for (int M = 1; M <= 8; ++M) {
         std::vector<__nv_bfloat16> base;
         for (int ks : {1, 2, 4}) {
           Case c;
@@ -432,6 +433,15 @@ int main() {
         c.name = std::string("sliding ") + kind + " M=" + std::to_string(M) + " ks-forced " + std::to_string(ks);
         ok &= run(rng, c);
       }
+  // one extra forced-KS sliding case: the STALE ring (rejected speculative entries ahead of p0) at the
+  // widest verify width, where the M > 1 kpos counter path is live and a forced arm must still clamp
+  {
+    Case c;
+    c.full = false, c.fp8 = false, c.M = 8, c.ks = 4;
+    c.kpos = ring("stale", c.p0);
+    c.name = "sliding stale M=8 ks-forced 4";
+    ok &= run(rng, c);
+  }
   // A -> B capture / replay through the PDL chain (graph-capturable contract at KS > 1)
   for (const std::pair<int, int>& g : {std::pair<int, int>{1, 2}, {4, 2}, {1, 4}}) {
     Case c;
