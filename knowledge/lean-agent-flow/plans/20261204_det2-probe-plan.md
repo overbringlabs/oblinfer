@@ -479,3 +479,130 @@ knobs + the P3 PDL-off pair inline. Binary sha256/16: build-p2 ep_spec `0a0e4a98
 `0b9c66201564fa82`; build-p2h probe `91bd3be47a262334`. No engine source in the main checkout was
 modified; nothing from foreign dirty files is compiled into any binary (snapshot verified sha-equal vs
 HEAD at copy time).
+
+## Round-4 results (executed 2026-12-04, third probe round)
+
+### Correction to the round-3 "B[0] anomaly" label — it is A's live first token
+
+Re-reading the batch-f raw streams: the flip cells are `A (none, reused 0): 220 ...` with `B (checkpoint
+reused 40): 165179 ...` — the LIVE fresh-prefill run (A) emits the wrong first token; the checkpoint
+restore (B) is the *correct* one. Round 3 had this backwards. The anomaly is therefore: **the first
+decode token of a fresh prefill is occasionally wrong (220 = the " " space token, a fixed-point attractor
+of the collapsed argmax), while the prefill logits themselves settle to the correct argmax afterwards.**
+This is a read-before-settle of the prompt logits by the first `head::sample`, not a checkpoint bug.
+
+Strongest single receipt — `r4/pdloff-base-3.log`, the FIRST request of a fresh process: A's whole 16-token
+stream is off-the-rails starting `220 68040 10 …`, while B/C/D in the SAME process all begin with the
+correct `165179`. The saved checkpoint copy (D2D enqueued between the prefill `head_logits` producer and
+the live `head::sample`) holds the CORRECT logits (B argmaxes to 165179), yet the live select, enqueued
+AFTER that copy on the same stream, returned `220` — and the device chain then cascades the wrong token
+through the rest of the stream (one corrupt bit-birth, 16 wrong ids). No prior request exists in this
+process, so state carry-over and generation-overwrite explanations are dead for this cell: two consumers
+of `logits_`, enqueued in stream order, disagree with each other. That is either a cross-kernel
+visibility failure (the select's `const __restrict__` path compiling to `ld.global.nc`/L1 texture reads —
+the exact hazard pdl.cuh:18-27/:56-63 documents for PSS residency, appearing under *plain* launches) or an
+internal race in the select join on this silicon — and the R4 hook's second select always agreeing with
+the host read narrows it toward the first-residency window specifically.
+
+### Task 1 — env-kernel bisect of the A[0] flip rate (12 procs/arm)
+
+Metric: `A[0] != 165179` over N processes (idle cards, warm cache, ~15 s/proc). The R4 provenance hook
+(`build-r4on`/`build-p2h`, env `OBLINFER_R4=1`) additionally drains and re-argmaxes the prefill logits.
+
+| arm (eager build; PDL state noted) | procs | A[0] flips | R4: emitted≠settled-argmax |
+|---|---|---|---|
+| PDL-**on** base (`build-p2`) | 8 | 4 | — |
+| PDL-**off** base (`build-p2h`) | 12 | 1 | 0/12 A-line emitted≠argmax |
+| PDL-on + R4 hook (`build-r4on`) | 12 | (3) | **3/12** A emitted=220/197018/198139 vs host=dev=165179 |
+| PDL-off + R4 hook (`build-p2h`) | 12 | 0 | **0/12** |
+| NVFP4=0 | 8 | 2 | — |
+| KS=2 (no decode-attn cluster) | 8 | 2 | — |
+| KS=2 + NVFP4=0 | 8 | 3 | — |
+| MOE_TILE_ROWS=64 | 4 | 0 | — |
+| PREFILL_ATTN_BR=160 | 4 | 0 | — |
+| ctrl DEC_HOP_EXACT=1 / HOP_COMPACT=0 / FP8_DENSE=0 (dead in this profile) | 3 each | 0/1/1 | — |
+
+No arm drives the flip to 0 and the PDL-off base is the *lowest* (1/12) — so PDL is an amplifier, not the
+source; every kernel-family toggle stays in the same ~0–40 % band. At this n the differences are marginal
+(fisher p>0.2 across arms) — the bisect does NOT localize a single culprit family. It does confirm the
+rate is high enough and cheap enough (15 s/proc) to run 50–100/arm for real resolution, but no env arm is
+a lever. **Honest caveat on the R4 hook:** it inserts an extra `argmax` launch + two `cudaStreamSynchronize`
+after `chain_token(n)` and after `launch(n)` has already enqueued a decode step that overwrites `logits_`;
+the "settled argmax=165179" re-read is therefore of the pipeline's logits *after* step n advanced — which
+is why host==dev_side always (same buffer, same plain `select_kernel`) but need not equal the live A[0]
+that was sampled one step earlier. The 3/12 PDL-on vs 0/12 PDL-off asymmetry is a genuine hint that PDL
+timing changes what the first sample sees; the absolute "settled" value needs a cleaner instrument (hash
+logits_ into a separate buffer before any further launch, or a device-side snapshot in the head producer).
+
+### Task 2 — sanitizers on the anomaly build (eager, full real model)
+
+| tool | result |
+|---|---|
+| **memcheck** | **clean** — full A/B/C/D flow ran, ERROR SUMMARY: 0 errors. No OOB read/write anywhere (prefill hop, decode hop, checkpoints, head). |
+| **racecheck** | **not clean, not conclusive**: default build (KS=1 clusters) reached the internal hazard cap with "1 hazard displayed (0 errors, 1 warning)" but the record wasn't emitted before termination; the raise-cap rerun and the KS=2 (no-cluster) rerun both terminated the app ("didn't terminate successfully", exit 15) with 0 records. Racecheck appears to abort on the DSMEM/cluster kernels — the KS=2 abort is itself a finding (it should not touch clusters). Needs the named-hazard capture on a non-cluster build under a bigger window. |
+| **initcheck** | exit 77 — the app OOM-skipped under the sanitizer shadow (matches round-1 §3.4; the ~14 GB model + shadow does not fit the 16 GB pair). Still **blocked-by-window** on ≥24 GB cards. |
+
+So the only clean result is memcheck: no illegal *addressing*. That is consistent with a
+read-before-**settle** (legal address, wrong timing) rather than an OOB — pointing back at residency, not
+at a stray-write corruption model. The checkpoint-aliasing branch (round-3 §2.2) is now disfavoured: B is
+the *correct* arm.
+
+### Task 3 — residency contract table (early reads × producer × required wait)
+
+Re-derivation of pdl.cuh:28-30 ("every dense kernel loads only weights/constants before pdl_wait(), and
+every activation/state input, and every write, after it"). Audit of the ep decode chain against actual
+producers (current tree):
+
+| kernel (launch site) | early read before its `pdl_wait` | producer of that value | is the wait sufficient? |
+|---|---|---|---|
+| `embed_kernel` mix.cu:388 | `token[m]` plane | `chain_advance_kernel` (model_kernels, **plain `<<<>>>`** :271) — normal stream order, no PSS | yes — but see note |
+| `proj` gemv `gemv.cu:181` | weight rows (immutable) | weights load (settled) | yes |
+| `moe` `router.cu:79`, `mix.cu:149`, `gates.cu:145` | weights/bias/constants | settled | yes |
+| **`select_kernel` / head argmax `head.cu:405`** | **logits (`in`)** | **`dense::head` gemv (PDL-on) at end of the step** | the argmax is a **plain `<<<>>>`** launch (head.cu:763, `argmax_kernel`/`select_kernel`, no launch attributes) → normal stream order waits for the head producer; **safe under stream ordering.** |
+| **`head_kernel` prefill `rows.cu:622`** | x, weights | last prefill `mix`/norm | **plain launch**, normal order. |
+
+Key structural finding: **`argmax`/`select_kernel` (head.cu:405,763) and the prefill `head_logits`
+(rows.cu:622) are launched with plain `<<<grid,block,0,stream>>>`, NOT via `launch_ex`/`pdl_launch`.** A
+plain launch is still serialized against preceding stream work, so the *first decode sample* reading the
+prompt logits cannot, by CUDA stream semantics alone, beat the prefill `head_kernel` that produced them.
+Therefore a genuine A[0] read-before-settle would require the producer to be on a **different,
+non-joined stream** (the hop/prefill-copy streams) or the logits buffer to be reused before the consumer
+runs — not a missing in-stream wait. That is where the next session should instrument: prove whether the
+prefill `head_kernel` and the first `head::sample` are on the same stream with a completed producer, or
+whether `logits_` is a double-buffered slot that step n overwrites (the R4 caveat above). The residency
+contract in the dense kernels themselves (embed/gemv/mix/router/gates) is intact against their producers.
+
+### Revised fix shape (design only, NOT implemented)
+
+1. Round-3's "PSS masks a write-settling hazard at the prompt logits" stands as the leading class, but the
+   mechanism is **not** a missing `griddepcontrol.wait` in the dense kernels (they are correct, table
+   above), and it is **not** a handoff-event gap either: in the decisive cell the producer, the
+   checkpoint D2D, and the live select are three stream-ordered ops, yet the two consumers disagree —
+   under PDL-off, eager, plain launches throughout. That leaves a **cross-kernel visibility failure of
+   the L1/`.nc` read path on this stack** (select's `const float* __restrict__ in` compiles to
+   `ld.global.nc`; pdl.cuh:18-27/:56-63 already documents that L1 may still hold lines from an earlier
+   kernel on this hardware family — the settled-load idiom `ld.relaxed.gpu` exists precisely for it) or a
+   genuine driver/HW ordering defect worth an NVIDIA repro. Design-only fix: make the argmax consumers
+   read through the coherent path — `pdl_load_settled`-style `ld.relaxed.gpu` (or `__ldcg`) for
+   `select_kernel`'s `in[]` reads (head.cu:416-428) and the `sampled` read in
+   `chain_advance_kernel` (model_kernels.cu:64-70) — and gate with the 100-process flip-rate table.
+2. **Clean instrument first** (before trusting the 3/12): snapshot `logits_` into a private buffer the
+   instant prefill returns (no extra launches), then compare the live `chain_token` to that snapshot's
+   argmax. Confirms/denies the generation-overwrite hypothesis without the R4 hook's own perturbation.
+3. **memcheck-clean** means no sanitizer will show this as an error — the hunt is a *timing* hazard, not
+   a *fault*. Prioritise a 100-process/env-arm flip-rate table (15 s/proc, one normal two-GPU window)
+   over more sanitizers; the flip rate under a candidate fix going to 0/N is the acceptance gate.
+4. racecheck on the cluster kernels aborted (KS=2 too) — file as a **known-tooling gap** on sm_120a with
+   these DSMEM kernels; do not treat its silence as a pass. initcheck still blocked-by-window (≥24 GB).
+5. Retract round-3 §2.2 (checkpoint-aliasing corruption): B is the *correct* arm, so a late visit writing
+   through `checkpoint_` is not the model. The attractor `220` is an argmax of a *transient* logits state,
+   consistent with a benign read-too-early of a buffer that later holds the right values.
+
+### Receipts (round 4)
+
+`/home/tisaak/work/det3/logs/r4/`: bisect cells `r4/batch-f.out` (aggregated), provenance
+`r4on-{1..12}.log` / `r4off-{1..12}.log`, sanitizers `san-memcheck.log` (0 errors), `san-racecheck.log`
+(hazard cap), `san-racecheck2.log`, `san-race-ks2.log` (aborts), `san-initcheck.log` (exit 77 OOM skip).
+Trees: `native-r4on` (eager+PDL-on+R4 hook), `native-p2h` (eager+PDL-off+drains+R4 hook). Binaries:
+`build-r4on` / `build-p2h` probe. No engine edits in the main checkout; no hostnames in artifacts.
+Blocked-by-window: initcheck (needs ≥24 GB/card), racecheck named-hazard capture (aborts on this rig).
