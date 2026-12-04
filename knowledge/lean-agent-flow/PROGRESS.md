@@ -86,6 +86,31 @@ get here".
 
 ## Last completed
 
+- 2026-12-04: `qwen38` **real-model quality gate LANDED + MTP-FP8 boot bug FIXED + embed-FP8 arm
+  built** (agent vision-impl, D-20261204-04 L1/L2/L3, commit 965ca65). `model_qwen38_prefill_quality`
+  ports inkling's `test_prefill_quality` metrics (PPL/KL/top1/top5, NLL per checkpoint) onto q38's
+  production path: 16 independent prefill checkpoints (512..8192) + 262k-style prefill + 256
+  teacher-forced steps, full-vocab logits read from the live batch row (default decode routes
+  `step()` through `step_batch(n=1)` — `step_logits` is stale there; found by the harness's own
+  argmax-vs-next self-verify). Harness finding: **self-generated ids corpora are insensitive**
+  (nll~0 everywhere — the session corpus passed everything trivially); the gate runs prose through
+  the snapshot tokenizer (`QWEN38_QUAL_TEXT`). Zero-delta proof on supra vs the saved golden:
+  **KL 0.0000, top1 100%, top5 100%** both sections, deterministic.
+  **BUG (first real use of the flag):** `QWEN38_MTP_FP8=1` could never boot — the uploader's
+  conversion ran only for Input-split planes (fc/o/down) while q/k/v/gate/up are Output-split, so
+  the decoder died on "weight without its FP8 scale". Moved to an axis-agnostic dispatch (the
+  span-d source formula `stage + r*row_bytes + d*width` is identical for both axes).
+  **L2:** `QWEN38_EMBED_FP8=1` — replicated embed table re-encoded to packed e4m3 + per-tensor
+  scale, dequantizing gather kernels, all 8 lookup sites behind `Decoder::embed_row/_dev/_rows`
+  wrappers. Builds clean (serve + every q38 test target), host gates 3/3.
+  **Capacity corrections (measured, in D-20261204-04):** both arms keep the BF16-sized slot (the
+  documented MTP technical debt) — arenas stay 11226+11226 MiB, so the "+1.0/+0.19 GiB/card" was
+  wrong; the VRAM win needs a placement slot-shrink, and composes with T-20261204-10 step 1
+  (vocab-split embed, agent qwen38-ctx-step01, live claim on the same files in its own tree).
+  Pending: the three-arm GPU battery (zero-delta recheck + MTP-FP8 + embed-FP8 vs the saved supra
+  golden) is queued through `/tmp/q38-gate-waiter.sh` (seat-aware, honors `supra-gpu.lock`) — the
+  user's llama-swap seats hold both rigs' cards; the q38 ctest battery follows at the join.
+
 - 2026-12-04: `qwen38` **`QWEN38_CHUNK_MODE` DEFAULT FLIPPED TO FAST — the 13% pp gap is reversed, not
   just closed** (agent qwen38-pp-and-ctx, D-20261204-06 supersedes D-20261130-01; Isaak: "close the
   13% pp gap"). `chunk.cu` fallback `return 1` → `return 4`; `F16`/`MMA` are now explicit opt-outs.
