@@ -430,7 +430,7 @@ bool Decoder::step_chunk(const int* ids, int n, int pos, int* next, std::string*
     for (int d = 0; d < 2; ++d) {
       use(d);
       chk(cudaMemcpyAsync(chunk_[d].ids, ids_in, n * sizeof(int), cudaMemcpyHostToDevice, stream(d)), "chunk ids");
-      chk(kernels::embedding_rows(embed_[d], chunk_[d].ids, chunk_[d].x, n, S::HIDDEN, stream(d)), "chunk embed");
+      chk(embed_rows(d, chunk_[d].ids, chunk_[d].x, n, stream(d)), "chunk embed");
     }
     chunk_inject_vision(n);  // no-op on text chunks
 

@@ -119,6 +119,10 @@ cudaError_t rms_norm_rows(const float* x, const float* weight, float* y, int row
 cudaError_t embedding_rows(const __nv_bfloat16* table, const int* row_ids, float* x, int rows, int width,
                            cudaStream_t stream);
 
+// FP8-storage variant (QWEN38_EMBED_FP8=1): packed e4m3 table + per-tensor scale.
+cudaError_t embedding_rows_fp8(const std::uint8_t* table, float scale, const int* row_ids, float* x, int rows,
+                               int width, cudaStream_t stream);
+
 // index[t] = argmax(x[t, 0..width)), ties to the lower index, as dense::argmax.
 // `val` is a qwen38 addition (the pack copy): the tensor-parallel chain head argmaxes each card's vocab
 // half and merges the pair on the host, so it needs the max VALUE per row beside the index. Null = skip.

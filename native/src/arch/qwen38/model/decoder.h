@@ -272,6 +272,11 @@ class Decoder {
   // (uploader.cpp). `local_input` leaves the input base alone for the fc, whose per-span half is the
   // whole input — it is already this span's share, so no span_begin offset applies.
   void mtp_gemv(int d, const TpMatmul& m, const float* x, float* y, int rows, bool local_input = false);
+  // One embedding lookup, format-selected at init by QWEN38_EMBED_FP8 (the uploader converts the
+  // plane and writes the scale scalar; both must agree or the row reads garbage).
+  cudaError_t embed_row(int d, int row, float* out, cudaStream_t st) const;
+  cudaError_t embed_row_dev(int d, const int* row_dev, float* out, cudaStream_t st) const;
+  cudaError_t embed_rows(int d, const int* ids, float* x, int n, cudaStream_t st) const;
 
   // The per-card phase units both drivers share: the eager layer functions run each phase for d=0
   // then d=1 (the Phase-1/2/3 sequence, unchanged), and the capture pass runs the same units for one
@@ -421,6 +426,8 @@ class Decoder {
   TpMtp mtp_;
   HeadMatmul head_;
   const __nv_bfloat16* embed_[2] = {nullptr, nullptr};
+  const std::uint8_t* embed8_[2] = {nullptr, nullptr};  // QWEN38_EMBED_FP8=1: the packed e4m3 table
+  float embed_scale_ = 1.0f;                            // its per-tensor scale, from the arena scalars
   const float* final_norm_[2] = {nullptr, nullptr};
   Acts acts_[2];
   ExchangeRing ring_;
@@ -430,6 +437,7 @@ class Decoder {
   bool step_trace_ = false;  // QWEN38_STEP_TRACE=1: per-layer progress and a per-layer drain
   bool nocoll_ = false;      // QWEN38_NOCOLL=1: rounds become no-ops (wrong math, isolates faults)
   bool mtp_fp8_ = false;     // QWEN38_MTP_FP8=1: the MTP matrices were stored e4m3 by the uploader
+  bool embed_fp8_ = false;   // QWEN38_EMBED_FP8=1: the embedding table was stored e4m3 by the uploader
   bool gdn_split_ = false;   // per-card GDN head halves (plans/20261202_gdn-head-split.md). Set in init()
                              // from placement.gdn_split_enabled() — DEFAULT ON, QWEN38_GDN_SPLIT=0 opts out
                              // (D-20261204-03). MUST agree with the uploader's read of the same function;

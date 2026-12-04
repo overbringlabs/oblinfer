@@ -433,6 +433,24 @@ __global__ __launch_bounds__(kThreads) void embedding_rows_kernel(const __nv_bfl
   x[std::size_t(t) * width + i] = __bfloat162float(table[std::size_t(row_ids[t]) * width + i]);
 }
 
+// e4m3fn decode, the same arithmetic kernels/quant/gemv.cu uses for the fp8 planes.
+__device__ __forceinline__ float embed_e4m3_to_float(std::uint8_t code) {
+  const int sign = (code >> 7) & 1;
+  const int exp = (code >> 3) & 0xF;
+  const int mant = code & 0x7;
+  if (exp == 0xF && mant == 0x7) return 0.0f;
+  const float value = exp == 0 ? ldexpf(float(mant), -9) : ldexpf(1.0f + float(mant) / 8.0f, exp - 7);
+  return sign ? -value : value;
+}
+
+__global__ __launch_bounds__(kThreads) void embedding_rows_fp8_kernel(const std::uint8_t* table, float scale,
+                                                                      const int* row_ids, float* x, int width) {
+  const int t = blockIdx.y;
+  const int i = blockIdx.x * kThreads + threadIdx.x;
+  if (i >= width) return;
+  x[std::size_t(t) * width + i] = scale * embed_e4m3_to_float(table[std::size_t(row_ids[t]) * width + i]);
+}
+
 __global__ __launch_bounds__(kThreads) void argmax_rows_kernel(const float* x, int width, int* index,
                                                                float* val) {
   const int t = blockIdx.x;
@@ -608,6 +626,14 @@ cudaError_t embedding_rows(const __nv_bfloat16* table, const int* row_ids, float
   if (!table || !row_ids || !x || rows < 1 || rows > 512 || width <= 0) return cudaErrorInvalidValue;
   const dim3 grid((width + kThreads - 1) / kThreads, rows);
   embedding_rows_kernel<<<grid, kThreads, 0, stream>>>(table, row_ids, x, width);
+  return cudaGetLastError();
+}
+
+cudaError_t embedding_rows_fp8(const std::uint8_t* table, float scale, const int* row_ids, float* x, int rows,
+                               int width, cudaStream_t stream) {
+  if (!table || !row_ids || !x || rows < 1 || rows > 512 || width <= 0) return cudaErrorInvalidValue;
+  const dim3 grid((width + kThreads - 1) / kThreads, rows);
+  embedding_rows_fp8_kernel<<<grid, kThreads, 0, stream>>>(table, scale, row_ids, x, width);
   return cudaGetLastError();
 }
 

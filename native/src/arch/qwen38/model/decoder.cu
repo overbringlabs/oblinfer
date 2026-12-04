@@ -244,6 +244,19 @@ bool Decoder::init(const TextArena& arena, int max_pos, std::string* error) {
       if (!e || !f) throw StepError("model area: embedding or final norm missing");
       embed_[d] = reinterpret_cast<const __nv_bfloat16*>(
           static_cast<const std::byte*>(arena.spans[d].device) + e->span_offset[d]);
+      embed8_[d] = reinterpret_cast<const std::uint8_t*>(
+          static_cast<const std::byte*>(arena.spans[d].device) + e->span_offset[d]);
+    }
+    embed_fp8_ = [] {
+      const char* v = std::getenv("QWEN38_EMBED_FP8");
+      return v != nullptr && std::string(v) == "1";
+    }();
+    if (embed_fp8_) {
+      const TensorSlot* e = find_slot(model, Projection::EmbedTokens, Artifact::Weight);
+      const std::string key = e->source.substr(0, e->source.rfind('.')) + ".weight_scale";
+      const auto it = arena.scalars.find(key);
+      if (it == arena.scalars.end()) throw StepError("embed fp8: " + e->source + " converted without its scale");
+      embed_scale_ = it->second;
     }
     final_norm_[0] = f32_on(model, "model.language_model.norm", Projection::FinalNorm, true, 0, error);
     final_norm_[1] = f32_on(model, "model.language_model.norm", Projection::FinalNorm, true, 1, error);
@@ -518,6 +531,21 @@ void Decoder::mtp_gemv(int d, const TpMatmul& m, const float* x, float* y, int r
   }
   check(dense::gemv_bf16(reinterpret_cast<const __nv_bfloat16*>(m.w[d]), xs, y, rows, m.span_cols, st),
         "mtp bf16 gemv");
+}
+
+cudaError_t Decoder::embed_row(int d, int row, float* out, cudaStream_t st) const {
+  if (embed_fp8_) return embedding_row_fp8(embed8_[d], embed_scale_, row, out, S::HIDDEN, st);
+  return dense::embedding_row(embed_[d], row, out, S::HIDDEN, st);
+}
+
+cudaError_t Decoder::embed_row_dev(int d, const int* row_dev, float* out, cudaStream_t st) const {
+  if (embed_fp8_) return embedding_row_dev_fp8(embed8_[d], embed_scale_, row_dev, out, S::HIDDEN, st);
+  return embedding_row_dev(embed_[d], row_dev, out, S::HIDDEN, st);
+}
+
+cudaError_t Decoder::embed_rows(int d, const int* ids, float* x, int n, cudaStream_t st) const {
+  if (embed_fp8_) return kernels::embedding_rows_fp8(embed8_[d], embed_scale_, ids, x, n, S::HIDDEN, st);
+  return kernels::embedding_rows(embed_[d], ids, x, n, S::HIDDEN, st);
 }
 
 // One exchange round on card d's stream: publish the partial, add the peer's into the same block.
@@ -921,7 +949,7 @@ void Decoder::head_card(int d, int pos) {
 void Decoder::body(int token, int pos) {
   for (int d = 0; d < 2; ++d) {
     use(d);
-    check(dense::embedding_row(embed_[d], token, acts_[d].x, S::HIDDEN, stream(d)), "embedding");
+    check(embed_row(d, token, acts_[d].x, stream(d)), "embedding");
   }
   if (step_trace_) {
     float ev[3];
@@ -985,7 +1013,7 @@ void Decoder::enqueue_graph_card(int d, int pos, GraphCapture* cap) {
   capturing_ = true;
   cap_rounds_ = 0;
   const Acts& a = acts_[d];
-  check(embedding_row_dev(embed_[d], token_dev_[d], a.x, S::HIDDEN, stream(d)), "graph embedding");
+  check(embed_row_dev(d, token_dev_[d], a.x, stream(d)), "graph embedding");
   for (int l = 0; l < S::LAYERS; ++l) {
     norm_in_card(d, l);
     if (is_full_layer(l)) {
@@ -1296,7 +1324,7 @@ void Decoder::enqueue_batch_card(int d, int n, int pos, int splits, bool use_mma
           "bg fused round+add+norm");
   };
 
-  check(kernels::embedding_rows(embed_[d], b.ids, b.x, n, S::HIDDEN, st), "bg embed");
+  check(embed_rows(d, b.ids, b.x, n, st), "bg embed");
   if (fused_ring) {
     check(kernels::rms_norm_rows(b.x, layers_[0].input_norm[d], b.h, n, S::HIDDEN, EPS, st), "bg input norm 0");
   }
@@ -1618,7 +1646,7 @@ bool Decoder::step_batch(const int* ids, int n, int pos, int* next, std::string*
       use(d);
       check(cudaMemcpyAsync(batch_[d].ids, ids, n * sizeof(int), cudaMemcpyHostToDevice, stream(d)),
             "ids stage");
-      check(kernels::embedding_rows(embed_[d], batch_[d].ids, batch_[d].x, n, S::HIDDEN, stream(d)),
+      check(embed_rows(d, batch_[d].ids, batch_[d].x, n, stream(d)),
             "batch embed");
       if (fused_ring) {
         check(kernels::rms_norm_rows(batch_[d].x, layers_[0].input_norm[d], batch_[d].h, n, S::HIDDEN, EPS,

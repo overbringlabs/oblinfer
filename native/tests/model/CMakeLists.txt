@@ -308,6 +308,15 @@ oblinfer_add_test(NAME model_qwen38_chunk_audit SOURCES test_qwen38_chunk_audit.
        oblinfer_core oblinfer_kernels_gdn oblinfer_kernels_quant oblinfer_kernels_dense_ops CUDA::cudart
   GPU MODEL TIMEOUT 3600)
 
+# D-20261204-04 L1: the ported real-model quality gate (PPL/KL/top1/top5 vs a saved reference arm).
+# Not a ctest by default: it needs QWEN38_QUAL_IDS + a saved reference bin; run it explicitly.
+add_executable(model_qwen38_prefill_quality test_qwen38_prefill_quality.cpp)
+target_link_libraries(model_qwen38_prefill_quality PRIVATE
+  qwen38_decoder qwen38_prefill qwen38_batch qwen38_uploader qwen38_collective qwen38_attn qwen38_placement qwen38_names
+  oblinfer_core oblinfer_kernels_gdn oblinfer_kernels_quant oblinfer_kernels_dense_ops oblinfer_text CUDA::cudart)
+target_include_directories(model_qwen38_prefill_quality PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/..)
+set_target_properties(model_qwen38_prefill_quality PROPERTIES FOLDER tests/model)
+
 # Item-5 acceptance probe (M5/R4): teacher-forced divergence counts + rates across scalar step(),
 # step_batch(n=1), and step_batch(n=4) verify windows — decides whether path unification is plumbing
 # or numerics work. Sequential triple load.

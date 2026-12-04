@@ -21,6 +21,30 @@ __global__ void embedding_row_dev_kernel(const __nv_bfloat16* table, const int* 
   out[i] = __bfloat162float(table[std::size_t(row[0]) * n + i]);
 }
 
+// e4m3fn decode, the same arithmetic kernels/quant/gemv.cu uses for the fp8 planes (bias 7,
+// subnormal mant * 2^-9, the NaN code decodes to 0).
+__device__ __forceinline__ float embed_e4m3_to_float(std::uint8_t code) {
+  const int sign = (code >> 7) & 1;
+  const int exp = (code >> 3) & 0xF;
+  const int mant = code & 0x7;
+  if (exp == 0xF && mant == 0x7) return 0.0f;
+  const float value = exp == 0 ? ldexpf(float(mant), -9) : ldexpf(1.0f + float(mant) / 8.0f, exp - 7);
+  return sign ? -value : value;
+}
+
+__global__ void embedding_row_fp8_kernel(const std::uint8_t* table, float scale, int row, float* out, int n) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  out[i] = scale * embed_e4m3_to_float(table[std::size_t(row) * n + i]);
+}
+
+__global__ void embedding_row_dev_fp8_kernel(const std::uint8_t* table, float scale, const int* row, float* out,
+                                             int n) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  out[i] = scale * embed_e4m3_to_float(table[std::size_t(row[0]) * n + i]);
+}
+
 __global__ void set_step_token_kernel(int token, int* token_dev) { *token_dev = token; }
 
 // The graph a stream is capturing into, plus how many nodes it holds so far. Captured nodes keep the
@@ -48,6 +72,22 @@ cudaError_t embedding_row_dev(const __nv_bfloat16* table, const int* row, float*
   if (!table || !row || !out || n <= 0) return cudaErrorInvalidValue;
   embedding_row_dev_kernel<<<(n + kEmbedThreads - 1) / kEmbedThreads, kEmbedThreads, 0, stream>>>(
       table, row, out, n);
+  return cudaGetLastError();
+}
+
+cudaError_t embedding_row_fp8(const std::uint8_t* table, float scale, int row, float* out, int n,
+                              cudaStream_t stream) {
+  if (!table || !out || n <= 0 || row < 0) return cudaErrorInvalidValue;
+  embedding_row_fp8_kernel<<<(n + kEmbedThreads - 1) / kEmbedThreads, kEmbedThreads, 0, stream>>>(table, scale, row,
+                                                                                                  out, n);
+  return cudaGetLastError();
+}
+
+cudaError_t embedding_row_dev_fp8(const std::uint8_t* table, float scale, const int* row, float* out, int n,
+                                  cudaStream_t stream) {
+  if (!table || !row || !out || n <= 0) return cudaErrorInvalidValue;
+  embedding_row_dev_fp8_kernel<<<(n + kEmbedThreads - 1) / kEmbedThreads, kEmbedThreads, 0, stream>>>(table, scale,
+                                                                                                      row, out, n);
   return cudaGetLastError();
 }
 

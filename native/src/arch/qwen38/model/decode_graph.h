@@ -49,6 +49,13 @@ class Decoder;
 cudaError_t embedding_row_dev(const __nv_bfloat16* table, const int* row, float* out, int n,
                               cudaStream_t stream);
 
+// FP8-storage variants (QWEN38_EMBED_FP8=1): table is the packed e4m3 plane the uploader wrote,
+// scale is its per-tensor amax/448. Same blocking as the BF16 twins; out[i] = scale * e4m3(table[...]).
+cudaError_t embedding_row_fp8(const std::uint8_t* table, float scale, int row, float* out, int n,
+                              cudaStream_t stream);
+cudaError_t embedding_row_dev_fp8(const std::uint8_t* table, float scale, const int* row, float* out, int n,
+                                  cudaStream_t stream);
+
 // Writes the token id into the device int the captured embedding node reads. Called outside the
 // graph before each replay, so the id reaches the kernel as an argument rather than through host
 // memory the graph would have to alias. (The qwen35moe twin also stages a position int; this pack's

@@ -138,7 +138,7 @@ void MtpDrafter::enter_card(int d, int token, const float* const* hidden0, int i
   // own pre-normed input and the round sums the pair into the residual stream, so the fc takes the
   // local half as its input base instead of the trunk matmul's span_begin offset.
   if (d == 0) {
-    check(dense::embedding_row(dec.embed_[d], token, a.qkv2, S::HIDDEN, st), "mtp embed");
+    check(dec.embed_row(d, token, a.qkv2, st), "mtp embed");
     check(dense::rms_norm(a.qkv2, dec.mtp_.pre_fc_embedding[d], a.h, S::HIDDEN, EPS, st), "mtp pre-norm e");
     dec.mtp_gemv(d, dec.mtp_.fc, a.h, a.x, S::HIDDEN, true);
   } else {
@@ -353,7 +353,7 @@ bool MtpDrafter::fill_cache_batch(const int* tokens, const float* hidden, int n,
         if (d == 0) {
           check(cudaMemcpyAsync(c.ids, tokens, std::size_t(n) * sizeof(int), cudaMemcpyHostToDevice, st),
                 "mtp fill wide ids");
-          check(kernels::embedding_rows(dec.embed_[0], c.ids, c.h, n, S::HIDDEN, st), "mtp fill wide embed");
+          check(dec.embed_rows(0, c.ids, c.h, n, st), "mtp fill wide embed");
           // Vision windows: overwrite the placeholder embedding rows with the tower's features (the
           // slice rows are relative to this window; d == 0 owns the embedding half).
           for (const vision::qwen3vl::VisionChunkSlice& sl : vision_slices) {
@@ -479,8 +479,7 @@ bool MtpDrafter::fill_cache_batch(const int* tokens, const float* hidden, int n,
         const cudaStream_t st = dec.stream(d);
         if (d == 0) {
           for (int i = 0; i < tile; ++i)
-            check(dense::embedding_row(dec.embed_[0], tokens[done + i], sp.fe + std::size_t(i) * S::HIDDEN,
-                                       S::HIDDEN, st),
+            check(dec.embed_row(0, tokens[done + i], sp.fe + std::size_t(i) * S::HIDDEN, st),
                   "mtp fill embed");
           check(kernels::rms_norm_rows(sp.fe, dec.mtp_.pre_fc_embedding[0], sp.fe, tile, S::HIDDEN, EPS, st),
                 "mtp fill pre-norm e");
