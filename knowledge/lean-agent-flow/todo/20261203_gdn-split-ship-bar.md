@@ -2,7 +2,7 @@
 id: T-20261203-02
 date: 2026-12-03
 status: closed
-resolved_by: D-20261203-01
+resolved_by: D-20261203-02
 trigger: Isaak's ship call on QWEN38_GDN_SPLIT (default-flip vs opt-in vs margin-quant-first)
 areas: [qwen38, serving, gpu, spec]
 question: Ship the GDN head split as the serving default, and on what evidence bar?

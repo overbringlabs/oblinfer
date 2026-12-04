@@ -27,6 +27,23 @@ get here".
   Note: `kernels_qwen35moe_batch_chain` fails to LINK in the supra tree (qwen35moe agent's surface, not
   mine) — full-tree builds there are red until they fix it.
 
+- `qwen38` pp/tg headroom investigation FILED, no code (R-20261204-01,
+  `reviews/20261204_qwen38-pp-tg-headroom.md`, agent qwen38-headroom-docs). Headline: **the shipped
+  `QWEN38_CHUNK_MODE` default is F16 (mode 1), so every pp figure in this file — 2,814 tok/s @8k,
+  1,657 @117k — is the env-pinned FAST arm and the product runs ~1,950 / 1,270.** Nothing pins it
+  (`runtime-manifest.json` has no qwen38 entry). Blocked by D-20261130-01 on two premises that have
+  drifted (its stated Ffma default is false; the ids-exact contract it defends was retired by
+  D-20261203-01) — annotated, not re-decided, and re-filed for an owner call as T-20261204-01.
+  Also filed: W-20261204-01 (no NVFP4 on the attention/GDN planes — Isaak's perplexity concern plus
+  the softmax-amplification and GDN-accumulation mechanisms; the inkling NVFP4 gate measured MoE
+  expert weights, a different tensor class), L-20261204-02 (a standing decision can outlive its
+  premise), and the D-20261203-01 **id collision** fix (GDN-split ruling renumbered to -02; the
+  commit-tied qwen35moe spec gate keeps -01). `native/src/arch/qwen38/README.md` was still claiming
+  "Scaffolding only" with GDN, attention, MLP, MTP, tokenizer and residency listed as not
+  implemented — rewritten, plus an env table that states each shipped default, plus a fix to the
+  build commands (`OBLINFER_XARCH_PACK`/`OBLINFER_XQWEN38_SHAPE` are rename artefacts that nothing
+  reads; passing one silently builds Inkling).
+
 ## Last completed
 
 - 2026-12-04: **full rebrand `ingine` → `oblinfer`** (follows the binary rename: `ingine-serve` became

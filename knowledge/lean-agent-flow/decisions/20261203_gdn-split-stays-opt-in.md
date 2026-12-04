@@ -1,5 +1,5 @@
 ---
-id: D-20261203-01
+id: D-20261203-02
 date: 2026-12-03
 status: standing
 areas: [qwen38, gpu, spec]
@@ -23,3 +23,28 @@ Reopen trigger: a same-family plain/verify pairing (batch1 n=1 scan == verify sc
 bitwise by construction) that kills the tie-class for BOTH configs, or an explicit operator
 acceptance of the re-rolled ties for the +10%. The b-m3 ship battery re-anchor rides with that
 decision, not with this one.
+
+---
+
+## Renumber note 2026-12-04 (R-20261204-01)
+
+This ruling was filed as `D-20261203-01`, colliding with
+`decisions/20261203_spec-gate-tolerance-based.md` (the qwen35moe spec tolerance gate), which carries
+the same id. **This one becomes `D-20261203-02`**; the spec-gate ruling keeps `-01` because it is
+commit-tied (`9ad97b9`) and git history is immutable. Ruling text above is untouched.
+
+Live inbound references updated to `-02`: `plans/20261203_qwen38-architecture-handover.md` (§5 env
+list, §8 queue), `plans/20261203_beat-llamacpp_lever-portfolio.md` (T2 row, Q3 unify_probe row),
+`todo/20261203_gdn-split-ship-bar.md` (`resolved_by`).
+
+Deliberately **left on the old id** (history is not rewritten): `PROGRESS.md` line ~246 and the
+closed `plans/20261202_gdn-head-split.md` STATE line. Both are unambiguous in context — they are
+qwen38 GDN-split rows.
+
+Substantive note carried by R-20261204-01: the code constants for this lever are
+`kRoundsPerToken = 352` / `kRoundsPerTokenSplit = 256` (`model/decoder.h:441-444`), i.e. **176 → 128
+logical rounds**, not the "384 → 288" quoted in this file's own todo and in the lever portfolio.
+Those numbers predate the Wave-1 QGate head split, which is now unconditional. `bench_exchange`
+measures a round at **22.3 µs @3 KB → 22.9 µs @16 KB, flat in payload** — the wire is latency-bound
+and round *count* is the currency, so the 48-round saving is worth ~1.08 ms/token (~+8% greedy tg),
+consistent with the measured +3.6% eager / +10.4% spec tg.

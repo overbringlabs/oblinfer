@@ -51,16 +51,56 @@ kernel set serves 9B and 4B (and 27B where the width is the only difference) wit
 
 ## Status
 
-Scaffolding only. What exists:
+Shipped and gated on `Shape27` (`Qwen3.8-27B` = `Qwen3.6-27B`, `DaisyRose-27B-NVFP4` safetensors),
+two cards mandatory — the weights exceed one 16 GB card. Weight format is NVFP4 MLP + FP8
+attention/GDN + BF16 MTP; the KV cache defaults to `q8_0` K / `q4_0` V.
 
-- `model/model_data.h` — shared recipe constants, the `Shape<...>` template with `Shape27` / `Shape9` / `Shape4`,
-  layer kind table (`LAYER_KIND`, `FULL_INDEX`, `LINEAR_INDEX`), the MTP head shape and the `Qwen38Shape`
-  typedef. Header-only, no CUDA, no `core/` headers.
-- `CMakeLists.txt` — `qwen38_data` INTERFACE target plus `qwen38_data_check` OBJECT target. The OBJECT target
-  compiles `model_data.h` and instantiates all three shapes in the default build, so a wrong constant or layer
-  table fails without linking the pack into `oblinfer`.
-- Back-compat aliases: bare `HIDDEN`, `LAYERS`, `HEADS`, `LAYER_KIND`, … resolve to `Shape27` (`Defaults`) so
-  the existing names keep compiling.
+`model/`:
+
+- `model_data.h` — shared recipe constants, the `Shape<...>` template (`Shape27` / `Shape9` / `Shape4`),
+  the layer kind table (`LAYER_KIND`, `FULL_INDEX`, `LINEAR_INDEX`), the MTP head shape and the
+  `Qwen38Shape` typedef. Header-only, no CUDA. Back-compat aliases: bare `HIDDEN`, `LAYERS`, `HEADS`,
+  `LAYER_KIND`, … resolve to `Shape27`.
+- `tensor_names.*`, `placement.*`, `uploader.cpp` — safetensors name resolution, the two-card
+  residency/TP2 span plan (`SplitAxis::{Replicated, Output, Input, OutputHead}`) and the load. The
+  placement and the body math read one shared `gdn_split_enabled()` so they cannot disagree.
+- `decoder.{h,cu}` — the engine: eager `step`, `step_batch` (n = 1..8) and wide-chunk `step_chunk`
+  (n ≤ `kChunkRows` = 512); the exchange rounds; GDN snapshot/restore and checkpointing.
+- `chunk.cu` — the wide-chunk prefill trunk step: pre-staged activation GEMMs, QGate head split
+  (zero exchange round on q/k/v), flash attention, the GDN chunk scan, the SwiGLU MLP, and a
+  final-row-only `lm_head`.
+- `prefill.cu` — the chunked ingest driver. Wide-chunk ingest is the shipped default; `QWEN38_PREFILL_CHUNK`
+  pins any width 8..`kChunkRows` and is the bisection escape hatch.
+- `decode_graph.{h,cu}` — dual-card CUDA graphs over `step_batch` (n = 1..8, pos-patched nodes).
+- `collective.{h,cu}` — the host-pinned exchange ring (no P2P on either host): fp32 `post_sum`,
+  `post_sum_bf16`, the 4-chunk pipelined bf16 DMA `post_sum_bf16_dma`, and the fused
+  reduce+add+rmsnorm rows variants.
+- `mtp.{h,cu}`, `mtp_fp8.h` — the one-layer BF16 MTP drafter (DSpark chain), its wide-chunk
+  `fill_cache_batch`, and the optional E4M3 re-encode of its eight big matrices.
+- `generator.cpp` — the serving `ingine::model::Generator`: **greedy only** (temperature > 0 throws),
+  `Extend` / `Checkpoint` / `None` prompt reuse, and the spec driver at a fixed `kSpecChain = 4`.
+
+`kernels/`:
+
+- `attn/` — `decode_attn.cu` (split-K decode + verify), `prefill_flash.cu` (v1 MMA and v2
+  pre-dequant f16 / `ldmatrix` / f16-acc), `rope_norm.cu` (partial rotary 64 of 256, mrope, q/k norm,
+  output gate).
+- `batch/` — `batch_gemv.cu` (fp8 / nvfp4 / bf16 GEMV templated on n = 1..8, `vec16` arms, fused
+  `nvfp4_gate_up_silu`, `rms_norm_rows`, `argmax_rows`), `batch_attn.cu` + `attn_mma.cuh`,
+  `batch_gdn.cu` (serial steps, chunk scan, and the chunkwise WY tensor-core scan; `conv_silu`,
+  `gather_qkv_rows`, `gated_norm_rows`, `gdn_ab_gates_rows`), `batch_dequant.cuh`.
+- `prefill/` — `prefill_tile.cuh` + `prefill_gemm.cu`: `cp.async` + `ldmatrix` occ-2 tiles over
+  FFMA / `MmaF16` (W4A16, W8A16) / `Fp8Mma` (W8A8 QMMA) / `Fp4Mma` (W4A4 NVFP4 `mxf4nvf4`).
+- `quant/` — `nvfp4_gemv2.cu`.
+
+Tokenizer and chat template live in the shared text layer (Qwen3 BPE family), not in this pack.
+`CMakeLists.txt` builds the object libraries `qwen38_{data,data_check,names,placement,collective,attn,
+uploader,batch,decoder,prefill,nvfp4_gemv2}`; `oblinfer_model` is produced only when this pack is the
+selected one.
+
+Gates: `model_qwen38_placement`, `model_qwen38_load`, `model_qwen38_chunk_audit`,
+`model_qwen38_spec_depth`, `text_qwen38_tokenizer`, and the kernel units
+`kernels_qwen38_{prefill_gemm,prefill_flash,batch_gemv_bits,gdn_split,gdn_chunk_bits,batch_attn4}`.
 
 ## Shared constants
 
@@ -90,37 +130,69 @@ full-attention KV cache or the linear attention state, `-1` on the other kind.
 
 ## Not implemented yet
 
-- Linear attention (GDN) kernels: conv1d over `CONV_K = 4`, the gated delta-rule recurrence in FP32, per-layer
-  state.
-- Full attention kernels for head_dim 256, 4 KV heads, partial rotary (64 dims) and the output gate.
-- Dense MLP over each shape's `INTERMEDIATE`, weight loading.
-- MTP head and any speculative decode path for it.
-- Tokenizer, chat template, vision tower (`vision_config`: 27B/9B are depth 27, hidden 1152, intermediate 4304
-  with out_hidden 5120/4096; the 4B is depth 24, hidden 1024, intermediate 4096, out_hidden 2560).
-- Any residency layout for two 16 GB cards.
-- `src/arch/qwen38/model/` and `kernels/` targets: `src/arch/<pack>/model` and `src/arch/<pack>/kernels/<area>`
-  are picked up by the top-level CMake only once those directories exist.
+- **Vision tower.** `vision_config`: 27B/9B are depth 27, hidden 1152, intermediate 4304, out_hidden
+  5120/4096; the 4B is depth 24, hidden 1024, intermediate 4096, out_hidden 2560. The shared
+  Qwen3.5-family tower is being built at `src/vision/qwen3vl` (`plans/20261204_vision-support.md`);
+  this pack gets the image path after it lands. The `image` / `video` / `vision_start` / `vision_end`
+  token ids are already in `model_data.h`.
+- **`Shape9` / `Shape4` checkpoints.** Both shapes compile and the kernels are templated on them, but
+  only `Shape27` has weights, a residency plan and gates. Nothing is measured on 9B or 4B.
+- **Sampling.** `generator.cpp` is greedy-only by construction — `temperature > 0` throws. Every
+  ids-exact row this pack ships was measured greedy; a sampler is a separate, ruled ticket.
+
+## Environment surface, with the shipped default called out
+
+A flag with a code default and an env override is **two configurations**, and the default column is
+the product. Validate the default, not the pinned arm — see
+`knowledge/lean-agent-flow/lessons_learned/20261202_pinned-env-hides-shipped-default.md`, which cost
+this pack a broken shipped path once already.
+
+| Env | Shipped default | Effect |
+|---|---|---|
+| `QWEN38_CHUNK_MODE` | **F16** (mode 1: W4A16 + W8A16) | `FFMA` / `FP4` / `FP8` / `FAST`. `FAST` = NVFP4 tensor-core MLP + FP8 QMMA on GDN/Attn, and is what every pp figure in the ledgers was measured with — it is **not** the default. |
+| `QWEN38_GDN_SPLIT` | **off** | `1` = per-card GDN head halves; 176 → 128 logical exchange rounds/token. Changes the placement, so it must be identical at load and at run. |
+| `QWEN38_PREFILL_CHUNK` | **512** (`kChunkRows`) | pins the ingest width 8..512; 8 is the legacy bisection hatch. |
+| `QWEN38_GDN_WY` | **on for n ≥ 128** | `0` opts out of the chunkwise WY tensor-core scan; `1` forces it from n ≥ 32. |
+| `QWEN38_BATCH_GRAPH` | **on** | `0` runs `step_batch` eager. Implicitly off under `QWEN38_STEP_TRACE` / `QWEN38_NOCOLL`. |
+| `QWEN38_ATTN_V2` | **1** (v2 f16-acc) | `0` = v1 MMA, `2`/`f32` = v2 f32-acc. |
+| `QWEN38_CHUNK_FLASH`, `QWEN38_CHUNK_FLASH_MMA` | **on**, **on** | flash prefill attention, and its MMA path. |
+| `QWEN38_BF16_WIRE` | **on** | `0` forces the fp32 wire. Only applies when `n ≥ 32·HIDDEN`, so decode rounds stay fp32. |
+| `QWEN38_DMA_WIRE` | **on** | `0` disables the 4-chunk pipelined bf16 DMA path (which also needs `n ≥ 64·HIDDEN`). |
+| `QWEN38_CTK` / `QWEN38_CTV` | **q8_0** / **q4_0** | KV cache types. Greedy ids only match a reference run when both sides carry the same cache rounding. |
+| `QWEN38_MTP_FP8` | **off** | `1` re-encodes the drafter's eight big BF16 matrices to E4M3 at load. |
+| `QWEN38_GRAPH` | **off** | `1` captures the n=1 single-step graph — distinct from `QWEN38_BATCH_GRAPH`. |
+| `QWEN38_MTP_CHAIN`, `QWEN38_MTP_GEN` | — | **tests only**. The serving draft window is `kSpecChain = 4`, a compile-time constant in `generator.cpp`. |
+| diagnostics | off | `QWEN38_CHUNK_TIME` (bucket timers + `[fill-time]`), `QWEN38_CHUNK_DUMP`, `QWEN38_STEP_TRACE`, `QWEN38_NOCOLL`, `QWEN38_SERVE_TRACE`, `QWEN38_MMA_OFF`, `QWEN38_VERIFY_SHAPES`, `QWEN38_SPLITS`, `QWEN38_CHUNK_SPANS_GB`, `QWEN38_CHUNK_GDN_STEPS`, `QWEN38_CHUNK_FORCE`, `QWEN38_FILL_TILE`. |
 
 ## Build wiring
 
-The default pack stays `inkling`. `native/CMakeLists.txt` adds this directory unconditionally, so the constants
-header is always compiled, but it links `qwen38_data` into `oblinfer` only when the pack is selected. The
-default shape is the 27B.
+The default pack stays `inkling`. `native/CMakeLists.txt` adds this directory unconditionally, so the
+constants header is always compiled, but `oblinfer_model` is produced from `model/generator.cpp` only
+when this pack is the selected one (`OBLINFER_ARCH_PACK STREQUAL "qwen38"`). The default shape is the 27B.
 
 ```bash
-# default: Inkling, oblinfer links oblinfer_model
+# default: Inkling
 cmake --preset release
 
-# the header-only pack, 27B shape (Shape27)
-cmake -S native -B native/build-qwen38 -DOBLINFER_XARCH_PACK=qwen38
+# this pack, 27B shape (Shape27) — the only shape with weights and gates
+cmake -S native -B native/build-qwen38 -DOBLINFER_ARCH_PACK=qwen38
 
-# the same pack built for 9B (Shape9) or 4B (Shape4); pick one shape per build
-cmake -S native -B native/build-qwen38-9b -DOBLINFER_XARCH_PACK=qwen38 -DOBLINFER_XQWEN38_SHAPE=9
-cmake -S native -B native/build-qwen38-4b -DOBLINFER_XARCH_PACK=qwen38 -DOBLINFER_XQWEN38_SHAPE=4
+# the same pack built for 9B (Shape9) or 4B (Shape4); one shape per build, compiles but unmeasured
+cmake -S native -B native/build-qwen38-9b -DOBLINFER_ARCH_PACK=qwen38 -DOBLINFER_QWEN38_SHAPE=9
+cmake -S native -B native/build-qwen38-4b -DOBLINFER_ARCH_PACK=qwen38 -DOBLINFER_QWEN38_SHAPE=4
 ```
 
-`OBLINFER_QWEN38_SHAPE` (27, 9 or 4) becomes the `OBLINFER_QWEN38_SHAPE` compile definition on `qwen38_data`;
-`Qwen38Shape` then names `Shape27`, `Shape9` or `Shape4`. A plain `-DOBLINFER_XQWEN38_SHAPE=9` compile definition
-also works. With the header-only pack, `oblinfer` builds `--fake` only, `oblinfer-bench` is skipped, and
-`oblinfer-validate` does not build (it includes the Inkling pack's model headers) until this pack has a model
-target.
+The cache variables are `OBLINFER_ARCH_PACK` (`native/CMakeLists.txt`) and `OBLINFER_QWEN38_SHAPE`
+(`src/arch/qwen38/CMakeLists.txt`, validated against `^(27|9|4)$`); the latter becomes the
+`OBLINFER_QWEN38_SHAPE` compile definition on `qwen38_data`, so `Qwen38Shape` names `Shape27`,
+`Shape9` or `Shape4`. A plain `-DOBLINFER_QWEN38_SHAPE=9` compile definition also works.
+
+Two traps for the next reader:
+
+- The names are `OBLINFER_ARCH_PACK` / `OBLINFER_QWEN38_SHAPE`. The `OBLINFER_XARCH_PACK` /
+  `OBLINFER_XQWEN38_SHAPE` spellings that an earlier revision of this file (and the comment at
+  `native/CMakeLists.txt:81`) carried are **rename artefacts and are not read by anything** — passing
+  one configures silently and builds Inkling.
+- A fresh pack selection needs a fresh build directory. `ingine-serve` / `oblinfer-serve` builds for
+  this pack from a separate configured tree (`build-q38srv` in the serving logs); reconfiguring the
+  default tree to `qwen38` leaves Inkling as the linked model.

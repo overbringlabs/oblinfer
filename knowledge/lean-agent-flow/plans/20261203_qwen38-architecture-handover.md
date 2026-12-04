@@ -72,7 +72,7 @@ single-GPU (weights exceed one card).
 ## 4. Flag table (env; all default-off unless noted)
 
 QWEN38_SNAPSHOT (model dir; built-in fallback path in tests) · QWEN38_SHAPE · QWEN38_GDN_SPLIT (the
-ship-bar = D-20261203-01, opt-in) · QWEN38_GRAPH · QWEN38_MMA_OFF · QWEN38_CHUNK_MODE/TIME/FORCE/FLASH/
+ship-bar = D-20261203-02, opt-in) · QWEN38_GRAPH · QWEN38_MMA_OFF · QWEN38_CHUNK_MODE/TIME/FORCE/FLASH/
 FLASH_MMA · QWEN38_PREFILL_CHUNK · QWEN38_MTP_* (GEN/CHAIN/IDS/SAMEPASS/NORESTORE/FP8) · QWEN38_SPEC_MARGINS ·
 QWEN38_CHUNK_DUMP · QWEN38_STEP_TRACE · QWEN38_NOCOLL (debug fault-isolation, WRONG math) · QWEN38_CTK/CTV ·
 QWEN38_SPLITS · QWEN38_VERIFY_SHAPES · QWEN38_UNIFY_DUMP · QWEN38_CORPUS_FILE/TURNS · QWEN38_FAKE_DEPTH ·
@@ -120,4 +120,4 @@ before trusting ANY tree's binaries (L-20261203-03).
 
 serving-stop bug (Section 6) -> sampler ticket (temp>0, vocab-split aware) -> GEMV n=1 geometry probe
 (+8-14% tg) -> qgate round split (next same-class lever) -> A-resident tile bench experiment (funded
-pp project) -> flip decision revisit only per D-20261203-01's reopen triggers.
+pp project) -> flip decision revisit only per D-20261203-02's reopen triggers.

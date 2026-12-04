@@ -32,7 +32,7 @@ levers and ideas before investing into writing code."
 | # | lever | est. | status / evidence | first action |
 |---|---|---|---|---|
 | T1 | **Path unification batch-family** (item 5): batch1-plain adopted (measured +28.6% raw, b-b1-depth), axis-A dies; axis-B = attention width-uniformity (unify4: 2.3%/1.8% flip base rates, unify5: ties not corruption); MTP chain-family unification pending (b-b1-gate slice 3 FAIL recorded); batch-gemv n=1 lag 410 vs 556 GB/s = geometry rework | the STRUCTURAL unlock: spec==plain bitwise by construction; retires the tie-luck class for BOTH configs; unlocks T7 + engine-class invisibility (mma/fp4 prefill without ids tax) | reviews/20261201 (item 5, unify4/5, b-b1 rows); ~L effort | decide graph-vs-eager for batch1 (M8 killed prefill graphs; eager +30% already wins); then n=1-mma-first verify shape |
-| T2 | **GDN-split default flip** | +10.4% spec tg, +13.1% pp measured (this plan 20261202) | DONE+verified, opt-in by D-20261203-01 — flip gated on T1 (tie re-roll was the blocker) | flip env + re-anchor battery rows AFTER T1 lands |
+| T2 | **GDN-split default flip** | +10.4% spec tg, +13.1% pp measured (this plan 20261202) | DONE+verified, opt-in by D-20261203-02 — flip gated on T1 (tie re-roll was the blocker) | flip env + re-anchor battery rows AFTER T1 lands |
 | T3 | **bf16 exchange wire** | pp ~+3-8% (re-priced post-gateup, remaining wire ~43% of old) | T-20261128-02 park; ~9.4 GB/s slope, 68% fence of the 244KB round | with L13 survivor: fold 4× membar.sys/thread -> one fence pair (~1 ms/step ceiling) |
 | T4 | **x-staged / multi-row GEMV** (row 4) | tg ceiling ~0.6 ms/token | NOT STARTED; policy D-20261129-01; dummy-LDG cost-add probe is the discriminator | 40-min ncu/kernel probe on supra |
 | T5 | **dp4a integer-dot GEMV** (L11b) | tg, to DRAM floor ~−5.4 ms/token verify share | NEW QUALITY CLASS (e2m1x2 exactness argument on record); kernel probe only | small standalone bench vs shared nvfp4_gemv 556.8 GB/s |
@@ -297,7 +297,7 @@ LATENCY-bound: COUNT is the currency. qgate split = 32 fewer round calls/token ~
 tg plus pp share; same bitwise-safe class as the landed GDN split; M+.
 Q3 unify_probe re-run: scalar==batch1==chain one stream BITWISE PASS in BOTH configs - unification
 survives the entire half-3/4 stack. Remaining flip blocker is ONLY the operator tie-acceptance
-(D-20261203-01); n=1-MMA is a speed change, not a correctness gate.
+(D-20261203-02); n=1-MMA is a speed change, not a correctness gate.
 Process fixes: bench_exchange = tests/kernels target; no b1gate binary exists (unify_probe IS the
 gate); "$sz_RC" bash-variable bug mislabeled RC lines (rows fine).
 
