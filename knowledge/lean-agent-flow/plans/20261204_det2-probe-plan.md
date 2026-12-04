@@ -665,7 +665,13 @@ Three findings, all unwelcome to the round-4 story:
   named-hazard capture on the anomaly build; (c) initcheck. The round-4 racecheck aborts on this rig
   make (a) the cheapest decisive test.
 - Battery harness survives: `batch-f/g` + the DET5 gate in `/home/tisaak/work/det3/` (flip-rate
-  counting ~10 s/proc) is ready as the acceptance gate for any future candidate.
+  counting ~10 s/proc) is ready as the acceptance gate for any future candidate. The gate prints one
+  line per Reuse::None request (so it already snapshots at BOTH request boundaries); to classify the
+  ~100% second-request live-vs-snap disagreement, enqueue a SECOND CE witness (`D2H` of `logits_`
+  right after `chain_token` instead of only before `sample_for`): two CE witnesses agreeing with each
+  other but not with the live token = consumer/oracle-side staleness; CE witnesses disagreeing with
+  each other = logits_ genuinely mutates between request-boundary ops = producer/stream-side, which
+  would reopen the between-requests dirty-state route the round-3/4 eliminations assumed closed.
 - Record self-correction: commit `75de8cc`'s MESSAGE contained one imprecision (called the embed
   token read a contract discrepancy); the committed file body was already correct (embed waits at
   mix.cu:388 before reading `token[m]`). Noted here once, as agreed, since the message is unamendable
