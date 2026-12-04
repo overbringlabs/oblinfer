@@ -1,8 +1,10 @@
 // Attention core of one layer visit for M = 1..8 consecutive decode tokens (the PyTorch extension's kernel ported
 // to a raw-pointer launcher; contract in native/KERNELS.md, area `attn`): q/rel post-processing, key/value convs +
-// state update, KV cache write, split-K attention with relative bias, sink and output gate, in one kernel.
-// Launched with programmatic dependent launch (as the Python binding does); graph capturable. One launch covers
-// `head_count` KV heads of the 8 (a KV-head split runs one launch per device).
+// state update, KV cache write, split-K attention with relative bias, sink and output gate, in one kernel
+// (`ks` = 1 / auto-off: the shipped cluster path; forced KS > 1 on full layers runs the two-kernel flat-grid
+// key-split: kernel A + reduce B, launched together by attn_decode).
+// Launched with programmatic dependent launch (as the Python binding does); graph capturable. One launch (two at
+// KS > 1) covers `head_count` KV heads of the 8 (a KV-head split runs one launch per device).
 #pragma once
 
 #include <cuda_bf16.h>
@@ -42,11 +44,17 @@ struct DecodeArgs {
   int cache_heads = 8;   // heads per cache row and conv-state row on this device
   int out_head0 = 0;     // first query head written to `out` (3 per KV head, from head_begin)
   int out_stride = 3072; // elements between `out` rows
+  // Full-attention key-split arm (WS-T1): 0 = auto (OBLINFER_ATTN_KS clamped to the device's single-wave
+  // ceiling), 1 = shipped cluster path, 2 / 4 = force the two-kernel flat grid (FULL layers only; the
+  // auto path ignores the force for sliding layers). Forcing tests arms past the ceiling — multi-wave
+  // launches are legal, just less bandwidth-efficient.
+  int ks = 0;
 };
 
 // Bytes of workspace attn_decode needs for up to max_m tokens: a counter (zero the workspace once; the
-// kernel resets the counter itself) and the split partials. One workspace serves every layer of a
-// stream-ordered decode step.
+// kernel resets the counter itself) and the split partials, sized for the widest cluster (CS = 16) and
+// the KS = 4 key-split ceiling so the size is device and env independent. One workspace serves every
+// layer of a stream-ordered decode step.
 std::size_t workspace_bytes(int max_m);
 
 // How many of the kernel's per-head clusters (8 per call) fit on the GPU at once.

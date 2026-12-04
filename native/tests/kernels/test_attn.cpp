@@ -4,7 +4,12 @@
 // 9000 (log scaling active) with BF16 and FP8 (E4M3) caches, plus every FP8 verify width M = 2..8 at
 // p0 = 4637 (a partial last 64-key tile). Checks the output, the new cache rows, ring positions and conv
 // states; full layers also rerun with random bytes in the rows at and after p0 + M (stale speculative
-// rows) and require identical output bits. Synthetic layer parameters; caches of 10016 rows (about 40 MB).
+// rows) and require identical output bits. The WS-T1 key-split matrix adds FULL layers at M = 1/4/8 x
+// BF16/FP8 x p0 = 3000/9000 x forced KS = 1/2/4 (identical inputs per arm, flips vs the KS = 1 baseline
+// bounded), sliding layers with KS forced (must clamp to the cluster path), and A -> B CUDA-graph
+// capture/replay cases through the PDL chain. Synthetic layer parameters; caches of 10016 rows.
+// Ported model note: KS = 1 must stay bit-identical to the shipped kernel (kernels_bitlock covers the
+// default path; here the oracle tolerances cover all arms).
 #include "kernels/oracle.h"
 
 #include "kernels/attn/attn.h"
@@ -13,6 +18,7 @@
 
 #include <cstring>
 #include <string>
+#include <utility>
 
 using namespace oblinfer::test;
 namespace attn = oblinfer::kernels::attn;
@@ -98,9 +104,11 @@ struct Case {
   bool full, fp8;
   int M, p0;
   std::vector<int64_t> kpos;  // sliding: ring positions before the call
+  int ks = 0;                 // DecodeArgs::ks: 0 auto (env), 1/2/4 forced arm
+  bool graph = false;         // capture attn_decode into a graph and replay, compare bits
 };
 
-bool run(Rng& rng, const Case& cs) {
+bool run(Rng& rng, const Case& cs, std::vector<__nv_bfloat16>* out_bits = nullptr) {
   const int M = cs.M, p0 = cs.p0;
   const bool full = cs.full, fp8 = cs.fp8;
   const int R = full ? 8664 : 8600, rows = full ? CAP : WIN;
@@ -150,9 +158,36 @@ bool run(Rng& rng, const Case& cs) {
   a.workspace = ws.get();
   a.workspace_size = ws.count;
   a.out = out.get();
+  a.ks = cs.ks;
   attn::attn_decode(a, g_stream);
   OBLINFER_TEST_CUDA(cudaStreamSynchronize(g_stream));
   const std::vector<__nv_bfloat16> out_first = out.download();
+  const std::string n = cs.name;
+  bool ok = true;
+  if (out_bits) *out_bits = out_first;
+  if (cs.graph) {
+    // A -> B (forced KS > 1) inside a captured CUDA graph: the PDL chain must survive
+    // capture/instantiate/replay, and the replay must equal the eager bits. The eager run above
+    // warmed the kernel registry and the occupancy probe; reset the conv states so the replay
+    // recomputes identical new keys (rows p0.. already hold exactly what the first call wrote).
+    dck.upload(ck0);
+    dcv.upload(cv0);
+    cudaGraph_t graph = nullptr;
+    cudaGraphExec_t exec = nullptr;
+    OBLINFER_TEST_CUDA(cudaStreamBeginCapture(g_stream, cudaStreamCaptureModeThreadLocal));
+    attn::attn_decode(a, g_stream);
+    OBLINFER_TEST_CUDA(cudaStreamEndCapture(g_stream, &graph));
+    OBLINFER_TEST_CUDA(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+    OBLINFER_TEST_CUDA(cudaGraphLaunch(exec, g_stream));
+    OBLINFER_TEST_CUDA(cudaStreamSynchronize(g_stream));
+    const std::vector<__nv_bfloat16> out_replay = out.download();
+    size_t gdiff = 0;
+    for (size_t i = 0; i < out_replay.size(); ++i) gdiff += std::memcmp(&out_replay[i], &out_first[i], 2) != 0;
+    std::printf("%s %s graph replay vs eager: %zu output values differ\n", gdiff ? "FAIL" : "PASS", n.c_str(), gdiff);
+    cudaGraphExecDestroy(exec);
+    cudaGraphDestroy(graph);
+    ok &= gdiff == 0;
+  }
 
   // ---- oracle: q / rel post-processing
   std::vector<double> q(size_t(M) * HQ * D), rel(size_t(M) * HQ * DREL), rl(size_t(M) * HQ * EXT);
@@ -257,8 +292,7 @@ bool run(Rng& rng, const Case& cs) {
       }
     }
   }
-  const std::string n = cs.name;
-  bool ok = Check{(n + " out").c_str(), 1.0 / 128, 2e-3, 0.02}(bf16_download(out), exact, &spec);
+  ok &= Check{(n + " out").c_str(), 1.0 / 128, 2e-3, 0.02}(bf16_download(out), exact, &spec);
   // new cache rows (rare one-ulp flips of the BF16 rounding allowed)
   const auto gk = cache_values(*cache.dk, fp8), gv = cache_values(*cache.dv, fp8);
   std::vector<float> rk, rv;
@@ -357,6 +391,52 @@ int main() {
     Case c;
     c.full = true, c.fp8 = true, c.M = M, c.p0 = 4637;
     c.name = "full fp8 p0=4637 M=" + std::to_string(M);
+    ok &= run(rng, c);
+  }
+  // ---- WS-T1 key-split matrix: FULL layers, both cache dtypes, short (3000) and long (9000) depth,
+  // M = 1/4/8, forced KS = 1 (cluster), 2 and 4 (flat grid + reduce kernel). Identical inputs per arm
+  // (fixed seed per dtype/depth/M, the Rng is local to the arm loop) so the KS > 1 flips against the
+  // KS = 1 baseline measure FP32 re-association only; the bound is the near-tie class, not parity.
+  for (bool fp8 : {false, true})
+    for (int p0 : {3000, 9000})
+      for (int M : {1, 4, 8}) {
+        std::vector<__nv_bfloat16> base;
+        for (int ks : {1, 2, 4}) {
+          Case c;
+          c.full = true, c.fp8 = fp8, c.M = M, c.p0 = p0, c.ks = ks;
+          c.name = std::string("ks ") + std::to_string(ks) + " full " + (fp8 ? "fp8" : "bf16") +
+                   " p0=" + std::to_string(p0) + " M=" + std::to_string(M);
+          Rng rr(9001u + 31u * unsigned(p0) + 7u * unsigned(M) + (fp8 ? 1u : 0u));
+          std::vector<__nv_bfloat16> ob;
+          ok &= run(rr, c, &ob);
+          if (ks == 1) {
+            base = std::move(ob);
+          } else {
+            size_t diff = 0;
+            for (size_t i = 0; i < ob.size(); ++i) diff += std::memcmp(&ob[i], &base[i], 2) != 0;
+            const bool bound = diff * 20 <= base.size();  // <= 5% off by one bit: re-association class
+            std::printf("%s ks %d vs ks 1 (same inputs): %zu of %zu output values differ\n",
+                        bound ? "PASS" : "FAIL", ks, diff, base.size());
+            ok &= bound;
+          }
+        }
+      }
+  // sliding layers ignore a forced KS > 1 (the ring kpos counter keeps the cluster path): forced arms
+  // must still pass the oracle unchanged (FP8 is full-layer only, so BF16 here)
+  for (const char* kind : {"partial", "wrapped"})
+    for (int ks : {2, 4})
+      for (int M : {1, 4, 8}) {
+        Case c;
+        c.full = false, c.fp8 = false, c.M = M, c.ks = ks;
+        c.kpos = ring(kind, c.p0);
+        c.name = std::string("sliding ") + kind + " M=" + std::to_string(M) + " ks-forced " + std::to_string(ks);
+        ok &= run(rng, c);
+      }
+  // A -> B capture / replay through the PDL chain (graph-capturable contract at KS > 1)
+  for (const std::pair<int, int>& g : {std::pair<int, int>{1, 2}, {4, 2}, {1, 4}}) {
+    Case c;
+    c.full = true, c.fp8 = true, c.M = g.first, c.p0 = 3000, c.ks = g.second, c.graph = true;
+    c.name = "graph fp8 p0=3000 M=" + std::to_string(g.first) + " KS=" + std::to_string(g.second);
     ok &= run(rng, c);
   }
   OBLINFER_TEST_CUDA(cudaStreamDestroy(g_stream));

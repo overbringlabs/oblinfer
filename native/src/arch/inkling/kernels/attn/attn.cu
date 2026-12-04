@@ -1,5 +1,7 @@
-// Attention core of one Inkling-2-Mini layer visit for M = 1..8 consecutive decode tokens, in ONE kernel.
-// Contract: native/KERNELS.md, area `attn`.
+// Attention core of one Inkling-2-Mini layer visit for M = 1..8 consecutive decode tokens, in ONE kernel
+// (KS = 1, the default) or TWO (OBLINFER_ATTN_KS ∈ {2, 4}, full layers only: a flat-grid kernel A
+// streams per-split partials, attn_split_reduce_kernel reduces them with the sink and gate; see WS-T1
+// of plans/20261204_inkling-ludicrous3.md). Contract: native/KERNELS.md, area `attn`.
 //
 // Design
 // ------
@@ -91,6 +93,7 @@
 
 #include <array>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <mutex>
 #include <stdexcept>
@@ -115,11 +118,13 @@ constexpr float NEG_INIT = -1e30f;
 constexpr float INV_SQRT5 = 1.f / 2.2360679774997896f;  // torch: x / scalar == x * (1 / float(scalar))
 constexpr float INV_3 = 1.f / 3.f;
 // workspace: int32 counter (kpos ordering for M > 1, zeroed once at allocation) then the split partials
-// fp32 [HKV][CS][3M][PSTR]: o (D) then (max, sum); sized for the widest cluster so the size is device
-// independent (a CS = 8 kernel only touches the first half of each head's slots)
+// fp32 [HKV][CS * KS][3M][PSTR]: o (D) then (max, sum); sized for the widest cluster and the KS = 4
+// key-split ceiling so the size is device and env independent (a KS = 1 kernel only touches the first
+// CS slots of every head's span, and every KS = 4 launch reuses the same slot formula g * CS * KS + b)
 constexpr size_t WS_PART = 256;
+constexpr int KS_MAX = 4;  // OBLINFER_ATTN_KS ceiling (powers of two keep the slot stride aligned)
 constexpr int PSTR = D + 4;
-constexpr size_t ws_bytes(int M) { return WS_PART + size_t(HKV) * MAX_CS * GQA * M * PSTR * 4; }
+constexpr size_t ws_bytes(int M) { return WS_PART + size_t(HKV) * MAX_CS * KS_MAX * GQA * M * PSTR * 4; }
 
 constexpr int NT = 256;  // threads per block (8 warps) for every M
 
@@ -361,17 +366,30 @@ struct Buf {
     float rp[U];  // rel_proj[c][dp] (0 if dp >= 1024)
 };
 
-template <int M, bool FULL, bool F8, int CS>
+// KS = 1: the shipped path — a CS-block cluster per KV head, cluster barrier, block `rank` combines the
+// CS partials and writes output dims [D/CS * rank, ...). Bit-identical to the kernel before key-split.
+// KS > 1 (FULL layers, CS = 8 only): kernel A of the two-kernel split (WS-T1) — launched on a FLAT grid
+// (CS * KS, head_count) with no cluster attribute; blockIdx.x is the flat split index b (z = b / CS is
+// implicit in the slot order, rank = b % CS is not needed: the barrier, combine and epilogue compile
+// out). Keys are dealt round robin in tiles of 2 between all CS * KS blocks of the head, and each block
+// writes its raw partial (o, max, sum) at flat slot g * (CS * KS) + b; attn_split_reduce_kernel reduces
+// them with the sink and gate. Owner = b 0 keeps the conv-state and new-cache-row writes (full-cache
+// rows p0 + m are never read by other blocks this call: they read [0, p0)).
+template <int M, bool FULL, bool F8, int CS, int KS = 1>
 __global__ void __launch_bounds__(MAXWARPS * 32, 2) attn_decode_kernel(const Params p) {
     static_assert(FULL || !F8, "FP8 caches are full-layer only");
+    static_assert(KS == 1 || FULL, "key-split is full-layer only (sliding keeps the ring counter path)");
+    static_assert(KS == 1 || CS == 8, "KS > 1 arms are instantiated for CS = 8 only");
     using CT = std::conditional_t<F8, __nv_fp8_storage_t, __nv_bfloat16>;  // cache element
     using KV = std::conditional_t<F8, uint2, uint4>;                        // 8 dims of a cache row
     constexpr int KW = 8, ROWS = GQA * M, OD = D / CS;  // KW: key-slice warps of the M = 1 path
+    constexpr int CSK = CS * KS;  // split blocks per head: == CS at KS = 1 (flat index b at KS > 1)
     using L = Smem<M, F8, CS>;
     extern __shared__ __align__(16) float sm[];
     __nv_bfloat16(*s_nkv)[M][D] = reinterpret_cast<__nv_bfloat16(*)[M][D]>(sm + L::NKV);
 
-    // blockIdx.y is this launch's KV head (g_local); g is its head in the model (proj / out indexing)
+    // blockIdx.y is this launch's KV head (g_local); g is its head in the model (proj / out indexing).
+    // blockIdx.x is the cluster rank at KS = 1 and the flat split index b in [0, CS * KS) at KS > 1.
     const int g_local = blockIdx.y, g = p.head_begin + g_local, rank = blockIdx.x;
     const int CC = p.cache_heads * D;  // channels of a cache row / conv-state row on this device
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, half = lane >> 4, c = lane & 15;
@@ -401,8 +419,8 @@ __global__ void __launch_bounds__(MAXWARPS * 32, 2) attn_decode_kernel(const Par
 
     // ---- K/V streaming: two register buffers; the first two are issued now, K/V before the rel_proj
     // columns (whose addresses wait for `pos`). Keys go to the blocks in tiles of 2 STEP, round robin, so
-    // the expensive relative-bias tail (distance < 1024) is spread over the whole cluster.
-    constexpr int STEP = KW * 2 * U, TILE = 2 * STEP, STRIDE = CS * TILE;
+    // the expensive relative-bias tail (distance < 1024) is spread over all CS * KS blocks.
+    constexpr int STEP = KW * 2 * U, TILE = 2 * STEP, STRIDE = CSK * TILE;
     const int c0 = rank * TILE, old_end = L_old;
     const std::uint64_t kvpol = l2::policy<KV_L2>();
     auto load_kv = [&](Buf<KV>& b, const int base) {
@@ -475,8 +493,8 @@ __global__ void __launch_bounds__(MAXWARPS * 32, 2) attn_decode_kernel(const Par
         }
         asm volatile("cp.async.commit_group;" ::: "memory");
     };
-    // E4M3 caches, M > 1: tile t of this block (keys rank KT + t CS KT ..) is copied as raw E4M3 rows into
-    // slot t % NRAW of the stage region: K rows with their 16-byte chunks XOR-swizzled by key (read
+    // E4M3 caches, M > 1: tile t of this block (keys rank * KT + t * CS * KS * KT ..) is copied as raw
+    // E4M3 rows into slot t % NRAW of the stage region: K rows with their 16-byte chunks XOR-swizzled by key (read
     // straight into mma fragments), then V rows (widened to fp16 in the staging region, which is dead once
     // q / rel and the owner's convs are done). Every call commits a group (empty past the end), so the
     // group count per tile is fixed.
@@ -486,7 +504,7 @@ __global__ void __launch_bounds__(MAXWARPS * 32, 2) attn_decode_kernel(const Par
     char* const raw = reinterpret_cast<char*>(sm + L::KVS);
     __half* const wv = reinterpret_cast<__half*>(sm);  // E4M3: the widened V tile [KT][D], chunks swizzled
     auto issue_raw = [&](const int t) {
-        const int base = rank * KT + t * CS * KT;
+        const int base = rank * KT + t * CSK * KT;
         if (base < L_old) {
             for (int i = tid; i < KT * 2 * (D / 16); i += NT) {
                 const int key = i / (2 * (D / 16)), kv = (i / (D / 16)) % 2, ch = i % (D / 16), j = base + key;
@@ -518,12 +536,15 @@ __global__ void __launch_bounds__(MAXWARPS * 32, 2) attn_decode_kernel(const Par
     for (int i = tid; i < M * GQA * DREL / 4; i += NT)
         cp16(sm + L::REL + 4 * i,
              p.proj + size_t(i / (GQA * DREL / 4)) * R + OFF_REL + g * GQA * DREL + 4 * (i % (GQA * DREL / 4)));
-    for (int i = tid; i < ROWS * OD / 4; i += NT) {
-        const int row = i / (OD / 4), part = i % (OD / 4);
-        cp16(sm + L::GATE + 4 * i,
-             p.proj + size_t(row / GQA) * R + OFF_GATE + (g * GQA + row % GQA) * D + rank * OD + 4 * part);
+    // the epilogue's gate slice and sink rows: KS = 1 only (at KS > 1 kernel B reads them from proj)
+    if constexpr (KS == 1) {
+        for (int i = tid; i < ROWS * OD / 4; i += NT) {
+            const int row = i / (OD / 4), part = i % (OD / 4);
+            cp16(sm + L::GATE + 4 * i,
+                 p.proj + size_t(row / GQA) * R + OFF_GATE + (g * GQA + row % GQA) * D + rank * OD + 4 * part);
+        }
+        for (int i = tid; i < ROWS; i += NT) cp4(sm + L::SINK + i, p.proj + size_t(i / GQA) * R + OFF_SINK + g * GQA + i % GQA);
     }
-    for (int i = tid; i < ROWS; i += NT) cp4(sm + L::SINK + i, p.proj + size_t(i / GQA) * R + OFF_SINK + g * GQA + i % GQA);
     if (owner) {
         for (int i = tid; i < 3 * 2 * D / 4; i += NT) {  // [j][kv][D]
             const int j = i / (2 * D / 4), kv = (i / (D / 4)) % 2, q = i % (D / 4);
@@ -808,7 +829,7 @@ __global__ void __launch_bounds__(MAXWARPS * 32, 2) attn_decode_kernel(const Par
         }
         __syncthreads();
         // this block's partial (unnormalised o, then max and sum per row) to the workspace (L2)
-        float* part = p.part + size_t(g * CS + rank) * ROWS * PSTR;
+        float* part = p.part + size_t(g * CSK + rank) * ROWS * PSTR;
         for (int idx = tid; idx < ROWS * (D / 4); idx += NT) {
             const int row = idx / (D / 4), d4 = idx % (D / 4);
             float mx = NEG_INIT;
@@ -1072,7 +1093,7 @@ __global__ void __launch_bounds__(MAXWARPS * 32, 2) attn_decode_kernel(const Par
         }
         if constexpr (F8) {
             int t = 0;
-            for (int base = rank * KT; base < L_old; base += CS * KT, ++t) {
+            for (int base = rank * KT; base < L_old; base += CSK * KT, ++t) {
                 asm volatile("cp.async.wait_group %0;" ::"n"(NRAW - 1) : "memory");  // this thread's part of tile t
                 __syncthreads();  // tile t landed for everyone; the previous tile's P V is done with wv
                 expand_v(t % NRAW);
@@ -1083,11 +1104,11 @@ __global__ void __launch_bounds__(MAXWARPS * 32, 2) attn_decode_kernel(const Par
             }
         } else {
             int st = 0;
-            for (int base = rank * KT; base < L_old; base += CS * KT, st ^= 1) {
+            for (int base = rank * KT; base < L_old; base += CSK * KT, st ^= 1) {
                 asm volatile("cp.async.wait_group 0;" ::: "memory");  // tile `base` (the only one in flight)
                 convert_v(st);
                 __syncthreads();  // tile landed for everyone; the previous tile's P V is done
-                if (base + CS * KT < L_old) issue(st ^ 1, base + CS * KT);
+                if (base + CSK * KT < L_old) issue(st ^ 1, base + CSK * KT);
                 consume([&](int key, int ch) { return kvs + kv_off(st, key, 0, ch); },
                         [&](int key, int ch) { return kvs + kv_off(st, key, 1, ch); }, SmemK{}, nullptr, st, base, false,
                         nothing);
@@ -1095,7 +1116,7 @@ __global__ void __launch_bounds__(MAXWARPS * 32, 2) attn_decode_kernel(const Par
         }
 
         // this block's partial (unnormalised o, then max and sum per row) to the workspace (L2)
-        float* part = p.part + size_t(g * CS + rank) * ROWS * PSTR;
+        float* part = p.part + size_t(g * CSK + rank) * ROWS * PSTR;
 #pragma unroll
         for (int n = 0; n < NTN; ++n) {
 #pragma unroll
@@ -1112,6 +1133,10 @@ __global__ void __launch_bounds__(MAXWARPS * 32, 2) attn_decode_kernel(const Par
             }
         }
     }
+    // KS = 1 only: the cluster barrier orders the head's partials (and the ring reads), then block rank
+    // combines. At KS > 1 there is no cluster: kernel B reads the CS * KS flat slots after A's grid
+    // completes (stream ordered), so the barrier, the combine and the sink/gate epilogue compile out.
+    if constexpr (KS == 1) {
     // every partial of the head is written, and every block of the head is done reading the ring
     asm volatile("barrier.cluster.arrive.release.aligned;\n\tbarrier.cluster.wait.acquire.aligned;" ::: "memory");
     if (!FULL && M > 1 && owner && tid == NT - 1) {  // kpos is read by every head: the last head writes it
@@ -1149,9 +1174,11 @@ __global__ void __launch_bounds__(MAXWARPS * 32, 2) attn_decode_kernel(const Par
         const int oh = p.out_head0 + g_local * GQA + row % GQA;
         p.out[size_t(row / GQA) * p.out_stride + size_t(oh) * D + dim] = __float2bfloat16_rn(bf16r(a / l) * gate);
     }
+    }  // if constexpr (KS == 1)
 
     // owner: the global writes, at the end so they delay nothing (and, for M > 1 on a ring, because the
-    // overwritten slots were still being read)
+    // overwritten slots were still being read). Runs in A at KS > 1 too (b == 0): the rows it writes are
+    // outside every block's read range [0, p0) this call, and B never reads the cache.
     if (owner) {
         for (int idx = tid; idx < 2 * M * 16; idx += NT) {  // new K/V rows
             const int kv = idx / (M * 16), m = (idx / 16) % M, c8 = idx % 16;
@@ -1175,6 +1202,58 @@ __global__ void __launch_bounds__(MAXWARPS * 32, 2) attn_decode_kernel(const Par
     }
 }
 
+// Kernel B of the two-kernel full-attention key-split (WS-T1): merges the KSTOT = CS * KS raw partials
+// written by attn_decode_kernel<M, true, F8, 8, KS> at flat slots g * KSTOT + b (b = z * CS + rank, so
+// slot order equals the (z, rank) deal order), folds in the sink logit, applies the output gate, writes
+// bf16 rows. This is the KS = 1 cluster epilogue generalized from CS to KSTOT <= 32 = MAX_CS * KS_MAX
+// partials per (row, dim); the gate and sink rows are re-read from proj (global, L2-hot: A just staged
+// proj) because B has none of A's shared memory. The merge is a flat ascending slot walk — a different
+// FP32 association than the KS = 1 CS-slot combine, so KS > 1 output is safe, not bit-identical (gate:
+// FP64 oracle + bounded flip distance, never bit-parity).
+// PDL chain: A's early launch_dependents (after its first KV loads) releases B; B immediately issues its
+// own launch_dependents (proj_conv launches and streams its wo weights during A's tail, as today), then
+// a fenced griddepcontrol.wait, which returns at A's GRID completion: every partial (__stcg) and every
+// proj row is then visible (A's own wait had ordered proj's completion; B writes nothing before it).
+// B is head_count blocks of pure L2 reads — occupancy is irrelevant; launch_bounds(256,1) gives the
+// full 256-register cap (budget: ml[KSTOT] float2 + o[KSTOT] + misc ~130).
+template <int M, int KSTOT>
+__global__ void __launch_bounds__(NT, 1) attn_split_reduce_kernel(const Params p) {
+    static_assert(KSTOT >= 2 && KSTOT <= MAX_CS * KS_MAX, "flat partial count out of range");
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+    // a loop ptxas cannot see through: it would sink the loads below a plain wait
+#pragma unroll 1
+    for (int i = 0; i <= p.zero; ++i) asm volatile("griddepcontrol.wait;" ::: "memory");
+    if (int(ld_s64(p.pos)) + M > p.cap) return;  // A's capacity bail-out wrote no partials: write nothing
+    constexpr int ROWS = GQA * M;
+    const int g_local = blockIdx.x, g = p.head_begin + g_local, tid = threadIdx.x;
+    for (int i = tid; i < ROWS * D; i += NT) {
+        const int row = i / D, dim = i % D;
+        const float* src = p.part + size_t(g * KSTOT) * ROWS * PSTR + row * PSTR;
+        float2 ml[KSTOT];
+        float o[KSTOT];
+#pragma unroll
+        for (int q = 0; q < KSTOT; ++q) {
+            ml[q] = __ldcg(reinterpret_cast<const float2*>(src + q * ROWS * PSTR + D));
+            o[q] = __ldcg(src + q * ROWS * PSTR + dim);
+        }
+        const float sink = __ldcg(p.proj + size_t(row / GQA) * p.R + OFF_SINK + g * GQA + row % GQA) * LOG2E;
+        float mx = sink;
+#pragma unroll
+        for (int q = 0; q < KSTOT; ++q) mx = fmaxf(mx, ml[q].x);
+        float l = exp2f(sink - mx), a = 0.f;
+#pragma unroll
+        for (int q = 0; q < KSTOT; ++q) {
+            const float f = exp2f(ml[q].x - mx);
+            l += ml[q].y * f;
+            a += o[q] * f;
+        }
+        const float gate = 1.f / (1.f + expf(-__ldcg(p.proj + size_t(row / GQA) * p.R + OFF_GATE +
+                                                     (g * GQA + row % GQA) * D + dim)));
+        const int oh = p.out_head0 + g_local * GQA + row % GQA;
+        p.out[size_t(row / GQA) * p.out_stride + size_t(oh) * D + dim] = __float2bfloat16_rn(bf16r(a / l) * gate);
+    }
+}
+
 void require(bool ok, const char* what) {
     if (!ok) throw std::invalid_argument(std::string("attn: ") + what);
 }
@@ -1191,7 +1270,7 @@ struct Kernel {
 // launches a variant gets its own entry. Two devices is the production shape; the cap only guards indexing.
 constexpr int kMaxKernelDevices = 64;
 
-template <int M, bool FULL, bool F8, int CS>
+template <int M, bool FULL, bool F8, int CS, int KS = 1>
 const Kernel& kernel_of() {
     static std::mutex mu;
     static std::array<Kernel, kMaxKernelDevices> per_device{};
@@ -1203,7 +1282,7 @@ const Kernel& kernel_of() {
     std::lock_guard<std::mutex> lock(mu);
     Kernel& k = per_device[dev];
     if (k.fn == nullptr) {
-        const KernelFn f = attn_decode_kernel<M, FULL, F8, CS>;
+        const KernelFn f = attn_decode_kernel<M, FULL, F8, CS, KS>;
         if constexpr (CS > 8) CUDA_CHECK(cudaFuncSetAttribute(f, cudaFuncAttributeNonPortableClusterSizeAllowed, 1));
         CUDA_CHECK(cudaFuncSetAttribute(f, cudaFuncAttributeMaxDynamicSharedMemorySize, int(Smem<M, F8, CS>::BYTES)));
         k = Kernel{f, M, Smem<M, F8, CS>::BYTES};
@@ -1211,23 +1290,48 @@ const Kernel& kernel_of() {
     return k;
 }
 
-template <int CS, bool FULL, bool F8>
+template <int CS, bool FULL, bool F8, int KS>
 Kernel select_m(int M) {
     switch (M) {
-        case 1: return kernel_of<1, FULL, F8, CS>();
-        case 2: return kernel_of<2, FULL, F8, CS>();
-        case 3: return kernel_of<3, FULL, F8, CS>();
-        case 4: return kernel_of<4, FULL, F8, CS>();
-        case 5: return kernel_of<5, FULL, F8, CS>();
-        case 6: return kernel_of<6, FULL, F8, CS>();
-        case 7: return kernel_of<7, FULL, F8, CS>();
-        default: return kernel_of<8, FULL, F8, CS>();
+        case 1: return kernel_of<1, FULL, F8, CS, KS>();
+        case 2: return kernel_of<2, FULL, F8, CS, KS>();
+        case 3: return kernel_of<3, FULL, F8, CS, KS>();
+        case 4: return kernel_of<4, FULL, F8, CS, KS>();
+        case 5: return kernel_of<5, FULL, F8, CS, KS>();
+        case 6: return kernel_of<6, FULL, F8, CS, KS>();
+        case 7: return kernel_of<7, FULL, F8, CS, KS>();
+        default: return kernel_of<8, FULL, F8, CS, KS>();
     }
 }
 
 template <bool FULL, bool F8 = false>
 Kernel select(int M, int cs) {
-    return cs == 8 ? select_m<8, FULL, F8>(M) : select_m<MAX_CS, FULL, F8>(M);
+    return cs == 8 ? select_m<8, FULL, F8, 1>(M) : select_m<MAX_CS, FULL, F8, 1>(M);
+}
+
+// kernel A, key-split arms: FULL layers, CS = 8 only (WS-T1; the KS > 1 grid is flat, no cluster)
+template <bool F8>
+Kernel select_ks(int M, int ks) {
+    return ks == 4 ? select_m<8, true, F8, 4>(M) : select_m<8, true, F8, 2>(M);
+}
+
+// kernel B: one instantiation per (M, KSTOT = CS * KS)
+template <int KSTOT>
+KernelFn select_reduce_m(int M) {
+    switch (M) {
+        case 1: return attn_split_reduce_kernel<1, KSTOT>;
+        case 2: return attn_split_reduce_kernel<2, KSTOT>;
+        case 3: return attn_split_reduce_kernel<3, KSTOT>;
+        case 4: return attn_split_reduce_kernel<4, KSTOT>;
+        case 5: return attn_split_reduce_kernel<5, KSTOT>;
+        case 6: return attn_split_reduce_kernel<6, KSTOT>;
+        case 7: return attn_split_reduce_kernel<7, KSTOT>;
+        default: return attn_split_reduce_kernel<8, KSTOT>;
+    }
+}
+
+KernelFn select_reduce(int M, int kstot) {
+    return kstot == 8 * KS_MAX ? select_reduce_m<8 * KS_MAX>(M) : select_reduce_m<8 * 2>(M);
 }
 
 // attrs[0]: cluster of cs blocks; attrs[1]: programmatic dependent launch (the kernel waits with
@@ -1296,6 +1400,94 @@ int attn_cluster_size() {
     return cs;
 }
 
+// OBLINFER_ATTN_KS ∈ {1, 2, 4}: full-attention decode key-split (WS-T1). 1 (default) is the shipped
+// cluster path, bit-identical; >1 runs the flat-grid A + reduce B on FULL layers.
+int ks_env() {
+    static const int v = [] {
+        const char* e = std::getenv("OBLINFER_ATTN_KS");
+        const int x = e ? std::atoi(e) : 1;
+        return x == 2 || x == 4 ? x : 1;
+    }();
+    return v;
+}
+
+// Single-wave ceiling for the flat KS > 1 grid: A's blocks are independent (no cluster attribute, no
+// co-residency requirement — blocks past the resident slots queue), so
+// cudaOccupancyMaxActiveBlocksPerMultiprocessor(A, 256, Smem<M,F8,8>::BYTES) x SMs is the authoritative
+// block budget, and CS * KS * head_count <= that budget is single-wave. Multi-wave is legal and correct
+// (B waits for A's grid either way) but less bandwidth-efficient — the timed sweep prices it, so the
+// AUTO choice stays under this ceiling; DecodeArgs::ks (tests) may force past it. Perf tuning and
+// logging only, never a correctness gate. The KS = 1 path keeps the cluster and is untouched.
+template <int M, bool F8>
+int probe_ks(int heads) {
+    int dev = 0, sms = 0, per_sm = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 ||
+        cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return 1;
+    }
+    const Kernel& k = kernel_of<M, true, F8, 8, 2>();  // registers/smem are KS-invariant arms; sets the attrs
+    if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, k.fn, NT, int(k.smem)) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return 1;
+    }
+    const long long slots = (long long)per_sm * sms;
+    return 8LL * KS_MAX * heads <= slots ? KS_MAX : 8LL * 2 * heads <= slots ? 2 : 1;
+}
+
+template <bool F8>
+int probe_ks_m(int M, int heads) {
+    switch (M) {
+        case 1: return probe_ks<1, F8>(heads);
+        case 2: return probe_ks<2, F8>(heads);
+        case 3: return probe_ks<3, F8>(heads);
+        case 4: return probe_ks<4, F8>(heads);
+        case 5: return probe_ks<5, F8>(heads);
+        case 6: return probe_ks<6, F8>(heads);
+        case 7: return probe_ks<7, F8>(heads);
+        default: return probe_ks<8, F8>(heads);
+    }
+}
+
+// cached per (device, M, F8, head slice); probed once per (M, F8) at first use, one summary line once
+// per process (the bench log records the operating point)
+int ks_probe_ceil(int M, bool f8, int heads) {
+    static std::mutex mu;
+    static std::array<int, size_t(kMaxKernelDevices) * MAXM * 2 * HKV + HKV> tab{};
+    static bool printed = false;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= kMaxKernelDevices) {
+        (void)cudaGetLastError();
+        dev = 0;
+    }
+    std::lock_guard<std::mutex> lock(mu);
+    auto at = [dev, heads](int m, bool fp8) -> int& {
+        return tab[((size_t(dev) * MAXM + size_t(m - 1)) * 2 + (fp8 ? 1 : 0)) * HKV + size_t(heads - 1)];
+    };
+    int& slot = at(M, f8);
+    if (slot == 0) {
+        slot = f8 ? probe_ks_m<true>(M, heads) : probe_ks_m<false>(M, heads);
+        if (!printed) {
+            printed = true;
+            std::fprintf(stderr, "attn: OBLINFER_ATTN_KS=%d, single-wave ceiling (dev %d, heads %d): fp8",
+                         ks_env(), dev, heads);
+            for (int m = 1; m <= MAXM; ++m) {
+                int& s = at(m, true);
+                if (s == 0) s = probe_ks_m<true>(m, heads);
+                std::fprintf(stderr, " %d", s);
+            }
+            std::fprintf(stderr, " | bf16");
+            for (int m = 1; m <= MAXM; ++m) {
+                int& s = at(m, false);
+                if (s == 0) s = probe_ks_m<false>(m, heads);
+                std::fprintf(stderr, " %d", s);
+            }
+            std::fprintf(stderr, "\n");
+        }
+    }
+    return slot;
+}
+
 }  // namespace
 
 std::size_t workspace_bytes(int max_m) {
@@ -1334,6 +1526,7 @@ void attn_decode(const DecodeArgs& a, cudaStream_t stream) {
     require(a.workspace_size >= ws_bytes(M), "workspace too small: need workspace_bytes(M)");
     require(a.head_begin >= 0 && a.head_count >= 1 && a.head_begin + a.head_count <= HKV,
             "KV head range outside 0..8");
+    require(a.ks == 0 || a.ks == 1 || a.ks == 2 || a.ks == 4, "ks must be 0 (auto), 1, 2 or 4");
     require(a.cache_heads >= a.head_count, "cache holds fewer heads than this launch runs");
     require(a.out_head0 >= 0 && a.out_head0 + a.head_count * GQA <= 24, "query head range outside 0..24");
     require(a.out_stride >= (a.out_head0 + a.head_count * GQA) * D, "out stride too small for its heads");
@@ -1363,8 +1556,46 @@ void attn_decode(const DecodeArgs& a, cudaStream_t stream) {
     p.out_head0 = a.out_head0;
     p.out_stride = a.out_stride;
     const int cs = attn_cluster_size();
-    const Kernel k = full ? (a.cache_fp8 ? select<true, true>(M, cs) : select<true>(M, cs)) : select<false>(M, cs);
+    // Key-split (WS-T1), FULL layers only: auto KS = min(OBLINFER_ATTN_KS, single-wave ceiling), used
+    // where the device runs CS = 8 clusters (a CS = 16 device already gets 128 blocks from the shipped
+    // grid); DecodeArgs::ks forces an arm (tests), past the ceiling — multi-wave is legal — always on
+    // the CS = 8 instantiations. Sliding layers and ks = 1 keep the shipped cluster launch untouched.
+    int ks = 1;
+    if (full) {
+        if (a.ks > 0) ks = a.ks;
+        else if (cs == 8 && ks_env() > 1) {
+            const int ceil_ks = ks_probe_ceil(M, a.cache_fp8, a.head_count);
+            ks = ks_env() < ceil_ks ? ks_env() : ceil_ks;
+        }
+    }
+    const Kernel k = ks > 1 ? (a.cache_fp8 ? select_ks<true>(M, ks) : select_ks<false>(M, ks))
+                            : full ? (a.cache_fp8 ? select<true, true>(M, cs) : select<true>(M, cs))
+                                   : select<false>(M, cs);
     cudaLaunchAttribute attrs[2];
+    if (ks > 1) {
+        // A on the flat (CS * KS, head_count) grid: no cluster attribute (the barrier is compiled out,
+        // no dsmem); PDL so A's early trigger releases B. Then B (no smem) reduces.
+        attrs[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+        attrs[0].val.programmaticStreamSerializationAllowed = 1;
+        cudaLaunchConfig_t ca{};
+        ca.gridDim = dim3(8 * ks, a.head_count);
+        ca.blockDim = dim3(NT);
+        ca.dynamicSmemBytes = k.smem;
+        ca.stream = stream;
+        ca.attrs = attrs;
+        ca.numAttrs = 1;
+        CUDA_CHECK(cudaLaunchKernelEx(&ca, k.fn, p));
+        const KernelFn rf = select_reduce(M, 8 * ks);
+        cudaLaunchConfig_t cb{};
+        cb.gridDim = dim3(a.head_count);
+        cb.blockDim = dim3(NT);
+        cb.dynamicSmemBytes = 0;
+        cb.stream = stream;
+        cb.attrs = attrs;
+        cb.numAttrs = 1;
+        CUDA_CHECK(cudaLaunchKernelEx(&cb, rf, p));
+        return;
+    }
     const cudaLaunchConfig_t cfg = launch_config(k, cs, a.head_count, stream, attrs);
     CUDA_CHECK(cudaLaunchKernelEx(&cfg, k.fn, p));
 }
