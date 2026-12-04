@@ -71,9 +71,30 @@ Parity evidence for FAST already on file `[M]`: 129-token streamhash `bc1d3fb33d
 F16 scalar reference (`first diverge: -1`); `kernels_qwen38_prefill_gemm` 55/55; turbo 65-token
 streamhash `ac24b41eacc5a6b3` exact.
 
-**What is genuinely missing** is the inkling-style quality gate — `prefill_quality`'s 1,024-token
-multi-slice PPL / mean-KL / top-1 / top-5 battery on real weights (`LESSONS_LEARNED.md` item 4),
-which is what justified the inkling default flip in D-20261204-01. Filed as
+**What is genuinely missing is a quality gate — and qwen38 has no instrument for one.** This turned
+out to be a bigger gap than the investigation expected:
+
+- `native/tests/prefill/test_prefill_quality.cpp` is the harness that justified the inkling flip
+  (D-20261204-01): 16 direct `T=512` prefill checkpoints at positions 512..8192, plus a 256-token
+  teacher-forced decode after a production chunked prefill, measuring NLL/PPL, mean KL, top-1/top-5
+  and the DSpark tap `rel_rms`. But it includes `model/prefill.h` and `model/runtime.h` — **inkling's**
+  headers, not `arch/qwen38/model/...`. It cannot be pointed at this pack; it is a recipe to port,
+  not a binary to run.
+- Every existing qwen38 gate is either **bitwise/ids** (`model_qwen38_load`,
+  `model_qwen38_spec_depth`, `kernels_qwen38_gdn_chunk_bits`, the streamhash rows) or **host-side
+  codec error** (`test_qwen38_mtp_fp8_quality.cpp` — explicitly "Host only — no CUDA, no model
+  files", exercising the e4m3 encoder against a nearest-code reference). **None of them measures
+  perplexity or KL on real weights.**
+
+So the honest cost of lever 1 is *port the quality harness, then run it*, not "gate only". That also
+means `QWEN38_MTP_FP8` (Finding 7's drafter-quantization idea) is currently un-gateable end-to-end
+for the same reason, and any future quantization flip on this pack inherits the gap.
+
+`lessons_learned/20261204_quality-gate-before-default-flip.md` (**L-20261204-01**) is the canonical
+statement of why the port is worth it: a single 8k slice showing 100% top-1 / 256-of-256 top-5 still
+hid a 3.3% near-tie flip class that only the multi-slice, decode-after-prefill gate exposed. The
+decode half is the part that matters most for FAST — a prefill-path error is amplified through the KV
+cache and the GDN conv state into every later token. Filed as
 `todo/20261204_qwen38-fast-default-gate.md`.
 
 **Named risk, measure first:** `chunk.cu:270-271` uses **static** activation scales —
@@ -112,7 +133,7 @@ relitigated.
 **Ledger drift found here:** `todo/20261203_gdn-split-ship-bar.md` and
 `plans/20261203_beat-llamacpp_lever-portfolio.md` both quote "rounds/token 384→288". The code
 constants are **352→256**. 384 = 2×192 and 288 = 2×144 predate the Wave-1 QGate head split (which
-removed 16 rounds/token and is now unconditional — `chunk.cu:404` "ZERO exchange round here!"). Use
+removed 16 rounds/token and is now unconditional — `chunk.cu:396` "ZERO exchange round here!"). Use
 the constants; the doc numbers are `[S]`.
 
 ---
@@ -150,10 +171,14 @@ with a warm L2 and no co-resident traffic; the bucket runs it 16× per layer int
 elementwise and the wire. **That gap is itself a finding** and is the reason the first step below is
 a profiler run, not a kernel rewrite.
 
-**Free hypothesis test (no code):** `kernels_qwen38_gdn_chunk_bits --bench` already instantiates
-`v_heads ∈ {24, 32, 48}`. Compare **per-head** cost at `vh=48` (192 blocks) vs `vh=24` (96 blocks).
-If per-head cost falls materially with more blocks, the kernel is occupancy-limited and the scan
-below pays; if it is flat, the 700 ms residual is elsewhere in the bucket and the rewrite is waste.
+**Hypothesis test — cheap but not zero-code.** I checked the harness rather than assuming it:
+`test_qwen38_gdn_chunk_bits.cpp` has a `--bench` arm (`:185`) that prints µs/layer **and** an
+`48L*229` projection to 117k, but it **hardcodes `vh = 24`** (`:114`). The `vh = 48` instantiation
+(`S::LIN_VALUE_HEADS`, `:197`) exists only in the *bitwise* arm, which does not time anything. So the
+96-block vs 192-block comparison needs a timing arm added for `vh = 48` — roughly ten lines beside
+`run_bench`, not a config flag. Still the cheapest discriminator available, and it must come first:
+if per-head cost is flat between 96 and 192 blocks, the kernel is dependency-bound rather than
+occupancy-bound and the scan rewrite below is waste.
 
 **Lever if confirmed:** chunkwise-parallel two-pass scan. The only cross-chunk dependency is the
 `[128 × 128]` state per (key head, value head). Pass 1 computes per-chunk local deltas in parallel
@@ -167,8 +192,18 @@ whose final chunk is < 128 rows silently falls back to the scalar `gdn_chunk_ker
 ## Finding 4 — the bucket split is depth-dependent, and the driven GEMM rate is ~5× below the tile rate
 
 Measured 117k stage profile `[M]` (`QWEN38_CHUNK_TIME`, whole-process ms, 3,656 chunks; portfolio
-probe slice Q1, 2026-12-03). **Stale** — pre-`af4103280d`, and the "default" column is the
-non-GDN-split arm — but structurally load-bearing:
+probe slice Q1, 2026-12-03):
+
+**Read the chunk count before reading the table.** 3,656 chunks over ~117k tokens is **32 rows per
+chunk**. Today's default is `kChunkRows = 512` (`decoder.h:84`), which would be ~229 chunks — the
+number the GDN bench itself projects (`48L*229`, `test_qwen38_gdn_chunk_bits.cpp:171`). And at
+n = 32 the WY tensor-core scan is **not even selected**: `gdn_recurrent_chunk` gates it on
+`n >= 128` (`batch_gdn.cu:797-801`), so this profile's `gdn` bucket is the *scalar*
+`gdn_chunk_kernel` at 32-row width with per-launch overhead on every one of 3,656 calls.
+
+So this table describes a **narrow-chunk, scalar-GDN, F16-GEMM build** — three waves and two
+chunking regimes behind `af4103280d`. It is `[S]` in the strongest sense: the buckets are not
+comparable to today's engine, only the *shape* of the argument survives.
 
 | stage | default | GDN-split | note |
 |---|---|---|---|
@@ -303,11 +338,18 @@ Suspects, cheapest to eliminate first:
    for N=2..8 (`:520-527`, and the NVFP4 pair at `:545-552`). Different vector width **and**
    different block count. If the N≥2 arm is less bandwidth-efficient, spec pays it every round while
    greedy does not. One A/B on the existing `kernels_qwen38_batch_gemv_bits` bench settles it.
-2. **GDN snapshot/restore per round** (`generator.cpp:225` `dr.snapshot_rows(p, k)`, `:327`
-   `restore_rows`). State = 48 × 24 × 128 × 128 f32 ≈ 75 MB/card; k=4 snapshots ≈ 300 MB of D2D per
-   round ≈ 0.8 ms `[D]`. Real, not the whole gap.
-3. **Per-round host syncs** in the generator loop (`cudaDeviceSynchronize` after prefill and after
-   `restore_gdn`, `generator.cpp:114, 106`).
+2. **GDN snapshot/restore per round** (`generator.cpp:223` `dr.snapshot_rows(p, k)`, `:255`
+   `dr.restore_rows(p, w)`; the bodies are `mtp.cu:540` and `:561`). State = 48 layers × 24 heads ×
+   128 × 128 f32 ≈ 75 MB/card; k=4 snapshots ≈ 300 MB of D2D per round ≈ 0.8 ms `[D]`. Real, not the
+   whole gap.
+3. **Device-wide syncs inside the spec loop.** `cudaDeviceSynchronize()` appears at
+   `generator.cpp:237`, `:258` ("drain the verify window before the replay (slot pairing)") and
+   `:273` — i.e. up to three full device drains per round, each idling both cards until the slowest
+   stream lands. On a two-card TP step where the exchange ring already serialises the pair, a
+   device-wide drain is strictly worse than the per-stream wait it replaces. Cheapest of the three
+   suspects to settle — but note the obvious instrument is a trap: `QWEN38_STEP_TRACE` itself
+   disables the batch graphs (`decoder.cu:216`), so it times a different path than the one that
+   ships. Use nsys, or add timestamps around the three syncs.
 
 **k is hardcoded:** `generator.cpp:36` `constexpr int kSpecChain = 4;  // serving profile: mid k4 > k3`.
 `QWEN38_MTP_CHAIN` exists **only** in `tests/model/test_qwen38_spec_depth.cpp:96`. k=5..8 has never
@@ -321,24 +363,71 @@ the stash ring still fits, so k is not VRAM-limited at 8k; re-check at 117k wher
 
 ---
 
-## Finding 8 — the −30% tg at depth is not KV bandwidth
+## Finding 8 — the −30% tg at depth is not KV bandwidth; the live lever is a split count that ignores depth
 
-greedy 74.4 @1k → 73.0 @8k → **51.8 @117k** `[M]`. KV read at 117k with the shipped cache types
-(`decoder.cu:210-211`: K `q8_0`, V `q4_0`) = 16 full layers × 2 KV heads/card × 256 × 117,000 ×
-1.5 B ≈ 1.44 GB/card → **1.6-1.9 ms** at 762-896 GB/s, against a 19.3 ms/token budget `[D]`. KV
-streaming explains ~10% of the token, not the 30% loss.
+greedy 74.4 @1k → 73.0 @8k → **51.8 @117k** `[M]`, i.e. 13.44 → 19.30 ms/token, **+5.9 ms**.
 
-The residual depth term is attention-kernel efficiency at depth. That is precisely the open
-`todo/20261129_mma-verify-kernel.md` (T-20261129-01): at 262,144 the verify round is
-attention-dominated (~87 ms `[M]` at 28.24 tok/s fake-fill), and
-`src/arch/qwen35moe/kernels/attn/attn_mma.cuh` is 119 lines at **head-dim 256 — identical geometry
-to qwen38**, with fragment layouts pinned to PTX 9.7.14 and a working reference shape in
-`decode_split_mma_kernel`. Target n=4 ≤ 0.9 ms/launch vs pair 1.81 ms. Brief, gates and "do not"
-list are already written; it needs an implementer, not more analysis.
+KV read at 117k with the shipped cache types (`decoder.cu:210-211`: K `q8_0`, V `q4_0`) = 16 full
+layers × 2 KV heads/card × 256 dim × 117,000 positions × ~1.59 B ≈ **1.52 GB/card** → **1.7-2.0 ms**
+at 762-896 GB/s `[D]`. So the deep decode attention runs at roughly **1.52 GB / 5.9 ms ≈ 258 GB/s =
+29% of achievable DRAM bandwidth**. KV streaming does not explain the depth loss; the kernel's
+efficiency at depth does.
 
-Caveat to carry: that TODO's numbers were taken under `QWEN38_FAKE_DEPTH` uniform-softmax filler,
-which the gap synthesis says drags alpha 0.82 → 0.58. Re-anchor on a real prompt before trusting the
-87 ms.
+### The MMA verify lever already landed — T-20261129-01 is stale at 🔴
+
+`todo/20261129_mma-verify-kernel.md` asks for a port of qwen35moe's `attn_mma.cuh`. **That port
+exists and ships default-ON.** `kernels/batch/attn_mma.cuh` is the local copy (its header records
+why it stays a copy: the two packs have different softmax state shapes, so a shared extraction is a
+third abstraction nobody has paid for), `batch_verify_mma_kernel` is at
+`kernels/batch/batch_attn.cu:910`, and `mma_shape()` (`:1356-1366`) carries the verdict:
+
+> `2026-12-01 re-anchor verdict: mma ON by DEFAULT (opt-out QWEN38_MMA_OFF)` … measured mma/pair at
+> 23 splits: **0.652 @16384, 0.675 @32768, 0.774 @65536, 0.762 @131072, 0.762 @262144** — the win
+> holds at every depth, L2-resident included.
+
+It applies to `n ∈ [3,4]` with `pos0 + n >= kVerifyMmaDepth` (16384). The four-query shape beside it
+stays **off** by default (`QWEN38_VERIFY_SHAPES`) because it breaks width-bitwise identity — correctly,
+and it is not a lever. An earlier draft of this review proposed the MMA port as open work; that was
+wrong, and this section is the correction.
+
+### The live lever: `splits_at()` throws its depth argument away
+
+`model/decoder.h:414`:
+
+```cpp
+int splits_at(int /*pos*/) const { return attn_splits_; }
+```
+
+The parameter is commented out. So the **n=1 decode attention** (`decoder.cu:722`) and the **MTP
+drafter's attention** (`mtp.cu:205`) both receive `attn_splits_`, which `decoder.cu:386-391` sets to
+`min(sm_count_/3, kMaxSplits)` = **23** on a 70-SM card. Only the verify path escalates:
+`decoder.cu:1566` and `:1660` use `use_mma ? attn_splits_deep_ : attn_splits_`, with
+`attn_splits_deep_ = sm_count_` = 70.
+
+The kernel-side comment (`batch_attn.cu:1352-1355`) already measured the difference and records that
+the model side never caught up:
+
+> The splits sweep (**0.912 ms at 70 vs 1.336 at 23**) says the model-side wave rule should follow
+> the SM count once the ids-at-depth gate can run again (A/B via `QWEN38_SPLITS`, then bake into
+> `attn_splits_`).
+
+**1.47× on the attention term, measured, and not applied to the two hottest decode paths.** At 117k
+that is up to ~3.9 ms of the 5.9 ms depth penalty `[D]` → 51.8 → ~68 tok/s greedy, recovering most of
+the gap to the 74.4 @1k figure — and it also speeds the drafter, which compounds into spec tg.
+
+Testable today with **zero code**: `QWEN38_SPLITS=70` pins both `attn_splits_` and
+`attn_splits_deep_` (`decoder.cu:386`). Two things to respect:
+
+- The pin escapes the wave cap, and the partial-state buffer is sized by
+  `max(attn_splits_, attn_splits_deep_)` (`decoder.cu:1085`), so VRAM grows with the pin — fine at
+  70, not free at arbitrary values.
+- Split count changes the reduction order, so near-ties can flip. That is why the comment gates the
+  bake-in on an ids-at-depth run. Under D-20261203-01's tolerance gate that is a flip-distance
+  measurement, not a blocker — but it must be measured, and per L-20261204-01 on more than one slice.
+
+**Caveat on deep numbers generally:** the ~87 ms verify-round figure in T-20261129-01 was taken under
+`QWEN38_FAKE_DEPTH` uniform-softmax filler, which the gap synthesis says drags alpha 0.82 → 0.58.
+Re-anchor on a real prompt before trusting any deep-row number quoted from that era.
 
 ---
 
@@ -347,12 +436,15 @@ which the gap synthesis says drags alpha 0.82 → 0.58. Re-anchor on a real prom
 | # | discrepancy | action |
 |---|---|---|
 | 1 | `decisions/20261203_gdn-split-stays-opt-in.md` and `decisions/20261203_spec-gate-tolerance-based.md` **both carried `id: D-20261203-01`**, and six live references resolved ambiguously | GDN-split renumbered to **D-20261203-02**. The spec-gate ruling keeps -01 because it is commit-tied (`9ad97b9`) and git history is immutable. Live inbound refs updated: handover plan §4 flag table + §8 queue, lever portfolio T2 row + Q3 unify_probe row, ship-bar todo `resolved_by`. `PROGRESS.md` ~line 246 and the **closed** `plans/20261202_gdn-head-split.md` STATE line deliberately keep the old id — the journal is never rewritten; the renumber note in the body lists them. |
-| 2 | D-20261130-01 status *standing* while its stated default (Ffma) is false and its blocking contract is retired | Dated annotation appended; ruling text untouched (a reversal is a new decision and belongs to the owner). Re-filed as `todo/20261204_qwen38-fast-default-gate.md` 🟡 + `TODO.md` row. Lesson L-20261204-02. |
+| 2 | D-20261130-01 status *standing* while its stated default (Ffma) is false and its blocking contract is retired | Dated annotation appended; ruling text untouched (a reversal is a new decision and belongs to the owner). Re-filed as `todo/20261204_qwen38-fast-default-gate.md` 🟡 (T-20261204-04) + `TODO.md` row. Lesson L-20261204-04. |
 | 3 | D-20261130-01 front-matter had **no terminating `---`** — the index generator parses it as YAML, so `decision:` and `follow-up:` were being read out of an unterminated block | Closed by the same annotation edit. |
 | 4 | "rounds/token 384→288" in `todo/20261203_gdn-split-ship-bar.md` and the lever portfolio vs the code constants 352→256 | Corrected here (Finding 2) and in the D-20261203-02 renumber note. The doc numbers predate the Wave-1 QGate head split, which is now unconditional. |
 | 5 | `todo/20261128_bf16-wire-decision.md` prices the decode wire as byte-bound at 4.3 ms / 31.7 MB per step — internally inconsistent (31.7 MB at 15 GB/s is 2.1 ms) and contradicted by `bench_exchange` (flat in payload) | Dated annotation appended to the body: the term is latency-bound, dtype cannot halve it, and the round-count lever (D-20261203-02) is the live one. `TODO.md` row amended with a "re-price first" note. Ruling/park status left to its owner. |
 | 6 | `native/src/arch/qwen38/README.md` declared "Scaffolding only" and listed GDN kernels, full-attention kernels, dense MLP, MTP head, tokenizer, residency and the `model/`+`kernels/` CMake targets as **"Not implemented yet"**; its Build wiring claimed `oblinfer` builds `--fake` only and `oblinfer-validate` does not build | Rewritten from the actual tree (Finding 10). |
 | 7 | Same README's build commands used `-DOBLINFER_XARCH_PACK` / `-DOBLINFER_XQWEN38_SHAPE` — **neither variable exists**; the real ones are `OBLINFER_ARCH_PACK` (`native/CMakeLists.txt:83`) and `OBLINFER_QWEN38_SHAPE` (`src/arch/qwen38/CMakeLists.txt:5`). Passing the artefact name configures silently and builds Inkling. | README corrected, with the trap spelled out. **Not fixed:** the same artefact survives in the comment at `native/CMakeLists.txt:81` — that file is dirty under the `vision-impl` claim, so it is flagged here rather than edited. |
+| 8 | Three of this turn's own new ids collided with concurrently-filed ones: `L-20261204-01` (vs `20261204_quality-gate-before-default-flip.md`, which D-20261204-01 cites by id), `L-20261204-02` (vs `20261204_loopcd-spec-contract-at-init.md`), `T-20261204-01` (vs `20261204_rebrand-config-env-migration.md`) | **Mine renumbered**, theirs kept: wave-3 lesson → `L-20261204-03`, stale-premise lesson → `L-20261204-04`, FAST-gate todo → `T-20261204-04`. Inbound refs updated in `PROGRESS.md` and this review. Resolves the ambiguity that `reviews/20261204_qwen35moe-pp-tg-headroom.md:145-148` independently flagged. |
+| 9 | Two older collisions with **no ambiguous citations**: `L-20261128-01` (`lazy-module-load-behind-spin-round` vs `reference-mechanism-attribution`) and `T-20261128-01` (`graph-undershoot-host-sync` vs `prefill-gemm`) | Fixed. Both `L-20261128-01` citations (`PROGRESS.md:473`, `plans/20261127_qwen38-27b-handoff.md:26`) mean "toggle the mechanism and measure", i.e. `reference-mechanism-attribution` keeps it; `lazy-module-load-behind-spin-round` → **L-20261128-04**. Neither T- file is id-cited; `graph-undershoot-host-sync` keeps -01, `prefill-gemm` → **T-20261128-04**. |
+| 10 | Four further collisions **left untouched on purpose**: `P-20261202-03` (inkling-ep-verify-switch vs lfm3-speed-levers), `P-20261203-01` (beat-llamacpp_lever-portfolio vs lfm3-beat-llamacpp), `P-20261204-01` (nemotron_h-pp-tg-levers vs vision-support), `R-20261203-01` (inkling-perf-scouts vs llama-pp-race-audit) | **Reported, not fixed.** Every one has live inbound references, including an active `IN_FLIGHT.md` claim block (`vision-impl` cites `P-20261204-01`) and released blocks citing `P-20261203-01` / `R-20261203-01`. Renumbering would require rewriting other agents' claim blocks, which the coordination kernel forbids. Needs an owner-pass over the id allocator — the root cause is that ids are hand-assigned per file with no registry, so concurrent agents collide by construction. |
 
 ---
 
@@ -384,21 +476,24 @@ verified against `model/model_data.h` usage in the sources read and left unchang
 
 | # | lever | metric | gain | cost | blocker |
 |---|---|---|---|---|---|
-| 1 | Flip `QWEN38_CHUNK_MODE` default → FAST, behind an inkling-style quality gate | pp | **+30% @117k, +44-54% @8k** `[M]` arms | gate only, no kernels | stale D-20261130-01 → `todo/20261204_qwen38-fast-default-gate.md` |
+| 1 | Flip `QWEN38_CHUNK_MODE` default → FAST, behind a real-model quality gate | pp | **+30% @117k, +44-54% @8k** `[M]` arms | **port the quality harness first** — qwen38 has no PPL/KL instrument | stale D-20261130-01 → `todo/20261204_qwen38-fast-default-gate.md` |
 | 2 | Flip `QWEN38_GDN_SPLIT` default → on | pp+tg | **+13.1% pp, +10.4% spec tg** `[M]` | one env line + re-anchor battery | owner call, D-20261203-02 |
-| 3 | Sweep k in serving (thread `QWEN38_MTP_CHAIN` into `generator.cpp`) | tg | ~+20% `[D]` at k=6 | ~1 h | none |
-| 4 | Attribute the 9.3 ms spec-round gap; A/B `vec16<1,4>` vs `<N,2>` gemv arms | tg | up to +30% if gemv-bound `[D]` | bench only | none |
-| 5 | Close the driven-vs-tile GEMM gap: A-resident staging (one `stage_a` per layer input, not per projection) | pp | **+40-70%** `[M]` portfolio P1 estimate; the 117k profile shows ~10 TF/s driven vs 48-63 tile | funded kernel project | none |
-| 6 | Profile the gdn bucket at `af4103280d`, then chunkwise-parallel GDN scan | pp | ~+15-24% `[D]` at 8k; less at depth | real kernel work | free `vh=48` vs `vh=24` bench test first |
-| 7 | MMA verify attention at depth (T-20261129-01) | tg @depth | recovers most of −30% @117k | port, brief + gates written | re-anchor off fake-depth |
+| 3 | A/B `QWEN38_SPLITS=70`, then make `splits_at()` honour its depth argument | tg, esp. @depth | **1.47× on the attention term** `[M]` (0.912 vs 1.336 ms); up to ~3.9 ms of the 5.9 ms depth penalty → 51.8 → ~68 tok/s greedy `[D]`, plus a faster drafter | zero code to test; bake-in is a one-line rule | ids-at-depth flip measurement (reduction order changes) |
+| 4 | Sweep k in serving (thread `QWEN38_MTP_CHAIN` into `generator.cpp`) | tg | ~+20% `[D]` at k=6 | ~1 h | none |
+| 5 | Attribute the 9.3 ms spec-round gap; A/B `vec16<1,4>` vs `<N,2>` gemv arms | tg | up to +30% if gemv-bound `[D]` | bench only | none |
+| 6 | Close the driven-vs-tile GEMM gap: A-resident staging (one `stage_a` per layer input, not per projection) | pp | **+40-70%** `[M]` portfolio P1 estimate; the 117k profile shows ~10 TF/s driven vs 48-63 tile | funded kernel project | none |
+| 7 | Add a `vh=48` timing arm to the GDN bench, then chunkwise-parallel GDN scan | pp | ~+15-24% `[D]` at 8k; less at depth | ~10-line bench change, then real kernel work | occupancy-vs-dependency must be settled first |
 | 8 | `kChunkRows` / `GDN_CHUNK_MAX` 512 → 1024 | pp | ~+7% `[D]` (halves rounds + per-chunk overhead) | +~216 MB/card scratch `[D]` from `ChunkActs` | tight at 262,144 ctx; the qwen35moe sibling hit a GEMM `invalid argument` at M=1024, so the cap may be a kernel limit, not VRAM |
 | 9 | Fuse `axpy`+`rms_norm` into `round_chunk_pair` | pp | ~1.2% `[D]`, −192 launches per 8k prompt | small | none |
+| — | ~~MMA verify attention at depth~~ | — | **already landed, default ON since 2026-12-01** (0.652-0.774× of pair at every depth). T-20261129-01 is stale at 🔴 | — | Finding 8 |
 | — | ~~NVFP4 for the FP8 attention/GDN planes~~ | ~~tg~~ | retracted | — | `wontdo/20261204_nvfp4-attention-gdn-planes.md` |
 
 Sequencing note: 1 and 2 are both default flips gated on rulings, and **2 changes the placement**,
 so a flip of 2 invalidates the anchor rows for 1. Run 1's quality gate at the split setting that
 will ship, not at today's default, or the gate is measuring a configuration nobody will run.
 
-Cheap-first ordering if only one thing gets done this week: **3 then 4** — both are measurement,
-neither needs a ruling, and 4 tells us whether the 33% spec gap is a kernel or a bookkeeping cost
-before anyone writes a kernel.
+Cheap-first ordering if only one thing gets done this week: **3, then 4, then 5** — all three are
+measurement before engineering. 3 is a single env pin against an already-measured 1.47× kernel win
+that the model side never adopted; 4 is an env thread-through plus a sweep; 5 tells us whether the 33%
+spec gap is a kernel or a bookkeeping cost before anyone writes a kernel. None of the three needs a
+ruling, and none needs the quality harness that lever 1 is waiting on.

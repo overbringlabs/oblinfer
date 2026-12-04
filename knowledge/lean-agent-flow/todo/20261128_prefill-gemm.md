@@ -1,5 +1,5 @@
 ---
-id: T-20261128-01
+id: T-20261128-04
 date: 2026-11-28
 status: open
 trigger: the concurrent investigation reports its ranked hypotheses

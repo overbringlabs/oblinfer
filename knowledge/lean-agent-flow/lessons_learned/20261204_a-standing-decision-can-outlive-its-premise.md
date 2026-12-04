@@ -1,5 +1,5 @@
 ---
-id: L-20261204-02
+id: L-20261204-04
 date: 2026-12-04
 areas: [process, qwen38, gates]
 rule: A decision's status says whether it was reversed, not whether its premises still hold. Before treating a standing ruling as a blocker, re-read the code it describes — and when a premise has drifted, annotate the body and re-file the question; never silently re-decide it.

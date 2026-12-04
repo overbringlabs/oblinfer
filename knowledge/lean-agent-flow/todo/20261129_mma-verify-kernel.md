@@ -1,8 +1,9 @@
 ---
 id: T-20261129-01
 date: 2026-11-29
-status: open
-trigger: next qwen38 speed step after the attn4 gate rows land
+status: parked
+trigger: The MMA port landed 2026-12-01; what is left is the splits depth rule, which unparks when an
+  ids-at-depth flip measurement can run (see the 2026-12-04 annotation).
 areas: [gpu, qwen38, spec-decode]
 question: How to cut the verify attention's arithmetic term so 258k spec passes llama.cpp's 79-82?
 ---
@@ -71,3 +72,53 @@ question: How to cut the verify attention's arithmetic term so 258k spec passes 
   activation quantizer and change the accuracy gate for no needed gain.
 - Do not touch the n=1 decode attention for this lever (it is the load floor, already ~1.2 TB/s
   asked-for at 262144).
+
+## Annotation 2026-12-04 (R-20261204-01 Finding 8) — the port LANDED; the remainder is the splits rule
+
+Filed by the headroom investigation. The brief above is kept as written; this records what actually
+happened and what is left.
+
+**Landed and default ON since 2026-12-01.** `kernels/batch/attn_mma.cuh` is the local copy of the
+qwen35moe primitives (its header records why it stays a copy rather than a shared extraction: the two
+packs have different softmax state shapes — one query per head there, n queries per head here).
+`batch_verify_mma_kernel` is at `kernels/batch/batch_attn.cu:910`; the dispatch predicate is
+`mma_shape()` / `batch_verify_wants_mma()` (`:1356-1370`), opt-out `QWEN38_MMA_OFF`. Measured mma/pair
+at 23 splits: **0.652 @16384, 0.675 @32768, 0.774 @65536, 0.762 @131072, 0.762 @262144** — the win
+holds at every depth, so `kVerifyMmaDepth = 16384` sits at the lowest measured row. Note the target
+in the brief above ("<= 0.5x pair at 262144") was **not** met; 0.762 is what shipped, and it shipped
+because it passed the spec-vs-plain identity gate in both banked windows while the pair-walk rows
+flipped a tie at mid-idx35.
+
+The sibling four-query shape stays **off** by default (`QWEN38_VERIFY_SHAPES`) — it breaks
+width-bitwise identity, which the mma shape does not. Correctly parked; not a lever.
+
+**What remains, and it is the bigger depth lever.** `model/decoder.h:414`:
+
+```cpp
+int splits_at(int /*pos*/) const { return attn_splits_; }
+```
+
+The depth argument is discarded. `attn_splits_` = `min(sm_count_/3, kMaxSplits)` = **23** on a 70-SM
+card (`decoder.cu:386-391`), while `attn_splits_deep_` = `sm_count_` = 70 and is used only on the
+verify path (`decoder.cu:1566`, `:1660`). So the **n=1 decode attention** (`decoder.cu:722`) and the
+**MTP drafter's attention** (`mtp.cu:205`) both run 23 splits at every depth. The kernel-side comment
+at `batch_attn.cu:1352-1355` already measured the cost of that and says the model side never caught
+up: *"The splits sweep (0.912 ms at 70 vs 1.336 at 23) says the model-side wave rule should follow
+the SM count once the ids-at-depth gate can run again (A/B via `QWEN38_SPLITS`, then bake into
+`attn_splits_`)."*
+
+**A contradiction to settle by measurement, not argument.** The "Do not" bullet above calls the n=1
+decode attention "the load floor, already ~1.2 TB/s asked-for at 262144". R-20261204-01 derives
+something different from the shipped numbers: greedy is 74.4 @1k vs 51.8 @117k `[M]`, i.e. +5.9
+ms/token, while the KV bytes at 117k (16 full layers × 2 KV heads/card × 256 × 117,000 × ~1.59 B for
+q8_0 K + q4_0 V) are ~1.52 GB/card, which is only 1.7-2.0 ms at 762-896 GB/s. That implies the deep
+n=1 attention achieves ~258 GB/s, about **29% of DRAM peak** — not a load floor. The two claims can
+be reconciled ("asked-for" counts requested bytes including L2 hits and over-fetch, and 1.2 TB/s
+exceeds the 896 GB/s DRAM peak, so it cannot be DRAM-achieved), but only a measurement says which
+reading is right. `QWEN38_SPLITS=70` is that measurement and needs no code.
+
+Gate before baking in: split count changes the reduction order, so near-ties can flip. Under
+D-20261203-01 that is a flip-distance/flip-rate measurement rather than a hard blocker, but per
+L-20261204-01 it must cover more than one slice. Also note the partial-state buffer is sized by
+`max(attn_splits_, attn_splits_deep_)` (`decoder.cu:1085`) and a `QWEN38_SPLITS` pin escapes the wave
+cap, so VRAM grows with the pin.

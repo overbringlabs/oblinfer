@@ -162,7 +162,10 @@ this pack a broken shipped path once already.
 | `QWEN38_MTP_FP8` | **off** | `1` re-encodes the drafter's eight big BF16 matrices to E4M3 at load. |
 | `QWEN38_GRAPH` | **off** | `1` captures the n=1 single-step graph — distinct from `QWEN38_BATCH_GRAPH`. |
 | `QWEN38_MTP_CHAIN`, `QWEN38_MTP_GEN` | — | **tests only**. The serving draft window is `kSpecChain = 4`, a compile-time constant in `generator.cpp`. |
-| diagnostics | off | `QWEN38_CHUNK_TIME` (bucket timers + `[fill-time]`), `QWEN38_CHUNK_DUMP`, `QWEN38_STEP_TRACE`, `QWEN38_NOCOLL`, `QWEN38_SERVE_TRACE`, `QWEN38_MMA_OFF`, `QWEN38_VERIFY_SHAPES`, `QWEN38_SPLITS`, `QWEN38_CHUNK_SPANS_GB`, `QWEN38_CHUNK_GDN_STEPS`, `QWEN38_CHUNK_FORCE`, `QWEN38_FILL_TILE`. |
+| `QWEN38_MMA_OFF` | **off** (i.e. MMA verify is ON) | set it to disable `batch_verify_mma_kernel`. MMA verify is the default for n ∈ [3,4] at `pos0+n ≥ 16384`, measured 0.652-0.774× of the pair shape at every depth. |
+| `QWEN38_VERIFY_SHAPES` | **off** | `1` also enables the four-query verify shape at `pos0+n ≥ 131072`. Off by default on purpose: it reduces in a different lane pattern, so a row's answer stops being bitwise-identical across verify widths. |
+| `QWEN38_SPLITS` | **unset** → `attn_splits_ = min(SM/3, kMaxSplits)` = 23, `attn_splits_deep_ = SM` = 70 | pins **both** to one value. Note `splits_at(pos)` (`model/decoder.h:414`) discards its argument, so n=1 decode and the drafter always get 23; a measured sweep put 70 at 0.912 ms vs 23 at 1.336 ms. The pin escapes the wave cap and grows the partial-state buffer. |
+| diagnostics | off | `QWEN38_CHUNK_TIME` (bucket timers + `[fill-time]`), `QWEN38_CHUNK_DUMP`, `QWEN38_STEP_TRACE`, `QWEN38_NOCOLL` (fault isolation — **wrong math**), `QWEN38_SERVE_TRACE`, `QWEN38_CHUNK_SPANS_GB`, `QWEN38_CHUNK_GDN_STEPS`, `QWEN38_CHUNK_FORCE`, `QWEN38_FILL_TILE`. |
 
 ## Build wiring
 

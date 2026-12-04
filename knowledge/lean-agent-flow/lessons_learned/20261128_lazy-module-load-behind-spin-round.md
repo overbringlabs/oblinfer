@@ -1,5 +1,5 @@
 ---
-id: L-20261128-01
+id: L-20261128-04
 date: 2026-11-28
 status: standing
 areas: [qwen38, qwen35moe, collective, cuda-runtime]

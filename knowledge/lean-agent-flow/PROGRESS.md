@@ -33,16 +33,22 @@ get here".
   1,657 @117k — is the env-pinned FAST arm and the product runs ~1,950 / 1,270.** Nothing pins it
   (`runtime-manifest.json` has no qwen38 entry). Blocked by D-20261130-01 on two premises that have
   drifted (its stated Ffma default is false; the ids-exact contract it defends was retired by
-  D-20261203-01) — annotated, not re-decided, and re-filed for an owner call as T-20261204-01.
+  D-20261203-01) — annotated, not re-decided, and re-filed for an owner call as T-20261204-04.
   Also filed: W-20261204-01 (no NVFP4 on the attention/GDN planes — Isaak's perplexity concern plus
   the softmax-amplification and GDN-accumulation mechanisms; the inkling NVFP4 gate measured MoE
-  expert weights, a different tensor class), L-20261204-02 (a standing decision can outlive its
+  expert weights, a different tensor class), L-20261204-04 (a standing decision can outlive its
   premise), and the D-20261203-01 **id collision** fix (GDN-split ruling renumbered to -02; the
   commit-tied qwen35moe spec gate keeps -01). `native/src/arch/qwen38/README.md` was still claiming
   "Scaffolding only" with GDN, attention, MLP, MTP, tokenizer and residency listed as not
   implemented — rewritten, plus an env table that states each shipped default, plus a fix to the
   build commands (`OBLINFER_XARCH_PACK`/`OBLINFER_XQWEN38_SHAPE` are rename artefacts that nothing
-  reads; passing one silently builds Inkling).
+  reads; passing one silently builds Inkling). Cheapest live lever found: `splits_at()` discards its
+  `pos` argument (`decoder.h:414`), so n=1 decode and the MTP drafter run 23 attention splits where
+  70 measured **1.47× faster** (0.912 vs 1.336 ms) — A/B-able today with `QWEN38_SPLITS=70`, zero
+  code. T-20261129-01 (MMA verify) was stale at 🔴: the port landed default-ON 2026-12-01; the row
+  now carries the splits remainder. qwen38 also has **no real-model PPL/KL gate** — `prefill_quality`
+  is inkling-header-coupled and every qwen38 gate is bitwise/ids or host-side codec error, so lever 1
+  needs that harness ported before any quantization default can flip.
 
 ## Last completed
 
