@@ -78,6 +78,10 @@ int main() {
     std::printf("skip: set OBLINFER_RESIDENCY_TEST=1 (loads the whole model, ~16.5 GB across both cards)\n");
     return kSkip;
   }
+  // Pin the drafter's fallback seed (the hook in model/generator.cpp): before it the spec arm re-seeded
+  // from std::random_device per generate, so the spec/acceptance rows moved with the seed, not the engine
+  // (det2 probe plan H4). Fresh processes of this binary must now print identical spec lines.
+  setenv("OBLINFER_SEED", "7", 1);
   const std::filesystem::path dir = OBLINFER_MODEL_DIR;
   if (!std::filesystem::exists(dir / "mtp.safetensors")) {
     std::printf("SKIP: model dir not set or incomplete - no mtp.safetensors in %s (configure the real "
@@ -114,6 +118,17 @@ int main() {
     auto gen = generator_or_skip(o);
     run(*gen, tokens, plain2_out);
   }
+  // a second fresh spec generator under the pinned seed: with the seed fixed, ids and acceptance counts
+  // are engine-determined, so this equality is a determinism receipt; without the pin it was the historic
+  // seed lottery the H4 rows confounded.
+  std::vector<std::int32_t> spec2_out;
+  model::GenerateStats spec2;
+  {
+    model::RuntimeOptions o = options(dir, primary, second);
+    o.spec = true;
+    auto gen = generator_or_skip(o);
+    spec2 = run(*gen, tokens, spec2_out);
+  }
   auto show = [](const char* name, const std::vector<std::int32_t>& v) {
     std::printf("%s:", name);
     for (std::int32_t t : v) std::printf(" %d", t);
@@ -122,8 +137,11 @@ int main() {
   show("spec", spec_out);
   show("plain", plain_out);
   show("plain2", plain2_out);
+  show("spec2", spec2_out);
   std::printf("spec: %d rounds, %d accepted\n", spec.spec_rounds, spec.spec_accepted);
+  std::printf("spec2: %d rounds, %d accepted\n", spec2.spec_rounds, spec2.spec_accepted);
   expect(plain2_out == plain_out, "two fresh plain generators emit the same ids");
+  expect(spec2_out == spec_out, "two fresh spec generators at the pinned seed emit the same ids");
 
   expect(spec_out.size() == std::size_t(tokens) && plain_out.size() == std::size_t(tokens),
          "both runs emit the token budget");

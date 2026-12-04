@@ -22,8 +22,10 @@
 #include <array>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <deque>
 #include <mutex>
+#include <optional>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -35,6 +37,20 @@ namespace head = kernels::head;
 
 double seconds_since(std::chrono::steady_clock::time_point t) {
   return std::chrono::duration<double>(std::chrono::steady_clock::now() - t).count();
+}
+
+// Reproducibility hook (det2 probe plan H4): the spec arm re-seeds the drafter per generate, so an
+// unpinned fallback made test_ep_spec's spec-vs-plain acceptance rows partly seed noise - a test that
+// silently varied an input, not an engine defect. When OBLINFER_SEED (int64) is set - the tests set it -
+// the fallback seed is pinned to it, read once per process; unset (production), every generate keeps its
+// fresh std::random_device draw and nothing changes. An explicit Sampling.seed still outranks the env.
+std::optional<std::uint64_t> pinned_fallback_seed() {
+  static const std::optional<std::uint64_t> pinned = [] {
+    if (const char* e = std::getenv("OBLINFER_SEED"); e && *e)
+      return std::optional<std::uint64_t>(static_cast<std::uint64_t>(std::strtoll(e, nullptr, 10)));
+    return std::optional<std::uint64_t>{};
+  }();
+  return pinned;
 }
 
 const RuntimeOptions& without_spec(const RuntimeOptions& options) {
@@ -141,7 +157,13 @@ class EngineGenerator final : public Generator {
     }
     GenerateStats stats;
     head::SamplerRng rng;
-    rng.seed = sampling.seed ? *sampling.seed : (std::uint64_t(std::random_device{}()) << 32) ^ std::random_device{}();
+    if (sampling.seed) {
+      rng.seed = *sampling.seed;
+    } else if (const auto pinned = pinned_fallback_seed()) {
+      rng.seed = *pinned;  // OBLINFER_SEED: pins the spec arm's acceptance rows for the canary (H4)
+    } else {
+      rng.seed = (std::uint64_t(std::random_device{}()) << 32) ^ std::random_device{}();
+    }
     std::lock_guard<std::mutex> lock(mutex_);
 
     auto t = std::chrono::steady_clock::now();

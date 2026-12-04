@@ -25,8 +25,9 @@ oblinfer_add_test(NAME model_reuse SOURCES test_reuse.cpp LIBS oblinfer_model GP
 # plain load_layer (~16.5 GB of GPU memory across two cards; opt in with OBLINFER_RESIDENCY_TEST=1)
 oblinfer_add_test(NAME model_residency SOURCES test_residency.cpp LIBS oblinfer_model GPU MODEL TIMEOUT 1200)
 # DSpark over the eager two-device step: a greedy speculative generation walks the plain decode's tokens, and
-# the prompt is prefilled one token per decode step (three model loads - two fresh plain generators for the
-# cross-instance equality line - ~16.5 GB across both cards; OBLINFER_RESIDENCY_TEST=1)
+# the prompt is prefilled one token per decode step (four model loads - two fresh plain generators for the
+# cross-instance equality line, two fresh spec generators under the pinned OBLINFER_SEED for the spec-arm
+# reproducibility line - ~16.5 GB across both cards; OBLINFER_RESIDENCY_TEST=1)
 oblinfer_add_test(NAME model_ep_spec SOURCES test_ep_spec.cpp LIBS oblinfer_model GPU MODEL TIMEOUT 2700)
 # LoopCD kernels (FP64 oracle) + optional real-model parity (OBLINFER_LOOPCD_MODEL_TEST=1)
 oblinfer_add_test(NAME model_loopcd SOURCES test_loopcd.cpp LIBS oblinfer_model GPU TIMEOUT 600)
