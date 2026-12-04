@@ -75,6 +75,8 @@ oblinfer_add_component(src/image)
 oblinfer_add_component(src/kernels/gdn)
 oblinfer_add_component(src/kernels/quant)
 oblinfer_add_component(src/kernels/dense)
+# Shared vision tower of the Qwen3.5-family packs (qwen35moe, qwen38).
+oblinfer_add_component(src/vision/qwen3vl)
 
 # One pack is built at a time: Inkling unless -DOBLINFER_XARCH_PACK names another directory under src/arch. A pack
 # that has no sources yet contributes its header-only data target only.
