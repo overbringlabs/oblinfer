@@ -136,6 +136,14 @@ constants are **352→256**. 384 = 2×192 and 288 = 2×144 predate the Wave-1 QG
 removed 16 rounds/token and is now unconditional — `chunk.cu:396` "ZERO exchange round here!"). Use
 the constants; the doc numbers are `[S]`.
 
+**OUTCOME 2026-12-04: flipped to default ON** (Isaak's ruling; D-20261204-03 supersedes
+D-20261203-02, commit `aecc7a3391`). Gated on head and re-measured — see Finding 11 for the numbers
+and `decisions/20261204_gdn-split-default-on.md` for the battery. The headline is that the gate
+run **inverted the ruling's premise**: on head it is the *unsplit* config whose spec stream diverges
+from greedy at 117k (`first diverge: 5`, reproduced twice), while the split config is clean at all
+four windows and greedy is bitwise-identical across both. The flip therefore fixed a live ids-contract
+failure on the shipped default rather than trading ties for speed. Lesson L-20261204-07.
+
 ---
 
 ## Finding 3 — the GDN chunk recurrence runs at 8-17% occupancy
@@ -509,7 +517,7 @@ verified against `model/model_data.h` usage in the sources read and left unchang
 
 ---
 
-## Finding 11 — the tg @117k headlines are also a pinned arm, and the shipped default is below the llama.cpp bar
+## Finding 11 — the tg @117k headlines were also a pinned arm (RESOLVED for tg, 2026-12-04)
 
 Finding 1 established that every **pp** headline is the env-pinned `FAST` arm. The 2026-12-04 A/B
 shows the same on the **tg** side. Measured, default config, greedy n=1 @117k: **49.3 tok/s**. With
@@ -542,6 +550,27 @@ ledger row to carry it. The bench already prints `splits` and `rounds/token` —
 this was caught. Extending that to `QWEN38_CHUNK_MODE` and `QWEN38_GDN_SPLIT` would have surfaced
 Findings 1 and 11 without any investigation.
 
+**RESOLVED for tg the same day.** Isaak ruled the `QWEN38_GDN_SPLIT` flip; it is committed
+(`aecc7a3391`, D-20261204-03) and gated on head. The honest 117k rows are now the default's own
+numbers, measured on the real 116,984-id session at chain 4, gen 64:
+
+| metric | new default | old default | llama.cpp bar | vs bar |
+|---|---|---|---|---|
+| greedy tg @117k | **51.65 tok/s** | ~49.2 `[D]` | 49.90 (spec on) | **+3.5%** |
+| spec tg @117k | **62.73 tok/s**, E=2.20 | **fails the ids contract** | 49.90 | **+25.7%** |
+
+Acceptance decays with depth (E 3.67 @2k, 3.14 @2.1k, 2.87 @60k, 2.20 @117k), so the spec advantage
+narrows at depth but never inverts. Fake-depth bench on the same build: 8k 72.6 vs 67.9 (+6.9%),
+117k 51.7 vs 49.3 (+4.9%) — head reproduces the pre-rebrand A/B within 0.1% on all four arms.
+
+The pp side of this finding is **still open**: `QWEN38_CHUNK_MODE` still defaults to F16, so the
+2,814 tok/s @8k and 1,657 @117k pp figures remain the pinned arm (T-20261204-04, blocked on a
+PPL/KL harness this pack does not have).
+
+One further correction this surfaced: the banked mid-window greedy anchor `af5b3b64f791e945` was
+**stale** — both configs now produce `bfc61d62dfe3f38c`. Re-anchored in the handover §5, along with a
+new ses anchor `1b950e93a46cbbf2`. Anchors drift when kernels change and nothing re-checks them.
+
 ---
 
 ## Ranked recommendation
@@ -549,7 +578,7 @@ Findings 1 and 11 without any investigation.
 | # | lever | metric | gain | cost | blocker |
 |---|---|---|---|---|---|
 | 1 | Flip `QWEN38_CHUNK_MODE` default → FAST, behind a real-model quality gate | pp | **+30% @117k, +44-54% @8k** `[M]` arms | **port the quality harness first** — qwen38 has no PPL/KL instrument | stale D-20261130-01 → `todo/20261204_qwen38-fast-default-gate.md` |
-| 2 | Flip `QWEN38_GDN_SPLIT` default → on | pp+tg | **+4.9% greedy tg @117k** `[M]` 2026-12-04 (49.3→51.7, rounds 352→256); **+13.1% pp, +10.4% spec tg** `[M]` earlier | one env line + re-anchor battery | owner call, D-20261203-02 |
+| 2 | ~~Flip `QWEN38_GDN_SPLIT` default → on~~ **DONE 2026-12-04** (`aecc7a3391`, D-20261204-03) | pp+tg | **+4.9% greedy tg @117k, +6.9% @8k** `[M]` on head; rounds 352→256; **and it fixed a live spec-vs-greedy `diverge@5` at 117k that the unsplit default carried** | landed, gated | — |
 | 3 | Sweep k in serving (thread `QWEN38_MTP_CHAIN` into `generator.cpp`) | tg | ~+20% `[D]` at k=6 | ~1 h | none |
 | 4 | Attribute the 9.3 ms spec-round gap; A/B `vec16<1,4>` vs `<N,2>` gemv arms; check the three in-loop `cudaDeviceSynchronize` calls | tg | up to +30% if gemv- or sync-bound `[D]` | bench + nsys | none |
 | 5 | Close the driven-vs-tile GEMM gap: A-resident staging (one `stage_a` per layer input, not per projection) | pp | **+40-70%** `[M]` portfolio P1 estimate; the 117k profile shows ~10 TF/s driven vs 48-63 tile | funded kernel project | re-take the profile at head first |

@@ -27,6 +27,13 @@ get here".
   Note: `kernels_qwen35moe_batch_chain` fails to LINK in the supra tree (qwen35moe agent's surface, not
   mine) — full-tree builds there are red until they fix it.
 
+- **qwen38 2026-12-04 batch CLOSED — nothing below is pending.** The three qwen38 bullets in this
+  section (headroom review, `QWEN38_SPLITS` A/B, `/BUILD.md`) plus the `QWEN38_GDN_SPLIT` default
+  flip are all committed; the measurements are in the 2026-12-04 entry under **Last completed**. They
+  stay here only because the review's remaining levers (FAST default, spec k sweep, A-resident tiles)
+  are still live and their context is useful. Two rows are now open work: T-20261204-04 (FAST default
+  gate) and T-20261204-07 (the pre-existing red `kernels_qwen38_gdn_split` gate).
+
 - `qwen38` pp/tg headroom investigation FILED, no code (R-20261204-01,
   `reviews/20261204_qwen38-pp-tg-headroom.md`, agent qwen38-headroom-docs). Headline: **the shipped
   `QWEN38_CHUNK_MODE` default is F16 (mode 1), so every pp figure in this file — 2,814 tok/s @8k,
@@ -78,6 +85,46 @@ get here".
   `current_link_speed` reading Gen1 at idle is link power management, not a fault.
 
 ## Last completed
+
+- 2026-12-04: `qwen38` **`QWEN38_GDN_SPLIT` DEFAULT FLIP LANDED, gated, and the honest 117k rows
+  re-measured on head** (agent qwen38-gdn-split-flip, D-20261204-03 supersedes D-20261203-02,
+  commit `aecc7a3391` + ledger follow-ups). Isaak ruled the flip; that is D-20261203-02's own reopen
+  trigger. One-line change in `model/placement.h` (`return e && e[0]=='1'` → `return !(e && e[0]=='0')`,
+  house opt-out convention), still one reader shared by uploader and decoder.
+  Built from a clean `git archive HEAD` at `supra:/home/tisaak/work/ob-gdnsplit` (`ARCH_PACK=qwen38`,
+  provenance verified, 11.3 s, rc=0). Logs `/home/tisaak/qwen38-par/gdnsplit-flip/`.
+  **Gates**: `model_qwen38_placement` PASS in BOTH configs · `kernels_qwen38_gdn_chunk_bits` ALL PASS ·
+  `model_qwen38_load` PASS with the split arm active, spans 11226 MiB equal, memfree 4146 MiB/span,
+  greedy ids anchor **exact** (`2739 1822 363 313 198 262 737 307 514 198 262 8611 53029 2031 77 8`) ·
+  `model_qwen38_spec_depth` ALL PASS at all four windows, spec == greedy, `first diverge: -1` ·
+  `model_qwen38_chunk_audit` rc=0, `seeds batch=70243 chunk=70243 MATCH`.
+  **THE FLIP FIXES A LIVE CORRECTNESS BUG, and D-20261203-02's premise measured backwards.** Running
+  spec_depth on BOTH configs of the same build: greedy is bitwise-identical across configs at all four
+  windows, but at ses-117k the **unsplit** config — the one that shipped until this commit — diverges
+  (`greedy=1b950e93a46cbbf2`, `spec=5101adfe7ff3259`, `first diverge: 5`, reproduced twice) while the
+  split config is clean. `diverge@5` is the same `w-ses4` signature L-20261202 recorded and `3293a42`
+  was believed to have fixed: it was fixed for the split config, which is what every Wave 1-3 gate row
+  ran under, and the shipped default kept carrying it. So there were no re-rolled ties to accept — the
+  trade this flip was priced against does not exist on head.
+  **Honest 117k rows, real 116,984-id session, chain 4, gen 64, new default**: greedy **51.65 tok/s**,
+  spec **62.73 tok/s** at **E=2.20**. vs the llama.cpp bar (pp 1,760 / tg 49.90 spec-on): greedy
+  **+3.5%**, spec **+25.7%**. Acceptance falls with depth (E 3.67 @2k → 3.14 @2.1k → 2.87 @60k →
+  2.20 @117k). Fake-depth bench on the same build: 8k **72.6** vs 67.9 split-off (+6.9%), 117k
+  **51.7** vs 49.3 (+4.9%), rounds/token **256 vs 352** exactly matching `decoder.h:441-444`; head
+  reproduces the pre-rebrand `ob-38` A/B within 0.1% on all four arms. Roofline: greedy is at **96% of
+  the DRAM roofline @8k** and 77% @117k, so the remaining depth prize is ≤1.3× and no config knob
+  reaches it.
+  **Anchors re-anchored** in `plans/20261203_qwen38-architecture-handover.md` §5: mid greedy
+  `af5b3b64f791e945` was STALE → `bfc61d62dfe3f38c`; ses `1b950e93a46cbbf2` added; k2 and tail
+  unchanged. Gate 5's "rounds/token (default 384, split 288)" corrected to 352/256.
+  **Pre-existing red gate found, NOT caused by the flip and NOT fixed**: `kernels_qwen38_gdn_split` is
+  40 PASS / 4 FAIL (`eager step out/state card 0/1 bitwise`), identically with `QWEN38_GDN_SPLIT=0`,
+  deterministically over three runs. Root cause: the test asserts bitwise equality between
+  `gdn_step_kernel<48><<<48,kBlock>>>` and the Wave-1 `gdn_step_24_kernel<<<dim3(24,4),32>>>`
+  (`src/kernels/gdn/gdn.cu:190-194`) — two kernels, two reduction orders, so the assertion became
+  unsatisfiable when the high-occupancy variant landed. The FP64-oracle checks pass at rel 2.5e-06 and
+  the `steps`/`chunk` bitwise checks (one templated kernel across widths) still pass. Filed as
+  **T-20261204-07**; `src/kernels/gdn/` is shared with other packs, so the fix is a policy call.
 
 - 2026-12-04: **vision LANDED for all three packs** (agent vision-impl, plan `plans/20261204_vision-support.md`,
   phases 0+2 `40da3e1`, phase 3 `ab11339`, this commit). Shared `oblinfer_qwen3vl_vision` tower (27L Qwen3.5 ViT,

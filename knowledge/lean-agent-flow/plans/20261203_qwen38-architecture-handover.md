@@ -84,9 +84,15 @@ INGINE_* (shared: HOP_* for inkling, not here).
 2. `kernels_qwen38_gdn_split` parity (44 bitwise checks) + gdn siblings
 3. b-load: ids `2739 1822 363 313 198 262 737 307 514 198 262 8611 53029 2031 77 8`, determinism, plane
    provenance (flag-aware head_plane_case); prints `memfree` per span now
-4. spec_depth pair vs banked streamhash anchors: k2 `e91d700c090ad803`, tail `eec29f86c214d266`,
-   mid greedy `af5b3b64f791e945` (+ spec divergence rows; margins via QWEN38_SPEC_MARGINS)
-5. bench tg @117k + rounds/token (default 384, split 288)
+4. spec_depth pair vs banked streamhash anchors — **re-anchored 2026-12-04 on head `aecc7a3391` with
+   `QWEN38_GDN_SPLIT` default ON** (D-20261204-03): k2 `e91d700c090ad803`, tail `eec29f86c214d266`,
+   mid greedy `bfc61d62dfe3f38c` (was `af5b3b64f791e945`, stale), ses-117k greedy `1b950e93a46cbbf2`
+   (new). All four windows: spec == greedy, `first diverge: -1`, ALL PASS. Greedy hashes are
+   bitwise-identical with `QWEN38_GDN_SPLIT=0`; the split-OFF *spec* arm at ses diverges
+   (`5101adfe7ff3259`, `first diverge: 5`) — that is the failure the flip removed. Margins via
+   `QWEN38_SPEC_MARGINS`.
+5. bench tg @117k + rounds/token (**352 default-off / 256 split-on**, i.e. `kRoundsPerToken` /
+   `kRoundsPerTokenSplit`; the "384 / 288" in older rows predates the Wave-1 QGate head split)
 Supra mechanics: /tmp/gpu-run.sh per-run lock, timeout-wrapped, artifacts to DISK (supra /tmp is tmpfs —
 C-20261203-01), kill only own pids, NEVER pkill/pgrep -f patterns that self-match the ssh session.
 

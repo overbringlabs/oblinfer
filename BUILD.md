@@ -119,19 +119,56 @@ available, and `/tmp` is tmpfs (RAM-backed). Keep artifacts off `/tmp`; use `/DA
 `/home/tisaak/...` (constraint C-20261203-01). The pinned exchange ring and the bf16 DMA staging
 buffers are host allocations, so a full `/tmp` competes directly with the wire.
 
-Measured (qwen38, greedy n=1, `model_qwen38_bench`, gen 64, default config):
-weights **11,226 MiB/card** (`11226 + 11226 MiB arenas, 1861 tensors placed, 23.54 GB crossed`),
-load ~9-11 s.
+Measured on **head** (`aecc7a3391`, tree `/home/tisaak/work/ob-gdnsplit`, built from a clean
+`git archive`; logs `/home/tisaak/qwen38-par/gdnsplit-flip/`), qwen38 greedy n=1,
+`model_qwen38_bench`, gen 64, run-to-run variance <0.1%. Weights **11,226 MiB/card**
+(`23.54 GB crossed, 1861 tensors, 333 vision skipped`), load 12-15 s.
 
-| depth | tok/s | ms/tok | rounds/token | % of DRAM roofline |
+| depth | shipped default (split ON) | | `QWEN38_GDN_SPLIT=0` | | gain |
+|---|---|---|---|---|---|
+| | tok/s | ms/tok | tok/s | ms/tok | |
+| 8,192 | **72.6** | 13.78 | 67.9 | 14.74 | **+6.9%** |
+| 117,000 | **51.7** | 19.34 | 49.3 | 20.30 | **+4.9%** |
+
+rounds/token is **256** with the split and **352** without, matching `kRoundsPerTokenSplit` /
+`kRoundsPerToken` (`decoder.h:441-444`) exactly. `splits` is 23 in every row — the wave rule, which
+the A/B below shows is correct.
+
+Against the DRAM roofline ((11.77 GB weights + KV) / 896 GB/s): **96% at 8k** (13.78 vs 13.25 ms) and
+**77% at 117k** (19.34 vs 14.83 ms). Greedy single-token decode is essentially at the memory wall at
+serving depth; the remaining depth gap is the KV term and is worth at most 1.3×. Growth has to come
+from amortization (speculative depth), not a faster n=1 step.
+
+The numbers above are `QWEN38_FAKE_DEPTH` (zero-filled cache), which is sound for *timing* greedy
+decode — the kernels touch the same bytes regardless of content — and it agrees with the real-corpus
+run to within 0.2%. The honest real-text rows, `model_qwen38_spec_depth` on the 116,984-id session
+and friends, gen 64, chain 4, new default:
+
+| window | depth | greedy tok/s | spec tok/s | E (tok/verify) |
 |---|---|---|---|---|
-| 8,192 | 67.9 | 14.74 | 352 | 90% |
-| 32,768 | 62.6 | 15.97 | 352 | ~84% |
-| 117,000 | 49.3 | 20.30 | 352 | 73% |
-| 117,000 + `QWEN38_GDN_SPLIT=1` | **51.7** | 19.33 | **256** | ~77% |
+| 2k | 2,048 | 75.15 | 128.75 | 3.67 |
+| tail | 2,104 | 75.06 | 111.43 | 3.14 |
+| mid | 60,048 | 61.27 | 90.00 | 2.87 |
+| **ses** | **116,984** | **51.65** | **62.73** | **2.20** |
 
-Roofline = (11.77 GB weights + KV) / 896 GB/s. Greedy decode is within 10% of the DRAM wall at 8k;
-everything left at depth is the KV term.
+Against the llama.cpp bar at 117k (pp 1,760, tg 49.90 spec-on): greedy **+3.5%**, spec **+25.7%**.
+Note that acceptance `E` falls steeply with depth (3.67 → 2.20), so the spec advantage narrows at
+depth even though it never inverts. Before the flip the shipped default produced ~49.2 greedy at
+117k — *below* the bar — and its spec arm diverged from greedy at `first diverge: 5`.
+
+The pre-flip wave rule, for reference — measured on the same host, `QWEN38_SPLITS` A/B
+(`/home/tisaak/qwen38-par/splits-ab/`), split OFF, 11 runs:
+
+| depth | splits 23 (wave rule) | splits 70 | Δ |
+|---|---|---|---|
+| 117,000 | 49.3 tok/s | 48.7 | −1.2% |
+| 32,768 | 62.6 | 61.0 | −2.6% |
+| 8,192 | 67.9 | 65.4 | −3.7% |
+
+70 is slower at every depth and worse as depth shrinks — combine-pass overhead with less KV to
+partition. **Leave `QWEN38_SPLITS` unset.** The 1.47× that once argued for it
+(`batch_attn.cu:1352-1355`) is an n=4 MMA-verify measurement, and that path already receives 70 via
+`attn_splits_deep_`. See lesson L-20261204-05.
 
 ### turbo — 2× RTX 5060 Ti 16 GB, asymmetric
 

@@ -53,6 +53,77 @@ Isaak accepted that re-roll for the throughput. The spec streamhash anchors ther
 **re-anchored** as part of this flip, which is what D-20261203-02 meant by "the b-m3 ship battery
 re-anchor rides with that decision".
 
+## Result of the flip gate battery (2026-12-04, head `aecc7a3391`, supra)
+
+Built from a clean `git archive` of HEAD into `/home/tisaak/work/ob-gdnsplit` (provenance verified:
+`OBLINFER_ARCH_PACK=qwen38`, `CMAKE_HOME_DIRECTORY=/home/tisaak/work/ob-gdnsplit/native`), 7 targets,
+11.3 s, rc=0. Logs `/home/tisaak/qwen38-par/gdnsplit-flip/`.
+
+| gate | result |
+|---|---|
+| 1 `model_qwen38_placement` | **PASS both configs** (default ON and `=0` pinned). 19.558 GB whole, 10.988 GB/span, 227 reductions |
+| 2 `kernels_qwen38_gdn_chunk_bits` | **ALL PASS** (bitwise) |
+| 2 `kernels_qwen38_gdn_split` | **40 PASS / 4 FAIL — PRE-EXISTING, not caused by this flip.** See below |
+| 3 `model_qwen38_load` | **PASS**, split arm active (head-plane gathers), spans 11226 MiB equal, memfree 4146 MiB/span, greedy ids anchor **exact**: `2739 1822 363 313 198 262 737 307 514 198 262 8611 53029 2031 77 8` |
+| 4 `model_qwen38_spec_depth` ×4 windows | **ALL PASS**, spec identical to greedy, `first diverge: -1` at every window |
+| 5 `model_qwen38_chunk_audit` | **rc=0**, `seeds: batch=70243 chunk=70243 MATCH` |
+
+### The flip fixes a live correctness failure — the premise of D-20261203-02 is inverted
+
+`model_qwen38_spec_depth` run on **both** configs of the same build, real ids, gen 64, chain 4:
+
+| window | depth | greedy hash (ON) | greedy hash (OFF) | spec hash (ON) | spec hash (OFF) |
+|---|---|---|---|---|---|
+| 2k | 2,048 | `e91d700c090ad803` | same | = greedy | = greedy |
+| tail | 2,104 | `eec29f86c214d266` | same | = greedy | = greedy |
+| mid | 60,048 | `bfc61d62dfe3f38c` | same | = greedy | = greedy |
+| **ses** | **116,984** | `1b950e93a46cbbf2` | **same** | **= greedy PASS** | **`5101adfe7ff3259` FAIL, `first diverge: 5`** (reproduced twice) |
+
+Greedy is **bitwise-identical across configs at all four windows**, so D-20261203-02's greedy claim
+holds. Its spec claim does not, and it is now backwards: on head it is the **unsplit** config — the
+one that shipped until this commit — whose spec stream diverges from greedy at 117k, at index 5. That
+is the same `w-ses4 diverge@5` signature recorded in L-20261202 and believed fixed by `3293a42`. It
+was fixed *for the split configuration*, which is what every Wave 1-3 gate row ran under; the shipped
+default kept carrying it.
+
+So this flip is not a speed-for-ties trade. It removes **+4.9% tg** *and* an ids-contract violation on
+the production path. The "accepted cost" framing in the ruling above was written before this
+measurement and is void: there was no re-roll to accept.
+
+### Honest 117k numbers on head (real 116,984-id session, chain 4, gen 64)
+
+| metric | new default (split ON) | old default (split OFF) | llama.cpp bar |
+|---|---|---|---|
+| greedy tg | **51.65 tok/s** | ~49.2 (derived from the 49.3/51.7 bench ratio) | 49.90 (spec on) |
+| spec tg | **62.73 tok/s**, E=2.20 | **fails the ids contract** | 49.90 |
+| rounds/token | 256 | 352 | — |
+
+Fake-depth bench on the same build, both arms, for cross-checking against the pre-flip A/B: 8k
+**72.6** (13.78 ms) vs 67.9 (14.74); 117k **51.7** (19.34 ms) vs 49.3 (20.30). Head reproduces the
+pre-rebrand `ob-38` A/B to within 0.1% on all four arms, so that A/B was sound.
+
+**Anchor maintenance:** the banked mid greedy anchor `af5b3b64f791e945` is **stale** — both configs
+now produce `bfc61d62dfe3f38c`. Re-anchored in `plans/20261203_qwen38-architecture-handover.md` §5,
+which also gains the ses anchor `1b950e93a46cbbf2`. The 2k and tail anchors were unchanged.
+
+### Gate 2's four failures: pre-existing, structural, and not blocking
+
+`kernels_qwen38_gdn_split` fails `eager step out/state card 0/1 bitwise` (40 PASS / 4 FAIL). It fails
+**identically with `QWEN38_GDN_SPLIT=0`**, deterministically across three runs, so this flip is not the
+cause. Root cause: the test asserts that `gdn_recurrent_step(v_heads=48)` and
+`gdn_recurrent_step(v_heads=24)` agree bitwise (`test_qwen38_gdn_split.cpp:229-233`), but
+`src/kernels/gdn/gdn.cu:190-194` routes those widths to **two different kernels** —
+`gdn_step_kernel<48><<<48, kBlock>>>` and the Wave-1 `gdn_step_24_kernel<<<dim3(24,4), 32>>>` (96
+blocks, warp-per-32-V-dims). Different thread mapping means different reduction order, so bitwise
+equality became unsatisfiable the moment the high-occupancy variant landed.
+
+The kernel is not wrong: the same test's FP64-oracle checks pass at rel **2.544e-06 / 6.239e-07**
+(tol 1e-05), and the `steps` and `chunk` bitwise checks — which share one templated kernel across
+widths — still pass. Filed as `todo/20261204_gdn-split-eager-step-bitwise-gate.md`; not fixed here
+because `src/kernels/gdn/` is shared with other packs and the fix is a policy choice (relax these two
+checks to the oracle bound, or make the 24-head kernel reproduce the 48-head reduction order and give
+up its occupancy).
+
 ## Gate order for the flip (house discipline, `plans/20261203_qwen38-architecture-handover.md` §5)
 
 1. `model_qwen38_placement` — host, no GPU. Both configs are covered explicitly (the test passes

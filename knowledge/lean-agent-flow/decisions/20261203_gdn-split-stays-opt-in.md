@@ -1,7 +1,7 @@
 ---
 id: D-20261203-02
 date: 2026-12-03
-status: standing
+status: superseded-by:D-20261204-03
 areas: [qwen38, gpu, spec]
 question: After the C margin battery, does the GDN head split ship as the qwen38 serving default?
 ---
@@ -23,6 +23,36 @@ Reopen trigger: a same-family plain/verify pairing (batch1 n=1 scan == verify sc
 bitwise by construction) that kills the tie-class for BOTH configs, or an explicit operator
 acceptance of the re-rolled ties for the +10%. The b-m3 ship battery re-anchor rides with that
 decision, not with this one.
+
+---
+
+## Superseded 2026-12-04 by D-20261204-03 — and the premise measured backwards
+
+Isaak ruled the flip on 2026-12-04, which is this ruling's own second reopen trigger ("an explicit
+operator acceptance of the re-rolled ties for the +10%"). The gate battery that followed then showed
+**there were no re-rolled ties to accept** — and that the exposure this ruling attributed to the
+flagged config actually lives in the config this ruling kept shipping.
+
+`model_qwen38_spec_depth` run on both configs of one build (head `aecc7a3391`), real ids, gen 64,
+chain 4:
+
+| window | greedy ON vs OFF | spec vs greedy, split ON | spec vs greedy, split OFF |
+|---|---|---|---|
+| 2k / tail / mid | identical | identical (`first diverge: -1`) | identical |
+| **ses 116,984** | **identical** (`1b950e93a46cbbf2`) | **identical, PASS** | **`5101adfe7ff3259`, FAIL at `first diverge: 5`**, reproduced twice |
+
+So the "flagged config flips spec-vs-plain at the two deep razor slots (mid-60k L+35, ses-117k L+5)"
+finding no longer holds on head: mid is clean in both configs, and the ses divergence is on the
+**unsplit** side — the shipped default. The `diverge@5` index is the same `w-ses4` signature that
+L-20261202 recorded and `3293a42` was believed to have fixed; it was fixed for the split config,
+which is what every Wave 1-3 gate row ran under.
+
+The likely cause of the inversion is that Waves 1-3 changed the split path's numerics underneath this
+ruling (96-block `gdn_step_24_kernel`, chunkwise WY GDN, wide-chunk `fill_cache_batch`, bf16 DMA wire)
+without the battery being re-run. A margin measurement is a snapshot of the build that produced it.
+
+Greedy bitwise-equality across configs — the part of this ruling that the flip depended on for safety
+— **does** still hold, at all four windows.
 
 ---
 
