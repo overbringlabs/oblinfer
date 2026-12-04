@@ -30,6 +30,21 @@ degradation, no context cap, no vision latency tax. What made it close:
    cliff (2.2 s ttft) is gone. `QWEN35MOE_NO_WARMUP=1` A/Bs it off for gates.
 5. **kVisionMaxCtx removed** — image input is advertised and served at every context.
 
+Per-pack truth after the full audit (order matrices measured on supra):
+
+| Pack | RAM tower | Lazy build | cuBLASLt | Boot warmup | Vision ceiling |
+|---|---|---|---|---|---|
+| qwen35moe | yes | yes | **gone** (hand tile GEMM) | yes (`warmup_paths`) | 262k/Q8_0, both orders green |
+| qwen38 | yes | yes | **gone** (shared lib) | not needed — measured | 65536 (text-side scratch limit), both orders green |
+| inkling | yes | yes | stays — its **trunk's** Prefiller creates the Lt handle at boot regardless of vision, so the tower's second handle adds ~0; the rent is a trunk fact, not a vision tax | not needed — measured | 262k/Q8_0 + EP64/KV-split/DSpark, both orders green |
+| nemotron_h, lfm3 | n/a — text-only architectures, no vision tower | | | | |
+
+The order matrix: boot, one >512-token text request (forces chunk scratch + graph capture), then
+colour/OCR/2916-token-image requests. q38: '20', 'Red', 'INKLING42', big described. inkling: '20',
+'Red', 'INKLING 42', big described. q35moe ran the same matrix earlier (both orders). Warmup is
+therefore a q35moe-specific necessity (its 421 MiB card0 slack left no room for mid-request lazy
+allocs), not a general requirement — documented so nobody ports it "for symmetry".
+
 One tolerance event, tracked per D-20261203-01: the 32k test binary's OCR fixture re-rolled from
 "inkling42" to "inkle42" (a greedy near-tie downstream of the GEMM K-order change; the serve smoke
 at 262k reads it exactly). The test now asserts "42" present + "inkl" prefix, with the reasoning
