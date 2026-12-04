@@ -60,17 +60,32 @@ against ~1.5-2 GB of scratch + graphs + vision arena. The gap is weight placemen
 llama.cpp's repack is 17.9 GiB vs this checkpoint's 20.4 GiB, and the difference is ours to reclaim:
 
 - L1: port the real-model PPL/KL harness to q38 (filed prerequisite — q38 has no quality gate, so
-  nothing quantized may flip defaults without it).
+  nothing quantized may flip defaults without it). **DONE 2026-12-04** (965ca65):
+  `model_qwen38_prefill_quality`; zero-delta vs saved golden = KL 0.0, top1 100% both sections.
+  Finding: self-generated ids slices score nll~0 everywhere — the gate runs on prose text through
+  the snapshot tokenizer (`QWEN38_QUAL_TEXT`), not corpus ids.
 - L2: embed_tokens BF16 -> FP8 storage: +1.0 GiB/card at 262k. It is a replicated input lookup
   table (1.94 GiB on BOTH spans — the 23.54 GB "crossed" vs 19.55 GiB text bytes is almost exactly
   the embed replication), NOT an attention/GDN plane; W-20261204-01 does not apply. Gated by L1.
+  **CORRECTED 2026-12-04 (measured): the +1.0 GiB/card was wrong.** The implemented conversion
+  (QWEN38_EMBED_FP8=1, 965ca65) keeps the slot's BF16 footprint — packed plane in the first half,
+  rest zeroed — exactly the documented MTP technical debt, so arenas stay 11226+11226 MiB and the
+  capacity win is ZERO until placement sizes the slot to the packed bytes (or embed goes
+  vocab-split first — T-20261204-10 step 1, -621 MiB/card bitwise-identical, claimed by
+  qwen38-ctx-step01; the two compose to ~-1.83 GiB/card if FP8 follows the split). What this
+  commit delivers: conversion + dequantizing gather kernels + the gate, all opt-in.
 - L3: QWEN38_MTP_FP8=1 default-on: +0.19 GiB/card. Flag exists, off, gated by L1.
+  **CORRECTED 2026-12-04: the flag could never boot** — the uploader converted only Input-split
+  planes (fc/o/down) while q/k/v/gate/up are Output-split (fixed in 965ca65, axis-agnostic
+  dispatch). And like L2, the footprint stays BF16-sized: no capacity win; the real payoff is
+  halved drafter gemv reads (speed), to be measured with spec_depth before any default flip.
 - L4 (vision-at-262k only): per-layer streaming window for the arena (880 -> ~150 MiB transient) or
   a chunk-scratch diet; closes the last ~0.5-1 GB so the borrowed arena coexists with scratch+pool.
 
-After L2+L3: 262k text boots with ~2.2 GiB/card free — scratch + graphs fit with margin. Note llama.cpp's
-own turbo profile says "G1 slack 758 MiB - thin; drop to 229376 on OOM": 262k on 2x16 is at the edge for
-everyone; supra is the roomy host. No KV-format compromise anywhere in the plan.
+After L2+L3 with the placement slot-shrink (the missing piece, see corrections above): 262k text
+boots with ~2.2 GiB/card free — scratch + graphs fit with margin. Note llama.cpp's own turbo profile
+says "G1 slack 758 MiB - thin; drop to 229376 on OOM": 262k on 2x16 is at the edge for everyone;
+supra is the roomy host. No KV-format compromise anywhere in the plan.
 
 - Default residency: **host RAM** (one plain malloc block; NOT cudaHostAlloc — pinned mappings cost
   device memory on every visible GPU, measured). A vision request borrows a device arena from a
