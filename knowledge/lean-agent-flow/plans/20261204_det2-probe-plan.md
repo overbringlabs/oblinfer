@@ -606,3 +606,70 @@ contract in the dense kernels themselves (embed/gemv/mix/router/gates) is intact
 Trees: `native-r4on` (eager+PDL-on+R4 hook), `native-p2h` (eager+PDL-off+drains+R4 hook). Binaries:
 `build-r4on` / `build-p2h` probe. No engine edits in the main checkout; no hostnames in artifacts.
 Blocked-by-window: initcheck (needs ≥24 GB/card), racecheck named-hazard capture (aborts on this rig).
+
+## Round-5 results (executed 2026-12-04, fix attempt — REJECTED by its own battery)
+
+Implementation authority was granted for a fix PR per §fix-shape-v2. The candidate fix was built,
+batteried, and **failed acceptance; the main-checkout edits were reverted (tree verified diff-clean vs
+HEAD) and nothing engine-side was committed.** Record, because the negatives are the discovery:
+
+### Instrument (gate step 1, real-tree code in scratch snapshots only)
+
+`OBLINFER_DET5_SNAP=1` (scratch `native-r5*` trees): a CE-only D2D witness copy of `logits_` enqueued
+as the very next stream op after prefill's `head_logits`, host-argmaxed after the pipeline drains,
+printed per Reuse::None request against the live `chain_token` value. Trees: stock (graph+PDL-on) and
+eager+PDL-on (`native-r5eag`), 12–24 procs each, warm cache (~10 s/proc, per-run flock).
+
+Census (line = one request):
+
+| build | first-token lines of kPrompt (A/C/D) ok/flip | kDecoy request lines ok/flip | probe PASS lines |
+|---|---|---|---|
+| r5-stk (no fix) | 34/2 | 0/12 | 0/12 |
+| r5-eag (no fix) | 72/0 | 1/23 | 0/24 |
+| **r5fix-stk (`__ldcg` select+chain)** | **33/3** | 0/12 | **0/12** |
+| r5fix-eag | 34/2 | 2/10 | 0/12 |
+| ab-stk (+ single-block argmax dispatch) | 33/3 | 0/12 | 0/12 |
+| ab-eag | 34/2 | 1/11 | 0/12 |
+
+Three findings, all unwelcome to the round-4 story:
+
+1. **The coherent-read fix does not clear the bar.** `__ldcg` on `select_kernel`'s logits/thr reads
+   (SASS-verified `LDG.E.STRONG.GPU`, head.cu:416-428) and on `chain_advance_kernel`'s `*sampled`
+   (model_kernels.cu:64-70) changed NOTHING measurable: same ~7 % prompt-line flip rate, same
+   PASS=0/12 streams divergence. A further A/B that bypassed the `g_select` partials pool entirely
+   (single-block `argmax_kernel` for all rows) also changed nothing — so the round-4 prime suspect
+   (cross-block join staleness) is rejected too, though that arm is confounded: `argmax_kernel`'s own
+   `__restrict__` logits read is un-patched.
+2. **The CE-witness oracle is only trustworthy for the first request of a process.** The kDecoy
+   line (second Reuse::None request) disagrees live-vs-snap ~100 % in EVERY build (fixed or not),
+   while its snap value is bit-stable (`220 @ 23.1568584`) across all 48 processes — a systematic
+   effect at the second-request boundary, not a race. Either `logits_` at decode() entry of a
+   follow-on request is not what its own prefill produced (generation skew inside the same stream —
+   which would be a MUCH bigger ordering finding than the first-token flips), or the instrument's
+   assumptions about `chain_token(n)` freshness are wrong for reused chain state. Untangled: no.
+3. **The headline defect was never in the sampled-token path at all.** PASS lines (A==B==C==D, same
+   object, fully serialized configs in round 3, coherent reads in round 5) stay 0/12 through every
+   intervention. The first-token flip and the stream divergence are separable, and five rounds of
+   probes have now eliminated, for the divergence: graph capture (P2), PSS/PDL (P3), launch order
+   entirely (drains + launch-blocking, round 3), cuBLASLt (P5), content carry-over (round 1), the
+   sample/argmax consumer chain (this round), and the partials pool (this round, weakly).
+
+### What this licenses as the next (and probably only) localization
+
+- **The hop is the last un-inspected value producer.** All eliminated sites are device-0 consumer
+  plumbing; nothing inside the device-1 round trip (`moe_gate_up`/`moe_down` fp8/MXFP8/NVFP4 kernels,
+  their pinned `hop_hi_` planes, and the prefill flash pipeline) has ever been instrumented or
+  sanitized successfully. On the ≥24 GB rig, in priority order: (a) **run the same prompt with
+  layers 19-23 made local** (split=128 — fits only on 24 GB cards) — if ep-disabled determinism
+  returns on the big rig, the hop path is NAMED without reading a single kernel; (b) racecheck
+  named-hazard capture on the anomaly build; (c) initcheck. The round-4 racecheck aborts on this rig
+  make (a) the cheapest decisive test.
+- Battery harness survives: `batch-f/g` + the DET5 gate in `/home/tisaak/work/det3/` (flip-rate
+  counting ~10 s/proc) is ready as the acceptance gate for any future candidate.
+- Record self-correction: commit `75de8cc`'s MESSAGE contained one imprecision (called the embed
+  token read a contract discrepancy); the committed file body was already correct (embed waits at
+  mix.cu:388 before reading `token[m]`). Noted here once, as agreed, since the message is unamendable
+  in the shared checkout.
+
+No plan-section changes to prior rounds: their receipts stand. Status of the fix: **not landed, no
+candidate left inside the eliminated classes; next move belongs to the big-rig window (P4a).**
