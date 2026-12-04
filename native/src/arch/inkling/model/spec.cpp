@@ -169,11 +169,14 @@ void SpecLoop::generate(std::int32_t token, int max_new_tokens, const Sampling& 
   // suffix matches, DSpark's drafts stand.
   // Off by default. The "+21% at 250k / -20% at 8k" anchor is R-20261203-03's own text and is not
   // comparable across corpora. Measured per corpus at 51e141c (serving profile, --tokens 512, 3 processes
-  // per cell): on ctx250k_same.txt OBLINFER_LOOKUP=2 is -28.6% (70-SM pair) / -29.3% (36-SM pair) — on
-  // that corpus DSpark alone reaches 5.54-5.63 tok/verify and the lookup rounds accept less (3.38-3.55), so
-  // the design's kill condition (mixed-corpus acceptance below DSpark-only) is met at depth; prose8k misses
-  // the <=2% bar on the 70-SM pair (-4.8%). =1 opts in unconditionally; =2 opts into the adaptive policy
-  // (the previous round's verify record decides which drafter keeps the next one).
+  // per cell): OBLINFER_LOOKUP=2 vs =0 is -28.6% (70-SM pair) / -29.3% (36-SM pair) on ctx250k_same.txt
+  // and -26.7% on pr5_prose.txt at the same depth - on those texts DSpark alone reaches 5.54 tok/verify
+  // (ctx250k_same) / 3.97 (pr5_prose@250k) while the lookup rounds accept 3.38 / 2.42, so the design's kill
+  // condition (mixed-corpus acceptance below DSpark-only) is met at depth on both corpora. prose8k misses
+  // the <=2% bar on the 70-SM pair (-4.8%). Shallow cells are the opposite (pr5_prose@32k +15.8%,
+  // ctx32k_same +12.2% on the 36-SM pair), which is why the lever stays available, off by default.
+  // =1 opts in unconditionally; =2 opts into the adaptive policy (the previous round's verify record
+  // decides which drafter keeps the next one).
   const int lookup_mode = [] {
     const char* e = std::getenv("OBLINFER_LOOKUP");
     return e ? std::atoi(e) : 0;
