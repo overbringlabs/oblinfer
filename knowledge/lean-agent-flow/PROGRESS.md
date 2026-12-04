@@ -218,12 +218,18 @@ get here".
   out 2048/5120 from `merger.linear_fc2`) + `ImageSpec`/smart-resize/bicubic serving layer + 3-D MRoPE prefill and
   scalar `rope_delta` decode/graphs/MTP in `qwen35moe` and `qwen38`; `inkling` tower moved to GPU1 with pinned-host
   row bounce and `runtime-manifest.json` flipped `no_vision: false`.
-  VRAM-vs-system-RAM ruling (operator question): tower lives in **VRAM on the freer card**, weights sourced from the
-  mmap'd safetensors (zero permanent host RAM; supra's 16 GB host is already committed). Non-vision cost: zero
-  runtime, capacity only — `qwen35moe` prices 2,048 MiB into span 1's ladder (262k then deterministically degrades
-  KV Q8_0->Q4_0 at load; measured: the graph capture pool, ~1.6 GiB, does not coexist with Q8_0 + tower); `qwen38`
-  pre-claims its batch scratch before loading the tower so the boot decision is deterministic (serve ceiling on
-  2x16 GB is 65536, not 131072 — measured, text-side too).
+  VRAM-vs-system-RAM ruling (operator question, then re-ruled same day): **tower in host RAM (plain
+  malloc block, NOT pinned) by default, KV never degrades for it ("NEVER K4V4")** — superseding the
+  reserve/Q4_0 design the first gates shipped with. Weights load straight into one malloc block (zero device bytes at boot; the
+  tower itself is built lazily on the first request with images); each vision request borrows a device
+  arena from a dedicated cudaMemPool (threshold 0, synchronous trim before the prefill), uploads
+  ~0.9 GB (~90-140 ms pageable), encodes, and hands it back. Two driver facts measured and recorded
+  (D-20261204-04): cudaHostAlloc reserves device memory for the mapping on EVERY visible GPU (~324 MB
+  for 852 MiB — broke even text capture at 262k), and a legacy malloc/free cycle that big before the
+  first capture poisons the graph pool's VA (fixed by the dedicated pool + synchronous release).
+  Consequence: qwen35moe advertises image input at --max-ctx <= 131072 (arena + Q8_0 + graph pool do
+  not coexist at 262k on 2x16 GB; 262k stays text with a 400 that says why); inkling keeps vision at
+  its full 262k profile (GPU1 has 5.9 GB free); qwen38 serve ceiling is 65536 (measured, text-side).
   Gates (supra + turbo): `model_qwen35moe_vision_generate` 26/26 (spec+plain: colours, OCR, 2-image order, 2916-row
   multi-chunk, cold-contract + scaffold-bounded reuse assertions); `model_qwen38_vision_generate` ALL PASS incl.
   cross-turn **reuse with the image inside the reused prefix (0 re-encode)**; serve `vision_smoke.py` 19/19 on both

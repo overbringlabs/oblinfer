@@ -161,8 +161,12 @@ struct RuntimeOptions {
   // one, least recently used evicted, all released when a device allocation fails; 0 disables; negative:
   // min(3072, free memory after start-up - 4096), at least 0.
   int park_mb = -1;
-  // Image input: load the vision tower (636 MB of the checkpoint, resident) and accept prompts with images.
+  // Image input: load the vision tower and accept prompts with images. By default the tower's weights
+  // live in PINNED HOST RAM (operator ruling 2026-12-04: never at the language model's KV capacity);
+  // a vision request borrows a device arena and hands it back. vision_vram opts into device residency
+  // (faster per image, permanent VRAM cost; the capacity ladder then prices the tower in).
   bool vision = false;
+  bool vision_vram = false;
   // Primary CUDA device (default 0; set it to the card in the clean PCIe x8 slot on x8+x4 pairs).
   int device = 0;
   // Expert parallelism: the CUDA device opened as the second device; expert weights can be loaded onto it

@@ -136,11 +136,6 @@ class Decoder {
   // checkpoint the GDN/conv state before a verify, restore on rejection. KV needs neither: positions
   // rewind and the next verify overwrites the rejected rows.
   bool ensure_checkpoint(std::string* error);
-  // Boot-time probe for the vision tower's placement (model/generator.cpp): the batch scratch is the
-  // pack's biggest lazy allocation (allocated on the first wide prefill); claiming it before the tower
-  // loads makes the boot decision deterministic - the tower either fits what is left or the pack
-  // degrades to text-only at start-up, never mid-request.
-  bool ensure_batch_scratch(std::string* error);
   void checkpoint_gdn();
   void restore_gdn();
   // 4-D: with per-row snapshots written by step_batch, rollback to "state after accepted row a" is
@@ -333,6 +328,7 @@ class Decoder {
     int* next_host = nullptr;    // pinned [2, 8] ids and vals
     float* next_val_host = nullptr;
   };
+  bool ensure_batch_scratch(std::string* error);
   // Phase 4-C rollback state: a second copy of the GDN recurrent + conv state per span, checkpointed
   // before a speculative verify and restored on rejection (the trunk KV needs no copy — positions
   // rewind and the next verify overwrites the stale rows).

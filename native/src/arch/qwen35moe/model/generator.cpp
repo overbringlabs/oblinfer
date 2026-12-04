@@ -184,6 +184,8 @@ class Qwen35MoeGenerator final : public Generator {
   explicit Qwen35MoeGenerator(const RuntimeOptions& options) {
     // Spin-ring TP kernels wait on a peer flag; eager module loading prevents lazy CUDA loader deadlocks.
     setenv("CUDA_MODULE_LOADING", "EAGER", 1);
+    model_dir_ = options.model_dir;
+    vision_vram_ = options.vision_vram;
 
     max_ctx_ = options.max_ctx > 0 ? options.max_ctx : qwen::MAX_POS;
     if (!std::getenv("QWEN35MOE_MAXPOS")) {
@@ -203,12 +205,12 @@ class Qwen35MoeGenerator final : public Generator {
     const bool want_spec = options.spec || (std::getenv("QWEN35MOE_SPEC") && std::string(std::getenv("QWEN35MOE_SPEC")) != "0");
 
     std::string error;
-    // A vision-enabled boot prices the tower (893 MiB weights + ~256 MiB working set) AND the dual-card
-    // graph pool (~1.6 GiB, not covered by kWorkspaceBytes) into span 1's fit: at 262k that forces the
-    // supported Q4_0 KV degradation at load instead of a capture-time OOM on the first decode; at 131k
-    // the slack still clears Q8_0. Measured on supra 2026-12-04: with 1150 MiB the ladder kept Q8_0 and
-    // the first request died in graph capture with card 1 at 590 MiB free.
-    const std::uint64_t vision_reserve = options.vision ? (std::uint64_t(2048) << 20) : 0;
+    // Residency ruling (operator, 2026-12-04): the vision tower NEVER costs the language model's KV
+    // capacity — by default its weights sit in pinned host RAM and a vision request borrows a device
+    // arena (upload ~40-60 ms) and hands it back. The capacity ladder therefore prices NO vision reserve:
+    // 262k keeps Q8_0 KV. Only --vision-vram (resident weights) needs the reserve to stay deterministic.
+    const std::uint64_t vision_reserve =
+        options.vision && options.vision_vram ? (std::uint64_t(2048) << 20) : 0;
     if (!qwen::upload_text_model(options.model_dir, /*include_mtp=*/false, -1, &arena_, &error, primary_dev,
                                  secondary_dev, vision_reserve)) {
       throw std::runtime_error("qwen35moe upload: " + error);
@@ -220,30 +222,17 @@ class Qwen35MoeGenerator final : public Generator {
       throw std::runtime_error("qwen35moe decoder init: " + error);
     }
 
-    // The shared Qwen3.5 tower on the card with more free VRAM (span 1 by default: it carries no MTP
-    // drafter). The checkpoint decides: no model.visual.* tensors means the generator stays text-only.
+    // The shared Qwen3.5 tower is NOT built at boot (operator ruling D-20261204-04 + the supra
+    // measurement that ANY device footprint at boot — even the cuBLASLt handle — can tip the 262k
+    // graph-pool reservation over): the checkpoint probe only decides the capability, and the first
+    // request that carries images constructs the encoder (pinned host weights; the device arena is
+    // borrowed per encode). Text-only servers therefore cost exactly a --no-vision boot.
     if (options.vision && arena_.spans.size() >= 2) {
       try {
         const SafetensorsModel probe(options.model_dir);
-        if (probe.contains("model.visual.patch_embed.proj.weight")) {
-          int vdev = arena_.spans[1].cuda_device;
-          std::size_t free0 = 0, free1 = 0, tot = 0;
-          if (cudaSetDevice(arena_.spans[0].cuda_device) == cudaSuccess) cudaMemGetInfo(&free0, &tot);
-          if (cudaSetDevice(arena_.spans[1].cuda_device) == cudaSuccess) cudaMemGetInfo(&free1, &tot);
-          if (free0 > free1) vdev = arena_.spans[0].cuda_device;
-          vision_ = std::make_unique<vision::qwen3vl::Encoder>(options.model_dir, vdev);
-          if (vision_->out_hidden_size() != qwen::HIDDEN)
-            throw std::runtime_error("vision tower out_hidden " + std::to_string(vision_->out_hidden_size()) +
-                                     " != text hidden " + std::to_string(qwen::HIDDEN));
-          std::fprintf(stderr, "[qwen35moe] vision tower loaded on GPU %d (%.0f MiB weights, out %d)\n",
-                       vision_->device(), double(vision_->weight_bytes()) / (1024.0 * 1024.0),
-                       vision_->out_hidden_size());
-          std::fflush(stderr);
-        }
-      } catch (const std::exception& e) {
-        vision_.reset();
-        std::fprintf(stderr, "oblinfer: qwen35moe vision tower unavailable (%s) — serving text only\n", e.what());
-        std::fflush(stderr);
+        vision_available_ = probe.contains("model.visual.patch_embed.proj.weight");
+      } catch (...) {
+        vision_available_ = false;
       }
     }
 
@@ -313,7 +302,13 @@ class Qwen35MoeGenerator final : public Generator {
     return run(full_prompt.ids, full_prompt.images, max_new_tokens, sampling, stop_ids, on_tokens);
   }
 
-  bool supports_images() const override { return vision_ != nullptr; }
+  // Vision capacity contract (D-20261204-04, measured on supra): the tower lives in host RAM and a
+  // vision request borrows ~1.1 GiB of device arena beside the Q8_0 KV — which fits every profile up
+  // to 131072 on 2x16 GB. At 262144 the dual-card CUDA-graph pool (~1.7-2.0 GiB on the tower's card)
+  // and the borrowed arena cannot coexist, and which one loses is request-order luck. The ruling
+  // forbids degrading KV for the tower, so the pack serves 262k text-only with a clear refusal
+  // instead: advertise image input only where the arena genuinely fits.
+  bool supports_images() const override { return vision_available_ && max_ctx_ <= kVisionMaxCtx; }
   ImageSpec image_spec() const override {
     ImageSpec spec;
     spec.placeholder_token_id = qwen::IMAGE_TOKEN_ID;
@@ -330,6 +325,7 @@ class Qwen35MoeGenerator final : public Generator {
   // Sorted, non-overlapping, inside the prompt, and their negative ids exactly cover the prompt's negatives.
   // Returns the image token count. (Mirror of arch/inkling's check_images.)
   int check_images(const std::span<const int32_t>& prompt, const std::span<const PromptImage>& images) const {
+    if (!images.empty()) ensure_vision();  // lazy tower build: the first request with images pays it
     if (!images.empty() && !vision_)
       throw std::invalid_argument("the prompt has images but the vision tower is not loaded (RuntimeOptions::vision)");
     const std::int64_t n = std::int64_t(prompt.size());
@@ -428,6 +424,12 @@ class Qwen35MoeGenerator final : public Generator {
       const auto tv = std::chrono::steady_clock::now();
       std::size_t off = 0;
       auto* pin = static_cast<__nv_bfloat16*>(vision_pin_);
+      // kHostRam: the encode borrows a device arena; hand it back the moment the rows are in pinned
+      // staging (also on the throw path), so the prefill and decode never run beside tower weights.
+      struct ArenaRelease {
+        vision::qwen3vl::Encoder* e;
+        ~ArenaRelease() { e->release_arena(); }
+      } arena_release{vision_.get()};
       for (const PromptImage& image : images) {
         if (image.pos + image.tokens() <= int(prefill_from)) continue;  // encoded before; the ids prove it matches
         int rows = 0;
@@ -727,10 +729,49 @@ class Qwen35MoeGenerator final : public Generator {
     return !error->empty();
   }
 
+  static constexpr int kVisionMaxCtx = 131072;  // see supports_images: the arena fits beside Q8_0 here
+
+  // The tower is built on the first request that carries images (see the boot comment): until then the
+  // server's device footprint is exactly a text-only boot. Failure to build degrades to text-only.
+  void ensure_vision() const {
+    if (vision_ || !vision_available_) return;
+    if (max_ctx_ > kVisionMaxCtx)
+      throw std::invalid_argument(
+          "qwen35moe: image input needs --max-ctx <= 131072 on 2x16 GB (the host-RAM tower borrows "
+          "~1.1 GiB of VRAM per request, which the 262144 profile has no room for beside the Q8_0 KV "
+          "and the CUDA-graph pool; KV is never degraded for the tower)");
+    try {
+      int vdev = arena_.spans[1].cuda_device;
+      std::size_t free0 = 0, free1 = 0, tot = 0;
+      if (cudaSetDevice(arena_.spans[0].cuda_device) == cudaSuccess) cudaMemGetInfo(&free0, &tot);
+      if (cudaSetDevice(arena_.spans[1].cuda_device) == cudaSuccess) cudaMemGetInfo(&free1, &tot);
+      if (free0 > free1) vdev = arena_.spans[0].cuda_device;
+      vision_ = std::make_unique<vision::qwen3vl::Encoder>(
+          model_dir_, vdev, nullptr,
+          vision_vram_ ? vision::qwen3vl::Residency::kDeviceVram : vision::qwen3vl::Residency::kHostRam);
+      if (vision_->out_hidden_size() != qwen::HIDDEN)
+        throw std::runtime_error("vision tower out_hidden " + std::to_string(vision_->out_hidden_size()) +
+                                 " != text hidden " + std::to_string(qwen::HIDDEN));
+      std::fprintf(stderr, "[qwen35moe] vision tower on GPU %d (%.0f MiB weights, out %d, %s)\n",
+                   vision_->device(), double(vision_->weight_bytes()) / (1024.0 * 1024.0),
+                   vision_->out_hidden_size(),
+                   vision_->residency() == vision::qwen3vl::Residency::kHostRam ? "host RAM" : "VRAM resident");
+      std::fflush(stderr);
+    } catch (const std::exception& e) {
+      vision_.reset();
+      vision_available_ = false;
+      std::fprintf(stderr, "oblinfer: qwen35moe vision tower unavailable (%s) — serving text only\n", e.what());
+      std::fflush(stderr);
+    }
+  }
+
   qwen::TextArena arena_;
   std::unique_ptr<qwen::Decoder> dec_;
   std::unique_ptr<qwen::MtpDrafter> dr_;
-  std::unique_ptr<vision::qwen3vl::Encoder> vision_;  // null: text-only (no tower or --no-vision)
+  mutable std::unique_ptr<vision::qwen3vl::Encoder> vision_;  // built on the first image request
+  std::filesystem::path model_dir_;                           // for the lazy tower build
+  bool vision_vram_ = false;                                  // residency knob from RuntimeOptions
+  mutable bool vision_available_ = false;                     // checkpoint has a tower, knob allows it
   void* vision_pin_ = nullptr;                        // growable pinned staging for the tower's rows
   std::size_t vision_pin_bytes_ = 0;
   float* last_hidden_dev_ = nullptr;

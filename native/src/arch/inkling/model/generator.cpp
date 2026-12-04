@@ -11,6 +11,7 @@
 
 #include "core/arena.h"
 #include "core/device.h"
+#include "core/safetensors.h"
 #include "kernels/head/head.h"
 #include "model/drafter.h"
 #include "model/prefill.h"
@@ -24,6 +25,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <deque>
+#include <filesystem>
 #include <mutex>
 #include <optional>
 #include <random>
@@ -72,7 +74,7 @@ class EngineGenerator final : public Generator {
 
   int max_model_len() const override { return options_.max_ctx; }
 
-  bool supports_images() const override { return vision_ != nullptr; }
+  bool supports_images() const override { return vision_available_; }
 
  private:
   EngineGenerator(const RuntimeOptions& options, std::unique_ptr<Runtime> runtime)
@@ -98,28 +100,22 @@ class EngineGenerator final : public Generator {
     checkpoint_drafter_ = carved(rt_.checkpoint_bytes());
     checkpoint_logits_ = checkpoint_drafter_ + (drafter_ ? carved(drafter_->checkpoint_bytes()) : 0);
     checkpoint_ = DeviceBuffer(checkpoint_logits_ + logits_.bytes);
-    // the vision tower's weights are resident: loaded before the park budget below is measured.
-    // On the dual-GPU shapes the card with more free memory hosts it (at 262k the primary sits at
-    // ~0.7 GB free, the second card ~5 GB): the rows then bounce over pinned host into the primary.
+    // The vision tower is NOT built at boot (ruling D-20261204-04): the probe only decides the
+    // capability, and the first request with images builds the encoder (weights in pinned host RAM,
+    // device arena borrowed per encode). On the dual-GPU shapes the card with more free memory hosts
+    // it (at 262k the primary sits at ~0.7 GB free, the second card ~5 GB); the rows then bounce over
+    // pinned host into the primary. Text-only boots keep the whole second card for KV and the park
+    // budget below measures the true text-only free memory.
     if (options.vision) {
-      int vdev = rt_.device();
-      cudaStream_t vstream = rt_.stream();
-      if (rt_.second_device()) {
-        std::size_t f0 = 0, t0 = 0, f1 = 0, t1 = 0;
-        CUDA_CHECK(cudaSetDevice(rt_.device()));
-        CUDA_CHECK(cudaMemGetInfo(&f0, &t0));
-        CUDA_CHECK(cudaSetDevice(rt_.second_device()->device));
-        CUDA_CHECK(cudaMemGetInfo(&f1, &t1));
-        CUDA_CHECK(cudaSetDevice(rt_.device()));
-        if (f1 > f0) {
-          vdev = rt_.second_device()->device;
-          vstream = nullptr;  // the encoder creates its own stream on its device
-        }
+      try {
+        const SafetensorsModel probe(options.model_dir);
+        vision_available_ = probe.contains("model.visual.proj_out.weight");
+      } catch (...) {
+        vision_available_ = false;
       }
-      vision_ = std::make_unique<VisionEncoder>(options.model_dir, vstream, vdev);
-      std::fprintf(stderr, "[inkling] vision tower on GPU %d (%.0f MB weights)\n", vdev,
-                   double(vision_->weight_bytes()) / (1024.0 * 1024.0));
     }
+    model_dir_ = options.model_dir;
+    vision_vram_ = options.vision_vram;
     CUDA_CHECK(cudaStreamSynchronize(rt_.stream()));
     if (options.park_mb < 0) {  // leave room for the workspaces a long prefill adds later
       std::size_t free = 0, total = 0;
@@ -202,6 +198,7 @@ class EngineGenerator final : public Generator {
   // The images of a prompt lie inside it, in order and without overlap, and cover exactly its negative ids
   // (an image token's id; anything else negative would index outside the embedding table). Returns their tokens.
   int check_images(const Prompt& prompt) const {
+    if (!prompt.images.empty()) ensure_vision();  // lazy tower build: the first request with images pays it
     if (!prompt.images.empty() && !vision_) {
       throw std::invalid_argument("the prompt has images but the vision tower is not loaded (RuntimeOptions::vision)");
     }
@@ -356,6 +353,12 @@ class EngineGenerator final : public Generator {
       ++next_image;  // inside the reused prefix
     }
     std::vector<EmbedRows> rows;
+    // kHostRam: the arena is borrowed by the first encode below and handed back when this scope ends
+    // (the rows the chunks still need are separate DeviceBuffers; the tower weights are not).
+    struct ArenaRelease {
+      VisionEncoder* e;
+      ~ArenaRelease() { if (e) e->release_arena(); }
+    } arena_release{images.empty() ? nullptr : vision_.get()};
     for (std::size_t s = start; s < n; s += chunk) {
       const int T = int(std::min(chunk, n - s));
       for (; next_image < images.size() && std::size_t(images[next_image].pos) < s + std::size_t(T); ++next_image) {
@@ -393,6 +396,7 @@ class EngineGenerator final : public Generator {
       }
     }
     if (!encoded.empty()) CUDA_CHECK(cudaStreamSynchronize(stream));  // queued chunks read the rows freed here
+    if (vision_) vision_->release_arena();  // kHostRam: the prompt's encodes are done; hand the borrowed VRAM back
     tokens_in_state_.assign(ids.begin(), ids.end());
     if (start < n) save_checkpoint();
     stats.reused_tokens = int(start);
@@ -564,7 +568,44 @@ class EngineGenerator final : public Generator {
   std::unique_ptr<Prefiller> prefiller_;  // the prompt path (chunks; hops with a second device)
   std::unique_ptr<Drafter> drafter_;
   std::unique_ptr<SpecLoop> spec_;
-  std::unique_ptr<VisionEncoder> vision_;  // image input (RuntimeOptions::vision)
+  // The tower is built on the first request that carries images (see the boot comment); until then
+  // the device footprint is exactly a text-only boot. Failure degrades to text-only.
+  void ensure_vision() const {
+    if (vision_ || !vision_available_) return;
+    try {
+      int vdev = rt_.device();
+      cudaStream_t vstream = rt_.stream();
+      if (rt_.second_device()) {
+        std::size_t f0 = 0, t0 = 0, f1 = 0, t1 = 0;
+        CUDA_CHECK(cudaSetDevice(rt_.device()));
+        CUDA_CHECK(cudaMemGetInfo(&f0, &t0));
+        CUDA_CHECK(cudaSetDevice(rt_.second_device()->device));
+        CUDA_CHECK(cudaMemGetInfo(&f1, &t1));
+        CUDA_CHECK(cudaSetDevice(rt_.device()));
+        if (f1 > f0) {
+          vdev = rt_.second_device()->device;
+          vstream = nullptr;  // the encoder creates its own stream on its device
+        }
+      }
+      vision_ = std::make_unique<VisionEncoder>(
+          model_dir_, vstream, vdev,
+          vision_vram_ ? TowerResidency::kDeviceVram : TowerResidency::kHostRam);
+      std::fprintf(stderr, "[inkling] vision tower on GPU %d (%.0f MB weights, %s)\n", vdev,
+                   double(vision_->weight_bytes()) / (1024.0 * 1024.0),
+                   vision_vram_ ? "VRAM resident" : "host RAM");
+      std::fflush(stderr);
+    } catch (const std::exception& e) {
+      vision_.reset();
+      vision_available_ = false;
+      std::fprintf(stderr, "[inkling] vision tower unavailable (%s) - serving text only\n", e.what());
+      std::fflush(stderr);
+    }
+  }
+
+  mutable std::unique_ptr<VisionEncoder> vision_;  // built on the first image request
+  std::filesystem::path model_dir_;                // for the lazy tower build
+  bool vision_vram_ = false;                       // residency knob from RuntimeOptions
+  mutable bool vision_available_ = false;          // checkpoint has a tower, knob allows it
   DeviceBuffer chunk_tokens_, logits_, token_, taps_;
   PinnedHostBuffer host_token_;
   // prompt checkpoint (save_checkpoint) and the prompt it holds (empty: none)

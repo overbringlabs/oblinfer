@@ -241,8 +241,8 @@ int main() {
   {
     const auto start = std::chrono::steady_clock::now();
     VisionEncoder encoder(model_dir, stream);
-    std::printf("info: vision weights %zu MiB on the device, loaded in %.2f s\n", encoder.weight_bytes() >> 20,
-                seconds_since(start));
+    std::printf("info: vision weights %zu MiB (%s), loaded in %.2f s\n", encoder.weight_bytes() >> 20,
+                "pinned RAM, arena per encode", seconds_since(start));
     std::vector<fs::path> files;
     for (const auto& entry : fs::directory_iterator(kGolden / "fixtures")) files.push_back(entry.path());
     std::sort(files.begin(), files.end());

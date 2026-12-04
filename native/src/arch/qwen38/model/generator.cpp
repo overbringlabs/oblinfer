@@ -68,38 +68,21 @@ class Qwen38Generator final : public Generator {
         throw std::runtime_error("qwen38 generator: stash alloc failed");
       }
     }
-    // The shared Qwen3.5 tower (out_hidden 5120) on the span with more free VRAM: card 0 carries the
-    // MTP drafter, so span 1 usually wins. Loaded eagerly: a vision-enabled boot either has the tower
-    // or degrades to text-only at start-up, never mid-conversation. The batch scratch is claimed first:
-    // it is the pack's biggest lazy allocation (several GB across both spans), and the tower must fit in
-    // what is genuinely left, not in the space the scratch would have taken on the first prefill.
+    // The shared Qwen3.5 tower (out_hidden 5120) is NOT built at boot (ruling D-20261204-04 + the
+    // supra measurement that a boot-time device footprint tips the tight-profile graph-pool
+    // reservation): the probe only decides the capability, and the first request with images builds
+    // the encoder (pinned host weights; device arena borrowed per encode). Text-only boots cost
+    // exactly what they did before vision existed.
     if (options.vision && arena_.spans.size() >= 2) {
       try {
-        std::string scratch_error;
-        if (!dec_->ensure_batch_scratch(&scratch_error))
-          std::fprintf(stderr, "[qwen38] batch scratch pre-claim failed (%s)\n", scratch_error.c_str());
         const SafetensorsModel probe(options.model_dir);
-        if (probe.contains("model.visual.patch_embed.proj.weight")) {
-          int vdev = span_device(arena_, 1);
-          std::size_t f0 = 0, f1 = 0, tot = 0;
-          if (cudaSetDevice(span_device(arena_, 0)) == cudaSuccess) cudaMemGetInfo(&f0, &tot);
-          if (cudaSetDevice(span_device(arena_, 1)) == cudaSuccess) cudaMemGetInfo(&f1, &tot);
-          if (f0 > f1) vdev = span_device(arena_, 0);
-          vision_ = std::make_unique<vision::qwen3vl::Encoder>(options.model_dir, vdev);
-          if (vision_->out_hidden_size() != S::HIDDEN)
-            throw std::runtime_error("vision tower out_hidden " + std::to_string(vision_->out_hidden_size()) +
-                                     " != text hidden " + std::to_string(S::HIDDEN));
-          std::fprintf(stderr, "[qwen38] vision tower loaded on GPU %d (%.0f MiB weights, out %d)\n",
-                       vision_->device(), double(vision_->weight_bytes()) / (1024.0 * 1024.0),
-                       vision_->out_hidden_size());
-          std::fflush(stderr);
-        }
-      } catch (const std::exception& e) {
-        vision_.reset();
-        std::fprintf(stderr, "oblinfer: qwen38 vision tower unavailable (%s) - serving text only\n", e.what());
-        std::fflush(stderr);
+        vision_available_ = probe.contains("model.visual.patch_embed.proj.weight");
+      } catch (...) {
+        vision_available_ = false;
       }
     }
+    model_dir_ = options.model_dir;
+    vision_vram_ = options.vision_vram;
     cudaSetDevice(span_device(arena_, 0));
     cudaGetLastError();
   }
@@ -136,7 +119,7 @@ class Qwen38Generator final : public Generator {
     return run(full_prompt.ids, full_prompt.images, max_new_tokens, sampling, stop_ids, on_tokens);
   }
 
-  bool supports_images() const override { return vision_ != nullptr; }
+  bool supports_images() const override { return vision_available_; }
   ImageSpec image_spec() const override {
     ImageSpec spec;
     spec.placeholder_token_id = qwen::IMAGE_TOKEN_ID;
@@ -152,6 +135,7 @@ class Qwen38Generator final : public Generator {
  private:
   // Sorted, non-overlapping, inside the prompt, negatives exactly the image tokens (inkling's contract).
   int check_images(const std::span<const int32_t>& prompt, const std::span<const PromptImage>& images) const {
+    if (!images.empty()) ensure_vision();  // lazy tower build: the first request with images pays it
     if (!images.empty() && !vision_)
       throw std::invalid_argument("the prompt has images but the vision tower is not loaded (RuntimeOptions::vision)");
     const std::int64_t n = std::int64_t(prompt.size());
@@ -244,6 +228,12 @@ class Qwen38Generator final : public Generator {
       const auto tv = std::chrono::steady_clock::now();
       std::size_t off = 0;
       auto* pin = static_cast<__nv_bfloat16*>(vision_pin_);
+      // kHostRam: hand the borrowed device arena back once the rows are in pinned staging (also on the
+      // throw path) — prefill and decode never run beside tower weights.
+      struct ArenaRelease {
+        vision::qwen3vl::Encoder* e;
+        ~ArenaRelease() { e->release_arena(); }
+      } arena_release{vision_.get()};
       for (const PromptImage& image : images) {
         if (image.pos + image.tokens() <= int(prefill_from)) continue;  // encoded before; the ids prove it matches
         int rows = 0;
@@ -444,7 +434,39 @@ class Qwen38Generator final : public Generator {
   qwen::TextArena arena_;
   std::unique_ptr<qwen::Decoder> dec_;
   std::unique_ptr<qwen::MtpDrafter> dr_;
-  std::unique_ptr<vision::qwen3vl::Encoder> vision_;  // null: text-only (no tower or --no-vision)
+  // The tower is built on the first request that carries images (see the boot comment); until then
+  // the server's device footprint is exactly a text-only boot. Failure degrades to text-only.
+  void ensure_vision() const {
+    if (vision_ || !vision_available_) return;
+    try {
+      int vdev = span_device(arena_, 1);
+      std::size_t f0 = 0, f1 = 0, tot = 0;
+      if (cudaSetDevice(span_device(arena_, 0)) == cudaSuccess) cudaMemGetInfo(&f0, &tot);
+      if (cudaSetDevice(span_device(arena_, 1)) == cudaSuccess) cudaMemGetInfo(&f1, &tot);
+      if (f0 > f1) vdev = span_device(arena_, 0);
+      vision_ = std::make_unique<vision::qwen3vl::Encoder>(
+          model_dir_, vdev, nullptr,
+          vision_vram_ ? vision::qwen3vl::Residency::kDeviceVram : vision::qwen3vl::Residency::kHostRam);
+      if (vision_->out_hidden_size() != S::HIDDEN)
+        throw std::runtime_error("vision tower out_hidden " + std::to_string(vision_->out_hidden_size()) +
+                                 " != text hidden " + std::to_string(S::HIDDEN));
+      std::fprintf(stderr, "[qwen38] vision tower on GPU %d (%.0f MiB weights, out %d, %s)\n",
+                   vision_->device(), double(vision_->weight_bytes()) / (1024.0 * 1024.0),
+                   vision_->out_hidden_size(),
+                   vision_->residency() == vision::qwen3vl::Residency::kHostRam ? "host RAM" : "VRAM resident");
+      std::fflush(stderr);
+    } catch (const std::exception& e) {
+      vision_.reset();
+      vision_available_ = false;
+      std::fprintf(stderr, "oblinfer: qwen38 vision tower unavailable (%s) - serving text only\n", e.what());
+      std::fflush(stderr);
+    }
+  }
+
+  mutable std::unique_ptr<vision::qwen3vl::Encoder> vision_;  // built on the first image request
+  std::filesystem::path model_dir_;                            // for the lazy tower build
+  bool vision_vram_ = false;                                   // residency knob from RuntimeOptions
+  mutable bool vision_available_ = false;                      // checkpoint has a tower, knob allows it
   void* vision_pin_ = nullptr;                        // growable pinned staging for the tower's rows
   std::size_t vision_pin_bytes_ = 0;
   int max_ctx_ = 262144;

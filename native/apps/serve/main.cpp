@@ -72,6 +72,7 @@ int main(int argc, char** argv) {
   bool remote_experts = false, kv_split = false;
   std::string remote_layers;
   bool engine = false, fake = false, dense_fp8 = false, kv_fp8 = false, spec = false, no_vision = false;
+  bool vision_vram = false;
   int image_max_tokens = 4096, max_images = 16, max_image_tokens = 32768;
   double spec_threshold = 0.8, fake_delay = 0.02;
   std::string loopcd_mode = "off";
@@ -123,8 +124,11 @@ int main(int argc, char** argv) {
   ap.option("--park-mb", "",
             "device memory (MiB) for conversations displaced by another one, released when memory runs short",
             &park_mb);
-  ap.flag("--no-vision", "text only: do not load the vision tower (saves 0.6 GB) and reject requests with images",
-          &no_vision);
+  ap.flag("--no-vision", "text only: do not load the vision tower and reject requests with images", &no_vision);
+  ap.flag("--vision-vram",
+          "keep the vision tower resident in VRAM (faster per image, permanent capacity cost); default: pinned "
+          "host RAM, uploaded per vision request",
+          &vision_vram);
   ap.option("--image-max-tokens", "",
             "tokens of one image (one per 40x40 pixels); a larger image is reduced to fit (at most 10609)",
             &image_max_tokens);
@@ -241,6 +245,7 @@ int main(int argc, char** argv) {
       options.spec_threshold = float(spec_threshold);
       options.park_mb = park_mb;
       options.vision = !no_vision;
+      options.vision_vram = vision_vram;
       options.device = device;
       options.second_gpu = second_gpu;
       if (remote_experts) options.expert_residency.split.fill(0);

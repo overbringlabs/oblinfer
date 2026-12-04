@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -20,17 +21,29 @@ constexpr int H = vk::HIDDEN;
 
 int round_up(int v, int to) { return (v + to - 1) / to * to; }
 
-// Loads tensors of the checkpoint into device memory owned by `storage`: matrices as the BF16 they are
-// stored in, straight from the file; vectors widened to FP32 on the host (exact).
+// Loads tensors of the checkpoint into device memory owned by `storage`: matrices as the BF16 they
+// are stored in, straight from the file; vectors widened to FP32 on the host (exact).
+// In host mode (kHostRam residency) the same tensors are written into one pinned block instead:
+// pass 1 (kCount) walks the identical list and only sums the sizes, pass 2 (kHost) fills the block.
+// No device memory is touched at all — the boot must not fragment the pool the decode graphs need.
 class Loader {
  public:
-  Loader(const SafetensorsModel& m, std::vector<DeviceBuffer>& storage, std::size_t& bytes)
-      : m_(m), storage_(storage), bytes_(bytes) {}
+  enum class Mode { kDevice, kCount, kHost };
+
+  Loader(const SafetensorsModel& m, std::vector<DeviceBuffer>& storage, std::size_t& bytes,
+         Mode mode = Mode::kDevice, std::byte* host_base = nullptr)
+      : m_(m), storage_(storage), bytes_(bytes), mode_(mode), host_base_(host_base) {}
 
   void* alloc(std::size_t bytes) {
-    storage_.emplace_back(bytes);
-    bytes_ += bytes;
-    return storage_.back().p;
+    if (mode_ == Mode::kDevice) {
+      storage_.emplace_back(bytes);
+      bytes_ += bytes;
+      return storage_.back().p;
+    }
+    void* p = mode_ == Mode::kHost ? host_base_ + cursor_ : nullptr;
+    cursor_ += (bytes + 255) / 256 * 256;  // 256: what cudaMalloc guarantees, kept for the arena copy
+    if (mode_ != Mode::kDevice) bytes_ = cursor_;
+    return p;
   }
 
   std::vector<float> host(const std::string& name, std::int64_t numel) const {
@@ -51,6 +64,11 @@ class Loader {
 
   const float* upload(const std::vector<float>& values) {
     void* d = alloc(values.size() * 4);
+    if (mode_ == Mode::kCount) return nullptr;
+    if (mode_ == Mode::kHost) {
+      std::memcpy(d, values.data(), values.size() * 4);  // widened FP32 straight into the pinned block
+      return static_cast<const float*>(d);
+    }
     CUDA_CHECK(cudaMemcpy(d, values.data(), values.size() * 4, cudaMemcpyHostToDevice));
     return static_cast<const float*>(d);
   }
@@ -64,6 +82,12 @@ class Loader {
       throw std::runtime_error("vision weights: " + name + " is not BF16 [" + std::to_string(rows) + ", " +
                                std::to_string(cols) + "]");
     }
+    if (mode_ == Mode::kCount) return;
+    if (mode_ == Mode::kHost) {
+      const std::vector<std::byte> raw = m_.read(name);
+      std::memcpy(dst, raw.data(), raw.size());
+      return;
+    }
     pending_.push_back(upload_request(ref, dst));
   }
 
@@ -74,8 +98,10 @@ class Loader {
   }
 
   void flush(cudaStream_t stream) {
-    DeviceUploader uploader(UploadOptions{std::size_t(16) << 20, 4, 4});
-    uploader.upload(pending_, stream);
+    if (mode_ == Mode::kDevice) {
+      DeviceUploader uploader(UploadOptions{std::size_t(16) << 20, 4, 4});
+      uploader.upload(pending_, stream);
+    }
     pending_.clear();
   }
 
@@ -83,6 +109,9 @@ class Loader {
   const SafetensorsModel& m_;
   std::vector<DeviceBuffer>& storage_;
   std::size_t& bytes_;
+  Mode mode_;
+  std::byte* host_base_ = nullptr;
+  std::size_t cursor_ = 0;
   std::vector<UploadRequest> pending_;
 };
 
@@ -107,14 +136,11 @@ struct BindDevice {
 
 }  // namespace
 
-VisionWeights load_vision_weights(const std::filesystem::path& model_dir, cudaStream_t stream, int device) {
-  const BindDevice bind(device);
-  const SafetensorsModel m(model_dir);
-  if (!m.contains("model.visual.proj_out.weight")) {
-    throw std::runtime_error("the checkpoint in " + model_dir.string() + " has no vision tower (model.visual.*)");
-  }
-  VisionWeights w;
-  Loader ld(m, w.storage, w.bytes);
+namespace {
+
+// The single walk of the tower's tensor list; the Loader's sink decides where the bytes go (device
+// buffers, a pinned host block, or nothing at all in the sizing pass).
+void fill_vision_weights(const SafetensorsModel& m, Loader& ld, VisionWeights& w) {
   const std::string emb = "model.visual.backbone.embeddings.";
   w.patch_w = ld.matrix(emb + "patch_embedding.weight", H, vk::PATCH_DIM);
   w.pos = ld.f32(emb + "position_embedding", std::int64_t(vk::POS_GRID) * vk::POS_GRID * H);
@@ -135,7 +161,7 @@ VisionWeights load_vision_weights(const std::filesystem::path& model_dir, cudaSt
     std::vector<float> bqkv;
     int part = 0;
     for (const char* name : {"q_proj", "k_proj", "v_proj"}) {
-      ld.queue(p + "self_attn." + name + ".weight", H, H, wqkv + std::size_t(part++) * H * H);
+      ld.queue(p + "self_attn." + name + ".weight", H, H, wqkv ? wqkv + std::size_t(part++) * H * H : nullptr);
       const std::vector<float> b = ld.host(p + "self_attn." + name + ".bias", H);
       bqkv.insert(bqkv.end(), b.begin(), b.end());
     }
@@ -155,12 +181,59 @@ VisionWeights load_vision_weights(const std::filesystem::path& model_dir, cudaSt
     inv_freq[std::size_t(i)] = 1.0f / std::pow(10000.0f, float(2 * i) / float(2 * vk::ROPE_FREQS));
   }
   w.inv_freq = ld.upload(inv_freq);
+}
+
+}  // namespace
+
+VisionWeights load_vision_weights(const std::filesystem::path& model_dir, cudaStream_t stream, int device) {
+  const BindDevice bind(device);
+  const SafetensorsModel m(model_dir);
+  if (!m.contains("model.visual.proj_out.weight")) {
+    throw std::runtime_error("the checkpoint in " + model_dir.string() + " has no vision tower (model.visual.*)");
+  }
+  VisionWeights w;
+  Loader ld(m, w.storage, w.bytes);
+  fill_vision_weights(m, ld, w);
   ld.flush(stream);
   return w;
 }
 
-VisionEncoder::VisionEncoder(const std::filesystem::path& model_dir, cudaStream_t stream, int device)
-    : stream_(stream) {
+namespace {
+
+// kHostRam load: pass 1 sizes the packed block, pass 2 writes every tensor straight into pinned host
+// memory. No CUDA allocation happens at boot — the temporary device load the packing alternative
+// needed left holes the dual-card CUDA-graph pool could not allocate around (measured on supra with
+// the Qwen tower: the first request died in graph instantiation at 2.2 GiB "free").
+VisionWeights load_vision_weights_host(const std::filesystem::path& model_dir, void** block, std::size_t* bytes) {
+  const SafetensorsModel m(model_dir);
+  if (!m.contains("model.visual.proj_out.weight")) {
+    throw std::runtime_error("the checkpoint in " + model_dir.string() + " has no vision tower (model.visual.*)");
+  }
+  {
+    VisionWeights probe;
+    std::size_t ignored = 0;
+    Loader ld(m, probe.storage, ignored, Loader::Mode::kCount);
+    fill_vision_weights(m, ld, probe);
+    *bytes = ignored;
+  }
+  // NOT pinned (same finding, same reason, see the shared qwen3vl library): cudaHostAlloc makes the
+  // driver reserve device memory for the mapping on every visible GPU; a plain block costs nothing.
+  if (posix_memalign(block, 64, *bytes) != 0) {
+    *block = nullptr;
+    CUDA_CHECK(cudaErrorMemoryAllocation);
+  }
+  std::memset(*block, 0, 1);
+  VisionWeights w;
+  Loader ld(m, w.storage, w.bytes, Loader::Mode::kHost, static_cast<std::byte*>(*block));
+  fill_vision_weights(m, ld, w);
+  return w;
+}
+
+}  // namespace
+
+VisionEncoder::VisionEncoder(const std::filesystem::path& model_dir, cudaStream_t stream, int device,
+                             TowerResidency residency)
+    : stream_(stream), residency_(residency) {
   if (device < 0) {
     CUDA_CHECK(cudaGetDevice(&device_));
   } else {
@@ -177,14 +250,100 @@ VisionEncoder::VisionEncoder(const std::filesystem::path& model_dir, cudaStream_
   CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
   score_bytes_ = std::clamp<std::size_t>(free_b / 6, std::size_t(32) << 20, std::size_t(256) << 20);
   gemm_ = std::make_unique<kernels::prefill::Gemm>();  // the cuBLASLt handle belongs to device_
-  weights_ = load_vision_weights(model_dir, stream_, device_);
+  if (residency_ == TowerResidency::kDeviceVram) {
+    weights_ = load_vision_weights(model_dir, stream_, device_);
+    return;
+  }
+  // kHostRam: the tensors are written straight into one pinned block (256-aligned packing). Boot
+  // touches no device memory at all — see load_vision_weights_host for why that matters.
+  weights_ = load_vision_weights_host(model_dir, &host_base_, &host_bytes_);
+}
+
+void VisionEncoder::walk_weights(VisionWeights& w, const std::function<void(void*&)>& visit) {
+  auto field = [&](auto* pp) {
+    void* slot = const_cast<void*>(static_cast<const void*>(*pp));
+    visit(slot);
+    *pp = static_cast<std::remove_pointer_t<decltype(pp)>>(slot);
+  };
+  field(&w.patch_w);
+  field(&w.pos);
+  field(&w.cls);
+  field(&w.ln_pre_w);
+  field(&w.ln_pre_b);
+  for (auto& l : w.layers) {
+    field(&l.ln1_w);
+    field(&l.ln1_b);
+    field(&l.ln2_w);
+    field(&l.ln2_b);
+    field(&l.ls1);
+    field(&l.ls2);
+    field(&l.wqkv);
+    field(&l.bqkv);
+    field(&l.wo);
+    field(&l.bo);
+    field(&l.fc);
+    field(&l.bfc);
+    field(&l.proj);
+    field(&l.bproj);
+  }
+  field(&w.proj_in);
+  field(&w.proj_out);
+  field(&w.inv_freq);
+}
+
+void VisionEncoder::ensure_arena() {
+  if (residency_ != TowerResidency::kHostRam || arena_ != nullptr) return;
+  const BindDevice bind(device_);
+  std::size_t free_b = 0, total_b = 0;
+  CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
+  // Re-price the score chunking for the borrowed window: what the arena and the per-image workspace
+  // can use is the free VRAM at request time, not the free VRAM seen at boot.
+  score_bytes_ = std::clamp<std::size_t>(free_b / 6, std::size_t(32) << 20, std::size_t(256) << 20);
+  // The arena comes from a dedicated stream-ordered pool, never from the legacy cudaMalloc VA space:
+  // a ~0.9 GB malloc/free cycle before the first decode poisons the range the CUDA-graph pool later
+  // reserves, and graph instantiation then fails "out of memory" with gigabytes free (measured on
+  // supra with the Qwen tower). A pool owns its own segments; releasing the arena returns physical
+  // memory (threshold 0) without punching holes next to the graph pool's reservations.
+  if (pool_ == nullptr) {
+    cudaMemPoolProps props{};
+    props.allocType = cudaMemAllocationTypePinned;
+    props.handleTypes = cudaMemHandleTypeNone;
+    props.location.type = cudaMemLocationTypeDevice;
+    props.location.id = device_;
+    CUDA_CHECK(cudaMemPoolCreate(&pool_, &props));
+    std::uint64_t zero = 0;  // hand physical memory back on every release
+    CUDA_CHECK(cudaMemPoolSetAttribute(pool_, cudaMemPoolAttrReleaseThreshold, &zero));
+  }
+  CUDA_CHECK(cudaMallocAsync(&arena_, host_bytes_, pool_, stream_));
+  CUDA_CHECK(cudaMemcpyAsync(arena_, host_base_, host_bytes_, cudaMemcpyHostToDevice, stream_));
+  CUDA_CHECK(cudaStreamSynchronize(stream_));  // the table below is read by kernels on this stream
+  const std::ptrdiff_t delta = static_cast<std::byte*>(arena_) - static_cast<std::byte*>(host_base_);
+  walk_weights(weights_, [&](void*& p) { if (p) p = static_cast<std::byte*>(p) + delta; });
+}
+
+void VisionEncoder::release_arena() {
+  if (arena_ == nullptr) return;
+  const BindDevice bind(device_);
+  CUDA_CHECK(cudaStreamSynchronize(stream_));
+  const std::ptrdiff_t delta = static_cast<std::byte*>(host_base_) - static_cast<std::byte*>(arena_);
+  walk_weights(weights_, [&](void*& p) { if (p) p = static_cast<std::byte*>(p) + delta; });
+  CUDA_CHECK(cudaFreeAsync(arena_, stream_));
+  // The free must be COMPLETE before the caller prefills and the decode graphs capture: the pool
+  // returns the physical memory only once the stream passes the free, and a capture that runs while
+  // ~0.9 GB is still leased starves it (measured on supra with the Qwen tower).
+  CUDA_CHECK(cudaStreamSynchronize(stream_));
+  CUDA_CHECK(cudaMemPoolTrimTo(pool_, 0));
+  arena_ = nullptr;  // the table points at pinned host again; encode() re-borrows
 }
 
 VisionEncoder::~VisionEncoder() {
   const BindDevice bind(device_);
   if (stream_ && owns_stream_) CUDA_CHECK(cudaStreamSynchronize(stream_));
   gemm_.reset();
+  release_arena();
+  if (pool_) cudaMemPoolDestroy(pool_);
   weights_.storage.clear();  // cudaFree with the owning device current
+  if (host_base_) free(host_base_);  // posix_memalign block (see load_vision_weights_host)
   if (stream_ && owns_stream_) cudaStreamDestroy(stream_);
   if (bounce_) cudaFreeHost(bounce_);
 }
@@ -234,6 +393,7 @@ std::size_t VisionEncoder::workspace_bytes(int height, int width) const {
 DeviceBuffer VisionEncoder::encode(const std::uint8_t* rgb, int height, int width) {
   if (!rgb || height < 1 || width < 1) throw std::invalid_argument("VisionEncoder::encode: empty image");
   const BindDevice bind(device_);  // every DeviceBuffer below allocates on the tower's device
+  ensure_arena();                  // kHostRam: borrow the weights block for this encode
   const int rows = (height + vk::TILE - 1) / vk::TILE, cols = (width + vk::TILE - 1) / vk::TILE;
   const Layout L = layout(height, width, score_bytes_);
   const int Sp = L.Sp;
