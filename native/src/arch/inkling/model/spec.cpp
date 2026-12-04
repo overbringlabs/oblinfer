@@ -28,6 +28,15 @@ std::uint64_t splitmix64(std::uint64_t x) {
 
 static_assert(sizeof(VerifyRecord::drafts) / sizeof(std::int32_t) == kd::GAMMA);
 
+// The adaptive lookup policy (OBLINFER_LOOKUP=2). A 3-gram suffix must copy at least this many tokens to
+// be worth displacing DSpark. With widths {2,4,8} and the device picking the smallest >= nprop+1, this is
+// also exactly the point where a promoted round reaches width 8 (nprop 4..7 -> 8; 2-3 -> 4, 1 -> 2).
+inline constexpr int kLookupMinSpan = 4;
+// DSpark keeps its drafts after a round that accepted at least this many drafts per drafted token, as the
+// integer inequality 2 * accepted >= m - 1. r.accepted <= r.m - 1, so the raw "accepted >= 2" proxy called a
+// perfect width-2 round (accepted 1 of 1) bad and degenerated the policy to unconditional lookup.
+inline constexpr int kKeepRatioNum = 2;  // keep iff kKeepRatioNum * accepted >= m - 1
+
 Widths verify_widths(const Runtime& rt) {
   const std::span<const int> w = rt.verify_widths();
   if (w.empty() || w.size() > 3) throw std::invalid_argument("SpecLoop: the runtime has no verify widths (spec off)");
@@ -159,9 +168,15 @@ void SpecLoop::generate(std::int32_t token, int max_new_tokens, const Sampling& 
   // and equality acceptance as DSpark's, so a wrong proposal costs the round, never correctness. When no
   // suffix matches, DSpark's drafts stand.
   // Off by default: measured +21% tok/s at 250k on repeat-heavy code and -20% at 8k (it displaces DSpark's
-  // better drafts). OBLINFER_LOOKUP=1 opts in.
-  const char* lookup_env = std::getenv("OBLINFER_LOOKUP");
-  const bool lookup_on = greedy && !forced && lookup_env && lookup_env[0] == '1';
+  // better drafts). OBLINFER_LOOKUP=1 opts in unconditionally; =2 opts into the adaptive policy (the
+  // previous round's verify record decides which drafter keeps the next one).
+  const int lookup_mode = [] {
+    const char* e = std::getenv("OBLINFER_LOOKUP");
+    return e ? std::atoi(e) : 0;
+  }();
+  const bool lookup_on = greedy && !forced && (lookup_mode == 1 || lookup_mode == 2);
+  const bool adaptive = lookup_mode == 2;
+  bool last_was_lookup = false;  // the hysteresis: a streak of correct copies stays on lookup
   struct Occ {
     int last = -1, prev = -1;  // positions after the 3-gram: latest, then the one before it
   };
@@ -226,6 +241,7 @@ void SpecLoop::generate(std::int32_t token, int max_new_tokens, const Sampling& 
       events.emplace_back();
       record_event(0);
     }
+    int lookup_nprop = 0;  // this round's proposal span (0: DSpark's drafts stand)
     if (lookup_on) {
       if (ctx.empty() || ctx.back() != anchor) {
         ctx.push_back(anchor);
@@ -243,10 +259,23 @@ void SpecLoop::generate(std::int32_t token, int max_new_tokens, const Sampling& 
             for (int j = 0; j < kd::GAMMA && p + j < int(ctx.size()); ++j) prop[nprop++] = ctx[std::size_t(p + j)];
         }
       }
+      lookup_nprop = nprop;
       if (nprop > 0) {
+        // the real proposals carry conf 1, so the device picks the width that holds the whole copy (a
+        // promoted nprop >= 4 verifies width 8 instead of width 2). Acceptance is still by equality: a
+        // wrong copy costs the round, never correctness. The padding stays conf 0.
+        for (int j = 0; j < nprop; ++j) conf[j] = 1.f;
         for (int j = nprop; j < kd::GAMMA; ++j) prop[j] = prop[nprop - 1], conf[j] = 0.f;
-        drafter_.override_draft(prop.data(), conf.data(), kd::GAMMA);
       }
+      // Adaptive: DSpark keeps the round when its own last round accepted at least half of its drafted
+      // tokens. The previous record is host-side already (the round's only sync), so the rule is free; the
+      // raw accepted >= 2 proxy was not width-aware and classified a perfect width-2 round as bad. A lookup
+      // round never blocks lookup, so a correct-copy streak holds the lever.
+      const bool dspark_good =
+          !last_was_lookup && round_m > 0 && kKeepRatioNum * round_acc >= round_m - 1;
+      const bool take = adaptive ? (nprop >= kLookupMinSpan && !dspark_good) : nprop > 0;
+      if (take) drafter_.override_draft(prop.data(), conf.data(), kd::GAMMA);
+      last_was_lookup = take;
     }
     if (!greedy) kh::uniform(kd::GAMMA, rng, scratch.uniforms, stream);
     if (rt_.expert_parallel()) {
@@ -286,8 +315,9 @@ void SpecLoop::generate(std::int32_t token, int max_new_tokens, const Sampling& 
       stats.spec_trace.push_back({r.m, acc, all, 0.f, 0.f});
     }
 
-    if (std::getenv("OBLINFER_SPEC_TRACE"))
-      std::fprintf(stderr, "round %d P=%d anchor=%d m=%d acc=%d next=%d\n", rounds, P, anchor, r.m, acc, r.next);
+    if (std::getenv("OBLINFER_SPEC_TRACE"))  // lk: this round's drafts came from lookup; prop: its span
+      std::fprintf(stderr, "round %d P=%d anchor=%d m=%d acc=%d next=%d lk=%d prop=%d\n", rounds, P, anchor, r.m, acc,
+                   r.next, last_was_lookup ? 1 : 0, lookup_nprop);
     drafter_.advanced(commit);
     if (lookup_on)  // the processed rows join the lookup context (the anchor is already in)
       for (int i = 0; i < acc; ++i) {
