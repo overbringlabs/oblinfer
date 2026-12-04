@@ -216,15 +216,18 @@ void Scheduler::run(Job& job) {
         st.decode_seconds > 0 && st.generated_tokens > 1 ? (st.generated_tokens - 1) / st.decode_seconds : 0;
     server_log().info("{}: generated={} decode={:.3f}s tok/s={:.1f} spec_rounds={} spec_accepted={}", job.id,
                       st.generated_tokens, st.decode_seconds, decode_tok_s, st.spec_rounds, st.spec_accepted);
-    // llama.cpp's request timings block, from the same GenerateStats (host-side arithmetic only)
+    // llama.cpp's request timings block, from the same GenerateStats (host-side arithmetic only). The prompt
+    // evaluator counts only the tokens actually prefilled (reused_tokens were skipped), like llama.cpp's
+    // n_prompt_processed; the existing line above prints the same number as `prefilled=`.
+    const int n_prompt_eval = st.prompt_tokens - st.reused_tokens;
     const double prompt_ms = st.prefill_seconds * 1000.0;
     const double gen_ms = st.decode_seconds * 1000.0;
     const double total_ms = (st.prefill_seconds + st.decode_seconds) * 1000.0;
     char line[160];
     std::snprintf(line, sizeof line,
                   "prompt eval time = %10.2f ms / %5d tokens (%8.2f ms per token, %8.2f tokens per second)",
-                  prompt_ms, st.prompt_tokens, prompt_ms / std::max(st.prompt_tokens, 1),
-                  st.prompt_tokens / std::max(st.prefill_seconds, 1e-9));
+                  prompt_ms, n_prompt_eval, prompt_ms / std::max(n_prompt_eval, 1),
+                  n_prompt_eval / std::max(st.prefill_seconds, 1e-9));
     server_log().info("{}", line);
     std::snprintf(line, sizeof line,
                   "       eval time = %10.2f ms / %5d tokens (%8.2f ms per token, %8.2f tokens per second)",
@@ -232,7 +235,7 @@ void Scheduler::run(Job& job) {
                   st.generated_tokens / std::max(st.decode_seconds, 1e-9));
     server_log().info("{}", line);
     std::snprintf(line, sizeof line, "      total time = %10.2f ms / %5d tokens", total_ms,
-                  st.prompt_tokens + st.generated_tokens);
+                  n_prompt_eval + st.generated_tokens);
     server_log().info("{}", line);
     job.set_stats(st);
     if (!job.images.empty()) {  // images: all of the prompt, those the vision tower encoded now, its time
