@@ -259,3 +259,102 @@ Ran (local, quiet window): r0 baseline (red, reproduces), CUDA_LAUNCH_BLOCKING �
 initcheck attempt (skip: sanitizer OOM), remote rig inspected (locked out by serving memory —
 not queued). Designed-only: P1–P9 (P1/P5/P6/P7/P8 need ≤ the existing binaries + test-side
 files and one normal two-GPU window; P2/P3 one scratch build; P4 needs the big card).
+
+## Probe results (executed 2026-12-04)
+
+Det3Probes session, on `0275396` (post PR-4/PR-0; KS code present). Sources frozen to a scratch
+snapshot (inkling trees verified sha-equal vs HEAD; the live checkout was never built from), two
+scratch build trees: stock (`build`) and the 2-line P3-patch (`build-p3`, patch saved as
+`p3-pdl-off.patch`). Binaries (sha256/16): stock ep_spec `e33cdced424da573`, probe `64e964cddbf740c3`,
+determinism `0f395a2ab9587726`; p3 ep_spec `592060dd633270af`, probe `da70a527f374c9f5`.
+Profile pinned `OBLINFER_TEST_DEV=1` + `OBLINFER_TEST_DEV2=0` (device 1 ~15.7 GiB + device 0 ~13.3 GiB
+free; identical profile across all runs), residency env set, per-run whole-box flock (box lock then
+both card locks, queue outside). 13 GPU invocations, no run blocked-by-window. Receipts:
+`/home/tisaak/work/det3/logs/` (disk).
+
+### P1 — same-generator repeats: **RACE, not contamination**
+
+Throwaway driver `model_det2_probe` (scratch tree only, never lands in the repo): ONE plain generator
+in one process → A = fresh full prefill+decode (Reuse::None); B = same generator, same prompt again
+— **lands on Reuse::Checkpoint** (generator.cpp:297-298 + :375: the prompt==checkpoint prefix match; the
+§4-P1 assumption "each generate takes Reuse::None" is wrong for the 2nd call, corrected here), so B
+replays only the 16 captured step-graphs from the restored state; C = decoy short-prompt round, then
+kPrompt again → Reuse::None forced (full re-prefill, same object, same buffers, same plan/algo caches);
+D = fresh generator after destroying the first (the ep_spec cross-instance line). ×2 fresh processes:
+**A≠B, A≠C, A≠D in both (6/6 FAIL lines), token 1 stable (165179), divergence from token 2** — e.g.
+r-A `165179 156233 982 …` vs r-B `165179 196993 68014 …` vs r-C `165179 196993 198 123268 68051 68619
+×10` (attractor, as §3). Fresh-process re-confirm at HEAD: model_ep_spec ×4 all FAIL the plain-vs-plain
+line (4/4, streams mutually different) — Det2Surface's finding stands on the current tree.
+
+Why this is a race: A vs C hold the generator object, every device buffer, the per-process cuBLASLt
+static cache and the instantiated graphs fixed — only the stream schedule can differ, and they differ
+anyway. B vs A additionally localizes a pure-decode divergence (no prefill re-run between them). A
+content story (H2 dirty reuse) also predicts per-process reproducibility (same alloc/free sequence ⇒
+same dirty bytes ⇒ same wrong stream): six processes produced six different streams instead.
+
+### P3 — PDL off: **still red; the programmatic-edge class is NOT the mechanism**
+
+Patch (verified against the current tree; PR-4 moved the *other* PSS site to attn.cu:1579 — KS>1-only,
+dead in the default config): (1) attn.cu:1348 `…Allowed = 0;` (kills PSS on the shipped cluster launch);
+(2) runtime.cpp:142 Decoder ctor `pdl true→false` (kills PSS on every dense/hop `launch_ex` — the
+decoder.cpp:265 chain AND the direct `pdl_` sites at :654/:657/:681/:684). With KS=1 the default plain
+two-device arm now has **zero programmatic edges**; draft-side `launch_pdl` is spec-arm only, untouched.
+Results: model_ep_spec ×2 fresh processes both FAIL plain-vs-plain (2/2); model_det2_probe ×2 both FAIL
+6/6 lines — identical to stock. Control: model_determinism PASSes on both builds with the *same* stream
+hash (`24505ab4d34b…`) — the patch is numerically neutral and broke nothing.
+
+Falsified: §2-H1's PSS-specific mechanism ("graph-captured programmatic edges and/or memcpy-predecessor
+PSS edges corrupt the pre-wait reads") — the race survives PDL fully off AND CUDA_LAUNCH_BLOCKING (§3.2)
+AND same-object repeats. The remaining schedule surfaces of the captured kStep are: the hop child-graph
+fork/join structure itself (decoder.cpp:213-256; expert_hop branch :644-688 — single-slot pinned ring
+`hop_x_/hop_idx_/hop_wts_` D2H→child-H2D→child-D2H `hop_rows_`→parent-H2D, one slot reused every replay,
+ordered across replays only by the join edge) and the device-write→host-poll token chain
+(`chain_host_`/`chain_token`/`chain_advance` — a stale-seq read feeds step N+1 the wrong input token,
+which matches the state-collapse attractor signature). P2 (eager fallback — one line at the current-tree
+anchor **runtime.cpp:264** `… ep_ ? Capture::kStep : Capture::kNone`; force kNone for ep_ too) is now
+the top-priority next probe and was not in this assignment's scope; run it before writing any PDL-shaped
+fix.
+
+### P5 — cuBLASLt algo receipt: **100 % stable across processes; H3 fully refuted**
+
+`CUBLASLT_LOG_LEVEL=2` ×4 fresh processes of the failing stock binary. Per-process normalized Matmul
+traces (939 calls each; pointers/pids/timestamps stripped) are byte-identical — all four hash
+`cff1d130…`. Chosen-algo table (all calls M=40 BF16, computeType=32F, transa=T; identical in 4/4):
+
+| B-shape (K×M) | calls | algoId | tile | stages | extra |
+|---|---|---|---|---|---|
+| 2304×40 | 312 | 67 | TILE_64x24 | STAGES_128xAUTO | REDUCTION_SCHEME_COMPUTE_TYPE numSplitsK=8 |
+| 4608×40 | 288 | 67 | TILE_32x16 | STAGES_128xAUTO | |
+| 3072×40 | 144 | 21 | TILE_64x64 | STAGES_32x10 | |
+| 2304×40 | 84 | 67 | TILE_256x48 | STAGES_64xAUTO | |
+| 2304×40 | 60 | 67 | TILE_320x48 | STAGES_64xAUTO | (the N=8600 lm_head-class) |
+| 2304×40 | 48 | 67 | TILE_32x16 | STAGES_128xAUTO | |
+| 2304×40 | 3 | 67 | TILE_128x32 | STAGES_64xAUTO | |
+
+Note the decode step itself issues **zero** cuBLASLt calls (939/939 are M=40 — the prefill/load-time
+GEMMs; the chain is custom gemv/mma kernels), so H3 could not move a decoded token even if it drifted.
+Cross-process drift is excluded outright by the identical sequences; the pinned-algo-table idea keeps
+value only as serving-side insurance, not as this defect's fix.
+
+### Recommended fix shape (design only, NOT implemented)
+
+The §4 follow-up list's PDL-shaped fixes ("move pos/kpos reads after the wait", "drop PSS for child
+launches") are now **moot for the failing line** — P3 shows the corruption survives every PDL edge being
+off. Evidence-ranked shape: (1) run P2 first (`native/src/arch/inkling/model/runtime.cpp:264`, force
+`Decoder::Capture::kNone` for the ep_ arm so the two-device step runs the eager event protocol
+`hop_ready_/hop_back_`, decoder.cpp:668-673/:685-688); if eager is green, hot-fix the two-device step
+as eager (or as `kHopChildren` + events) and root-cause the child-graph hop/join capture
+(`native/src/arch/inkling/model/decoder.cpp:644-690`) as the hole — concrete shape: double-buffer the
+pinned hop ring by visit slot (the `hop_x_/hop_idx_/hop_wts_/hop_rows_` single-slot MappedHostBuffers,
+declared ~decoder.cpp:109-123) so replay N+1's D2H can never alias a replay-N read still in flight even
+if any join edge is weak; if eager is ALSO red, instrument the chain-token host-poll
+(`chain_host_`/`chain_token`, runtime.cpp — the wrong-input-token injection fits the attractor
+signature, the single-device canary being green only means the race window needs the hop's timing
+skew). P4 (initcheck, ≥24 GB cards) stays the independent content arbiter for the serving profile.
+
+### Test-side note for the next session (P8, still open)
+
+The ep_spec receipts above still carry the H4 spec-arm seed confound: `FAIL greedy speculative decoding
+walks the plain decode's tokens` is expected noise against a moving plain baseline (no `greedy.seed` set;
+generator.cpp:148-149). P8 deconfounds it; it is test-side only and should land before anyone re-reads
+spec-vs-plain lines as engine evidence.
