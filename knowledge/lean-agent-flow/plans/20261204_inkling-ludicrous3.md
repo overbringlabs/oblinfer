@@ -9,7 +9,8 @@ question: Wave-3 execution plan for the top-3 pp and top-3 tg levers on Inkling-
 
 # Inkling-2-Mini Wave 3 — ludicrous pp/tg execution plan
 
-> Revision 4 (RV-20261204-02 round 3 addressed). T1's KS>1 path is a **two-kernel split+reduce on a
+> Revision 5 (RV-20261204-02 approved at rev 4; round 3 addressed). **Owner decisions incorporated**
+> (OQ2 deprioritize T4, OQ3 KS=4 armed, OQ5 after-T1). T1's KS>1 path is a **two-kernel split+reduce on a
 > FLAT grid** `(CS·KS, head_count)` (Issue 20): the cluster was vestigial once the barrier is compiled
 > out (no dsmem), and keeping it imposed the GPC granularity that forced 2 waves at M≥2 KS=2. Dropping
 > it recovers **single-wave at M≥2 KS=2 on the 70-SM rig (64≤70)**, raising the served-spec floor to
@@ -665,22 +666,25 @@ any quant default flip additionally require the multi-slice gate before the flag
    earlier DRAM-rate "+1.6% @8k" was an upper bound; the honest small-depth band is ~0–2% pending the
    timed A/B. Not load-bearing (the flip is @250k full-visit-driven). Resolved toward the lever map's
    "~0 @8k" prior; the timed row confirms.
-2. **T4 served-spec worth (~+1.7–2.1% on the bar corpus).** Is the head-split worth its residency+hop
-   complexity for ~+2% served, given it is bitwise-safe and GPU1 is idle? Recommendation: yes (cheap,
-   safe, stacks with T1), but the owner may deprioritize it behind T1/T2 if the served gain measures <1%.
-   **Owner decision.**
+2. **T4 served-spec worth (~+1.7–2.1% on the bar corpus).** **Resolved-owner: deprioritized behind
+   T1/T2.** PR-6 leaves the initial parallel dispatch group and becomes a follow-on, sequenced **after the
+   PR-4/PR-5 measure**, with an explicit go/no-go: build PR-6 only if the measured T1+T2 combined served
+   gain leaves the head-split's ~+1.7–2.1% served still worth its write-set — owner threshold **≥1%
+   served**; below that, park it here with a WONTDO-style note (no WONTDO row). PR-6's files stay
+   whole-file disjoint from every other PR, so this is ordering, not conflict. Gain figures unchanged.
 3. **T1 default KS per rig, and the KS=4 arm.** The two-kernel flat grid makes any KS legal and
    single-wave-feasible at M=1 KS=4 on 70-SM (128≤140); the perf probe + timed sweep pick the default
-   (likely KS=2 at M≥2, KS=2 or 4 at M=1 on 70-SM, KS=1 on 36-SM if null). Is KS=4 worth gating a third
-   arm for its +12–15% plain upper end (the BW model is [INFERENCE]; the timed run confirms)?
-   **Owner decision** after the timed sweep; the KS=2 arm (+6–10% plain, +2.8–4.4% served) is the
-   committed floor.
+   (likely KS=2 at M≥2, KS=2 or 4 at M=1 on 70-SM, KS=1 on 36-SM if null). **Resolved-owner: the KS=4
+   timed arm is included in PR-4's gate** — its +12–15% plain upper end is priced by the timed sweep
+   (the BW model is [INFERENCE]; the timed run confirms). The default KS remains probe-chosen per
+   (M, rig); the KS=2 arm (+6–10% plain, +2.8–4.4% served) remains the committed floor.
 4. **P5 NVFP4 stretch.** Whether FP4 block-scale on small signed combine partials survives the
    multi-slice gate is unknown until measured; FP8 is the committed rung, NVFP4 conditional.
 5. **🟡 decode-verdict re-ruling.** The ruling in R-20261203-03
    (`reviews/20261203_inkling-decode-acceptance.md`; keep DSpark at depth vs plain when ctx>128k) rests
    on the invalidated ~106 floor. T1's corrected marginal-BW row (547 GB/s = 61%, not at the wall)
-   supersedes the premise; the owner should re-rule once T1 measures. **Owner decision**, not a blocker.
+   supersedes the premise. **Resolved-owner:** the 🟡 row in TODO.md stays as-is; the owner will re-rule
+   from T1's measured served row once it lands — no design change follows from this item. Not a blocker.
 
 ## PR Plan
 
@@ -702,11 +706,13 @@ orchestrator handles commits after review. All paths relative to repo root.
 (All under `native/src/arch/inkling/`.) Disjointness: PR-1∩PR-2=∅, PR-1∩PR-4=∅, PR-1∩PR-5=∅, PR-1∩PR-6=∅,
 PR-2∩{PR-4,PR-5,PR-6}=∅, PR-4∩PR-5=∅, PR-4∩PR-6=∅ (attn.h ≠ dense.h), PR-5∩PR-6=∅. **PR-3∩PR-1 =
 {moe.cu, prefill.h} → PR-3 sequences after PR-1.** PR-3∩PR-2=∅ (attention.cu vs moe.cu/prefill.h/prefill.cpp).
+**PR-6's files are disjoint from all others** — its follow-on sequencing (OQ2 owner decision, gated on the
+PR-4/PR-5 measure) is an ordering decision, not a write-set conflict.
 
 ### PR-1 — `perf(inkling): MoE grouped-GEMM tile-rows 128 A/B + conditional default flip`
 - **Files**: `kernels/prefill/moe.cu` (`moe_tile_rows`, :125-132), `kernels/prefill/prefill.h` (both
   stale clauses :164-165).
-- **Depends on**: none. **Parallel with** PR-2, PR-4, PR-5, PR-6 (whole-file disjoint).
+- **Depends on**: none. **Parallel with** PR-2, PR-4, PR-5 (whole-file disjoint; PR-6 follows on — OQ2).
 - **Change**: A/B the existing `OBLINFER_MOE_TILE_ROWS=128` arm vs default 64; fix both header clauses;
   flip `moe.cu:131` default 64→128 **only if** the timed gate wins.
 - **Exit check**: `OBLINFER_MOE_TILE_ROWS=128 ctest -R prefill_moe` (FP64 oracle, **TR∈{64,128} with
@@ -719,7 +725,7 @@ PR-2∩{PR-4,PR-5,PR-6}=∅, PR-4∩PR-5=∅, PR-4∩PR-6=∅ (attn.h ≠ dense.
 - **Files**: `kernels/prefill/attention.cu` **only** (template `attn_kernel`/`launch` on NW; env
   dispatch). The `prefill.h:120-122` comment fix moved to PR-3 (Issue 17 — keeps PR-2 whole-file disjoint
   from PR-1/PR-3).
-- **Depends on**: none. **Parallel with** PR-1, PR-4, PR-5, PR-6.
+- **Depends on**: none. **Parallel with** PR-1, PR-4, PR-5 (PR-6 follows on — OQ2).
 - **Change**: add NW=12 (BR=192, NT=384) and NW=10 (BR=160, NT=320) variants; smem unchanged (67,332 B,
   occ-1); **ptxas -v design gate (regs ≤ 65536/NT, zero spill) before committing the BR**; BR=256 NOT
   implemented (N6); default 128; flip to the largest fitting BR on the timed gate.
@@ -735,7 +741,7 @@ PR-2∩{PR-4,PR-5,PR-6}=∅, PR-4∩PR-5=∅, PR-4∩PR-6=∅ (attn.h ≠ dense.
   :41-42, :120-122), `model/prefill.cpp` (`HopReturn::FP8`, `hop_return_mode`, transfer :96-109,
   1003-1088; comment :38; `hop_sum_` no resize).
 - **Depends on**: **PR-1** (shares `moe.cu` + `prefill.h`; sequence after PR-1). Not parallel with PR-1.
-  Parallel with PR-2/PR-4/PR-5/PR-6 (disjoint).
+  Parallel with PR-2/PR-4/PR-5 (disjoint; PR-6 follows on — OQ2).
 - **Change**: FP8 per-row-scaled partial-combine return rung using the `quant_fp8_rows_kernel` block-amax
   pattern (18 warps); `OBLINFER_HOP_RETURN=fp8`; f16 stays default until the multi-slice gate. NVFP4
   stretch a follow-up only if FP8 passes + a second gate clears.
@@ -751,7 +757,7 @@ PR-2∩{PR-4,PR-5,PR-6}=∅, PR-4∩PR-5=∅, PR-4∩PR-6=∅ (attn.h ≠ dense.
   `attn_split_reduce_kernel`, PDL chain, `workspace_bytes` KS_MAX=4 sizing, perf probe),
   `kernels/attn/attn.h` (if `DecodeArgs`/workspace signature changes). **No `decoder.cpp` edit** —
   `attn_ws_` allocates via `workspace_bytes(8)` (`decoder.cpp:85`); A→B launched inside `attn_decode`.
-- **Depends on**: none. **Parallel with** PR-1, PR-2, PR-5, PR-6.
+- **Depends on**: none. **Parallel with** PR-1, PR-2, PR-5 (PR-6 follows on this PR's measure — OQ2).
 - **Change**: two-kernel split+reduce for FULL layers, KS∈{1,2,4} (default 1 = shipped cluster path,
   bit-identical); A streams partials on a **flat grid at KS>1** (epilogue + cluster compiled out), B
   reduces with launch_bounds(256,1); early-trigger B preserves the proj_conv PDL overlap; workspace sized
@@ -763,12 +769,14 @@ PR-2∩{PR-4,PR-5,PR-6}=∅, PR-4∩PR-5=∅, PR-4∩PR-6=∅ (attn.h ≠ dense.
   (M,KSTOT) (≤256)** **AND** `ctest -R model_ep_spec` (ids/acceptance at depth) **AND** measured **bounded
   flip distance vs KS=1/plain + acceptance** (NOT `kernels_bitlock` at KS>1; bitlock only KS=1) **AND**
   `OBLINFER_ATTN_KS=2 oblinfer-bench --long-prompt 250000 … --runs 3` (plain and spec, both rigs) ≥ +5%
-  plain tg @250k on 70-SM, no 36-SM regression **AND** one nsys per-kernel row confirming the depth delta
+  plain tg @250k on 70-SM, no 36-SM regression; **plus the KS=4 timed arm (`OBLINFER_ATTN_KS=4`, same
+  bench shapes) — included in this gate per the OQ3 owner decision; the default KS stays probe-chosen per
+  (M, rig)** **AND** one nsys per-kernel row confirming the depth delta
   is attention.
 
 ### PR-5 — `perf(inkling): adaptive lookup drafter + width promotion (OBLINFER_LOOKUP=2)`
 - **Files**: `model/spec.cpp` (:229-249 conf promotion + width-aware adaptive policy).
-- **Depends on**: none. **Parallel with** PR-1, PR-2, PR-4, PR-6.
+- **Depends on**: none. **Parallel with** PR-1, PR-2, PR-4 (PR-6 follows on this PR's measure — OQ2).
 - **Change**: T3 conf=1 for real proposals (width 2→8 on long copies); T2 adaptive override using the
   previous round's VerifyRecord with the **width-aware ratio `2·r.accepted ≥ r.m−1`** (zero extra sync);
   `OBLINFER_LOOKUP=2`; `=1` preserved for A/B; default off until gated.
@@ -785,8 +793,12 @@ PR-2∩{PR-4,PR-5,PR-6}=∅, PR-4∩PR-5=∅, PR-4∩PR-6=∅ (attn.h ≠ dense.
   `model/model_data.h` (`Weights::unembed_hi`), `model/weights.cpp` (load unembed_hi, :490-503),
   `model/runtime.cpp` (comment-only "no room for 3/8" → 4/4, Issue 19),
   `kernels/common/pdl.cuh` (comment-only :27-30 fngine remnant).
-- **Depends on**: none on PR-1..5 (whole-file disjoint; `decoder.cpp`/`runtime.cpp`/`pdl.cuh` are PR-6's
-  alone). **Parallel with** PR-1, PR-2, PR-4, PR-5. Largest review surface — review last.
+- **Depends on**: the **PR-4/PR-5 measure** (OQ2 owner decision — deprioritized behind T1/T2: out of the
+  initial parallel dispatch group, a follow-on only). Files stay whole-file disjoint from PR-1..5
+  (`decoder.cpp`/`runtime.cpp`/`pdl.cuh` are PR-6's alone), so this is ordering, not conflict.
+  **Go/no-go**: build PR-6 only if the measured T1+T2 combined served gain leaves the head-split's
+  ~+1.7–2.1% served still worth the write-set — proceed at **≥1% served**, else park with a WONTDO-style
+  note in Open Questions (no WONTDO row). Largest review surface — review last.
 - **Change**: copy variant — primary keeps full unembed (drafter unchanged); GPU1 holds rows [V/2,V);
   `head_shard` decouples row count from out stride; `head_split` follows `expert_split_hop` capture;
   merge before argmax; env flag, default off until bitwise + fit + timed gates. Comment-only hunks for
@@ -797,11 +809,14 @@ PR-2∩{PR-4,PR-5,PR-6}=∅, PR-4∩PR-5=∅, PR-4∩PR-6=∅ (attn.h ≠ dense.
   **AND** `oblinfer-bench --long-prompt 250000/8000 … --runs 3` (plain and spec, both rigs, corpus named)
   timed gain with no regression.
 
-**Ordering summary.** Topological: **PR-1 → PR-3** (shared moe.cu/prefill.h). **Parallelizable group
-{PR-1, PR-2, PR-4, PR-5, PR-6}** — whole-file disjoint (verified above); PR-3 follows PR-1 and is parallel
-with PR-2/PR-4/PR-5/PR-6. Suggested merge order for review focus: PR-1 (cheapest, env exists), PR-5
+**Ordering summary.** Topological: **PR-1 → PR-3** (shared moe.cu/prefill.h). **Initial parallel dispatch
+group {PR-1, PR-2, PR-4, PR-5}** — whole-file disjoint (verified above); PR-3 follows PR-1 and is parallel
+with PR-2/PR-4/PR-5. **PR-6 follows on after the PR-4/PR-5 measure** (OQ2 owner decision) behind its
+go/no-go — build only if the head-split's ~+1.7–2.1% served still clears **≥1%** once T1+T2 are measured,
+else park with a WONTDO-style note in Open Questions; its files stay disjoint, so this is ordering, not
+conflict. Suggested merge order for review focus: PR-1 (cheapest, env exists), PR-5
 (host-side, ids-safe), PR-2 (register-gated kernel variant), PR-4 (two-kernel, re-opens I2), PR-3 (lossy
-rung), PR-6 (most invasive). Each independently revertable via its env flag.
+rung), then PR-6 (most invasive) on the gate above. Each independently revertable via its env flag.
 
 ## Key Decisions
 
@@ -866,5 +881,7 @@ rung), PR-6 (most invasive). Each independently revertable via its env flag.
     and spec draft/width (T2/T3) → FP64-oracle bound + bounded flip distance + acceptance (L-20261203-01);
     new quant rung (P5) → multi-slice real-model gate (L-20261204-01). PR-2 is attention.cu only; all
     prefill.h comment hunks ride PR-1 (:164-165) / PR-3 (:41-42, :120-122); runtime.cpp + pdl.cuh comment
-    fixes ride PR-6 → the parallel group {PR-1,PR-2,PR-4,PR-5,PR-6} is whole-file disjoint, PR-3 after
-    PR-1. A failed gate leaves the flag opt-in, no default flips → each PR independently mergeable/revertable.
+    fixes ride PR-6 → the initial dispatch group {PR-1,PR-2,PR-4,PR-5} is whole-file disjoint, PR-3 after
+    PR-1, and PR-6 follows on after the PR-4/PR-5 measure (OQ2 owner decision) with its files still
+    disjoint — ordering, not conflict.
+    A failed gate leaves the flag opt-in, no default flips → each PR independently mergeable/revertable.

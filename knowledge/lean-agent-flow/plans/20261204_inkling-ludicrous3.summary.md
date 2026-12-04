@@ -1,4 +1,4 @@
-# Summary — Inkling-2-Mini Wave 3 design doc (P-20261204-02, rev 4)
+# Summary — Inkling-2-Mini Wave 3 design doc (P-20261204-02, rev 5)
 
 **Produced**: `knowledge/lean-agent-flow/plans/20261204_inkling-ludicrous3.md` — the implementation
 contract for the six funded levers from lever map R-20261204-03 (commit 94be690). Static design pass:
@@ -6,6 +6,9 @@ no GPU, no builds, no benches; unmeasured numbers marked [INFERENCE], measured n
 **Rev 4 addresses both round-3 issues of RV-20261204-02** (1 minor, 1 nit; no correctness risks);
 round-1/2 fixes (14 + 5 issues) verified held. Responses + round-4 Revision Summary are in the review
 file. The reviewer's round-3 verdict: "address them and the plan is approvable."
+**Rev 5 folds in the three owner decisions from the approval (no redesign, no gain-figure changes):
+OQ2 deprioritize T4 (PR-6 out of the initial dispatch group, follow-on with a ≥1%-served go/no-go),
+OQ3 KS=4 timed arm armed in PR-4's gate, OQ5 decode-verdict re-rule after T1's measured served row.**
 
 **Sections** (all present): Overview, Goals/Non-Goals, Current State, Proposed Design (six workstreams),
 Testing & Quality Gates, Risks & Rollback, Open Questions, and — at the very bottom — **PR Plan** then
@@ -61,7 +64,9 @@ flock; tmpfs→disk). No hostnames (only the allowed constraint-filename path).
 
 **PR Plan**: 6 git-conventional PRs, **whole-file disjoint write-sets** (criterion stated + per-PR
 git-name file list + pairwise verification), exit checks with env arm + shape sweep named.
-**Parallelizable group {PR-1, PR-2, PR-4, PR-5, PR-6}**; **PR-3 after PR-1** (shares moe.cu/prefill.h).
+**Initial parallel dispatch group {PR-1, PR-2, PR-4, PR-5}**; **PR-3 after PR-1** (shares moe.cu/prefill.h);
+**PR-6 follows on after the PR-4/PR-5 measure** (OQ2 go/no-go — ≥1% served else parked; files stay
+disjoint, so ordering, not conflict).
 - PR-1: moe.cu, prefill.h (:164-165 comments)
 - PR-2: **attention.cu only** (prefill.h:120-122 comment → PR-3)
 - PR-3: moe.cu, prefill.h (decls + :41-42,:120-122 comments), prefill.cpp
@@ -70,9 +75,16 @@ git-name file list + pairwise verification), exit checks with env arm + shape sw
 - PR-6: gemv.cu, dense.h, decoder.cpp, model_data.h, weights.cpp, **runtime.cpp + pdl.cuh (comment-only)**
 Every lever behind an env flag, current behavior default → rollback is an env change.
 
-**Open Questions (owner decisions, flagged not silently decided)**: T4 served-spec worth (~+2%, OQ2);
-T1 default KS per rig + whether KS=4 merits a third gate arm (OQ3); decode-verdict re-ruling (OQ5);
-plus P1 sliding L2 repricing (OQ1) and P5 NVFP4 stretch gate (OQ4).
+**Open Questions — three owner decisions incorporated at rev 5**:
+**OQ2 resolved** — T4 served-spec worth: deprioritized behind T1/T2; PR-6 leaves the initial dispatch
+group, follows on after the PR-4/PR-5 measure with an explicit go/no-go (build only if the head-split's
+~+1.7–2.1% served still clears **≥1%** against the measured T1+T2 combined gain; else park with a
+WONTDO-style note in Open Questions — no WONTDO row); all gain figures untouched.
+**OQ3 resolved** — the KS=4 timed arm is included in PR-4's gate; the default KS remains probe-chosen per
+(M, rig), KS=2 stays the committed floor.
+**OQ5 resolved** — the 🟡 decode-verdict row in TODO.md stays; the owner re-rules from T1's measured
+served row once it lands; no design change.
+Still open (measurement, not owner): P1 sliding L2 repricing (OQ1) and P5 NVFP4 stretch gate (OQ4).
 
 **Repo discipline**: write-set limited to the two plan files + the review file (responses) + my own
 IN_FLIGHT block; no engine code touched (vision-impl's live claim respected); no commit (orchestrator
