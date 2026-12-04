@@ -68,7 +68,11 @@ class SpecLoop {
   MappedHostBuffer width_host_;        // int32: that width, read back by the two-device verify step
   MappedHostBuffer record_;            // VerifyRecord of the last round
   MappedHostBuffer forced_window_;     // forced replay: int32 [8], the forced tokens after the round's anchor
-  GraphExec verify_, accept_;
+  // The verify switch graph per key-split arm (Runtime::switch_arm): a captured switch bakes the arm of
+  // every branch, so a depth-gated arm needs its own graph. Arm 1 is built only when some verify width
+  // has a key-split step graph (Runtime::deep_switch) — on a single device none does, because the
+  // ceiling is 1 at every verify width M >= 2, and the array holds one graph.
+  GraphExec verify_[2], accept_;
   struct AcceptKey {
     bool greedy, forced;
     float temperature, top_p;

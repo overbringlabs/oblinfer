@@ -231,8 +231,8 @@ void Decoder::keep_child(std::map<int, std::array<cudaGraph_t, kChildSlots>>& sl
 cudaGraph_t Decoder::child_at(const std::map<int, std::array<cudaGraph_t, kChildSlots>>& slot, int m, int v) const {
   auto it = slot.find(m);
   if (it == slot.end() || it->second[v] == nullptr)
-    throw std::logic_error("decode capture: no second-device graph for width " + std::to_string(m) + ", visit " +
-                           std::to_string(v));
+    throw std::logic_error("decode capture: no second-device graph for width/key " + std::to_string(m) +
+                           ", visit " + std::to_string(v));
   return it->second[v];
 }
 
@@ -253,13 +253,18 @@ void Decoder::join_child(cudaStream_t stream, cudaGraphNode_t node) {
   CUDA_CHECK(cudaStreamUpdateCaptureDependencies(stream, &node, nullptr, 1, cudaStreamAddCaptureDependencies));
 }
 
-void Decoder::decode(Buffers& b, const std::int64_t* pos, bool history, cudaStream_t stream, Capture capture) {
+void Decoder::decode(Buffers& b, const std::int64_t* pos, bool history, cudaStream_t stream, Capture capture,
+                     std::int64_t depth, int ks_arm) {
   struct Restore {
     Capture& slot;
     Capture saved;
     ~Restore() { slot = saved; }
   } restore{capture_, capture_};
   capture_ = capture;
+  // the step's host depth (what the auto gate reads on an eager launch) and the key-split arm a capture
+  // bakes; both are read by the visits below and by full_attn_split's child graphs
+  depth_ = depth;
+  ks_arm_ = ks_arm;
   const int m = b.m;
   const int H = HIDDEN;
   const bool pdl = pdl_;
@@ -380,6 +385,8 @@ void Decoder::decode(Buffers& b, const std::int64_t* pos, bool history, cudaStre
     a.conv_k_state = st.conv_k_at(v);
     a.conv_v_state = st.conv_v_at(v);
     a.pos = pos;
+    a.depth = depth_;  // the auto key-split gate (full layers only; see kernels::attn::ks_auto)
+    a.ks = ks_arm_;    // nonzero only for a capture that bakes the arm
     a.workspace = attn_ws_.p;
     a.workspace_size = attn_ws_.bytes;
     a.out = bf16m(b.attn_out);
@@ -500,6 +507,8 @@ void Decoder::decode(Buffers& b, const std::int64_t* pos, bool history, cudaStre
       a.conv_k_state = st.ref_conv_k_at(c);
       a.conv_v_state = st.ref_conv_v_at(c);
       a.pos = pos;
+      a.depth = depth_;  // the same gate and baked arm as the main visits
+      a.ks = ks_arm_;
       a.workspace = attn_ws_.p;
       a.workspace_size = attn_ws_.bytes;
       a.out = bf16m(b.attn_out);
@@ -600,8 +609,11 @@ void Decoder::expert_hop(const Experts& ex, Buffers& b, int m, int v, const floa
   if (capture_ == Capture::kStep) {  // the visit's hop is the captured second-device graph
     join_child(stream, fork_child(stream, child_at(hop_child_, m, v)));
   } else if (capture_ == Capture::kHopChildren) {
-    const BindDevice bind(second_->device);
-    keep_child(hop_child_, m, v, capture_child(second_half));
+    // arm 0 owns the hop children: no attention runs in them, so the key-split pass reuses those graphs
+    if (!ks_arm_) {
+      const BindDevice bind(second_->device);
+      keep_child(hop_child_, m, v, capture_child(second_half));
+    }
   } else {
     CUDA_CHECK(cudaEventRecord(hop_ready_, stream));
     {
@@ -662,8 +674,11 @@ void Decoder::expert_split_hop(const Experts& ex, Buffers& b, int m, int v, cons
   if (capture_ == Capture::kStep) {
     hop_node = fork_child(stream, child_at(hop_child_, m, v));
   } else if (capture_ == Capture::kHopChildren) {
-    const BindDevice bind(second_->device);
-    keep_child(hop_child_, m, v, capture_child(second_half));
+    // arm 0 owns the hop children (expert_split_hop): the key-split pass reuses those graphs
+    if (!ks_arm_) {
+      const BindDevice bind(second_->device);
+      keep_child(hop_child_, m, v, capture_child(second_half));
+    }
   } else {
     CUDA_CHECK(cudaEventRecord(hop_ready_, stream));
     {
@@ -800,6 +815,8 @@ void Decoder::full_attn_split(const Layer& layer, Buffers& b, int m, int v, attn
     a1.cache_rows = st_.max_ctx;
     a1.kpos = nullptr;
     a1.pos = static_cast<const std::int64_t*>(kv_.pos);
+    a1.depth = depth_;              // the second device's half runs the same arm as this one
+    a1.ks = ks_arm_;
     a1.log_scaling = true;
     a1.workspace = kv_.ws;
     a1.workspace_size = kv_.ws_bytes;
@@ -823,7 +840,7 @@ void Decoder::full_attn_split(const Layer& layer, Buffers& b, int m, int v, attn
   // attention runs concurrently as it does eagerly.
   cudaGraphNode_t kv_node = nullptr;
   if (capture_ == Capture::kStep) {
-    kv_node = fork_child(stream, child_at(kv_child_, m, v));
+    kv_node = fork_child(stream, child_at(kv_child_, kv_key(m), v));
   } else if (capture_ == Capture::kNone) {
     CUDA_CHECK(cudaEventRecord(kv_.ready, stream));
   }
@@ -840,7 +857,7 @@ void Decoder::full_attn_split(const Layer& layer, Buffers& b, int m, int v, attn
     join_child(stream, kv_node);
   } else if (capture_ == Capture::kHopChildren) {
     const BindDevice bind(second_->device);
-    keep_child(kv_child_, m, v, capture_child([&] {
+    keep_child(kv_child_, kv_key(m), v, capture_child([&] {
                   packet_h2d();
                   shard_attn();
                   rows_back();

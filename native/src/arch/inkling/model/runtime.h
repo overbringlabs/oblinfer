@@ -86,10 +86,14 @@ class Decoder {
 
   // fast.FastDecoder.decode: runs b.m consecutive tokens b.token at positions *pos, *pos + 1, ...;
   // logits in b.logits, taps in b.taps, conv inputs in b.hist_* when `history`. Graph capturable once it
-  // ran eagerly for `b` (pointer tables are built on first use) — except the parts that run on the second
-  // device, which `capture` selects (Capture above).
+  // ran eagerly for `b` (pointer tables are built on first use) — except the parts that run on the
+  // second device, which `capture` selects (Capture above).
+  // `depth` is the host-known context depth of the step (rows already in the full-attention cache plus
+  // these m rows): it drives the auto key-split gate of the eager step. `ks_arm` (0 = the rule decides,
+  // 2 / 4 = force) is how a capture bakes an arm into the graph it builds: a replay cannot re-decide, so
+  // Runtime captures one graph per arm and picks between them per round (Runtime::run_step).
   void decode(Buffers& b, const std::int64_t* pos, bool history, cudaStream_t stream,
-              Capture capture = Capture::kNone);
+              Capture capture = Capture::kNone, std::int64_t depth = 0, int ks_arm = 0);
 
  private:
   const std::int64_t* block_table(const std::vector<const float*>& blocks);
@@ -139,6 +143,13 @@ class Decoder {
   // The second device's captured halves, by call width and visit (Capture above). A full visit can have both
   // an expert half and a KV-head half; the step graph holds each as a child node.
   Capture capture_ = Capture::kNone;
+  // The host depth and the key-split arm of the step being decoded (the last two arguments of decode).
+  // The KV-split child graphs are keyed by the arm as well: the second device's half of a visit holds
+  // the arm baked at its own capture, so a key-split step graph needs key-split children (the expert hop
+  // children run no attention and are shared by both arms).
+  std::int64_t depth_ = 0;
+  int ks_arm_ = 0;
+  int kv_key(int m) const { return m * 2 + (ks_arm_ > 1 ? 1 : 0); }
   std::map<int, std::array<cudaGraph_t, kChildSlots>> hop_child_;
   std::map<int, std::array<cudaGraph_t, kChildSlots>> kv_child_;
   LoopCdOptions loopcd_;
@@ -221,10 +232,23 @@ class Runtime {
   std::int64_t* pos() { return static_cast<std::int64_t*>(pos_.p); }
 
   // Stream-ordered step inputs: buffers(tokens.size()).token = tokens, pos = position (a kernel; no copy).
+  // Also the host-side context depth of the state: `position + tokens.size()` rows of the full caches.
   void set_inputs(std::span<const std::int32_t> tokens, int position);
+  // The host's own depth counter (see set_inputs / chain_advance / set_depth): the rows the
+  // full-attention caches hold. Never read from the device; the key-split depth gate is its only reader.
+  // Exact at every call site that names a position (set_inputs: position + width; chain_advance: the
+  // position of the step it arms; set_depth: the prompt length after a prefill). The error bound is the
+  // step's own rows plus one pipelined round: a width-8 verify counts its rows before they land (+8), an
+  // undone or stopped last step leaves it one high (-1), and a rollback does not move it (-7 at worst) —
+  // all re-based by the next prefill. The gate is a perf threshold, so a launch inside that bound simply
+  // runs the other arm, which is correct at every depth (R-20261204-05 §1a measured both arms' numerics).
+  std::int64_t depth() const { return depth_; }
+  // Name the depth after a prefill, which writes the caches without a decode step (Generator::prefill).
+  void set_depth(std::int64_t depth) { depth_ = depth; }
   // Replays width m's graph; returns buffers(m).logits (device). Stream-ordered, no host sync. A step that
   // spans two devices is one graph too (the hop is a child node); a width without a graph (capture failed)
-  // runs eagerly.
+  // runs eagerly. The graph of the key-split arm the depth gate asks for is replayed when the depth is at
+  // or above the threshold and that arm was captured for this width (capture), else the shipped one.
   const float* run_step(int m);
   // set_inputs + run_step for one token (engine._decode_logits).
   const float* decode_logits(std::int32_t token, int position);
@@ -279,16 +303,37 @@ class Runtime {
   GraphExec capture_switch(const std::function<void(cudaStream_t, cudaGraphConditionalHandle)>& head,
                            const std::function<void(cudaStream_t, int)>& branch);
   // Records width m's decode step, save_verify(*pos(), m) and rollback(*pos(), *accepted + 1, m) on `stream`
-  // (positions and the accepted count read on the device).
-  void record_step(int m, cudaStream_t stream);
+  // (positions and the accepted count read on the device). `arm` is the graph arm index (see capture): a
+  // captured switch graph holds the key-split arm baked at its capture, so one switch graph exists per arm.
+  void record_step(int m, cudaStream_t stream, int arm = 0);
   void record_save_verify(int m, cudaStream_t stream);
   void record_rollback(int m, const std::int32_t* accepted, cudaStream_t stream);
   void set_loopcd_answer(bool in_answer);
   std::int64_t* tokens() { return static_cast<std::int64_t*>(token_.p); }  // the shared int64 [8] input tokens
+  // ---- key-split graph arms (the depth gate of kernels::attn)
+  // Arm 0 is the shipped step (KS = 1); arm 1 is the same step captured with the key-split arm the gate
+  // asks for at long context. Arm 1 exists for a width only when the gate is live (no env force), the
+  // profile can reach the threshold (max_ctx) and the device's ceiling allows the arm for that width.
+  static constexpr int kArms = 2;
+  // The arm to replay for width m at the current host depth: 0 when arm 1 was not captured for it.
+  int graph_arm(int m) const;
+  // The key-split arm arm `arm` bakes for width m (1 = the shipped path), 0 = no such graph.
+  int graph_ks(int m, int arm) const;
+  // True when at least one verify width has a key-split graph: the device-selected verify switch of
+  // capture_switch then needs one captured per arm (see SpecLoop). False on a single device, where the
+  // KS ceiling is 1 at every verify width (heads = 8 needs CS*KS*8 <= the resident blocks, which only
+  // M = 1 reaches): the switch graph there stays KS = 1 and nothing is lost.
+  bool deep_switch() const;
+  // The switch-graph arm to launch for the device-selected verify round at the current host depth.
+  int switch_arm() const { return deep_switch() && depth_ >= kernels::attn::ks_min_ctx() ? 1 : 0; }
  private:
   void open_second_device();
   void init();
-  void capture(int m, bool history);
+  // One width's step graph. `ks` (0 = let the auto rule decide, which under a capture means KS = 1) is
+  // the key-split arm baked into it; arm 1 of graphs_ is captured with the deep arm of deep_ks().
+  void capture(int m, bool history, int ks);
+  // The key-split arm worth baking for width m at the deepest depth this profile runs (1 = none).
+  int deep_ks(int m) const;
   StatePtrs state_ptrs() const;
 
   // Declared first: destroying a DeviceContext leaves its own device current, so it must outlive every
@@ -305,7 +350,10 @@ class Runtime {
   DeviceBuffer pos_, token_, loopcd_answer_;
   std::map<int, Buffers> buffers_;
   std::map<int, bool> history_;
-  std::map<int, cudaGraphExec_t> graphs_;
+  // width -> the step graph exec of each key-split arm (kArms; arm 1 stays null where it is not captured)
+  std::map<int, std::array<cudaGraphExec_t, kArms>> graphs_;
+  std::map<int, int> deep_ks_;  // width -> the KS arm arm 1 bakes (absent = no arm-1 graph)
+  std::int64_t depth_ = 0;      // host-side context depth: rows in the full caches (set_inputs, chain_advance)
   std::vector<int> verify_widths_;
   // rollback scratch (VerifyBackup) and the width-1 undo records (StepUndo by position parity)
   DeviceBuffer backup_storage_;

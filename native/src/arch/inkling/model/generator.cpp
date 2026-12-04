@@ -397,6 +397,9 @@ class EngineGenerator final : public Generator {
     }
     if (!encoded.empty()) CUDA_CHECK(cudaStreamSynchronize(stream));  // queued chunks read the rows freed here
     if (vision_) vision_->release_arena();  // kHostRam: the prompt's encodes are done; hand the borrowed VRAM back
+    // the caches hold exactly the prompt's rows now: name the depth for the key-split gate (a decode
+    // step advances it itself, set_inputs / chain_advance; prefill writes the caches without one)
+    rt_.set_depth(std::int64_t(st.length));
     tokens_in_state_.assign(ids.begin(), ids.end());
     if (start < n) save_checkpoint();
     stats.reused_tokens = int(start);

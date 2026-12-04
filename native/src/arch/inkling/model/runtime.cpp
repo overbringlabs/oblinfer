@@ -177,24 +177,74 @@ void Runtime::init() {
   for (auto& [m, b] : buffers_) b.token = rm(token_.p, DType::I64, {m});
   // A step that spans two devices is one captured graph too (the hop is a child graph node). A two-device
   // capture that cannot be built leaves that width on the eager step; one device has no fallback and throws.
+  //
+  // Key-split arms (the depth gate, kernels::attn): the arm is baked into a captured step and the
+  // positions are patched at replay, so the gate cannot decide at capture time. When it is live (no
+  // OBLINFER_ATTN_KS force), this profile can reach the threshold, and the device's single-wave ceiling
+  // allows the arm for a width, a SECOND graph is captured per width with that arm and run_step picks
+  // between them on the host depth (R-20261204-05 §1a: KS = 2 is +18.75% tg at 250k, -2.69% at 8k).
+  const bool gated = kernels::attn::ks_gate_live() &&
+                     std::int64_t(options_.max_ctx) >= kernels::attn::ks_min_ctx();
   for (const auto& [m, history] : history_) {
-    if (!ep_) {
-      capture(m, history);
-      continue;
-    }
     try {
-      capture(m, history);
+      capture(m, history, 0);
     } catch (const std::exception& e) {
+      if (!ep_) throw;  // one device has no eager fallback for a missing graph
       std::fprintf(stderr, "oblinfer: width %d: decode capture failed (%s): stepping eagerly\n", m, e.what());
-      graphs_.erase(m);
+      graphs_[m][0] = nullptr;
+      continue;  // no shipped graph: the eager step already carries the live gate
+    }
+    const int ks = gated ? deep_ks(m) : 0;
+    if (ks <= 1) continue;  // the ceiling clamps the arm away at this width (a 36-SM pair: every M >= 2)
+    try {
+      capture(m, history, ks);
+      deep_ks_[m] = ks;
+    } catch (const std::exception& e) {
+      std::fprintf(stderr, "oblinfer: width %d: key-split capture failed (%s): the depth gate stays off there\n",
+                   m, e.what());
+      graphs_[m][1] = nullptr;
     }
   }
   CUDA_CHECK(cudaStreamSynchronize(stream_));
 }
 
+// The key-split arm a long-context step graph would bake for width m, or 1 when the gate has nothing to
+// offer there: ks_auto at the deepest this profile runs, over both devices' KV-head slices (a mixed pair's
+// second card can be a different model, and the split gives each card its own head count).
+int Runtime::deep_ks(int m) const {
+  const bool f8 = state_.kv_fp8;
+  const std::int64_t deep = std::int64_t(options_.max_ctx);
+  int ks = kernels::attn::ks_auto(m, f8, state_.kv_heads, deep);
+  if (ks > 1 && state_.kv_heads_hi > 0 && second_device_) {
+    second_device_->bind_to_current_thread();
+    ks = std::min(ks, kernels::attn::ks_auto(m, f8, state_.kv_heads_hi, deep));
+    CUDA_CHECK(cudaSetDevice(device_));  // the ceiling is a per-device query; ask it on each card
+  }
+  return ks;
+}
+
+int Runtime::graph_arm(int m) const {
+  if (depth_ < kernels::attn::ks_min_ctx()) return 0;
+  auto it = graphs_.find(m);
+  return it != graphs_.end() && it->second[1] != nullptr ? 1 : 0;
+}
+
+int Runtime::graph_ks(int m, int arm) const {
+  auto d = deep_ks_.find(m);
+  return arm ? (d == deep_ks_.end() ? 0 : d->second) : 1;
+}
+
+bool Runtime::deep_switch() const {
+  for (int m : verify_widths_)
+    if (deep_ks_.count(m)) return true;
+  return false;
+}
+
 Runtime::~Runtime() {
   if (stream_) cudaStreamSynchronize(stream_);
-  for (auto& [m, exec] : graphs_) cudaGraphExecDestroy(exec);
+  for (auto& [m, exec] : graphs_)
+    for (cudaGraphExec_t g : exec)
+      if (g) cudaGraphExecDestroy(g);
   graphs_.clear();
   decoder_.reset();
   for (cudaEvent_t e : chain_done_)
@@ -232,7 +282,7 @@ StatePtrs Runtime::state_ptrs() const {
   return p;
 }
 
-void Runtime::capture(int m, bool history) {
+void Runtime::capture(int m, bool history, int ks) {
   // warm up so the pointer tables and kernel attributes are set outside capture; the scratch writes to the
   // conv states and ring positions are undone afterwards (the cache rows it wrote are never valid)
   const Snapshot saved = snapshot();
@@ -246,20 +296,34 @@ void Runtime::capture(int m, bool history) {
     }
   } undo{*this, saved, pending};
   Buffers& b = buffers(m);
-  for (int i = 0; i < 2; ++i) decoder_->decode(b, pos(), history, stream_);
+  // the depth the step is captured for: the deep arm names the deepest this profile runs (its launches
+  // force the arm, the value only documents the decision), the shipped one the current host depth
+  const std::int64_t depth = ks > 1 ? std::int64_t(options_.max_ctx) : depth_;
+  for (int i = 0; i < 2; ++i) decoder_->decode(b, pos(), history, stream_, Decoder::Capture::kNone, depth, ks);
   CUDA_CHECK(cudaStreamSynchronize(stream_));
   if (ep_) {
     // The second device's half of every split visit, one graph per visit on that device: captured with the
-    // device bound outside the capture (the decoder does that) and with no event inside it, because the step
-    // graph's child node edges are the hop's fork and join. This pass runs the step here as well; its writes
-    // are part of the state the warm-up already invalidated.
-    decoder_->decode(b, pos(), history, stream_, Decoder::Capture::kHopChildren);
+    // device bound outside the capture (the decoder does that) and with no event inside it, because the
+    // step graph's child node edges are the hop's fork and join. This pass runs the step here as well; its
+    // writes are part of the state the warm-up already invalidated. The expert hop children are
+    // arm-independent (no attention in them) and are recaptured identically here; the KV-head split
+    // children hold this arm's attn launches, so they are kept per arm (Decoder::kv_key).
+    decoder_->decode(b, pos(), history, stream_, Decoder::Capture::kHopChildren, depth, ks);
     CUDA_CHECK(cudaStreamSynchronize(stream_));
   }
   cudaGraph_t graph = nullptr;
   CUDA_CHECK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeThreadLocal));
   try {
-    decoder_->decode(b, pos(), history, stream_, ep_ ? Decoder::Capture::kStep : Decoder::Capture::kNone);
+    if (ks <= 1) {
+      // Where the graph-capture caveat bites: the stream is capturing, so the depth gate must not decide
+      // this step's arm (a capture-time depth means nothing; the positions are patched at replay). Ask the
+      // rule at the deepest depth this profile serves to get that on the record — the answer is KS = 1
+      // (`captured->ks1` in the probe log), and the arm this graph would have wanted lives in the arm-1
+      // graph captured next (Runtime::capture(m, history, deep_ks(m))).
+      (void)kernels::attn::ks_auto(m, state_.kv_fp8, state_.kv_heads, std::int64_t(options_.max_ctx), stream_);
+    }
+    decoder_->decode(b, pos(), history, stream_, ep_ ? Decoder::Capture::kStep : Decoder::Capture::kNone,
+                     depth, ks);
   } catch (...) {
     cudaStreamEndCapture(stream_, &graph);
     if (graph) cudaGraphDestroy(graph);
@@ -271,7 +335,7 @@ void Runtime::capture(int m, bool history) {
   cudaGraphDestroy(graph);
   CUDA_CHECK(err);
   CUDA_CHECK(cudaGraphUpload(exec, stream_));
-  graphs_[m] = exec;
+  graphs_[m][ks > 1 ? 1 : 0] = exec;
   pending = false;
   restore(saved);
   CUDA_CHECK(cudaStreamSynchronize(stream_));
@@ -280,24 +344,33 @@ void Runtime::capture(int m, bool history) {
 void Runtime::set_inputs(std::span<const std::int32_t> tokens, int position) {
   const int m = int(tokens.size());
   buffers(m);  // the width must exist
+  // the host's depth counter: rows the full-attention caches hold once this call's rows land. The only
+  // reader is the key-split gate, a perf threshold — never a correctness one (see depth()).
+  depth_ = std::int64_t(position) + m;
   set_step_inputs(tokens.data(), m, position, this->tokens(), pos(), stream_);
 }
 
 const float* Runtime::run_step(int m) {
+  // the arm the depth gate asks for at this depth, when this width has one (capture): a replayed graph
+  // cannot re-decide, so the choice lives here, on a host int compare (no device read, no sync)
+  const int arm = graph_arm(m);
   auto it = graphs_.find(m);
-  if (it == graphs_.end()) {
+  const cudaGraphExec_t exec = it == graphs_.end() ? nullptr : it->second[arm];
+  if (!exec) {
     // a two-device step whose capture failed steps eagerly (init kept no graph for it); without a second
     // device a missing width is an error as before
     if (!ep_) throw std::invalid_argument("no decode graph for width " + std::to_string(m));
     return run_step_eager(m);
   }
-  CUDA_CHECK(cudaGraphLaunch(it->second, stream_));
+  if (arm) kernels::attn::ks_log_graph_arm(m, state_.kv_fp8, state_.kv_heads, depth_, graph_ks(m, 1));
+  CUDA_CHECK(cudaGraphLaunch(exec, stream_));
   return static_cast<const float*>(buffers(m).logits.data);
 }
 
 const float* Runtime::run_step_eager(int m) {
   Buffers& b = buffers(m);
-  decoder_->decode(b, pos(), history_.at(m), stream_);
+  // the eager step asks the kernel layer per launch, so the depth gate is live on this path by itself
+  decoder_->decode(b, pos(), history_.at(m), stream_, Decoder::Capture::kNone, depth_, 0);
   return static_cast<const float*>(b.logits.data);
 }
 
@@ -308,6 +381,8 @@ const float* Runtime::decode_logits(std::int32_t token, int position) {
 }
 
 void Runtime::chain_advance(const std::int32_t* sampled, int position) {
+  // the width-1 step at `position` is the next one replayed: its depth is position + 1 rows
+  depth_ = std::int64_t(position) + 1;
   const int k = position & 1;
   model::chain_advance(sampled, tokens(), pos(), position, static_cast<std::int32_t*>(chain_host_.device_ptr()) + k,
                        state_ptrs(), undo_[k], stream_);
@@ -484,9 +559,15 @@ void Runtime::rollback(int P, int commit, int m) {
   verify_rollback(state_ptrs(), backup_, hist, nullptr, P, nullptr, commit, m, stream_);
 }
 
-void Runtime::record_step(int m, cudaStream_t stream) {
-  if (!graphs_.count(m)) throw std::invalid_argument("record_step: no decode graph for width " + std::to_string(m));
-  decoder_->decode(buffers(m), pos(), history_.at(m), stream);
+void Runtime::record_step(int m, cudaStream_t stream, int arm) {
+  auto it = graphs_.find(m);
+  if (it == graphs_.end() || !it->second[0])
+    throw std::invalid_argument("record_step: no decode graph for width " + std::to_string(m));
+  // arm 1 records the key-split step (the arm captured for this width, if any): a switch graph bakes the
+  // arm of every branch, so SpecLoop captures one switch graph per arm and launches by depth
+  const int ks = arm ? graph_ks(m, 1) : 0;
+  decoder_->decode(buffers(m), pos(), history_.at(m), stream, Decoder::Capture::kNone,
+                   ks > 1 ? std::int64_t(options_.max_ctx) : depth_, ks);
 }
 
 void Runtime::record_save_verify(int m, cudaStream_t stream) {

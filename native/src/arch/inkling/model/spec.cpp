@@ -62,16 +62,22 @@ SpecLoop::SpecLoop(Runtime& rt, Drafter& drafter)
   // EP: do not capture_switch. Splicing the two-device step graph (hop = child node) into a
   // cudaGraphCondTypeSwitch body instantiates with SIGSEGV on CUDA 13.3 (supra 2026-12-02).
   // Width is read back each round; the step itself is still graphs_[m] (one launch, hop included).
-  if (!rt_.expert_parallel())
-    verify_ = rt.capture_switch(
-        [&](cudaStream_t s, cudaGraphConditionalHandle h) {
-          verify_select(draft_.conf, draft_.tokens, threshold, widths, rt_.tokens(),
-                        static_cast<std::int32_t*>(width_.p), h, s);
-        },
-        [&](cudaStream_t s, int m) {
-          rt_.record_save_verify(m, s);
-          rt_.record_step(m, s);
-        });
+  if (!rt_.expert_parallel()) {
+    // one switch graph per key-split arm (see SpecLoop::verify_); arm 1 only where a verify width has one
+    auto build = [&](int arm) {
+      return rt.capture_switch(
+          [&](cudaStream_t s, cudaGraphConditionalHandle h) {
+            verify_select(draft_.conf, draft_.tokens, threshold, widths, rt_.tokens(),
+                          static_cast<std::int32_t*>(width_.p), h, s);
+          },
+          [&](cudaStream_t s, int m) {
+            rt_.record_save_verify(m, s);
+            rt_.record_step(m, s, arm);
+          });
+    };
+    verify_[0] = build(0);
+    if (rt_.deep_switch()) verify_[1] = build(1);
+  }
   // where a round's outcome lives on the device: after the acceptance the drafter commits the accepted
   // rows and drafts for the next anchor from these (one graph, no host round trip in between)
   {
@@ -298,7 +304,10 @@ void SpecLoop::generate(std::int32_t token, int max_new_tokens, const Sampling& 
       rt_.record_save_verify(m, stream);
       rt_.run_step(m);
     } else {
-      verify_.launch(stream);
+      // the verify switch of the arm the round's depth asks for (arm 1 exists only when some verify
+      // width has a key-split graph: with one device and heads = 8 the ceiling is 1 at every M >= 2, so
+      // this is the same single graph the switch always had)
+      verify_[rt_.switch_arm()].launch(stream);
     }
     accept_.launch(stream);
     if (!greedy) kh::sample_from_probs(scratch.resid, 1, V, V, rng, &record_dev->next, stream);
