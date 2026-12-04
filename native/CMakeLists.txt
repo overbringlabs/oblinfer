@@ -78,7 +78,7 @@ oblinfer_add_component(src/kernels/dense)
 # Shared vision tower of the Qwen3.5-family packs (qwen35moe, qwen38).
 oblinfer_add_component(src/vision/qwen3vl)
 
-# One pack is built at a time: Inkling unless -DOBLINFER_XARCH_PACK names another directory under src/arch. A pack
+# One pack is built at a time: Inkling unless -DOBLINFER_ARCH_PACK names another directory under src/arch. A pack
 # that has no sources yet contributes its header-only data target only.
 set(OBLINFER_ARCH_PACK inkling CACHE STRING "Model pack under src/arch (inkling, qwen35moe, qwen38, nemotron_h, lfm3)")
 if(NOT EXISTS ${PROJECT_SOURCE_DIR}/src/arch/${OBLINFER_ARCH_PACK})
