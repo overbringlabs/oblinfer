@@ -168,7 +168,24 @@ void Scheduler::loop() {
 void Scheduler::run(Job& job) {
   if (job.cancelled()) return;
   job.started();
+  // Live decode line, throttled as llama.cpp does: first print at >= 100 tokens and >= 3 s of decoding,
+  // then at most one per 3 s. The window starts at the run, so no rate is ever printed from an empty one.
+  const Clock::time_point t_run = Clock::now();
+  Clock::time_point t_tg_window = t_run;
+  int n_tg_window = 0;
   int n = 0;
+  const auto print_tg = [&] {
+    const Clock::time_point now = Clock::now();
+    const double window_s = std::chrono::duration_cast<std::chrono::duration<double>>(now - t_tg_window).count();
+    if (n < 100 || window_s < 3.0) return;  // a short run prints nothing live, an empty window no rate
+    const double elapsed_s = std::chrono::duration_cast<std::chrono::duration<double>>(now - t_run).count();
+    char line[128];
+    std::snprintf(line, sizeof line, "n_gen = %6d, tg = %6.2f t/s, tg_3s = %6.2f t/s", n,
+                  double(n) / elapsed_s, double(n - n_tg_window) / window_s);
+    server_log().info("{}", line);
+    t_tg_window = now;
+    n_tg_window = n;
+  };
   std::vector<int32_t> out;
   const auto on_tokens = [&](std::span<const int32_t> tokens) -> bool {
     out.clear();
@@ -186,6 +203,7 @@ void Scheduler::run(Job& job) {
       }
     }
     job.push(out);
+    print_tg();
     return more;
   };
   try {
@@ -198,6 +216,24 @@ void Scheduler::run(Job& job) {
         st.decode_seconds > 0 && st.generated_tokens > 1 ? (st.generated_tokens - 1) / st.decode_seconds : 0;
     server_log().info("{}: generated={} decode={:.3f}s tok/s={:.1f} spec_rounds={} spec_accepted={}", job.id,
                       st.generated_tokens, st.decode_seconds, decode_tok_s, st.spec_rounds, st.spec_accepted);
+    // llama.cpp's request timings block, from the same GenerateStats (host-side arithmetic only)
+    const double prompt_ms = st.prefill_seconds * 1000.0;
+    const double gen_ms = st.decode_seconds * 1000.0;
+    const double total_ms = (st.prefill_seconds + st.decode_seconds) * 1000.0;
+    char line[160];
+    std::snprintf(line, sizeof line,
+                  "prompt eval time = %10.2f ms / %5d tokens (%8.2f ms per token, %8.2f tokens per second)",
+                  prompt_ms, st.prompt_tokens, prompt_ms / std::max(st.prompt_tokens, 1),
+                  st.prompt_tokens / std::max(st.prefill_seconds, 1e-9));
+    server_log().info("{}", line);
+    std::snprintf(line, sizeof line,
+                  "       eval time = %10.2f ms / %5d tokens (%8.2f ms per token, %8.2f tokens per second)",
+                  gen_ms, st.generated_tokens, gen_ms / std::max(st.generated_tokens, 1),
+                  st.generated_tokens / std::max(st.decode_seconds, 1e-9));
+    server_log().info("{}", line);
+    std::snprintf(line, sizeof line, "      total time = %10.2f ms / %5d tokens", total_ms,
+                  st.prompt_tokens + st.generated_tokens);
+    server_log().info("{}", line);
     job.set_stats(st);
     if (!job.images.empty()) {  // images: all of the prompt, those the vision tower encoded now, its time
       server_log().info("{}: images={} image_tokens={} encoded={} vit={:.3f}s", job.id, job.images.size(),
