@@ -1,9 +1,11 @@
-// Self-contained cuBLASLt BF16 GEMM for the shared Qwen3.5 vision tower: FP32 compute, split-K partial
-// sums reduced in FP32 only (torch's allow_bf16_reduced_precision_reduction = False), one heuristic
-// algorithm cached per shape. Same contract as arch/inkling's kernels::prefill::Gemm, but pack-free.
+// Self-contained hand-written BF16 tile GEMM for the shared Qwen3.5 vision tower: FP32 accumulation,
+// one K chain (torch's allow_bf16_reduced_precision_reduction=False means the reference is a single
+// fp32 chain too), no cuBLASLt anywhere — the library's per-process context init (~146 MiB on the
+// language model's card, measured on supra at 262k/Q8_0) buys this tower nothing. Same contract as
+// before and as arch/inkling's kernels::prefill::Gemm: row-major C[M,N] = A[M,K] . B[N,K]^T, bf16
+// operands, fp32 or bf16 output.
 //
-// The handle belongs to the CUDA device current at construction: construct (and destroy) the object
-// only while the tower's device is bound.
+// Construction is device-free; launches follow the caller's current device and stream.
 #pragma once
 
 #include <cuda_bf16.h>

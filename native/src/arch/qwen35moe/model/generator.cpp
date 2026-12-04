@@ -266,8 +266,74 @@ class Qwen35MoeGenerator final : public Generator {
     }
     model_id_ = options.model_dir.filename().string();
     if (model_id_.empty()) model_id_ = "qwen3.6-35b-a3b-nvfp4";
+
+    // Boot warmup on a vision-enabled boot (D-20261204-04 follow-up): every lazy device allocation and
+    // kernel load a text or vision request would take — chunk scratch, verify-graph capture, the MTP
+    // fill, the MRoPE/inject path — happens HERE, once, single-threaded, with the memory state clean.
+    // That makes request order irrelevant (the 262k crunch was lazy Lt + chunk + pool racing each
+    // other), kills the 2.2 s first-request cliff, and lets 262k carry vision: the tower's per-request
+    // borrow (893 MiB arena + ~300 MiB workspace, host-RAM weights, no cuBLASLt anywhere) fits the
+    // card1 slack measured after this warmup. The dummy rows live at positions a real prompt
+    // overwrites; the GDN/conv state is zeroed back; the graphs patch positions per request.
+    if (vision_available_) warmup_paths();
   }
 
+ private:
+  void warmup_paths() {
+    if (std::getenv("QWEN35MOE_NO_WARMUP")) return;  // A/B switch for the gates
+    std::string werr;
+    ensure_vision();
+    if (!vision_) return;  // build failure already logged; stay text
+    const int W = std::min(600, max_ctx_ - 128);
+    std::vector<std::int32_t> ids(std::size_t(W), 100);
+    std::vector<float> lg;
+    if (!qwen::prefill_last(*dec_, ids.data(), W, 0, &lg, &werr, dr_.get())) {
+      std::fprintf(stderr, "[qwen35moe] warmup prefill failed (%s) — first request pays the lazy allocs\n",
+                   werr.c_str());
+      return;
+    }
+    // The vision chunk path: MRoPE-positioned rope kernels, the tower-side staging, the embedding-row
+    // inject, and the fill's 3-D form. One dummy 32x32 image (1 tile) through the same entry points.
+    int rows = 0;
+    std::vector<std::uint8_t> dummy(std::size_t(32) * 32 * 3, 128);
+    const __nv_bfloat16* feats = vision_->encode_to_pinned(dummy.data(), 32, 32, &rows);
+    if (feats && rows == 1) {
+      const int W2 = 64;
+      std::vector<std::int32_t> ids2(std::size_t(W2), 100), pt(W2), ph(W2), pw(W2);
+      for (int i = 0; i < W2; ++i) {
+        pt[std::size_t(i)] = ph[std::size_t(i)] = pw[std::size_t(i)] = i;
+      }
+      vision::qwen3vl::VisionChunkSlice sl;
+      sl.row_in_chunk = 0;
+      sl.count = 1;
+      sl.src_host = feats;
+      std::vector<vision::qwen3vl::VisionChunkSlice> slices{sl};
+      if (!qwen::prefill_last(*dec_, ids2.data(), W2, 0, &lg, &werr, dr_.get(), pt.data(), ph.data(), pw.data(),
+                              slices)) {
+        std::fprintf(stderr, "[qwen35moe] warmup vision prefill failed (%s)\n", werr.c_str());
+      }
+      vision_->release_arena();  // the dummy borrow ends here; the real request re-borrows
+    }
+    // Decode graph + verify graphs (n=2/4/8) with a non-zero rope_delta so the patched capture path
+    // loads too, then back to text.
+    dec_->set_rope_delta(4);
+    if (dr_) dr_->set_rope_delta(4);
+    int next = 0;
+    if (!dec_->step(100, W, &next, &werr)) std::fprintf(stderr, "[qwen35moe] warmup step: %s\n", werr.c_str());
+    for (int n : {2, 4, 8}) {
+      std::vector<std::int32_t> b(std::size_t(n), 100);
+      int nx[8] = {};
+      if (!dec_->step_batch(b.data(), n, W + 1, nx, &werr))
+        std::fprintf(stderr, "[qwen35moe] warmup verify n=%d: %s\n", n, werr.c_str());
+    }
+    dec_->set_rope_delta(0);
+    if (dr_) dr_->set_rope_delta(0);
+    if (!dec_->reset_linear_state(&werr)) std::fprintf(stderr, "[qwen35moe] warmup reset: %s\n", werr.c_str());
+    std::fprintf(stderr, "[qwen35moe] vision warmup done (chunk scratch, graphs, MRoPE path resident)\n");
+    std::fflush(stderr);
+  }
+
+ public:
   ~Qwen35MoeGenerator() override {
     vision_.reset();  // frees on its own device; before the arena goes away
     if (vision_pin_) {
@@ -302,13 +368,10 @@ class Qwen35MoeGenerator final : public Generator {
     return run(full_prompt.ids, full_prompt.images, max_new_tokens, sampling, stop_ids, on_tokens);
   }
 
-  // Vision capacity contract (D-20261204-04, measured on supra): the tower lives in host RAM and a
-  // vision request borrows ~1.1 GiB of device arena beside the Q8_0 KV — which fits every profile up
-  // to 131072 on 2x16 GB. At 262144 the dual-card CUDA-graph pool (~1.7-2.0 GiB on the tower's card)
-  // and the borrowed arena cannot coexist, and which one loses is request-order luck. The ruling
-  // forbids degrading KV for the tower, so the pack serves 262k text-only with a clear refusal
-  // instead: advertise image input only where the arena genuinely fits.
-  bool supports_images() const override { return vision_available_ && max_ctx_ <= kVisionMaxCtx; }
+  // Vision capacity contract (D-20261204-04): with the cuBLASLt-free tower and the boot warmup, the
+  // per-request borrow (arena + workspace on the freer card) fits the 262k/Q8_0 slack measured on
+  // supra — image input is supported at every context this pack serves. KV is never the currency.
+  bool supports_images() const override { return vision_available_; }
   ImageSpec image_spec() const override {
     ImageSpec spec;
     spec.placeholder_token_id = qwen::IMAGE_TOKEN_ID;
@@ -729,17 +792,10 @@ class Qwen35MoeGenerator final : public Generator {
     return !error->empty();
   }
 
-  static constexpr int kVisionMaxCtx = 131072;  // see supports_images: the arena fits beside Q8_0 here
-
   // The tower is built on the first request that carries images (see the boot comment): until then the
   // server's device footprint is exactly a text-only boot. Failure to build degrades to text-only.
   void ensure_vision() const {
     if (vision_ || !vision_available_) return;
-    if (max_ctx_ > kVisionMaxCtx)
-      throw std::invalid_argument(
-          "qwen35moe: image input needs --max-ctx <= 131072 on 2x16 GB (the host-RAM tower borrows "
-          "~1.1 GiB of VRAM per request, which the 262144 profile has no room for beside the Q8_0 KV "
-          "and the CUDA-graph pool; KV is never degraded for the tower)");
     try {
       int vdev = arena_.spans[1].cuda_device;
       std::size_t free0 = 0, free1 = 0, tot = 0;

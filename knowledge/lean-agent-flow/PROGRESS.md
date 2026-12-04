@@ -227,9 +227,18 @@ get here".
   (D-20261204-04): cudaHostAlloc reserves device memory for the mapping on EVERY visible GPU (~324 MB
   for 852 MiB — broke even text capture at 262k), and a legacy malloc/free cycle that big before the
   first capture poisons the graph pool's VA (fixed by the dedicated pool + synchronous release).
-  Consequence: qwen35moe advertises image input at --max-ctx <= 131072 (arena + Q8_0 + graph pool do
-  not coexist at 262k on 2x16 GB; 262k stays text with a 400 that says why); inkling keeps vision at
-  its full 262k profile (GPU1 has 5.9 GB free); qwen38 serve ceiling is 65536 (measured, text-side).
+  Consequence (superseded same day by the Lt-free build below): an interim design capped q35moe image
+  input at 131072; the final design removed the cap. Final state at 262k/Q8_0: the true blocker was
+  cuBLASLt's per-process context init (~146 MiB on card0, which runs zero Lt code), NOT the graph
+  pool (~139/388 MiB). `vision/qwen3vl/gemm.cu` is now a hand-written bf16 mma.sync tile GEMM
+  (64x64x32, fp32 chain; torch-golden stage errors identical to Lt to 3 sig figs on every fixture and
+  checkpoint); the boot warmup (`warmup_paths()`: chunk scratch, MTP fill, MRoPE/inject path, decode +
+  verify graphs n=2/4/8 at rope_delta≠0, reset) makes request order irrelevant and kills the 2.2 s
+  first-request cliff; score_bytes_ is re-priced at arena-borrow time and capped 96 MiB (a 2916-token
+  image's 739 MiB workspace did not fit beside the arena at the old cap). kVisionMaxCtx removed —
+  vision is served at every context. One tracked tolerance event (D-20261203-01 class): the 32k test
+  binary's OCR near-tie re-rolled "inkling42"→"inkle42" (serve@262k reads it exactly); the test
+  assertion became prefix-tolerant with the reasoning in-place.
   Gates (supra + turbo): `model_qwen35moe_vision_generate` 26/26 (spec+plain: colours, OCR, 2-image order, 2916-row
   multi-chunk, cold-contract + scaffold-bounded reuse assertions); `model_qwen38_vision_generate` ALL PASS incl.
   cross-turn **reuse with the image inside the reused prefix (0 re-encode)**; serve `vision_smoke.py` 19/19 on both

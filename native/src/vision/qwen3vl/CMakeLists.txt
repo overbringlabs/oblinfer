@@ -8,4 +8,4 @@ add_library(oblinfer_qwen3vl_vision STATIC
 oblinfer_cuda_target(oblinfer_qwen3vl_vision)
 oblinfer_internal_includes(oblinfer_qwen3vl_vision)
 target_include_directories(oblinfer_qwen3vl_vision PUBLIC ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include)
-target_link_libraries(oblinfer_qwen3vl_vision PUBLIC oblinfer_core CUDA::cudart PRIVATE CUDA::cublasLt)
+target_link_libraries(oblinfer_qwen3vl_vision PUBLIC oblinfer_core CUDA::cudart)  # no cublasLt: see gemm.cu

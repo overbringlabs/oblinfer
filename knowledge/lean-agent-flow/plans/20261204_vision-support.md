@@ -755,6 +755,23 @@ The reserve-based design below was MEASURED and then OVERRULED by the operator: 
 - Tower weights load straight into one HOST block (plain malloc; two-pass Loader: count, fill; zero device allocation at boot) and the tower itself is built LAZILY on the first request that carries images. A text-only server's device footprint is exactly a `--no-vision` boot.
 - A vision request borrows a device arena for the weights from a DEDICATED cudaMemPool (threshold 0) on the freer card, uploads once (~90-140 ms pageable H2D from the host block), encodes, and releases it SYNCHRONOUSLY (stream sync + pool trim) before the prefill — RAII in all three generators. Inkling's `encode_to_device` bounce is unchanged.
 - The capacity ladder prices NO vision reserve: qwen35moe at 262k keeps **Q8_0**. `--vision-vram` opts into residency and re-prices 2,048 MiB.
-- 262k verdict (measured, final): the arena + cuBLASLt context + chunk prefill fit card1's 2,189 MiB boot slack, but not alongside the ~1.7-2.0 GiB CUDA-graph capture pool the first text decode takes — so qwen35moe gates image ADVERTISEMENT and image REQUESTS at `max_ctx <= kVisionMaxCtx = 131072` (400 with the reason; KV is never the currency). inkling keeps vision at its full 262k profile (GPU1 has ~5.9 GB free — arena + pool + everything coexist, gate green 21/21 with `--long 200000`); q38 serve ceiling is 65536 (text-side scratch limit, gate green 19/19).
+- 262k verdict — SUPERSEDED the same day by the Lt-free build (below). The interim design gated image
+  ADVERTISEMENT and REQUESTS at `max_ctx <= kVisionMaxCtx = 131072` (400 with the reason). inkling kept
+  vision at its full 262k profile (GPU1 ~5.9 GB free, gate 21/21 with `--long 200000`); q38 serve
+  ceiling is 65536 (text-side scratch limit, gate 19/19).
+- FINAL (Lt-free, shipped): the gated re-measurement showed the pool is small (~139 MiB card0 /
+  ~388 MiB card1) and the true blocker is **cuBLASLt's per-process context init — ~146 MiB on card 0,
+  which runs zero Lt code** (the trunk's GEMMs are hand-written cp.async). Fixes: (1)
+  `vision/qwen3vl/gemm.cu` rewritten as a hand bf16 `mma.sync.m16n8k16` tile GEMM (64x64x32, fp32
+  chain; torch-golden stage errors identical to Lt to 3 sig figs on every fixture, both checkpoints);
+  (2) `warmup_paths()` boot warmup on vision-enabled q35moe boots (chunk scratch, MTP fill,
+  MRoPE/inject path, decode + verify graphs at rope_delta≠0, reset) — order-independent, no
+  first-request cliff; (3) score_bytes_ re-priced at arena-borrow and capped 96 MiB (the 2916-token
+  workspace, 739 MiB at the old cap, collided with the arena). kVisionMaxCtx deleted: q35moe serves
+  vision at 262k/Q8_0. Gates: order matrix both orders green, serve smoke 19/19 at 262k, generate
+  26/26, text parity step_batch + mtp_accept PASS, q38 20/20 + 19/19, production llama-swap colour/OCR/
+  big-image exact on both profiles. Tracked tolerance event (D-20261203-01 class): the 32k test's OCR
+  near-tie re-rolled "inkling42"→"inkle42"; production 262k reads it exactly; test assertion is now
+  prefix-tolerant with the reasoning in-place.
 - Driver findings that shaped the design (both measured on supra): (1) cudaHostAlloc — default AND write-combined — reserves device memory for the mapping on EVERY visible GPU (~38% of size: 852 MiB block → 146 MiB on card 0 + 178 MiB on card 1); the host block is therefore plain malloc. (2) A ~0.9 GB legacy cudaMalloc/cudaFree cycle before the first graph capture poisons the VA range the CUDA-graph pool reserves — instantiation then fails "out of memory" with gigabytes free; the arena therefore lives in its own stream-ordered pool and is trimmed synchronously on release.
 - Inkling needed none of this for capacity (GPU1 had 5.9 GB free at 262k) but follows the same default for uniformity; its serve smoke at 262k with `--long 200000` passed end-to-end: 21/21 checks, image after 199k text answered correctly.

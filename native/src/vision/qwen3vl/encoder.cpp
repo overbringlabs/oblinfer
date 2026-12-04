@@ -357,9 +357,12 @@ void Encoder::ensure_arena() {
   BindDevice bind(device_);
   std::size_t free_b = 0, total_b = 0;
   CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
-  // Re-price the score chunking for the borrowed window: free VRAM at request time is what the arena
-  // and the per-image workspace must share, not the free memory seen at boot.
-  score_bytes_ = std::clamp<std::size_t>(free_b / 6, std::size_t(32) << 20, std::size_t(256) << 20);
+  // Re-price the score chunking for the borrowed window: the arena itself takes host_bytes_ of this
+  // card's slack, so score_bytes_ is a share of what remains AFTER the arena, capped at 96 MiB —
+  // a 2916-token image's workspace (739 MiB at the old 256 MiB cap) did not fit beside the arena
+  // on the 262k/Q8_0 profile (measured: cudaMalloc 739 MiB failed on device 1).
+  score_bytes_ = std::clamp<std::size_t>((free_b > host_bytes_ ? (free_b - host_bytes_) / 6 : 0),
+                                         std::size_t(32) << 20, std::size_t(96) << 20);
   // The arena comes from a dedicated stream-ordered pool, never from the legacy cudaMalloc VA space:
   // a ~0.9 GB malloc/free cycle before the first decode poisons the range the CUDA-graph pool later
   // reserves, and graph instantiation then fails "out of memory" with gigabytes free (measured on
