@@ -108,13 +108,16 @@ Decoder::Decoder(const Weights& w, const Ablation& abl, State& st, bool pdl, con
       kv_hi_.device = second_->device;
       kv_hi_.buffers.emplace_back(kVkProj);
       kv_hi_.buffers.emplace_back(kVkConv);
-      kv_hi_.buffers.emplace_back(sizeof(std::int64_t));
+      kv_hi_.buffers.emplace_back(sizeof(std::int64_t));  // kv_.pos: packet_h2d writes it before
+                                                          // shard_attn reads it on kv_.stream
       kv_hi_.buffers.emplace_back(kVkOut);
       kv_hi_.buffers.emplace_back(kv_.ws_bytes);
       kv_hi_.buffers.emplace_back(std::size_t(nfull) * kVkLayerWeights);
       CUDA_CHECK(cudaEventCreateWithFlags(&kv_.loaded, cudaEventDisableTiming));
       CUDA_CHECK(cudaEventCreateWithFlags(&kv_.back, cudaEventDisableTiming));
-      CUDA_CHECK(cudaMemset(kv_hi_.buffers[4].p, 0, kv_.ws_bytes));  // counters: the kernel resets its own
+      // counters: the kernel resets its own. fill() settles device 1's legacy stream (a bare
+      // cudaMemset here never completed before kv_.stream's first kernel - L-20261203-02 class).
+      kv_hi_.buffers[4].fill(0);
     }
     kv_.proj = kv_hi_.buffers[0].p;
     kv_.conv = kv_hi_.buffers[1].p;

@@ -15,15 +15,19 @@ oblinfer_add_test(NAME model_layer SOURCES test_layer.cpp LIBS oblinfer_model GP
 # the decode runtime (graphs, verify widths, rollback, pipelined steps, device-selected verify) and the Generator's
 # stop/cancel/budget exactness on a synthetic model (< 2 GB of GPU memory)
 oblinfer_add_test(NAME model_runtime SOURCES test_runtime.cpp LIBS oblinfer_model GPU TIMEOUT 600)
+# the cross-process determinism canary: the binary re-executes itself with --child twice, and the parent
+# compares the sha256 of the two fresh processes' greedy id streams on the synthetic model (single device,
+# < 2 GB; no model files, no env pins - it runs in the default ctest set; exit 77 only without a GPU)
+oblinfer_add_test(NAME model_determinism SOURCES test_process_determinism.cpp LIBS oblinfer_model GPU TIMEOUT 600)
 # prompt checkpoints with speculative decoding on the full model (~22 GB of GPU memory)
 oblinfer_add_test(NAME model_reuse SOURCES test_reuse.cpp LIBS oblinfer_model GPU MODEL TIMEOUT 900)
 # expert residency across two devices: the split table, the shards on the second device, the same bytes as a
 # plain load_layer (~16.5 GB of GPU memory across two cards; opt in with OBLINFER_RESIDENCY_TEST=1)
 oblinfer_add_test(NAME model_residency SOURCES test_residency.cpp LIBS oblinfer_model GPU MODEL TIMEOUT 1200)
 # DSpark over the eager two-device step: a greedy speculative generation walks the plain decode's tokens, and
-# the prompt is prefilled one token per decode step (two model loads, ~16.5 GB across both cards;
-# OBLINFER_RESIDENCY_TEST=1)
-oblinfer_add_test(NAME model_ep_spec SOURCES test_ep_spec.cpp LIBS oblinfer_model GPU MODEL TIMEOUT 1800)
+# the prompt is prefilled one token per decode step (three model loads - two fresh plain generators for the
+# cross-instance equality line - ~16.5 GB across both cards; OBLINFER_RESIDENCY_TEST=1)
+oblinfer_add_test(NAME model_ep_spec SOURCES test_ep_spec.cpp LIBS oblinfer_model GPU MODEL TIMEOUT 2700)
 # LoopCD kernels (FP64 oracle) + optional real-model parity (OBLINFER_LOOPCD_MODEL_TEST=1)
 oblinfer_add_test(NAME model_loopcd SOURCES test_loopcd.cpp LIBS oblinfer_model GPU TIMEOUT 600)
 if(TARGET oblinfer-validate)

@@ -8,11 +8,15 @@
 namespace oblinfer::model {
 namespace {
 
-Tensor zeros(std::vector<DeviceBuffer>& storage, DType dt, std::initializer_list<std::int32_t> shape) {
+// Allocate and fill on the current device. DeviceBuffer::fill settles the legacy stream the memset
+// runs on (core/arena.cu) so consumers on non-blocking streams never race the fill - on both devices
+// (make_state binds device 1 for the _hi block, honouring L-20261201-01).
+Tensor zeros(std::vector<DeviceBuffer>& storage, DType dt, std::initializer_list<std::int32_t> shape,
+             int byte_value = 0) {
   std::size_t n = 1;
   for (std::int32_t d : shape) n *= std::size_t(d);
   storage.emplace_back(n * dtype_size(dt));
-  CUDA_CHECK(cudaMemset(storage.back().p, 0, storage.back().bytes));
+  storage.back().fill(byte_value);
   return rm(storage.back().p, dt, shape);
 }
 
@@ -69,8 +73,7 @@ State make_state(int max_ctx, bool kv_fp8, const DeviceContext* second, int head
   const DType full = kv_fp8 ? DType::FP8_E4M3FN : DType::BF16;
   st.k_ring = zeros(st.storage, DType::BF16, {NUM_SLIDING_VISITS, WINDOW, KV_HEADS, HEAD_DIM});
   st.v_ring = zeros(st.storage, DType::BF16, {NUM_SLIDING_VISITS, WINDOW, KV_HEADS, HEAD_DIM});
-  st.ring_pos = zeros(st.storage, DType::I64, {NUM_SLIDING_VISITS, WINDOW});
-  CUDA_CHECK(cudaMemset(st.ring_pos.data, 0xff, st.storage.back().bytes));  // -1
+  st.ring_pos = zeros(st.storage, DType::I64, {NUM_SLIDING_VISITS, WINDOW}, 0xff);  // -1 sentinel
   st.k_full = zeros(st.storage, full, {NUM_FULL_VISITS, max_ctx, st.kv_heads, HEAD_DIM});
   st.v_full = zeros(st.storage, full, {NUM_FULL_VISITS, max_ctx, st.kv_heads, HEAD_DIM});
   st.conv_k = zeros(st.storage, DType::FP32, {NUM_VISITS, CONV_K - 1, KV_DIM});
@@ -80,8 +83,7 @@ State make_state(int max_ctx, bool kv_fp8, const DeviceContext* second, int head
   if (loopcd_logits) {
     st.ref_k_ring = zeros(st.storage, DType::BF16, {NUM_CODA_SLIDING, WINDOW, KV_HEADS, HEAD_DIM});
     st.ref_v_ring = zeros(st.storage, DType::BF16, {NUM_CODA_SLIDING, WINDOW, KV_HEADS, HEAD_DIM});
-    st.ref_ring_pos = zeros(st.storage, DType::I64, {NUM_CODA_SLIDING, WINDOW});
-    CUDA_CHECK(cudaMemset(st.ref_ring_pos.data, 0xff, st.storage.back().bytes));  // -1
+    st.ref_ring_pos = zeros(st.storage, DType::I64, {NUM_CODA_SLIDING, WINDOW}, 0xff);  // -1 sentinel
     st.ref_k_full = zeros(st.storage, full, {NUM_CODA_FULL, max_ctx, st.kv_heads, HEAD_DIM});
     st.ref_v_full = zeros(st.storage, full, {NUM_CODA_FULL, max_ctx, st.kv_heads, HEAD_DIM});
     st.ref_conv_k = zeros(st.storage, DType::FP32, {NUM_CODA_VISITS, CONV_K - 1, KV_DIM});

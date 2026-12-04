@@ -104,6 +104,16 @@ int main() {
     auto gen = generator_or_skip(o);
     run(*gen, tokens, plain_out);
   }
+  // a second fresh plain generator on the same checkpoint: cross-instance equality (the report's
+  // mitigation 3). Before FIX-A the prefill FP8 GEMM algo was a per-instance wall-time lottery, so this
+  // line, not the spec-vs-plain count, is the falsifiable determinism receipt.
+  std::vector<std::int32_t> plain2_out;
+  {
+    model::RuntimeOptions o = options(dir, primary, second);
+    o.spec = false;
+    auto gen = generator_or_skip(o);
+    run(*gen, tokens, plain2_out);
+  }
   auto show = [](const char* name, const std::vector<std::int32_t>& v) {
     std::printf("%s:", name);
     for (std::int32_t t : v) std::printf(" %d", t);
@@ -111,7 +121,9 @@ int main() {
   };
   show("spec", spec_out);
   show("plain", plain_out);
+  show("plain2", plain2_out);
   std::printf("spec: %d rounds, %d accepted\n", spec.spec_rounds, spec.spec_accepted);
+  expect(plain2_out == plain_out, "two fresh plain generators emit the same ids");
 
   expect(spec_out.size() == std::size_t(tokens) && plain_out.size() == std::size_t(tokens),
          "both runs emit the token budget");
