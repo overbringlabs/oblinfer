@@ -291,6 +291,99 @@ dense 0.917 + GDN 0.497 + head 0.204 + small elementwise 0.141 ≈ 1.76 ms, with
 attribution error in the ablation (SKIP_ATTN also removes the qkv projections, which live in the dense
 bucket). Ablation localises a bucket; only a profiler splits it.
 
+## 0f. MEASURED — where the 1.37 GB/card of placement excess goes (answered)
+
+`QWEN35MOE_PLAN_ACCOUNT=1` (added this session, `uploader.cpp`) reports file bytes vs placed bytes per
+tensor class. `placed` sums both spans exactly as `placed_bytes` does, so a `Replicated` tensor is charged
+twice against one set of file bytes. Run on supra at `MAXPOS=262144`, text-only load:
+
+| class | tensors | file GB | placed GB | ratio | axes |
+|---|---|---|---|---|---|
+| routed-expert | 122,882 | 19.730 | 21.341 | **1.082** | repl=61442 input=20480 output=40960 |
+| shared-expert | 524 | 0.077 | 0.084 | 1.084 | repl=284 input=80 output=160 |
+| lm_head | 4 | 0.286 | 0.286 | **1.000** | repl=2 output=2 |
+| **embedding** | 1 | 1.017 | **2.034** | **2.000** | repl=1 |
+| norm | 138 | 0.000 | 0.001 | 2.000 | repl=138 |
+| dense/other | 586 | 1.403 | 1.518 | 1.081 | repl=306 input=40 output=180 outhead=60 |
+| **TOTAL** | 124,135 | **22.514** | **25.264** | **1.122** | per card 12.632 GB, excess **2.749 GB** |
+
+The 2.749 GB excess decomposes exactly — no residual:
+
+| cause | GB total | **MiB/card** | share |
+|---|---|---|---|
+| **MTP drafter experts, BF16, replicated** | 1.611 | **806** | 58.6% |
+| **Embedding, BF16, replicated** | 1.017 | **508** | 37.0% |
+| norms + routers + per-expert F32 scalars, replicated | 0.116 | 58 | 4.2% |
+| lm_head | 0.000 | 0 | correctly vocab-split |
+
+**Attribution is exact, not inferred.** The routed-expert excess is 21.341 − 19.730 = **1.611 GB**, and the
+file's BF16 routed-expert bytes are **1.611 GB** — the same number. Those two tensors are
+`mtp.layers.0.mlp.experts.gate_up_proj` `(256, 1024, 2048)` = 1.074 GB and
+`mtp.layers.0.mlp.experts.down_proj` `(256, 2048, 512)` = 0.537 GB. The tensor count closes it too:
+122,880 trunk-expert tensors (40 layers × 256 experts × 12) + 2 MTP tensors = **122,882** ✓, and the
+`repl=61442` bucket is 61,440 per-expert F32 scalars (40 × 256 × 6, negligible bytes) **+ those same 2 MTP
+tensors** ✓. So the trunk's NVFP4 experts are split correctly and the entire routed-expert excess is the
+MTP drafter's experts sitting whole on both cards in BF16 — while the trunk's identical-shaped experts are
+NVFP4 at 0.5625 B/param.
+
+**This is the answer to "why is max ctx far below 262144 on turbo", and it is not physics.** Recoverable
+without touching the trunk: **~1,314 MiB/card** (806 MTP + 508 embedding). Turbo's shortfall at 262144 was
+~769 MiB/card on real usage (~957 against the preflight's reservation). Fixing *either* one nearly closes
+it; both close it with room to spare; the K8V4 rung (§0g) adds another 320 MiB/card.
+
+Options, cheapest first:
+1. **Do not place the MTP experts when spec is off.** `include_mtp` already gates the MTP layer's upload
+   (`uploader.cpp`: `if (lp.layer == LAYERS && !include_mtp) continue;`) — the win is 806 MiB/card for any
+   non-spec deployment, at zero quality cost. Serving with `--spec` still pays it.
+2. **Quantize the MTP experts to NVFP4** like the trunk's: 1.611 GB → ~0.45 GB, and split them: → ~0.23 GB
+   placed per card. Saves ~1.15 GiB/card total. Needs a quality gate — the drafter's acceptance is the
+   product, and `mtp.layers.0` is one layer, so the blast radius is bounded and measurable via E/accept rate.
+3. **Split or narrow the embedding.** `lm_head` is the same 248320×2048 shape, stored NVFP4 and vocab-split
+   at ratio 1.000, while the embedding is BF16 and replicated at 2.000. Vocab-splitting it costs one small
+   cross-card lookup per token (foldable into an existing ring round); Q8_0 costs 508 MiB/card of quality
+   risk on the *input* side, which is the worse place to spend it.
+
+## 0g. SHIPPED — the K8V4 rung the megatron preflight was missing
+
+`upload_tensor_parallel` degraded the trunk cache `Q8_0/Q8_0 → Q4_0/Q4_0` and then **failed outright** — it
+had no intermediate rung, so a card that missed 262144 by a few hundred MiB lost the whole context instead of
+the value cache's precision. `resolve_capacity` (the expert-parallel path) has had the right ladder all along
+(`capacity.cpp:104`): *"K stays at the requested precision: keys carry the score, values only carry the
+sum."* That is also exactly what the operator ruled for llama.cpp on this checkpoint (K8V4, "forced by
++3.8 GiB file").
+
+Added as the first degrade step in the megatron preflight: `Q8_0/Q8_0 → Q8_0/Q4_0 → Q4_0/Q4_0 → fail`,
+publishing `QWEN35MOE_CT_V=q4_0` so the decoder allocates what was priced. Saves **320 MiB/card at 262144**
+and is strictly higher quality than the K4V4 it now precedes. Guarded by `!explicit_kv` and
+`fit_k == Q8_0 && fit_v == Q8_0`, so an operator-pinned cache and a non-Q8_0 request are untouched; on
+supra, where Q8V8 fits, the run still reports `trunk K=q8_0 V=q8_0` — no behaviour change on the path that
+already worked.
+
+**Verified by forcing the fit failure with `QWEN35MOE_RESERVE_MIB`** (supra, 262144, one run per row). The
+preflight failure message pins the free figure at **15685 MiB** (15933 total less ~248 MiB of CUDA context)
+and `need = weights 12059 + workspace 512 + cache + reserve`, which reconciles exactly. That makes the rung
+boundaries arithmetic, and the sweep hit all four:
+
+| reserve MiB | predicted | observed |
+|---|---|---|
+| 0, 1500, 1600, 1700 | Q8V8, no degrade (R ≤ 1754) | `trunk K=q8_0 V=q8_0` ✓ |
+| **1800, 1900** | **K8V4 (1755 ≤ R ≤ 2074)** | **`degraded … (K8V4, keys stay q8_0)`, `trunk K=q8_0 V=q4_0`** ✓ |
+| 2100 | K4V4 (2075 ≤ R ≤ 2394) | `degraded … KV to q4_0`, `trunk K=q4_0 V=q4_0` ✓ |
+| 2500, 3200 | hard fail (R > 2394) | `FAIL upload: … needs 15791 MiB, the card has 15685 MiB free` ✓ |
+
+The first probe of this change used reserve 2100 and landed in the K4V4 band — **26 MiB past the K8V4
+window** — which read at first glance as the new rung not firing. It was firing; the probe was mis-aimed.
+The window is only as wide as the K8V4 saving itself (320 MiB), so testing it needs the boundary computed,
+not guessed.
+
+Two further notes from the same investigation, both cheap and both unactioned:
+- **The 512 MiB/card `kCapacityWorkspaceBytes` reservation is ~1.6× the real figure.** Supra uses 13,743 MiB
+  with weights 12,059 + KV 1,360 = 13,419, so actual activation/scratch is **~324 MiB**. The preflight is
+  what decides fit, so 188 MiB/card of that is pure pessimism.
+- **The ladder only halves** (`capacity.cpp:111`, `pos = max_pos_want/2; pos /= 2`), so reachable contexts
+  are 262144/131072/65536/… A miss of 5% costs 50% of the context. Solving for the exact maximum `P` from
+  the free bytes would recover most of that, and the arithmetic is already in `capacity_kv_bytes`.
+
 ## 1. The decode step, decomposed
 
 > **Superseded by §0.** The two-parameter model in §0 (3.85 ms floor + KV at 648 GB/s) fits both measured

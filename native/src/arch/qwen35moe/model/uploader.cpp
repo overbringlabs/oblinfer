@@ -165,6 +165,56 @@ bool plane_shape(const SafetensorsRef& ref, const TensorSplit& split, PlaneShape
 // contiguous file range and goes through the streaming uploader with every other. A column plane is a strided
 // slice of every row, so its source rows are staged through pinned memory once and each span takes its own
 // columns with one pitched copy per run.
+namespace {
+
+// Placement accounting for QWEN35MOE_PLAN_ACCOUNT=1. `placed` is the sum over BOTH spans, exactly as
+// `placed_bytes` is, so a Replicated tensor is charged twice against one set of file bytes. That difference —
+// not any change of on-card format — is what this report separates out. Fixed-size table, no allocation on
+// the upload path, no new includes.
+constexpr int kAccN = 7;
+constexpr int kAccReplicated = 0, kAccInput = 1, kAccOutput = 2, kAccOutputHead = 3;
+
+struct AccountRow {
+  std::uint64_t file = 0;
+  std::uint64_t placed = 0;
+  int tensors = 0;
+  int axis[4] = {0, 0, 0, 0};
+};
+
+const char* const kAccName[kAccN] = {"routed-expert", "shared-expert", "lm_head", "embedding",
+                                     "vision",        "norm",          "dense/other"};
+
+int account_class(const std::string& n) {
+  if (n.find("mlp.experts") != std::string::npos || n.find(".experts.") != std::string::npos) return 0;
+  if (n.find("shared_expert") != std::string::npos) return 1;
+  if (n.find("lm_head") != std::string::npos) return 2;
+  if (n.find("embed_tokens") != std::string::npos) return 3;
+  if (n.find("visual") != std::string::npos || n.find("vision") != std::string::npos) return 4;
+  if (n.find("norm") != std::string::npos) return 5;
+  return 6;
+}
+
+int account_axis(SplitAxis a) {
+  switch (a) {
+    case SplitAxis::Replicated: return kAccReplicated;
+    case SplitAxis::Input: return kAccInput;
+    case SplitAxis::Output: return kAccOutput;
+    case SplitAxis::OutputHead: return kAccOutputHead;
+  }
+  return kAccReplicated;
+}
+
+const char* account_axis_name(int i) {
+  switch (i) {
+    case kAccInput: return "input";
+    case kAccOutput: return "output";
+    case kAccOutputHead: return "outhead";
+    default: return "repl";
+  }
+}
+
+}  // namespace
+
 static bool upload_tensor_parallel(const SafetensorsModel& model, const PlacementPlan& plan, bool include_mtp,
                                    const int devs[2], TextArena* out, std::string* error,
                                    std::uint64_t vision_reserve_bytes = 0) {
@@ -209,7 +259,20 @@ static bool upload_tensor_parallel(const SafetensorsModel& model, const Placemen
     int fail_span = 0;
     std::uint64_t need = 0, free_b = 0, kv_here = 0;
     if (!fits_with(fit_k, fit_v, &fail_span, &need, &free_b, &kv_here)) {
-      if (meg && !explicit_kv && fit_k == CacheType::Q8_0 &&
+      // Rung 2, matching the ladder `resolve_capacity` already runs for the expert-parallel path
+      // (capacity.cpp:104): drop only the VALUE cache to a nibble. Keys carry the score and values only carry
+      // the sum, so K8V4 buys the most room for the least accuracy — and it is the format the operator already
+      // ruled for llama.cpp on this checkpoint. Jumping straight to K4V4 spends key precision that K8V4 does
+      // not need spent, so try K8V4 first and fall through only if it still does not fit.
+      if (meg && !explicit_kv && fit_k == CacheType::Q8_0 && fit_v == CacheType::Q8_0 &&
+          fits_with(CacheType::Q8_0, CacheType::Q4_0, &fail_span, &need, &free_b, &kv_here)) {
+        fit_v = CacheType::Q4_0;
+        setenv("QWEN35MOE_CT_V", "q4_0", 1);
+        std::fprintf(stderr,
+                     "[qwen35moe] capacity: degraded tp-megatron V cache to q4_0 (K8V4, keys stay q8_0) to fit "
+                     "desktop/tight GPU at %llu positions\n",
+                     static_cast<unsigned long long>(capacity_max_pos()));
+      } else if (meg && !explicit_kv && fit_k == CacheType::Q8_0 &&
           fits_with(CacheType::Q4_0, CacheType::Q4_0, &fail_span, &need, &free_b, &kv_here)) {
         fit_k = CacheType::Q4_0;
         fit_v = CacheType::Q4_0;
@@ -251,6 +314,9 @@ static bool upload_tensor_parallel(const SafetensorsModel& model, const Placemen
   std::uint64_t placed_bytes = 0;
   std::uint64_t read_bytes = 0;
   int tensors = 0;
+  // Per-class placement accounting; see the note on AccountRow. Off unless asked for.
+  const bool account_on = std::getenv("QWEN35MOE_PLAN_ACCOUNT") != nullptr;
+  AccountRow account[kAccN];
 
   auto base = [&](int d) { return static_cast<std::byte*>(arena.spans[std::size_t(d)].device); };
 
@@ -261,6 +327,13 @@ static bool upload_tensor_parallel(const SafetensorsModel& model, const Placemen
     for (int d = 0; d < 2; ++d) {
       arena.placed.push_back({source, d, dst[d], split.bytes[std::size_t(d)], split});
       placed_bytes += split.bytes[std::size_t(d)];
+    }
+    if (account_on) {
+      AccountRow& row = account[account_class(source)];
+      row.file += ref->bytes;
+      row.placed += split.bytes[0] + split.bytes[1];
+      ++row.tensors;
+      ++row.axis[account_axis(split.axis)];
     }
     ++tensors;
     if (split.axis == SplitAxis::OutputHead) {
@@ -398,6 +471,38 @@ static bool upload_tensor_parallel(const SafetensorsModel& model, const Placemen
               static_cast<unsigned long long>(arena.spans[0].bytes >> 20),
               static_cast<unsigned long long>(arena.spans[1].bytes >> 20), tensors,
                double(placed_bytes) / 1e9, double(read_bytes) / 1e9, arena.seconds);
+  if (account_on) {
+    // `read_bytes` above is NOT the file total: it accumulates only in the SplitAxis::Input gather branch, so
+    // it counts staged rows and nothing else. This table is the real file-vs-card comparison.
+    std::uint64_t tf = 0, tp = 0;
+    int tn = 0;
+    std::fprintf(stderr,
+                 "[qwen35moe] placement accounting: file = bytes in the checkpoint, placed = bytes on BOTH "
+                 "cards, so a replicated tensor is charged twice against one set of file bytes\n");
+    std::fprintf(stderr, "  %-14s %8s %11s %11s %7s  %s\n", "class", "tensors", "file GB", "placed GB", "ratio",
+                 "axes");
+    for (int c = 0; c < kAccN; ++c) {
+      const AccountRow& r = account[c];
+      if (r.tensors == 0) continue;
+      tf += r.file;
+      tp += r.placed;
+      tn += r.tensors;
+      char axes[96];
+      int o = 0;
+      for (int a = 0; a < 4 && o < int(sizeof axes) - 16; ++a) {
+        if (r.axis[a] == 0) continue;
+        o += std::snprintf(axes + o, sizeof(axes) - std::size_t(o), "%s%s=%d", o ? " " : "", account_axis_name(a),
+                           r.axis[a]);
+      }
+      if (o == 0) std::snprintf(axes, sizeof axes, "-");
+      std::fprintf(stderr, "  %-14s %8d %11.3f %11.3f %7.3f  %s\n", kAccName[c], r.tensors, double(r.file) / 1e9,
+                   double(r.placed) / 1e9, r.file ? double(r.placed) / double(r.file) : 0.0, axes);
+    }
+    std::fprintf(stderr, "  %-14s %8d %11.3f %11.3f %7.3f  (per card %.3f GB; excess over file %.3f GB)\n", "TOTAL",
+                 tn, double(tf) / 1e9, double(tp) / 1e9, tf ? double(tp) / double(tf) : 0.0, double(tp) / 2 / 1e9,
+                 double(tp - tf) / 1e9);
+    std::fflush(stderr);
+  }
   // TODO(tp, plan step 3): the decoder must learn this layout before `tp` can serve. decoder.cu resolves a name
   // to one span and reads every matmul whole, so it needs (a) span_layout() per (name, span) from the arena's
   // `placed` table, (b) each input-split matmul launched over its own columns with the partials reduced by

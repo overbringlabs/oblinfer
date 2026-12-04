@@ -151,6 +151,46 @@ get here".
   D-20261204-05. Open: PR-6 go/no-go (owner), KS depth-gated auto-rule (owner), RC1.5 (window),
   ep_spec-3/16 engine signal, N6 o-accumulator restructure.
 
+- 2026-12-04: `qwen35moe` **nsys decode attribution + placement accounting + K8V4 rung** (agent
+  qwen35moe-ctx-fit, R-20261204-02 §0e/§0f/§0g).
+  **(1) nsys per-kernel attribution** (`--cuda-graph-trace=node` works with the dual-card graphs ON on
+  CUDA 13.3.73 — the inkling "breaks graph upload" note did not reproduce): 3.926 ms/token/card of kernel
+  time against a 4.070 ms wall = **96.5% GPU-busy**, so there is no launch gap left. Buckets: MoE **1.133 ms
+  (28.9%) at 318 GB/s**, dense projections 0.917 (23.4%) at **698 GB/s = 78% of the 896 spec**, ring 0.739
+  (18.8%) at 9.07 µs/round with an 8.06 µs floor, GDN 0.497 (12.7%) at **305 GB/s**, attention 0.437 (11.1%),
+  head/misc 0.204. **Every remaining small elementwise kernel totals 0.141 ms = 3.6%, so the fusion direction
+  is exhausted** — the §0c estimate of ~1.5 ms of dispatch overhead was wrong by >10×. Graphs themselves are
+  worth **15.7%** (eager arm 5.22 vs 4.51 ms). Re-ranked from measurement: `meg_shared_gate_up_kernel` 0.216 ms
+  at **109 GB/s from 65 blocks** (+4.2%), `router_select_kernel` 0.089 ms to pick top-8 of 256 (+2.2%),
+  `gdn_step_16_kernel` 0.394 ms at 305 GB/s from 64 blocks × 32 threads (+5.4%, but shared code).
+  **(2) Placement accounting** — new `QWEN35MOE_PLAN_ACCOUNT=1` prints file-vs-placed bytes per class.
+  Text payload 22.514 GB, placed **25.264 GB** = 12,059 MiB/card, excess **2.749 GB**, decomposed with no
+  residual: **MTP drafter experts BF16 + replicated 1.611 GB (806 MiB/card)**, **embedding BF16 + replicated
+  1.017 GB (508 MiB/card)**, norms/routers/F32 scalars 0.116 GB. Exact: the routed-expert excess equals the
+  file's BF16 routed-expert bytes to the byte, and those are
+  `mtp.layers.0.mlp.experts.{gate_up_proj (256,1024,2048), down_proj (256,2048,512)}`; tensor counts close it
+  (122,880 trunk + 2 MTP = 122,882; `repl=61442` = 61,440 F32 scalars + those 2). The trunk's same-shaped
+  experts are NVFP4 and split correctly; `lm_head` is vocab-split at ratio 1.000 while the embedding is 2.000.
+  **This answers "why not 262144 on turbo": it is not physics.** Turbo's binding card has ~12,726 MiB usable
+  and needs 13,291 even at K4V4 → **hard fail at 262144 on every rung today**; removing both replications
+  makes **Q8V8 fit at 12,617 of 12,726**. → `todo/20261204_qwen35moe-placement-dedup.md` (T-20261204-09).
+  Also found: `read_bytes` in the placement log is NOT a file total (it accumulates only in the
+  `SplitAxis::Input` gather branch, `uploader.cpp:336`), which is why it read 6.40 GB against 25.26 placed;
+  `kCapacityWorkspaceBytes` reserves 512 MiB/card against ~324 MiB actually used; the EP ladder only halves
+  (a 5% overshoot costs 50% of context); and `upload_tensor_parallel` has **no context ladder at all** — it
+  degrades KV then fails, telling the operator to lower `--max-ctx` by hand.
+  **(3) K8V4 rung shipped** in the megatron preflight (`uploader.cpp`): it degraded `Q8_0/Q8_0 → Q4_0/Q4_0 →
+  fail` with no intermediate step, while `capacity.cpp:104` has had the right ladder all along ("keys carry
+  the score, values only carry the sum") and the operator already ruled K8V4 for llama.cpp on this
+  checkpoint. Now `Q8V8 → K8V4 → K4V4 → fail`, saving **320 MiB/card at 262144** at strictly better quality
+  than the rung it precedes. **Verified by forcing the failure with `QWEN35MOE_RESERVE_MIB`** — all four bands
+  hit their predicted boundaries (Q8V8 ≤1754, **K8V4 1755-2074 observed at 1800/1900**, K4V4 2075-2394
+  observed at 2100, fail >2394 observed at 2500/3200), with `need = 12059 + 512 + cache + reserve` against
+  the reported 15685 MiB free reconciling exactly. Guarded by `!explicit_kv`, so an operator-pinned cache is
+  untouched, and supra at zero reserve still reports `trunk K=q8_0 V=q8_0`.
+  Method note: the first K8V4 probe used reserve 2100 and landed 26 MiB past the window, reading as "the rung
+  does not fire". The window is only as wide as the saving itself, so its boundaries have to be computed.
+
 - 2026-12-04: `qwen35moe` **decode fusion wave 1 LANDED, bitwise-clean, +1.1% tg** (agent qwen35moe-fusion,
   R-20261204-02 §0c lever 1 → §0d; 2 subagents on `turbo/breek/qwen3.8-flash`, parent integrated/reviewed/measured).
   Two ADDITIVE kernel changes, no existing launcher or signature touched:
