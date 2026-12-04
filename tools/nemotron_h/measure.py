@@ -18,8 +18,10 @@ import urllib.request
 
 FILLER = "The quick brown fox jumps over the lazy dog. "
 # The single-user rendered prompt of oblinfer's Jinja template (verified against its reported prompt_tokens).
+# The suffix carries the assistant generation prompt the template appends (6 tokens), so a row sized to
+# `context - n_predict` fits the window together with the reply.
 CHAT_PREFIX = "<|im_start|>system\n<|im_end|>\n<|im_start|>user\n"
-CHAT_SUFFIX = "<|im_end|>\n"
+CHAT_SUFFIX = "<|im_end|>\n<|im_start|>assistant\n<think>\n"
 
 
 def post_json(url, payload, timeout):
