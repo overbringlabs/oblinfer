@@ -1053,7 +1053,19 @@ bool Decoder::ensure_batch_scratch(std::string* error) {
       check(cudaSetDevice(dev), "batch scratch device");
       BatchActs& b = batch_[d];
       auto a = [&](float** p, std::size_t floats) {
-        check(cudaMalloc(reinterpret_cast<void**>(p), floats * 4), "batch scratch alloc");
+        const std::size_t bytes = floats * 4;
+        const cudaError_t st = cudaMalloc(reinterpret_cast<void**>(p), bytes);
+        if (st != cudaSuccess) {
+          // Name the request and the headroom, not just the error: at deep --max-ctx the KV cache has
+          // already taken the memory, and "out of memory" alone does not say how far short the run is
+          // (T-20261204-10 needs the residual to size the fix).
+          std::size_t fr = 0, tot = 0;
+          cudaMemGetInfo(&fr, &tot);
+          const std::string msg = "batch scratch alloc: wanted " + std::to_string(bytes >> 20) +
+                                  " MiB, " + std::to_string(fr >> 20) + " MiB free of " +
+                                  std::to_string(tot >> 20) + " MiB on card " + std::to_string(dev);
+          check(st, msg.c_str());
+        }
         owned_.emplace_back(dev, static_cast<void*>(*p));
       };
       auto ai = [&](int** p, std::size_t count) {

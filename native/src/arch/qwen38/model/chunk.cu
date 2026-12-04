@@ -63,6 +63,36 @@ void dump_layers_chunk(int layer, const float* x, int row0, int rows, int dev, i
 
 }  // namespace
 
+// The resolved prefill GEMM mode, read once per process. Lives at namespace scope (not in the
+// anonymous block) so Decoder::init can print it: a benchmark or serve log that does not name its own
+// arm is how the F16-vs-FAST and split-vs-unsplit mix-ups shipped in the first place (L-20261204-07).
+//   0 = FFMA (exact reference)
+//   1 = F16  (occ-2 pre-staged W4A16 + W8A16, ~1.8e-4 error, 93% FP16 TC peak)
+//   2 = FP4  (occ-2 W4A4 NVFP4 TC on MLP + W8A16 on FP8)
+//   3 = FP8  (occ-2 W8A8 FP8 QMMA on GDN/Attn + W4A16 on MLP)
+//   4 = FAST (occ-2 W4A4 NVFP4 TC on MLP + W8A8 FP8 QMMA on GDN/Attn) <- DEFAULT (D-20261204-06)
+int prefill_gemm_mode() {
+  static const int mode = [] {
+    const char* e = std::getenv("QWEN38_CHUNK_MODE");
+    if (e && std::strcmp(e, "FFMA") == 0) return 0;
+    if (e && (std::strcmp(e, "F16") == 0 || std::strcmp(e, "MMA") == 0)) return 1;
+    if (e && std::strcmp(e, "FP4") == 0) return 2;
+    if (e && std::strcmp(e, "FP8") == 0) return 3;
+    return 4;  // FAST, and anything unrecognised: the fast path is the product
+  }();
+  return mode;
+}
+
+const char* prefill_gemm_mode_name(int mode) {
+  switch (mode) {
+    case 0: return "FFMA";
+    case 1: return "F16";
+    case 2: return "FP4";
+    case 3: return "FP8";
+    default: return "FAST";
+  }
+}
+
 bool Decoder::ensure_chunk_scratch(std::string* error) {
   if (chunk_[0].x) return true;
   const int CR = kChunkRows;
@@ -154,6 +184,18 @@ bool Decoder::ensure_chunk_scratch(std::string* error) {
       if (kf) cudaFree(kf);
       if (vf) cudaFree(vf);
       cudaGetLastError();
+      // NOT silent any more (T-20261204-10 step 0). Without this line, growing --max-ctx quietly drops
+      // prefill_flash_v2 for the v1 MMA path — measured 2.37x slower on prefill attention — and the run
+      // still "works", so a deep-context pp regression reads as a successful boot. Say which path is
+      // live, how big the request was, and what was actually free.
+      std::size_t free_b = 0, total_b = 0;
+      cudaMemGetInfo(&free_b, &total_b);
+      std::fprintf(stderr,
+                   "[qwen38] WARNING card %d: prefill_flash_v2 DISABLED - kv_f16 wants %zu MiB per side "
+                   "at max_pos %d but only %zu MiB is free; falling back to v1 MMA (2.37x slower prefill "
+                   "attention). Lower --max-ctx or see T-20261204-10 for the memory plan.\n",
+                   d, f16_bytes >> 20, max_pos_, free_b >> 20);
+      std::fflush(stderr);
     }
   }
 #undef CH_AL
@@ -176,6 +218,27 @@ bool Decoder::ensure_chunk_scratch(std::string* error) {
     }
     owned_.push_back({d == 0 ? dev0_ : dev1_, av});
     chunk_[d].argmax_val = static_cast<float*>(av);
+  }
+  // One authoritative line naming the configuration this process actually resolved, so no benchmark or
+  // serve log can be read without its arm. This is R-20261204-01 lever 9 and the cheap half of
+  // L-20261204-07: the F16-vs-FAST and split-vs-unsplit mix-ups both shipped because the rows did not
+  // say which configuration produced them.
+  {
+    const int mode = prefill_gemm_mode();
+    std::size_t free_b[2] = {0, 0}, total_b[2] = {0, 0};
+    for (int d = 0; d < 2; ++d) {
+      use(d);
+      cudaMemGetInfo(&free_b[d], &total_b[d]);
+    }
+    use(0);
+    std::fprintf(stderr,
+                 "[qwen38] config: gemm_mode=%s gdn_split=%d chunk_rows=%d max_pos=%d rounds/token=%d "
+                 "attn_splits=%d/%d prefill_flash_v2=%s free=%zu/%zu MiB of %zu/%zu\n",
+                 prefill_gemm_mode_name(mode), int(gdn_split_), kChunkRows, max_pos_,
+                 gdn_split_ ? kRoundsPerTokenSplit : kRoundsPerToken, attn_splits_, attn_splits_deep_,
+                 (chunk_[0].kv_f16[0] && chunk_[1].kv_f16[0]) ? "on" : "OFF(v1 fallback)",
+                 free_b[0] >> 20, free_b[1] >> 20, total_b[0] >> 20, total_b[1] >> 20);
+    std::fflush(stderr);
   }
   return true;
 }
@@ -288,31 +351,11 @@ bool Decoder::step_chunk(const int* ids, int n, int pos, int* next, std::string*
     constexpr int WQGATE = QPR + 2 * KVD;
     constexpr int IHALF = S::INTERMEDIATE / 2;
 
-    // GEMM mode selection:
-    //   0 = FFMA (exact reference)
-    //   1 = F16  (fast occ-2 pre-staged W4A16 + W8A16, ~1.8e-4 error, 93% FP16 TC peak)
-    //   2 = FP4  (fast occ-2 W4A4 NVFP4 TC on MLP + W8A16 on FP8)
-    //   3 = FP8  (fast occ-2 W8A8 FP8 QMMA on GDN/Attn + W4A16 on MLP)
-    //   4 = FAST (fast occ-2 W4A4 NVFP4 TC on MLP + W8A8 FP8 QMMA on GDN/Attn) <- DEFAULT
-    //
-    // FAST is the default as of 2026-12-04 (D-20261204-06, Isaak: "close the 13% pp gap"). Measured on
-    // supra at head, real corpora, GDN split on: pp 1,535 -> 2,139 tok/s @117k (1.39x), 1,682 -> 2,431
-    // @60k (1.44x), 1,862 -> 2,926 @2k (1.57x); spec tg @117k 60.57 -> 77.49 (E 2.20 -> 2.75, and F16's
-    // a3=0/29 third-draft-position starvation disappears). Greedy decode is unchanged (this is a
-    // prefill-only path). Pin F16 for the old behaviour; it remains the reference arm for parity rows.
-    // Greedy ids are bitwise-identical between the modes at 2k and re-roll at >=60k, where FAST's own
-    // min top1-top2 margin is 0.1038 - inside the tie class D-20261203-01 tolerates. FAST is also the
-    // more self-consistent arm: at gen=512 F16's spec stream diverges from its own greedy at index 209
-    // while FAST's does not diverge at all. Outstanding: no real-model PPL/KL gate exists for this pack
-    // yet (T-20261204-04) - the static activation scales below are the thing that gate must check.
-    static const int gemm_mode = [] {
-      const char* e = std::getenv("QWEN38_CHUNK_MODE");
-      if (e && std::strcmp(e, "FFMA") == 0) return 0;
-      if (e && (std::strcmp(e, "F16") == 0 || std::strcmp(e, "MMA") == 0)) return 1;
-      if (e && std::strcmp(e, "FP4") == 0) return 2;
-      if (e && std::strcmp(e, "FP8") == 0) return 3;
-      return 4;  // FAST, and anything unrecognised: the fast path is the product
-    }();
+    // GEMM mode selection — resolved and documented once in prefill_gemm_mode() above, so this path and
+    // the startup config line can never disagree about which arm is running. FAST is the default
+    // (D-20261204-06): pp 1,535 -> 2,139 tok/s @117k and spec tg 60.57 -> 77.49. Pin QWEN38_CHUNK_MODE=F16
+    // for the pre-2026-12-04 reference arm.
+    const int gemm_mode = prefill_gemm_mode();
     constexpr float kFp8ActInvScale = 4.0f;  // lifts typical activations into e4m3 mid-range (max 112)
     constexpr float kFp4ActInvScale = 1.0f;  // ue4m3 block scale handles amax up to 2688 directly
 
