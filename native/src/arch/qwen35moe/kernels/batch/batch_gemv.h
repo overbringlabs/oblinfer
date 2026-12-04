@@ -50,6 +50,58 @@ struct Fp8GemvBatchArgs {
 cudaError_t fp8_gemv_batch(const Fp8GemvBatchArgs& args, cudaStream_t stream);
 void fp8_gemv_batch_cpu(const Fp8GemvBatchArgs& args);  // FP64 over the same bytes
 
+// ---- grouped FP8 GEMV ----
+//
+// A tensor-parallel decode step runs several tiny FP8 GEMVs back to back that all read the same activation
+// row: the attention round takes `a.h` for q_proj, k_proj and v_proj, the GDN round takes it for
+// in_proj_qkv and in_proj_z. Individually they are launch-bound rather than DRAM-bound — 256 weight rows is
+// 32 blocks on a 70-SM card, so the grid never fills and the kernel runs at a fraction of the rate its byte
+// count would allow. A group is one launch whose grid is the union of the entries' block ranges: the entries'
+// weight streams run concurrently instead of in sequence, the grid is wide enough to matter, and four node
+// dispatches become one.
+//
+// The invariant the fusion rests on: every entry obeys the constraints a standalone `fp8_gemv_batch` call is
+// checked against — `cols` a multiple of `kWarpCols` (shared) and `rows` a multiple of `kGemvRowsPerBlock`.
+// Because each entry's row range starts and ends on a block boundary, no block can straddle two entries, so a
+// block computes its rows with exactly one entry's `w`, `scale` and `y` and nothing is summed across entries.
+// The per-block arithmetic is shared with the standalone kernel, not restated, which is what makes a grouped
+// output element bit-for-bit the value the standalone call would have written for that entry — including the
+// choice of vector-load versus byte-load instantiation, which the kernel selects per block from that block's
+// own entry pointer rather than from a group-wide test (an "unaligned if any entry is unaligned" rule would
+// move the aligned entries onto the byte path and is not needed for correctness).
+//
+// `x` is read at the shared `x_stride`, so a group can consume a column slice of a wider activation row; the
+// entries' `y` are independent and may be separate buffers or column blocks of one wider per-row block via
+// per-entry `y_stride`, the way a fused q/k/v output block is laid out.
+//
+// The args struct is handed to the kernel by value (160 bytes, far inside the parameter-space limit) so a
+// grouped launch allocates nothing, reads nothing back and is stream-capturable like every other launcher here.
+inline constexpr int kGemvGroupMax = 4;
+
+// Weight rows per block of the batch GEMV kernels (kWarps * kRowsPerWarp); mirrored in batch_gemv.cu, where a
+// static_assert binds it to the kernel constant. `rows` must be a multiple of it for the reason above.
+inline constexpr int kGemvRowsPerBlock = 8;
+
+struct Fp8GemvGroupEntry {
+  const std::uint8_t* w = nullptr;  // [rows, cols] e4m3
+  float scale = 1.0f;               // per-tensor weight_scale
+  int rows = 0;                     // MUST be a multiple of kGemvRowsPerBlock
+  float* y = nullptr;               // [n, rows] at y_stride
+  int y_stride = 0;                 // 0 means rows
+};
+
+struct Fp8GemvGroupArgs {
+  Fp8GemvGroupEntry e[kGemvGroupMax];
+  int count = 0;                    // 1..kGemvGroupMax; entries at index >= count are ignored, not validated
+  const float* x = nullptr;         // [n, cols], shared by every entry
+  int cols = 0;                     // shared
+  int n = 0;                        // 1..BATCH_MAX, shared
+  int x_stride = 0;                 // shared; 0 means cols
+};
+
+// One launch over `count` independent FP8 GEMVs that share their input activation.
+cudaError_t fp8_gemv_group(const Fp8GemvGroupArgs& args, cudaStream_t stream);
+
 struct Nvfp4GemvBatchArgs {
   const std::uint8_t* w = nullptr;       // [rows, cols/2] two e2m1 codes per byte, even column low
   const std::uint8_t* scales = nullptr;  // [rows, cols/16] e4m3 block scales

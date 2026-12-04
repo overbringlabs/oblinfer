@@ -27,6 +27,13 @@ if(TARGET qwen35moe_attn)
                   LIBS qwen35moe_attn CUDA::cudart ORACLE TIMEOUT 300)
 endif()
 
+# The decode fusion of split_q_gate + qk_norm_rope: bitwise (memcmp) against the two-launch sequence it
+# replaces, plus an FP64 anchor. Synthetic buffers, no snapshot.
+if(TARGET qwen35moe_attn)
+  oblinfer_add_test(NAME kernels_qwen35moe_rope_gated SOURCES test_qwen35moe_rope_gated.cpp
+                  LIBS qwen35moe_attn CUDA::cudart ORACLE TIMEOUT 300)
+endif()
+
 # FP8 e4m3 and NVFP4 e2m1 decode GEMV against byte-identical CPU references
 if(TARGET oblinfer_kernels_quant)
   oblinfer_add_test(NAME kernels_quant_gemv SOURCES test_quant_gemv.cpp
@@ -81,6 +88,13 @@ endif()
 if(TARGET qwen35moe_attn)
   oblinfer_add_test(NAME kernels_qwen35moe_attn_wide SOURCES test_qwen35moe_attn_wide.cu
                   LIBS qwen35moe_attn CUDA::cudart ORACLE TIMEOUT 300)
+endif()
+
+# Grouped FP8 GEMV: bitwise (memcmp) against the same projections run as separate fp8_gemv_batch calls, plus an
+# FP64 anchor. Synthetic bytes, no snapshot; exits 77 rather than skipping green off sm_120.
+if(TARGET qwen35moe_batch)
+  oblinfer_add_test(NAME kernels_qwen35moe_gemv_group SOURCES test_qwen35moe_gemv_group.cpp
+                  LIBS qwen35moe_batch oblinfer_kernels_quant CUDA::cudart GPU ORACLE TIMEOUT 600)
 endif()
 
 # Verify-width batch kernels: n = 1 against the shipped single-token paths, n = 2..4 against FP64 oracles.

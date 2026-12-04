@@ -19,24 +19,32 @@ constexpr int kWarps = kThreads / 32;
 constexpr int kRowsPerWarp = 2;
 constexpr int kRowsPerBlock = kWarps * kRowsPerWarp;
 constexpr int kLanePairs = bd::kColsPerLane / 2;  // four float2 of activations per lane
+// batch_gemv.h publishes the same number to callers, who need it to lay out group entries; the grouped
+// launcher's straddle-free block split depends on it, so a change here has to be a change there.
+static_assert(kRowsPerBlock == kGemvRowsPerBlock, "kGemvRowsPerBlock must track kRowsPerBlock");
 
-// A lane owns eight consecutive columns: 8 bytes of e4m3, 4 bytes of packed e2m1 (one block scale), 16
+// A lane owns eight columns: 8 bytes of e4m3, 4 bytes of packed e2m1 (one block scale), 16
 // bytes of bf16. One warp step therefore covers 256 columns and the eight decoded weight values line up
 // with the four staged float2 of each activation row. The weight row is read once for all n rows.
 // The checkpoint's dense tensors are placed by size, so a weight base is not guaranteed to be vector
 // aligned (kernels/quant/gemv.cu reads bytes for exactly this reason). ALIGNED picks the 8-byte load when
 // the base allows it and byte pairs otherwise; the launcher tests the pointer.
+//
+// This is one block's whole share of an FP8 GEMV — `kRowsPerBlock` rows of one weight matrix, two per warp,
+// starting at row `row0` of the matrix `wbase` points into — factored out of `fp8_gemv_batch_kernel` so the
+// grouped kernel can run it over a per-entry row range. It is a shared body rather than a restated one on
+// purpose: the bitwise gate on the grouped path is only credible if a row goes through this lane->column
+// assignment, this step loop, this fp32 butterfly and this final `* scale` in both callers, and a second copy
+// of the arithmetic would be a second thing to keep in step. Nothing here knows about entries, groups or grids;
+// the row, column and stride arithmetic is passed in fully resolved.
 template <int N, bool ALIGNED>
-__global__ __launch_bounds__(kThreads) void fp8_gemv_batch_kernel(const Fp8GemvBatchArgs args) {
-  const int row0 = blockIdx.x * kRowsPerBlock + (threadIdx.x >> 5) * kRowsPerWarp;
+__device__ __forceinline__ void fp8_gemv_block_rows(const float* x, float* y, const std::uint8_t* wbase,
+                                                    float scale, int cols, int xs, int ys, int row0) {
   const int lane = threadIdx.x & 31;
   const int c0 = lane * bd::kColsPerLane;
-  const int cols = args.cols;
-  const int xs = args.x_stride ? args.x_stride : cols;
-  const int ys = args.y_stride ? args.y_stride : args.rows;
   const std::uint8_t* w[kRowsPerWarp];
 #pragma unroll
-  for (int r = 0; r < kRowsPerWarp; ++r) w[r] = args.w + std::size_t(row0 + r) * cols;
+  for (int r = 0; r < kRowsPerWarp; ++r) w[r] = wbase + std::size_t(row0 + r) * cols;
 
   float acc[kRowsPerWarp][N];
 #pragma unroll
@@ -50,7 +58,7 @@ __global__ __launch_bounds__(kThreads) void fp8_gemv_batch_kernel(const Fp8GemvB
     float2 xv[N][kLanePairs];
 #pragma unroll
     for (int t = 0; t < N; ++t) {
-      const float2* xp = reinterpret_cast<const float2*>(args.x + std::size_t(t) * xs + c);
+      const float2* xp = reinterpret_cast<const float2*>(x + std::size_t(t) * xs + c);
 #pragma unroll
       for (int p = 0; p < kLanePairs; ++p) xv[t][p] = xp[p];
     }
@@ -81,9 +89,60 @@ __global__ __launch_bounds__(kThreads) void fp8_gemv_batch_kernel(const Fp8GemvB
 #pragma unroll
     for (int t = 0; t < N; ++t) {
       const float total = bd::warp_sum(acc[r][t]);
-      if (lane == 0) args.y[std::size_t(t) * ys + row0 + r] = total * args.scale;
+      if (lane == 0) y[std::size_t(t) * ys + row0 + r] = total * scale;
     }
   }
+}
+
+template <int N, bool ALIGNED>
+__global__ __launch_bounds__(kThreads) void fp8_gemv_batch_kernel(const Fp8GemvBatchArgs args) {
+  fp8_gemv_block_rows<N, ALIGNED>(args.x, args.y, args.w, args.scale, args.cols,
+                                  args.x_stride ? args.x_stride : args.cols,
+                                  args.y_stride ? args.y_stride : args.rows,
+                                  blockIdx.x * kRowsPerBlock + (threadIdx.x >> 5) * kRowsPerWarp);
+}
+
+// `count` independent GEMVs over one shared activation in a single launch, grid sized to the sum of their
+// block counts. Blocks are handed out in entry order: block b owns the rows of the first entry whose
+// cumulative row range covers `b * kRowsPerBlock`, which is a scan over at most four row counts and needs no
+// shared memory. The launcher's requirement that every `rows` be a multiple of kRowsPerBlock is what makes the
+// walk exact — an entry's range then both begins and ends on a block boundary, so no block can straddle two
+// entries and each entry is partitioned into rows exactly as its own standalone launch would have partitioned
+// it. `row0` is therefore taken relative to the entry, not to the grid, and the two ranges are the same range.
+//
+// ALIGNED is chosen here rather than at launch time, per block, from this block's own entry pointer: a group
+// that mixes a vector-aligned tensor with a tensor placed one byte off (both happen in the packed checkpoint
+// layout) then puts each entry on the instantiation its own standalone call would have picked. Both branches
+// depend only on blockIdx and the argument struct, so every thread of a warp takes the same one and the
+// butterfly in the shared body stays divergence-free.
+template <int N>
+__global__ __launch_bounds__(kThreads) void fp8_gemv_group_kernel(const Fp8GemvGroupArgs args) {
+  const int row_lo = int(blockIdx.x) * kRowsPerBlock;
+  const std::uint8_t* w = nullptr;
+  float* y = nullptr;
+  float scale = 1.0f;
+  int ys = 0;
+  int covered = 0;  // rows of the entries ahead of the selected one
+#pragma unroll
+  for (int i = 0; i < kGemvGroupMax; ++i) {
+    if (i >= args.count || w) break;  // entries at index >= count are not part of the group
+    const Fp8GemvGroupEntry& en = args.e[i];
+    if (row_lo < covered + en.rows) {
+      w = en.w;
+      y = en.y;
+      scale = en.scale;
+      ys = en.y_stride ? en.y_stride : en.rows;
+      break;
+    }
+    covered += en.rows;
+  }
+  if (!w) return;  // unreachable while the grid is the sum of the entries' rows
+  const int xs = args.x_stride ? args.x_stride : args.cols;
+  const int row0 = row_lo - covered + (threadIdx.x >> 5) * kRowsPerWarp;
+  if ((reinterpret_cast<std::uintptr_t>(w) & 7u) == 0)
+    fp8_gemv_block_rows<N, true>(args.x, y, w, scale, args.cols, xs, ys, row0);
+  else
+    fp8_gemv_block_rows<N, false>(args.x, y, w, scale, args.cols, xs, ys, row0);
 }
 
 template <int N, bool ALIGNED>
@@ -323,6 +382,20 @@ __global__ __launch_bounds__(kThreads) void argmax_rows_kernel(const float* x, i
     }                                                                                   \
   }
 
+// The grouped kernel carries its own alignment test (it has to, the answer differs per block), so it is
+// instantiated on the verify width alone.
+#define OBLINFER_GROUP_DISPATCH(kernel, n)                                      \
+  switch (n) {                                                                \
+    case 1: kernel<1><<<blocks, kThreads, 0, stream>>>(args); break;            \
+    case 2: kernel<2><<<blocks, kThreads, 0, stream>>>(args); break;            \
+    case 3: kernel<3><<<blocks, kThreads, 0, stream>>>(args); break;            \
+    case 4: kernel<4><<<blocks, kThreads, 0, stream>>>(args); break;            \
+    case 5: kernel<5><<<blocks, kThreads, 0, stream>>>(args); break;            \
+    case 6: kernel<6><<<blocks, kThreads, 0, stream>>>(args); break;            \
+    case 7: kernel<7><<<blocks, kThreads, 0, stream>>>(args); break;            \
+    default: kernel<8><<<blocks, kThreads, 0, stream>>>(args); break;           \
+  }
+
 }  // namespace
 
 cudaError_t fp8_gemv_batch(const Fp8GemvBatchArgs& args, cudaStream_t stream) {
@@ -331,6 +404,24 @@ cudaError_t fp8_gemv_batch(const Fp8GemvBatchArgs& args, cudaStream_t stream) {
   if (args.rows % kRowsPerBlock || args.cols % bd::kWarpCols) return cudaErrorInvalidValue;
   const int blocks = args.rows / kRowsPerBlock;
   OBLINFER_BATCH_DISPATCH(fp8_gemv_batch_kernel, args.n, (reinterpret_cast<std::uintptr_t>(args.w) & 7u) == 0)
+  return cudaGetLastError();
+}
+
+cudaError_t fp8_gemv_group(const Fp8GemvGroupArgs& args, cudaStream_t stream) {
+  if (args.count < 1 || args.count > kGemvGroupMax) return cudaErrorInvalidValue;
+  if (!args.x || args.n < 1 || args.n > BATCH_MAX || args.cols % bd::kWarpCols) return cudaErrorInvalidValue;
+  int blocks = 0;
+  for (int i = 0; i < args.count; ++i) {
+    const Fp8GemvGroupEntry& en = args.e[i];
+    if (!en.w || !en.y || en.rows <= 0) return cudaErrorInvalidValue;
+    // Rejecting a non-multiple of kRowsPerBlock is the whole safety argument, not a convenience check: it puts
+    // every entry's range on block boundaries, so a block belongs to exactly one entry and each entry's rows
+    // are split the way its own standalone launch would have split them. A row count that merely rounded up
+    // would let a block read past one entry's weights and write into the next entry's output.
+    if (en.rows % kRowsPerBlock) return cudaErrorInvalidValue;
+    blocks += en.rows / kRowsPerBlock;
+  }
+  OBLINFER_GROUP_DISPATCH(fp8_gemv_group_kernel, args.n)
   return cudaGetLastError();
 }
 

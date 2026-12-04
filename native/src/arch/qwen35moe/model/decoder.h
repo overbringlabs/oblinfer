@@ -363,6 +363,10 @@ class Decoder {
   // This span's plane of one matmul into `y`, on `st`: `rows` wide, reading `x` from the span's first column.
   void tp_gemv(int card, const TpMatmul& m, const float* x, float* y, int rows, cudaStream_t st);
   void tp_gemv_local(int card, const TpMatmul& m, const float* x, float* y, cudaStream_t st);
+  // `count` of this span's FP8 projections over one shared input row, in a single launch; falls back to
+  // tp_gemv_local per entry for any shape the group cannot serve. Single-token step only (n = 1).
+  void tp_gemv_group(int card, const TpMatmul* const* m, float* const* y, int count, const float* x,
+                     cudaStream_t st);
   // One matmul of the step: this span's plane, then the round that leaves the whole output at `block + offset`
   // on both cards.
   void tp_mm(int card, const TpMatmul& m, const float* x, float* block, int offset);

@@ -86,6 +86,45 @@ get here".
 
 ## Last completed
 
+- 2026-12-04: `qwen35moe` **decode fusion wave 1 LANDED, bitwise-clean, +1.1% tg** (agent qwen35moe-fusion,
+  R-20261204-02 §0c lever 1 → §0d; 2 subagents on `turbo/breek/qwen3.8-flash`, parent integrated/reviewed/measured).
+  Two ADDITIVE kernel changes, no existing launcher or signature touched:
+  (1) **`fp8_gemv_group`** (`kernels/batch/batch_gemv.{cu,h}`) — up to 4 FP8 projections sharing one activation
+  in a single launch; the row arithmetic was factored into `fp8_gemv_block_rows` and BOTH the existing
+  `fp8_gemv_batch_kernel` and the group kernel call it, so there is no second copy to drift. Entry-relative
+  `row0`, per-block alignment instantiation from that block's own `w`. Verified by PTX diff: all 52
+  pre-existing entries have identical ordered instruction sequences vs HEAD, 0 spills.
+  (2) **`qk_norm_rope_gated`** (`kernels/attn/rope_norm.{cu,h}`) — `split_q_gate` folded into the norm+rope;
+  the gate half is a pure pass-through (no sigmoid; `output_gate` stays separate). Duplicates the existing
+  reduction verbatim (same `warp_sum` butterfly, same thread-0 serial combine, same post-`__syncthreads`
+  read-back for the rotary); `is_q` is block-uniform so the sync order is unchanged.
+  Wiring in `meg_enqueue_card` only: attention layers 5 launches → 2, GDN layers 2 → 1 = **60 of 624 removed
+  per card per token**, with a per-entry fallback to `tp_gemv_local` for any shape the group cannot serve.
+  **Measured** (supra, `FAKE_DEPTH`, `GEN=512`, 3 repeats/arm, per-run flock): @32k **242.81 → 245.61 tok/s
+  (+1.15%)**, @258k **165.97 → 167.30 (+0.80%)**, spread ≤0.3%. **Bitwise**: `model_qwen35moe_decoder`
+  `ALL PASS` + `PASS determinism`, ids `1879 314 3377 13 271 71093 3237 198` identical to the anchor.
+  Gates: `kernels_qwen35moe_gemv_group` ALL PASS (140), `kernels_qwen35moe_rope_gated` ALL PASS (101),
+  `kernels_qwen35moe_rope_norm` ALL PASS.
+  **Three derived predictions falsified by measurement this session** (→ L-20261204-06): trunk MMA attention
+  predicted +17-22% measured **−4.6%**; per-node dispatch assumed 1.5-2 µs measured **0.9 µs** (so total
+  dispatch is ~0.56 ms, not 1.0-1.5 ms — further fusion has a low ceiling); MoE grids assumed
+  occupancy-starved are 256/512 blocks and fine. **Recommendation: nsys-profile the decode graph before
+  ranking anything else in the 2.25 ms bucket** (`ncu` is permission-blocked on both hosts).
+  **Bug fixed en route (not mine, landed in `8850f5a`)**: `meg_graph_run` + `meg_batch_graph_run` patched raw
+  `pos` into every position-bearing node, ignoring `node.is_rope`, so the multimodal rope shift was dropped on
+  every replay under the shipped tp-megatron default. Text-only unaffected (`rope_delta_ == 0`). `patch_positions`
+  (`decode_graph.cu:265`) and the EP callers (`decoder.cu:6929`, `:6391`) already did it right.
+  **Pre-existing red gate found, filed not fixed**: `kernels_qwen35moe_batch` 211 FAIL at HEAD (all
+  `batch_attention n=2..8` vs FP64), 0 FAIL with `QWEN35MOE_BATCH_ATTN_FFMA=1`; green on 2026-12-02, so it
+  landed with `43583af` — the tensor-core verify default exceeds an FFMA-era oracle bound. Identical counts
+  with and without the fusion. → `todo/20261204_qwen35moe-batch-attn-mma-oracle-red.md` (T-20261204-08;
+  renumbered off -07, which `todo/20261204_gdn-split-eager-step-bitwise-gate.md` claimed first and already
+  has an inbound PROGRESS reference).
+  Process note: a partial `rsync -a` of only `native/src/arch/qwen35moe/` into a `git archive` tree left
+  stale objects (mtime-preserving rsync + an existing build dir), producing a bogus `upload_text_model` link
+  error and the 211 FAILs appearing attributable to the fusion. `rm -rf build` + a full-tree mirror fixed it;
+  attribution was settled by building pristine HEAD in a second tree, not by reasoning. L-20261203-03 again.
+
 - 2026-12-04: `qwen38` **`QWEN38_GDN_SPLIT` DEFAULT FLIP LANDED, gated, and the honest 117k rows
   re-measured on head** (agent qwen38-gdn-split-flip, D-20261204-03 supersedes D-20261203-02,
   commit `aecc7a3391` + ledger follow-ups). Isaak ruled the flip; that is D-20261203-02's own reopen
@@ -132,6 +171,47 @@ get here".
   unsatisfiable when the high-occupancy variant landed. The FP64-oracle checks pass at rel 2.5e-06 and
   the `steps`/`chunk` bitwise checks (one templated kernel across widths) still pass. Filed as
   **T-20261204-07**; `src/kernels/gdn/` is shared with other packs, so the fix is a policy call.
+- 2026-12-04: `qwen35moe` **pp/tg headroom investigated and MEASURED; own headline lever falsified**
+  (agent qwen35moe-headroom-docs, R-20261204-02, no engine code). Read-only fan-out (5 scouts, 3 of which
+  returned load-bearing errors that were re-derived and corrected) plus two ablation sweeps on a clean
+  `git archive HEAD` tree at `supra:/home/tisaak/work/ob-headroom` (`ARCH_PACK=qwen35moe`, `FAKE_DEPTH`
+  harness, logs `~/keep/headroom-attn-mma/` + `~/keep/headroom-attrib/`):
+  **Decode budget attributed for the first time** — @258k (6.33 ms/tok): attention **2.37** / dense+GDN+dispatch
+  **2.52** / MoE **1.08** / wire **0.36**. @32k (4.39 ms): dense+GDN+dispatch **2.25 (51%)** / MoE **1.17** /
+  attn 0.54 / wire 0.43. `TP_NOCOLL+SKIP_ATTN` gives the same 3.23/3.26 ms at both depths — the depth-flat
+  floor, measured twice independently. Attention runs at **657 GB/s = 73% of the 896 spec**.
+  **Four levers KILLED by measurement**: (1) trunk MMA decode attention — predicted +17-22%, measured
+  **−4.6%**; `MMA@64 ≡ FFMA@64` to 0.04%, because at n=1 a KV-head-split card holds only 8 query heads and the
+  m16 A-fragment is half-empty, and the bottleneck is the KV read/dequant, not the dot product. (2) Raising
+  the column count above the shipped 35 — 48 → **−13.4%**; `sm_count_/(split_plan?2:4)` is already optimal, and
+  the verify path's `min(kMaxSplits, sm_count)`=64 is right for *verify* (NT=2 packs n rows/block), not a rule
+  the n=1 path missed. **Same failure as qwen38's L-20261204-05, found independently the same day** →
+  L-20261204-06. (3) Q4_0 trunk KV as a speed lever — **+1.1% for half the bytes** (327 GB/s; the nibble unpack
+  costs 10 ALU ops/byte vs Q8_0's 3, so rate and bytes cancel). (4) Wire-round reduction — 80 rounds cost
+  **0.36-0.43 ms = ~5 µs/round** in-graph, not the 22.3 µs qwen38's standalone `bench_exchange` reports; 80 is
+  the Megatron minimum and the term is 6-10% of the step.
+  **C3 resolved**: no post-default-flip tg regression — clean HEAD is 165.20 @258k / 242.06 @32k, within 2-3% of
+  wave 3's 168.7 / 249.1; the 140.53 / 192.14 family is a different harness. **Noise floor ±5%** on single
+  GEN=128 runs (base @32k measured 4.13 and 4.39).
+  **Three survivors ranked** (§0c): (1) fuse the dense/GDN/dispatch chain — biggest bucket, depth-flat, and the
+  only one with **no numerics cost**; (2) **NVFP4 KV via inkling's existing hardware `cvt.rn.f16x2.e2m1x2`**
+  (`inkling/kernels/moe/moe.cu:172-175`, `prefill/common.cuh:77-83`, `wgemm.cu:236,298-300`) — the only lever
+  that cuts attention bytes *without* adding ALU, which is exactly what Q4_0 failed to do; needs `KvType`'s
+  fourth member plus a `row8_f16` branch and a quality gate; (3) MoE decode GEMV at ~308 GB/s (40% of
+  achievable), lfm3's `qonce` is the template.
+  **C1 ruled** (D-20261204-02, Isaak record-and-tolerance): `PREFILL_FP8MMA`/`FP4` are default-ON in code
+  (`decoder.cu:4235,4241`) against P5a's recorded "ship default-OFF" verdict with **no `decisions/` entry
+  authorizing the flip**; they stay ON, the chunk-vs-token contract becomes a stated tolerance like FP4's
+  (`test_qwen35moe_bench.cpp:358`), backed by one multi-slice quality gate (T-20261204-06). Re-banking the ids
+  anchors rejected as a self-consistent oracle (L-20261126).
+  **Also found, not mine to fix**: `ob-lay/native/build`'s cache says `ARCH_PACK=inkling` while a
+  `model_qwen35moe_bench` sits in its `tests/model/` — an **orphan binary**, 16 min older than its own
+  `decoder.cu`; only one pack builds at a time (`native/CMakeLists.txt:81-85`), so measuring from it would have
+  produced an unattributable verdict (L-20261203-03). `ob-lay` also carries a dead `movmatrix_trans` in
+  `attn_mma.cuh` that exists in no git tree — defined, never called, harmless.
+  pp remains **unranked and says so**: the only stage profile on record is ep/256-row/turbo and predates
+  tp-megatron + FP4 + FP8MMA + v2 + chunk-512, and the trunk chunk path has no per-stage timing (the MTP
+  drafter does — `mtp.cu:1321-1325`). Porting that instrumentation is the prerequisite, not a kernel.
 
 - 2026-12-04: **vision LANDED for all three packs** (agent vision-impl, plan `plans/20261204_vision-support.md`,
   phases 0+2 `40da3e1`, phase 3 `ab11339`, this commit). Shared `oblinfer_qwen3vl_vision` tower (27L Qwen3.5 ViT,

@@ -7456,6 +7456,55 @@ void Decoder::tp_gemv_local(int card, const TpMatmul& m, const float* x, float* 
   check(quant::fp8_gemv(g, st), "meg matmul");
 }
 
+// Several of this span's FP8 projections that share one input row, in a single launch. The single-token
+// tensor-parallel step issues ~624 kernels per card per token and most of them sit at the launch-latency
+// floor, so the projections reading the same activation are worth merging: q/k/v (10 full-attention layers)
+// and in_qkv/in_z (30 GDN layers). Grouping also widens the grid, which matters for the small planes — k_proj
+// and v_proj are 256 rows each, 32 blocks on a 70-SM card, far too few to approach the DRAM rate alone.
+//
+// Bitwise-neutral by construction: every entry must be FP8, must pass the same rows/cols gate tp_gemv_local
+// applies before it will use the batched kernel, and must share `cols`. Anything else falls back to the
+// separate calls, so a shape this cannot serve behaves exactly as it did before. The grouped kernel computes
+// each row through the same device helper the standalone kernel calls, with an entry-relative row index and
+// its own per-block alignment choice, so a row's reduction order is unchanged. Asserted memcmp-equal against
+// the separate launches by kernels_qwen35moe_gemv_group.
+void Decoder::tp_gemv_group(int card, const TpMatmul* const* m, float* const* y, int count, const float* x,
+                            cudaStream_t st) {
+  kernels::Fp8GemvGroupArgs g;
+  int cols = -1;
+  bool groupable = count >= 2 && count <= kernels::kGemvGroupMax;
+  for (int i = 0; groupable && i < count; ++i) {
+    const TpMatmul& mm = *m[i];
+    const int rows = mm.output ? mm.out_rows[card] : mm.rows;
+    const int c = mm.span_cols[card];
+    // The same gate tp_gemv_local uses to pick the batched kernel over the scalar fallback; rows % 8 is also
+    // exactly kGemvRowsPerBlock, which is what keeps a block inside one entry.
+    if (mm.nvfp4() || rows % 8 || c % 256) {
+      groupable = false;
+      break;
+    }
+    if (cols < 0) {
+      cols = c;
+    } else if (c != cols) {
+      groupable = false;  // an input-axis split would give this tensor a different width
+      break;
+    }
+    g.e[i].w = mm.w[card];
+    g.e[i].scale = mm.scale;
+    g.e[i].rows = rows;
+    g.e[i].y = y[i];
+  }
+  if (!groupable) {
+    for (int i = 0; i < count; ++i) tp_gemv_local(card, *m[i], x, y[i], st);
+    return;
+  }
+  g.count = count;
+  g.x = x;
+  g.cols = cols;
+  g.n = 1;
+  check(kernels::fp8_gemv_group(g, st), "meg grouped gemv");
+}
+
 void Decoder::tp_mm(int card, const TpMatmul& m, const float* x, float* block, int offset) {
   const cudaStream_t st = card == 0 ? s_ : s1_;
   // The input-axis layout leaves a partial the round sums in place; the output-axis one leaves this span's rows
@@ -8249,20 +8298,20 @@ void Decoder::meg_enqueue_card(int d, int pos, cudaStream_t st, DecodeGraphCaptu
     } else if (is_full_layer(l)) {
       const KvBands& bands = kv_bands_[l / FULL_ATTENTION_INTERVAL];
       const KvBand& band = bands.bands[d];
-      tp_gemv_local(d, t.q_proj, a.h, a.qgate, st);
-      tp_gemv_local(d, t.k_proj, a.h, a.k + std::size_t(d) * HEAD_DIM, st);
-      tp_gemv_local(d, t.v_proj, a.h, a.v + std::size_t(d) * HEAD_DIM, st);
-      attn::SplitQGateArgs split;
-      split.qgate = a.qgate;
-      split.q = a.q_attn + std::size_t(d) * kPerCard * HEAD_DIM;
-      split.gate = a.gate_attn + std::size_t(d) * kPerCard * HEAD_DIM;
-      split.heads = kPerCard;
-      split.head_dim = HEAD_DIM;
-      check(attn::split_q_gate(split, st), "meg graph split q gate");
+      // Five launches become two: the three projections share `a.h` so they group into one grid, and the
+      // q/gate split is a pure float move the norm can absorb by reading the projection row directly. Both are
+      // bitwise-identical to the sequence they replace (kernels_qwen35moe_gemv_group asserts the group against
+      // separate fp8_gemv_batch calls; kernels_qwen35moe_rope_gated asserts the fusion against split+rope), so
+      // the recorded decode ids do not move.
+      const TpMatmul* qkv[3] = {&t.q_proj, &t.k_proj, &t.v_proj};
+      float* qkv_y[3] = {a.qgate, a.k + std::size_t(d) * HEAD_DIM, a.v + std::size_t(d) * HEAD_DIM};
+      tp_gemv_group(d, qkv, qkv_y, 3, a.h, st);
 
-      attn::NormRopeArgs rope;
-      rope.q = a.q_attn + std::size_t(d) * kPerCard * HEAD_DIM;
+      attn::NormRopeGatedArgs rope;
+      rope.qgate = a.qgate;
       rope.k = a.k + std::size_t(d) * HEAD_DIM;
+      rope.q = a.q_attn + std::size_t(d) * kPerCard * HEAD_DIM;
+      rope.gate = a.gate_attn + std::size_t(d) * kPerCard * HEAD_DIM;
       rope.q_weight = t.q_norm[d];
       rope.k_weight = t.k_norm[d];
       rope.pos = pos + rope_delta_;
@@ -8270,8 +8319,8 @@ void Decoder::meg_enqueue_card(int d, int pos, cudaStream_t st, DecodeGraphCaptu
       rope.q_heads = kPerCard;
       rope.kv_heads = 1;
       cap->begin(st);
-      check(attn::qk_norm_rope(rope, st), "meg graph qk norm rope");
-      cap->end(st, &rope, sizeof(rope), offsetof(attn::NormRopeArgs, pos), nullptr, 1, true);
+      check(attn::qk_norm_rope_gated(rope, st), "meg graph qk norm rope gated");
+      cap->end(st, &rope, sizeof(rope), offsetof(attn::NormRopeGatedArgs, pos), nullptr, 1, true);
 
       attn::DecodeAttnArgs dec;
       dec.q = a.q_attn;
@@ -8316,8 +8365,11 @@ void Decoder::meg_enqueue_card(int d, int pos, cudaStream_t st, DecodeGraphCaptu
       }
     } else {
       const int slot = lin_slot++;
-      tp_gemv_local(d, t.in_qkv, a.h, a.qkv, st);
-      tp_gemv_local(d, t.in_z, a.h, a.z, st);
+      // in_qkv and in_z read the same activation row, so they are one grouped launch instead of two — 30 layers,
+      // and in_z at 2048 rows is only 256 blocks on its own.
+      const TpMatmul* in_proj[2] = {&t.in_qkv, &t.in_z};
+      float* in_proj_y[2] = {a.qkv, a.z};
+      tp_gemv_group(d, in_proj, in_proj_y, 2, a.h, st);
       meg_gdn_ab_gates_kernel<<<kHalfVH, 256, 0, st>>>(reinterpret_cast<const __nv_bfloat16*>(t.in_a[d]),
                                                        reinterpret_cast<const __nv_bfloat16*>(t.in_b[d]), a.h,
                                                        t.dt_bias[d], t.a_log[d], a.beta, a.g);
@@ -8509,7 +8561,12 @@ bool Decoder::meg_graph_run(std::array<DecodeGraph, 2>* pair, int token, int pos
       DecodeGraph& g = (*pair)[std::size_t(d)];
       check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "meg run prep dev");
       for (auto& node : g.pos_nodes) {
-        std::memcpy(node.bytes.data() + node.offset, &pos, sizeof(pos));
+        // A rope node replays at the multimodal-shifted angle position, every other position-bearing node at the
+        // raw cache slot — the split patch_positions makes for the EP/layer graph path (decode_graph.cu:265).
+        // Patching all of them with `pos` dropped the shift on every replay, which only shows up when
+        // rope_delta_ is non-zero, i.e. on an image/video prompt under the shipped tp-megatron default.
+        const int write = node.is_rope ? pos + rope_delta_ : pos;
+        std::memcpy(node.bytes.data() + node.offset, &write, sizeof(write));
         void* kp[4] = {node.bytes.data(), nullptr, nullptr, nullptr};
         for (std::size_t k = 0; k < node.extra.size() && k + 1 < 4; ++k) kp[k + 1] = node.extra[k];
         cudaKernelNodeParams p = node.params;
@@ -9940,7 +9997,10 @@ bool Decoder::meg_batch_graph_run(std::array<DecodeGraph, 2>* pair, const int* i
       DecodeGraph& g = (*pair)[std::size_t(d)];
       check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "meg brun dev");
       for (auto& node : g.pos_nodes) {
-        std::memcpy(node.bytes.data() + node.offset, &pos, sizeof(pos));
+        // Same rope/raw split as meg_graph_run and patch_positions; a no-op for a graph that captured no rope
+        // node, since is_rope is false for all of them.
+        const int write = node.is_rope ? pos + rope_delta_ : pos;
+        std::memcpy(node.bytes.data() + node.offset, &write, sizeof(write));
         void* kp[4] = {node.bytes.data(), nullptr, nullptr, nullptr};
         for (std::size_t k = 0; k < node.extra.size() && k + 1 < 4; ++k) kp[k + 1] = node.extra[k];
         cudaKernelNodeParams p = node.params;

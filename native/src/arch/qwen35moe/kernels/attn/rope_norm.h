@@ -46,6 +46,34 @@ struct SplitQGateArgs {
 cudaError_t split_q_gate(const SplitQGateArgs& args, cudaStream_t stream);
 void split_q_gate_cpu(const SplitQGateArgs& args);
 
+// Decode-path fusion of split_q_gate and qk_norm_rope, one launch instead of two. The split's only work on the
+// query half is handing the norm a byte-identical copy, and both kernels sit at the launch-latency floor of the
+// TP decode step (each ~1-2 us of dispatch for a few KB of movement); the fused block reads the projection row
+// directly and the norm sees the same float the copy would have carried, so the outputs are bit-identical to the
+// two-kernel sequence by construction, not by tolerance. The gate half stays a raw pass-through - the sigmoid is
+// output_gate_kernel's job, downstream of the attention, and is deliberately NOT part of this fusion.
+//
+// Bitwise identity is the contract of this entry point: the kernel below duplicates norm_rope_kernel's
+// reduction (warp_sum butterfly, warp_sums staging, thread-0 serial combine, rsqrtf) and rotary verbatim, so it
+// must never be "simplified" into a different accumulation order or a register-held rope.
+struct NormRopeGatedArgs {
+  const float* qgate = nullptr;   // [q_heads, 2 * NORM_HEAD_DIM]: query half then gate half, per head
+  float* k = nullptr;             // [kv_heads, NORM_HEAD_DIM], normalised + rotated IN PLACE, as NormRopeArgs::k
+  float* q = nullptr;             // [q_heads, NORM_HEAD_DIM] out: normed + rotated query half
+  float* gate = nullptr;          // [q_heads, NORM_HEAD_DIM] out: gate half, copied through UNCHANGED
+  const float* q_weight = nullptr;
+  const float* k_weight = nullptr;
+  // Plain int at a stable offset: the CUDA-graph replay patches it in place, the way it does
+  // offsetof(NormRopeArgs, pos) today, so callers capture this launcher the same way.
+  int pos = 0;
+  float eps = 1e-6f;
+  int q_heads = NORM_HEADS;
+  int kv_heads = NORM_KV_HEADS;
+};
+
+cudaError_t qk_norm_rope_gated(NormRopeGatedArgs args, cudaStream_t stream);
+void qk_norm_rope_gated_cpu(NormRopeGatedArgs args);
+
 struct OutputGateArgs {
   float* x = nullptr;            // [heads * head_dim], updated in place
   const float* gate = nullptr;   // same length, sigmoid applied here
