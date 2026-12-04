@@ -356,5 +356,126 @@ skew). P4 (initcheck, ≥24 GB cards) stays the independent content arbiter for 
 
 The ep_spec receipts above still carry the H4 spec-arm seed confound: `FAIL greedy speculative decoding
 walks the plain decode's tokens` is expected noise against a moving plain baseline (no `greedy.seed` set;
-generator.cpp:148-149). P8 deconfounds it; it is test-side only and should land before anyone re-reads
+generator.cpp:148-149). P8 deconfounds it; it is test-side only; it should land before anyone re-reads
 spec-vs-plain lines as engine evidence.
+
+## P2 results (executed 2026-12-04, second probe round)
+
+Same discipline, same snapshot. Three further scratch trees: `native-p2` (one-line
+`p2-eager.patch`: the ep_ arm of the init capture loop throws instead of calling `capture()`, so the
+existing catch erases the graph and `run_step` takes `run_step_eager` — the eager hop event pair
+decoder.cpp:668-673/:685-688 runs for every width, spec included: the EP spec arm never touches the
+switch graph, spec.cpp:65-73), and `native-p2h` = p2 + three THROWAWAY drain knobs (`OBLINFER_P2P_SYNC`:
+`cudaStreamSynchronize` after the prefill whole-layer hop join prefill.cpp:964; `OBLINFER_P2H_SYNC`:
+same after the decode hop join decoder.cpp:614-615; `OBLINFER_P2T_SYNC`: same after every token read
+in the plain decode loop generator.cpp:254/258/274) + the P3 PDL-off pair (attn.cu:1348, runtime.cpp:142).
+`build-p2h` binaries carry ALL of it. Runs (logs `p2-*`, `p2h-*`, `p2pth-*`, `combo-*`, `ks*`, `nofp4-*`):
+ep_spec ×2 + probe ×2 (p2), probe ×1 + probe ×1 (p2h: hop+token drains), ep_spec ×1 (all three drains),
+probe ×2 + ep_spec ×1 (combo = drains ×1, no-drains ×1, launch-blocking ×1), probe ×3 (KS=2,
+PREFILL_NVFP4_MOE=0, both). All cells idle cards, no co-tenant inside any run window.
+
+### Verdict: EAGER STILL RED — and red under maximal serialization
+
+Every configuration is red, token 1 stable, collapse after, exactly the §3 signature:
+
+| cell (binary, knobs, env) | ep_spec plain-vs-plain | probe lines |
+|---|---|---|
+| build-p2: eager, PDL on, graph off | FAIL ×2 procs | FAIL 6/6 ×2 procs |
+| build-p2h, P2H only (per-decode-hop drain) | — | FAIL 3/3 |
+| build-p2h, P2H+P2T | FAIL | FAIL 3/3 |
+| build-p2h, P2P+P2H+P2T (all three drains, PDL on) | FAIL ×1 | FAIL 3/3 |
+| build-p2h + PDL off, all three drains | FAIL | FAIL 3/3 — **B[0] anomaly** |
+| build-p2h + PDL off, NO drains | — | FAIL 3/3 ×2 procs (A≠C≠D, streams mutually different) |
+| build-p2h + PDL off + drains + `CUDA_LAUNCH_BLOCKING=1` | — | FAIL 3/3 |
+| build-p2h + PDL off, `OBLINFER_ATTN_KS=2` (no decode-attn cluster) | — | FAIL |
+| build-p2h + PDL off, `OBLINFER_PREFILL_NVFP4_MOE=0` | — | FAIL |
+| build-p2h + PDL off, KS=2 + NVFP4=0 | — | FAIL — **B[0] anomaly** |
+
+(In this profile layers 0-18 keep all experts local and 19-23 whole-layer remote, so `expert_split_hop`
+and `full_attn_split` never run; the whole-layer `expert_hop` + prefill hop are the only cross-device
+arms — exactly what the knobs covered. The P2H/P2P knobs sit at the whole-layer joins; a serving-profile
+rerun would need the split-hop joins (decoder.cpp:673/:689) covered too.)
+
+Read: **H1 is dead as a class.** Neither the graph-captured step (child nodes, join edges), nor
+programmatic edges, nor host-side pipelining (launch-blocking + three nested drain layers on top of the
+eager event protocol) can make two identical serialized executions of the same code over the same pinned
+and device buffers agree — same object, same process, same cudaMalloc reuse. §4-P3's "green ⇒ programmatic
+edges" did not happen; "red ⇒ back to P2/P4" now reads: P2 also red. The host-visible schedule is not
+the mechanism — every surface that an ordering fix could touch was pinned, and A ≠ C anyway.
+
+What survives with evidence, in order:
+
+1. **Intra-kernel nondeterminism on the ep path.** With the host schedule pinned, the run-to-run degrees
+   of freedom are inside a kernel launch. The audit this round *cleared* every order-sensitive site it
+   could reach statically: gemv split-K combines are fixed-order smem loops (`for k in SPLITK: s += cs[k]`
+   — gemv.cu:323, no atomics anywhere in the file; PROJ/CONV/HEAD splitK = 6/8/6 at :386-400), the wgemm
+   file has no split-K and its own comment states the combine sums slots in order (wgemm.cu:17), the
+   prefill route atomics are the §1-verified value-invariant scatter (prefill/moe.cu:57/:89), the attn
+   counter atomic is guarded `!FULL && M > 1` so plain M=1 never touches it (attn.cu:1142-1148), the
+   head argmax is fully fenced + fixed-order + lowest-index tie-break (head.cu:78, finish_part
+   :371-380, select_kernel :405-443 — also verified sound for the B[0] reasoning below), and the decode
+   attn cluster joins with `barrier.cluster.arrive.release / wait.acquire` (attn.cu:1141-1142). The
+   remaining suspects are the cp.async/prefetch pipelines and PDL-era early reads inside the device-1
+   hop kernels (kernels/moe/moe.cu cluster/DSMEM variants, attn.cu:320-344 cp.async family) — things
+   only a sanitizer/racecheck or a kernel-bisect can name, not grep.
+2. **The B[0] anomaly — new and the sharpest lead.** A checkpoint-restore arm B emitted a DIFFERENT
+   FIRST token than the live run A (200001 / 220 vs 165179) in exactly two cells — (all three drains +
+   PDL off) and (KS=2 + NVFP4=0) — i.e. **2 of the 8 probe processes that ran with PDL off (this round
+   and round 1's p3 cells), 0 of the 7 that ran with PDL on.** B[0] is `argmax` of the D2D-restored
+   `logits_` copy (generator.cpp save/restore, runtime.cpp:355-357 checkpoint tensors), and argmax is
+   deterministic given its input (item 1), so the anomaly means: **with PSS edges removed, the saved
+   logits bytes sometimes no longer reproduce the live sample's argmax** — the checkpoint copy and the
+   sampled logits straddle a window where the logits producer's writes settle differently across the two
+   topologies. [INFERENCE] This inverts the plan's direction of suspicion: PDL (PSS) is not the *cause*
+   of the nondeterminism (PDL-on is just as red), but PSS launch timing appears to *mask* a second,
+   write-settling hazard that the eager+PDL-off topology exposes at the prompt's own logits. That makes
+   the `pdl.cuh` residency contract ("dependents become resident after the trigger grid's last CTA
+   started"; kernels whose dependents read pre-wait trigger after their own wait — pdl.cuh:31-40) part
+   of the reading: some kernel's notion of "settled" depends on residency timing, and when PDL goes off
+   the launch serialization changes which reads see which generation of data.
+3. **H2 (stale/uninitialized reads) survives in a narrowed form.** The whole-layer decode hop planes are
+   fully rewritten per visit for m ≤ kHopMaxM = 8 (idx/xm: exact H2D byte counts; act/rows: moe_up/
+   moe_down_rows write exactly m*TOP_K rows and moe_sum reads exactly those — decoder.cpp:585-597), and
+   prefill's `tiles_n1` count H2D is event-ordered after GPU0's kernel (prefill.cpp:935/:944). What
+   remains uncovered: `hop_hi_.buffers[0..4]` are never settled at construction (decoder.cpp:169-173),
+   unlike the split planes which explicitly `fill(0)` citing L-20261203-02 (decoder.cpp:118-120) — a
+   consistency gap worth a line even if the per-visit rewrite argument holds.
+
+### Recommended fix shape v2 (design only, NOT implemented)
+
+The serialization matrix rules out every *host-side ordering-protocol* fix: no launch ordering makes the
+two executions agree, so P2's hotfix candidate (eager steps) and the §4-P3 candidates (PSS off,
+pos-reads-after-wait, event-ified memcpy edges) are dead as THE fix (they remain valid perf-surface
+choices). Ordered next steps:
+
+1. **Kernel bisect, env-only** (the p2h tree already exists): `OBLINFER_MOE_TILE_ROWS=32|64`,
+   `OBLINFER_HOP_COMPACT=0`, `OBLINFER_DEC_HOP_EXACT=1`, `OBLINFER_PREFILL_ATTN_BR=160|192` on the probe
+   — any cell that reaches A==C==D green names the kernel family at ~15 s/run with a warm cache.
+2. **Exploit the B[0] anomaly as the minimal repro**: eager + PDL-off + one prompt — B[0] flip vs A[0]
+   is a ONE-token receipt (no 16-step streams needed), turning every future experiment into a
+   seconds-scale loop. Discriminate write-settling (item 2: logits D2D straddling a late write) from
+   checkpoint aliasing (a later visit writing through `checkpoint_`): rerun the probe with B right after
+   A (already so) vs after 1 step vs 16 steps; a step-count dependence is a smoking gun for a stray
+   decode write landing inside `save_checkpoint`'s region — memcheck (P4) is the arbiter and the B[0]
+   cell above is the repro config to run it on.
+3. **P4 elevated**: initcheck + memcheck + **racecheck** (racecheck is the intra-kernel-smem instrument —
+   item 1's class) on the eager+PDL-off build; fits under a sanitizer on a ≥24 GB rig; the anomaly cells
+   above define the config.
+4. The `pdl.cuh` residency contract (the "writers ran ≥2 kernels back" / trigger-after-wait reasoning,
+   pdl.cuh:31-40, attn.cu:33-44) should be re-derived for the eager+PDL-off topology before anyone
+   re-enables PSS as a "fix": the anomaly says the two topologies disagree about WHEN logits/state
+   settle, which means at least one of the contracts is load-bearing in a way the induction never
+   formalized (graph children, copy-engine edges, and now residency-timing-sensitive reads).
+
+### Receipts
+
+`/home/tisaak/work/det3/logs/`: p2-ep-{1,2}.log, p2-probe-{1,2}.log, p2h-probe-1.log, p2ht-probe-1.log,
+p2ht-ep-1.log, p2pth-probe-1.log, p2pth-ep-1.log, combo-probe-{1,2}.log, combo-ep-1.log, combo-lb.log,
+ks2-1.log, nofp4-1.log, ks2nofp4-1.log (+ lt.{1..4}.log from round 1). Every run's GPU-START line records
+device free memory (13.2-13.4 GiB + 15.9 GiB — the pair idle at each start; a sibling bench process was
+seen holding both cards immediately before batch D and my wrapper's box+card flock excluded it from
+every run window). Patches: `p2-eager.patch` (1 line); the p2h tree additionally carries the 3 drain
+knobs + the P3 PDL-off pair inline. Binary sha256/16: build-p2 ep_spec `0a0e4a987845f82a`, probe
+`0b9c66201564fa82`; build-p2h probe `91bd3be47a262334`. No engine source in the main checkout was
+modified; nothing from foreign dirty files is compiled into any binary (snapshot verified sha-equal vs
+HEAD at copy time).
