@@ -757,8 +757,9 @@ The reserve-based design below was MEASURED and then OVERRULED by the operator: 
 - The capacity ladder prices NO vision reserve: qwen35moe at 262k keeps **Q8_0**. `--vision-vram` opts into residency and re-prices 2,048 MiB.
 - 262k verdict — SUPERSEDED the same day by the Lt-free build (below). The interim design gated image
   ADVERTISEMENT and REQUESTS at `max_ctx <= kVisionMaxCtx = 131072` (400 with the reason). inkling kept
-  vision at its full 262k profile (GPU1 ~5.9 GB free, gate 21/21 with `--long 200000`); q38 serve
-  ceiling is 65536 (text-side scratch limit, gate 19/19).
+  vision at its full 262k profile (GPU1 ~5.9 GB free, gate 21/21 with `--long 200000`); the q38
+  "65536 ceiling" was later measured WRONG — it was turbo's desktop-browser tax; on supra q38 serves
+  131072 with vision, serve smoke 19/19 (see D-20261204-04 "q38 past depth" for the 262k plan).
 - FINAL (Lt-free, shipped): the gated re-measurement showed the pool is small (~139 MiB card0 /
   ~388 MiB card1) and the true blocker is **cuBLASLt's per-process context init — ~146 MiB on card 0,
   which runs zero Lt code** (the trunk's GEMMs are hand-written cp.async). Fixes: (1)

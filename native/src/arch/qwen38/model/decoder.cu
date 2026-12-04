@@ -457,6 +457,17 @@ bool Decoder::init(const TextArena& arena, int max_pos, std::string* error) {
           "argmax val pin");
     argmax_pinned_ready_ = true;
     check(cudaSetDevice(dev0_), "restore device 0");
+    if (std::getenv("QWEN38_MEM_DEBUG")) {
+      std::size_t f0 = 0, f1 = 0, tot = 0;
+      cudaSetDevice(dev0_);
+      cudaMemGetInfo(&f0, &tot);
+      cudaSetDevice(dev1_);
+      cudaMemGetInfo(&f1, &tot);
+      cudaSetDevice(dev0_);
+      std::fprintf(stderr, "[q38-mem] decoder init done: free d0=%zu MiB d1=%zu MiB (max_pos=%d)\n", f0 >> 20,
+                   f1 >> 20, max_pos_);
+      std::fflush(stderr);
+    }
     return true;
   } catch (const std::exception& e) {
     if (error) *error = e.what();

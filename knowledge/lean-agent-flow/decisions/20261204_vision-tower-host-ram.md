@@ -35,7 +35,7 @@ Per-pack truth after the full audit (order matrices measured on supra):
 | Pack | RAM tower | Lazy build | cuBLASLt | Boot warmup | Vision ceiling |
 |---|---|---|---|---|---|
 | qwen35moe | yes | yes | **gone** (hand tile GEMM) | yes (`warmup_paths`) | 262k/Q8_0, both orders green |
-| qwen38 | yes | yes | **gone** (shared lib) | not needed — measured | 65536 (text-side scratch limit), both orders green |
+| qwen38 | yes | yes | **gone** (shared lib) | not needed — measured | **131k measured green on supra (serve smoke 19/19); the old "65536 ceiling" was a turbo artifact** — Chrome holds ~1.9 GB of card0 there. 262k is a footprint project, see below |
 | inkling | yes | yes | stays — its **trunk's** Prefiller creates the Lt handle at boot regardless of vision, so the tower's second handle adds ~0; the rent is a trunk fact, not a vision tax | not needed — measured | 262k/Q8_0 + EP64/KV-split/DSpark, both orders green |
 | nemotron_h, lfm3 | n/a — text-only architectures, no vision tower | | | | |
 
@@ -49,6 +49,28 @@ One tolerance event, tracked per D-20261203-01: the 32k test binary's OCR fixtur
 "inkling42" to "inkle42" (a greedy near-tie downstream of the GEMM K-order change; the serve smoke
 at 262k reads it exactly). The test now asserts "42" present + "inkl" prefix, with the reasoning
 in-place; the serve gate keeps the exact check.
+
+## q38 past depth: the measured plan (2026-12-04, answering "is 2x16 GB enough?")
+
+Yes — and q38 already serves 131072 with vision on supra (serve smoke 19/19, decoder-init free
+2,723 MiB/card). The "65536 ceiling" recorded earlier was measured on turbo, where the desktop
+browser holds ~1.9 GB of card0; it was never an engine property. 262144 IS a footprint project,
+measured: KV costs 832 MiB/card per 65k positions, so 262k leaves ~1,059 MiB/card after init
+against ~1.5-2 GB of scratch + graphs + vision arena. The gap is weight placement, not physics —
+llama.cpp's repack is 17.9 GiB vs this checkpoint's 20.4 GiB, and the difference is ours to reclaim:
+
+- L1: port the real-model PPL/KL harness to q38 (filed prerequisite — q38 has no quality gate, so
+  nothing quantized may flip defaults without it).
+- L2: embed_tokens BF16 -> FP8 storage: +1.0 GiB/card at 262k. It is a replicated input lookup
+  table (1.94 GiB on BOTH spans — the 23.54 GB "crossed" vs 19.55 GiB text bytes is almost exactly
+  the embed replication), NOT an attention/GDN plane; W-20261204-01 does not apply. Gated by L1.
+- L3: QWEN38_MTP_FP8=1 default-on: +0.19 GiB/card. Flag exists, off, gated by L1.
+- L4 (vision-at-262k only): per-layer streaming window for the arena (880 -> ~150 MiB transient) or
+  a chunk-scratch diet; closes the last ~0.5-1 GB so the borrowed arena coexists with scratch+pool.
+
+After L2+L3: 262k text boots with ~2.2 GiB/card free — scratch + graphs fit with margin. Note llama.cpp's
+own turbo profile says "G1 slack 758 MiB - thin; drop to 229376 on OOM": 262k on 2x16 is at the edge for
+everyone; supra is the roomy host. No KV-format compromise anywhere in the plan.
 
 - Default residency: **host RAM** (one plain malloc block; NOT cudaHostAlloc — pinned mappings cost
   device memory on every visible GPU, measured). A vision request borrows a device arena from a
