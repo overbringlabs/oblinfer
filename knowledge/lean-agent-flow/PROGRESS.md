@@ -42,13 +42,40 @@ get here".
   "Scaffolding only" with GDN, attention, MLP, MTP, tokenizer and residency listed as not
   implemented — rewritten, plus an env table that states each shipped default, plus a fix to the
   build commands (`OBLINFER_XARCH_PACK`/`OBLINFER_XQWEN38_SHAPE` are rename artefacts that nothing
-  reads; passing one silently builds Inkling). Cheapest live lever found: `splits_at()` discards its
-  `pos` argument (`decoder.h:414`), so n=1 decode and the MTP drafter run 23 attention splits where
-  70 measured **1.47× faster** (0.912 vs 1.336 ms) — A/B-able today with `QWEN38_SPLITS=70`, zero
-  code. T-20261129-01 (MMA verify) was stale at 🔴: the port landed default-ON 2026-12-01; the row
-  now carries the splits remainder. qwen38 also has **no real-model PPL/KL gate** — `prefill_quality`
-  is inkling-header-coupled and every qwen38 gate is bitwise/ids or host-side codec error, so lever 1
-  needs that harness ported before any quantization default can flip.
+  reads; passing one silently builds Inkling). qwen38 also has **no real-model PPL/KL gate** —
+  `prefill_quality` is inkling-header-coupled and every qwen38 gate is bitwise/ids or host-side codec
+  error, so lever 1 needs that harness ported before any quantization default can flip.
+
+- `qwen38` **`QWEN38_SPLITS` A/B MEASURED on supra** (11 runs, `model_qwen38_bench`, flock per run,
+  logs `/home/tisaak/qwen38-par/splits-ab/`, run-to-run variance <0.1%). The review's top cheap lever
+  is **REFUTED**: splits 70 is slower than the wave rule's 23 at every depth — **49.3→48.7 @117k
+  (−1.2%), 62.6→61.0 @32k (−2.6%), 67.9→65.4 @8k (−3.7%)**, monotonically worse as depth shrinks
+  (combine-pass overhead with less KV to partition). Cause of the bad projection: the 0.912-vs-1.336 ms
+  sweep it was based on is an **n=4 MMA verify** measurement, and that path *already* gets 70 via
+  `attn_splits_deep_`; so `splits_at()` discarding `pos` is a dead parameter, not a defect. Lesson
+  L-20261204-05; T-20261129-01 closed.
+  Positive results from the same A/B: **`QWEN38_GDN_SPLIT=1` = +4.9% greedy tg @117k (49.3→51.7)**,
+  rounds/token **352→256** exactly matching `decoder.h:441-444` (retires the stale "384→288");
+  in-situ round cost **~10 µs** inside a captured graph vs the 22.3 µs standalone `bench_exchange`
+  (so the bf16-wire lever is dead on physics, not just on parity); weights **11,226 MiB/card**
+  (`23.54 GB crossed, 1861 tensors, 333 vision skipped`), putting greedy decode at **90% of the DRAM
+  roofline @8k** and 73% @117k — the whole remaining depth prize is 1.37× and no config knob
+  reaches it. **Finding 11: the recorded tg @117k of 51.8 is the GDN-split arm; the shipped default
+  is 49.3, which is 1.2% *below* the llama.cpp 49.90 bar** — the same pinned-env class as the pp/FAST
+  gap, third instance in this pack.
+
+- **`/BUILD.md` added** (owner call: keep per-architecture binary builds). Documents the four
+  concrete blockers to a fat multi-pack binary (`make_generator` defined 4×, the global
+  `oblinfer_kernels_<area>` target names, compile-time `OBLINFER_QWEN38_SHAPE`, nvcc cost), the
+  correct flag names and the `*_X*`/`INGINE_*` trap, how to verify a build dir's provenance (and the
+  caveat that pack *test* binaries link `qwen38_*` object libs directly, so an `ARCH_PACK=inkling`
+  tree can still hold valid qwen38 tests), and measured host profiles from sysfs: **supra** Ryzen
+  9700X / AM5 Zen 5, both 5070 Ti on root ports capped **Gen5 x8** (cards are x16-capable; the board
+  bifurcates the CPU's 16 lanes), 15 GB host RAM; **turbo** Ryzen 5700X / **AM4 Zen 3 = PCIe 4.0
+  only**, GPU1 `09:00.0` Gen4 **x8** (root port is x16-capable), GPU0 `04:00.0` behind a switch at
+  Gen4 **x4** — so `--device 1` is mandatory there. Answers why neither host can do x16: generation
+  is the platform, width is the board, and one-card operation is impossible (weights exceed 16 GB).
+  `current_link_speed` reading Gen1 at idle is link power management, not a fault.
 
 ## Last completed
 

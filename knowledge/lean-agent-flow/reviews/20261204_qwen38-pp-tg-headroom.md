@@ -287,12 +287,30 @@ fp8_gemv 4.7 = 17.3 ms at 410 GB/s (45% of 896) `[S]` — pre-Wave-1, before the
 16-col/lane `batch_gemv`. Re-priced at 762 GB/s (85% of DRAM) the floor is **9.3-12.3 ms/token**,
 so greedy is at **1.11-1.47× of its own bandwidth floor**.
 
-Conclusion: **greedy tg is close to its bandwidth wall, but not at it.** The lever portfolio carries
+**Measured update (2026-12-04 A/B, `/home/tisaak/qwen38-par/splits-ab/`).** The bench load line gives
+the weight bytes directly — `11226 + 11226 MiB arenas, 1861 tensors placed, 23.54 GB crossed,
+333 vision skipped` — so the roofline no longer has to be estimated from a parameter count:
+**11,226 MiB = 11.77 GB/card**, i.e. 13.13 ms/token at 896 GB/s before any KV. Against the measured
+default arm:
+
+| depth | measured ms/tok | weights-only floor | % of peak |
+|---|---|---|---|
+| 8,192 | 14.74 | 13.13 | **89%** |
+| 32,768 | 15.97 | 13.13 | 82% |
+| 117,000 | 20.30 | 13.13 | 65% |
+
+Including KV (Finding 8) lifts 8k to 90% and 117k to 73%. **So greedy n=1 decode is within 10% of the
+DRAM roofline at 8k** — the header claim holds, and the earlier "1.11-1.47×" range was too generous
+at the shallow end. Everything above 8k is the KV term, which is Finding 8's subject and is worth at
+most 1.37×.
+
+Conclusion: **greedy tg is close to its bandwidth wall at serving depths.** The lever portfolio carries
 a measured anchor: `batch_gemv` at n=1 runs **410 GB/s against 556 GB/s** for the same kernels at
-higher n `[M]` (row T1, "batch-gemv n=1 lag … geometry rework"). Closing that geometry lag alone is
-worth ~1.35× on the weight term → ~10.1-13.4 ms/token. Row T4 ("x-staged / multi-row GEMV") prices
-the remaining ceiling at **~0.6 ms/token** and is NOT STARTED; its discriminator is a dummy-LDG
-cost-add probe, a 40-minute ncu/kernel probe on supra. Both are accuracy-free.
+higher n `[M]` (row T1, "batch-gemv n=1 lag … geometry rework") — but at 89-90% of roofline there is
+little room for that lag to cost, so **re-price T1/T4 against this table before funding either**; the
+410/556 figures are `[S]` and predate the vectorized 16-col/lane GEMV. Row T4's "~0.6 ms/token
+ceiling" is consistent with the 1.4 ms of slack at 8k, not with a large win. Both remain
+accuracy-free, and both are now small.
 
 ### Retracted sub-lever: NVFP4 for the FP8 attention/GDN planes
 
@@ -390,44 +408,63 @@ stays **off** by default (`QWEN38_VERIFY_SHAPES`) because it breaks width-bitwis
 and it is not a lever. An earlier draft of this review proposed the MMA port as open work; that was
 wrong, and this section is the correction.
 
-### The live lever: `splits_at()` throws its depth argument away
+### The splits lever: MEASURED AND REFUTED (2026-12-04, supra)
 
-`model/decoder.h:414`:
+An earlier draft of this review claimed `splits_at()` discarding its `pos` argument
+(`model/decoder.h:414`: `int splits_at(int /*pos*/) const { return attn_splits_; }`) was leaving
+1.47× on the table for n=1 decode and the drafter, worth "51.8 → ~68 tok/s". **That was wrong, and
+the A/B refutes it.** Run on supra, `model_qwen38_bench`, gen 64, greedy n=1, both cards, flock per
+run; logs in `/home/tisaak/qwen38-par/splits-ab/`:
 
-```cpp
-int splits_at(int /*pos*/) const { return attn_splits_; }
-```
+| depth | splits | GDN_SPLIT | tok/s | ms/tok | rounds/tok |
+|---|---|---|---|---|---|
+| 117,000 | 23 (wave rule) | off | **49.3** | 20.30 | 352 |
+| 117,000 | 23 (repeat) | off | 49.3 | 20.30 | 352 |
+| 117,000 | 23 (explicit pin) | off | 49.2 | 20.32 | 352 |
+| 117,000 | **70** | off | 48.7 | 20.53 | 352 |
+| 117,000 | **70** (repeat) | off | 48.7 | 20.55 | 352 |
+| 117,000 | 23 | **on** | **51.7** | 19.33 | **256** |
+| 117,000 | 70 | **on** | 51.1 | 19.58 | 256 |
+| 32,768 | 23 | off | 62.6 | 15.97 | 352 |
+| 32,768 | **70** | off | 61.0 | 16.40 | 352 |
+| 8,192 | 23 | off | 67.9 | 14.74 | 352 |
+| 8,192 | **70** | off | 65.4 | 15.28 | 352 |
 
-The parameter is commented out. So the **n=1 decode attention** (`decoder.cu:722`) and the **MTP
-drafter's attention** (`mtp.cu:205`) both receive `attn_splits_`, which `decoder.cu:386-391` sets to
-`min(sm_count_/3, kMaxSplits)` = **23** on a 70-SM card. Only the verify path escalates:
-`decoder.cu:1566` and `:1660` use `use_mma ? attn_splits_deep_ : attn_splits_`, with
-`attn_splits_deep_ = sm_count_` = 70.
+Run-to-run variance is under 0.1% (20.30/20.30, 20.53/20.55), so these deltas are signal.
 
-The kernel-side comment (`batch_attn.cu:1352-1355`) already measured the difference and records that
-the model side never caught up:
+**`QWEN38_SPLITS=70` is slower at every depth, and the loss grows as depth shrinks:** −1.2% @117k,
+−2.6% @32k, −3.7% @8k. That is the signature of combine-pass overhead dominating once there is less
+KV work to partition. The explicit-23 pin reproducing the wave-rule default (49.2 vs 49.3) confirms
+`min(sm_count_/3, kMaxSplits)` = 23 is what ships.
 
-> The splits sweep (**0.912 ms at 70 vs 1.336 at 23**) says the model-side wave rule should follow
-> the SM count once the ids-at-depth gate can run again (A/B via `QWEN38_SPLITS`, then bake into
-> `attn_splits_`).
+**Why the review got it wrong:** the 0.912 ms @70 vs 1.336 ms @23 sweep quoted in
+`batch_attn.cu:1352-1355` was measured on the **n=4 MMA verify** shape — and that path *already*
+receives 70 through `attn_splits_deep_` (`decoder.cu:1566`, `:1660`). Applying an n=4 MMA measurement
+to the n=1 FFMA decode path was the error. The two paths are routed to their own separately-measured
+optima, so `splits_at()` ignoring `pos` is **not a defect** — it is dead parameter, not a bug. The
+lever is closed; do not retry it without a new measurement on the n=1 shape.
 
-**1.47× on the attention term, measured, and not applied to the two hottest decode paths.** At 117k
-that is up to ~3.9 ms of the 5.9 ms depth penalty `[D]` → 51.8 → ~68 tok/s greedy, recovering most of
-the gap to the 74.4 @1k figure — and it also speeds the drafter, which compounds into spec tg.
+**What the depth ladder does establish.** Weights are **11,226 MiB/card** (measured, from the load
+line: `11226 + 11226 MiB arenas, 1861 tensors placed, 23.54 GB crossed, 333 vision skipped`). With
+KV at ~1.52 GB/card @117k and ~0.10 GB/card @8k, the roofline is:
 
-Testable today with **zero code**: `QWEN38_SPLITS=70` pins both `attn_splits_` and
-`attn_splits_deep_` (`decoder.cu:386`). Two things to respect:
+| depth | measured | (weights+KV)/896 GB/s | % of DRAM peak |
+|---|---|---|---|
+| 8,192 | 14.74 ms | 13.25 ms | **90%** |
+| 117,000 | 20.30 ms | 14.83 ms | **73%** |
 
-- The pin escapes the wave cap, and the partial-state buffer is sized by
-  `max(attn_splits_, attn_splits_deep_)` (`decoder.cu:1085`), so VRAM grows with the pin — fine at
-  70, not free at arbitrary values.
-- Split count changes the reduction order, so near-ties can flip. That is why the comment gates the
-  bake-in on an ids-at-depth run. Under D-20261203-01's tolerance gate that is a flip-distance
-  measurement, not a blocker — but it must be measured, and per L-20261204-01 on more than one slice.
+So greedy n=1 decode is at 90% of the DRAM roofline at 8k — essentially done — and 73% at 117k. The
+whole remaining depth prize is **5.5 ms/token, i.e. at most 1.37×**, not the ~1.5× previously
+claimed, and splits do not touch it. It is the deep attention inner loop (per-element q8_0/q4_0
+dequant, band windows, combine) running at ~255 GB/s effective. Finding that needs an ncu profile of
+the n=1 decode attention at depth, not another config sweep.
 
 **Caveat on deep numbers generally:** the ~87 ms verify-round figure in T-20261129-01 was taken under
 `QWEN38_FAKE_DEPTH` uniform-softmax filler, which the gap synthesis says drags alpha 0.82 → 0.58.
-Re-anchor on a real prompt before trusting any deep-row number quoted from that era.
+This A/B is also fake-depth — sound for *timing* a work-partitioning change (the kernels touch the
+same bytes regardless of cache content, and the GDN-split arm's 51.7 lands within 0.2% of the
+real-session 51.8 recorded in `PROGRESS.md`), but **not** valid for spec acceptance, which needs the
+real 116,984-id session.
 
 ---
 
@@ -472,28 +509,68 @@ verified against `model/model_data.h` usage in the sources read and left unchang
 
 ---
 
+## Finding 11 — the tg @117k headlines are also a pinned arm, and the shipped default is below the llama.cpp bar
+
+Finding 1 established that every **pp** headline is the env-pinned `FAST` arm. The 2026-12-04 A/B
+shows the same on the **tg** side. Measured, default config, greedy n=1 @117k: **49.3 tok/s**. With
+`QWEN38_GDN_SPLIT=1`: **51.7 tok/s**. `PROGRESS.md` records greedy @117k as "51.1 → 51.8 tok/s" —
+and Wave 1's entry labels that whole block `QWEN38_GDN_SPLIT=1`. **The recorded 51.8 is the flagged
+arm; the product is 49.3.**
+
+That matters because the bar is 49.90: `PROGRESS.md` and the handover both claim qwen38 tg @117k
+beats llama.cpp's spec-on 49.90 *raw* ("raw greedy 43.4 → 51.2 tok/s (+18%, beats llama.cpp spec-on
+49.90 raw!)"). At the shipped default the comparison inverts — **49.3 vs 49.90 is 1.2% behind**. The
+claim holds only with the env pinned. `spec k=4 125.10 tok/s` is unaffected in kind (spec still wins
+comfortably) but was likewise measured flagged.
+
+Comparability caveat, stated plainly: my numbers are `QWEN38_FAKE_DEPTH` on a pre-rebrand supra tree
+(`ob-38`, built 2026-12-03 23:42), while 51.8 is the real 116,984-id session on head. Two things make
+the comparison fair anyway — greedy decode *timing* does not depend on cache content (the kernels
+touch the same bytes), and my flagged arm (51.7) lands within 0.2% of the recorded real-session
+51.8. The A/B ratio is the finding; the absolute default figure should be re-confirmed on head
+before it goes in front of anyone.
+
+This is the third instance of the same class in this pack (`L-20261202` chunk width, Finding 1 GEMM
+mode, this). The pattern is that **benchmark rows record the best arm and the ledger prose drops the
+pin**, so the reported engine and the shipped engine drift apart silently. `runtime-manifest.json`
+having no qwen38 entry at all is what lets it happen — there is no deploy surface where the intended
+configuration is written down.
+
+**Cheapest structural fix, independent of any ruling:** make the bench and serve paths *print* the
+effective configuration (GEMM mode, GDN split, rounds/token, splits) on startup, and require every
+ledger row to carry it. The bench already prints `splits` and `rounds/token` — which is exactly how
+this was caught. Extending that to `QWEN38_CHUNK_MODE` and `QWEN38_GDN_SPLIT` would have surfaced
+Findings 1 and 11 without any investigation.
+
+---
+
 ## Ranked recommendation
 
 | # | lever | metric | gain | cost | blocker |
 |---|---|---|---|---|---|
 | 1 | Flip `QWEN38_CHUNK_MODE` default → FAST, behind a real-model quality gate | pp | **+30% @117k, +44-54% @8k** `[M]` arms | **port the quality harness first** — qwen38 has no PPL/KL instrument | stale D-20261130-01 → `todo/20261204_qwen38-fast-default-gate.md` |
-| 2 | Flip `QWEN38_GDN_SPLIT` default → on | pp+tg | **+13.1% pp, +10.4% spec tg** `[M]` | one env line + re-anchor battery | owner call, D-20261203-02 |
-| 3 | A/B `QWEN38_SPLITS=70`, then make `splits_at()` honour its depth argument | tg, esp. @depth | **1.47× on the attention term** `[M]` (0.912 vs 1.336 ms); up to ~3.9 ms of the 5.9 ms depth penalty → 51.8 → ~68 tok/s greedy `[D]`, plus a faster drafter | zero code to test; bake-in is a one-line rule | ids-at-depth flip measurement (reduction order changes) |
-| 4 | Sweep k in serving (thread `QWEN38_MTP_CHAIN` into `generator.cpp`) | tg | ~+20% `[D]` at k=6 | ~1 h | none |
-| 5 | Attribute the 9.3 ms spec-round gap; A/B `vec16<1,4>` vs `<N,2>` gemv arms | tg | up to +30% if gemv-bound `[D]` | bench only | none |
-| 6 | Close the driven-vs-tile GEMM gap: A-resident staging (one `stage_a` per layer input, not per projection) | pp | **+40-70%** `[M]` portfolio P1 estimate; the 117k profile shows ~10 TF/s driven vs 48-63 tile | funded kernel project | none |
-| 7 | Add a `vh=48` timing arm to the GDN bench, then chunkwise-parallel GDN scan | pp | ~+15-24% `[D]` at 8k; less at depth | ~10-line bench change, then real kernel work | occupancy-vs-dependency must be settled first |
-| 8 | `kChunkRows` / `GDN_CHUNK_MAX` 512 → 1024 | pp | ~+7% `[D]` (halves rounds + per-chunk overhead) | +~216 MB/card scratch `[D]` from `ChunkActs` | tight at 262,144 ctx; the qwen35moe sibling hit a GEMM `invalid argument` at M=1024, so the cap may be a kernel limit, not VRAM |
-| 9 | Fuse `axpy`+`rms_norm` into `round_chunk_pair` | pp | ~1.2% `[D]`, −192 launches per 8k prompt | small | none |
-| — | ~~MMA verify attention at depth~~ | — | **already landed, default ON since 2026-12-01** (0.652-0.774× of pair at every depth). T-20261129-01 is stale at 🔴 | — | Finding 8 |
-| — | ~~NVFP4 for the FP8 attention/GDN planes~~ | ~~tg~~ | retracted | — | `wontdo/20261204_nvfp4-attention-gdn-planes.md` |
+| 2 | Flip `QWEN38_GDN_SPLIT` default → on | pp+tg | **+4.9% greedy tg @117k** `[M]` 2026-12-04 (49.3→51.7, rounds 352→256); **+13.1% pp, +10.4% spec tg** `[M]` earlier | one env line + re-anchor battery | owner call, D-20261203-02 |
+| 3 | Sweep k in serving (thread `QWEN38_MTP_CHAIN` into `generator.cpp`) | tg | ~+20% `[D]` at k=6 | ~1 h | none |
+| 4 | Attribute the 9.3 ms spec-round gap; A/B `vec16<1,4>` vs `<N,2>` gemv arms; check the three in-loop `cudaDeviceSynchronize` calls | tg | up to +30% if gemv- or sync-bound `[D]` | bench + nsys | none |
+| 5 | Close the driven-vs-tile GEMM gap: A-resident staging (one `stage_a` per layer input, not per projection) | pp | **+40-70%** `[M]` portfolio P1 estimate; the 117k profile shows ~10 TF/s driven vs 48-63 tile | funded kernel project | re-take the profile at head first |
+| 6 | Add a `vh=48` timing arm to the GDN bench, then chunkwise-parallel GDN scan | pp | ~+15-24% `[D]` at 8k; less at depth | ~10-line bench change, then real kernel work | occupancy-vs-dependency must be settled first |
+| 7 | `kChunkRows` / `GDN_CHUNK_MAX` 512 → 1024 | pp | ~+7% `[D]` (halves rounds + per-chunk overhead) | +~216 MB/card scratch `[D]` from `ChunkActs` | tight at 262,144 ctx; the qwen35moe sibling hit a GEMM `invalid argument` at M=1024, so the cap may be a kernel limit, not VRAM |
+| 8 | Fuse `axpy`+`rms_norm` into `round_chunk_pair` | pp | ~1.2% `[D]`, −192 launches per 8k prompt | small | none |
+| 9 | Print the effective config (GEMM mode, GDN split, rounds/token, splits) at startup in bench and serve | correctness of the record | prevents the next Finding 1 / Finding 11 | small | none |
+| — | ~~`QWEN38_SPLITS=70` / depth-aware `splits_at()`~~ | ~~tg~~ | **MEASURED AND REFUTED 2026-12-04**: slower at every depth (−1.2% @117k, −2.6% @32k, −3.7% @8k), <0.1% run variance. The 1.47× it was based on is an n=4 MMA-verify measurement, and that path already gets 70. `splits_at()` ignoring `pos` is dead parameter, not a bug | — | Finding 8 |
+| — | ~~MMA verify attention at depth~~ | — | **already landed, default ON since 2026-12-01** (0.652-0.774× of pair at every depth). T-20261129-01 was stale at 🔴 | — | Finding 8 |
+| — | ~~NVFP4 for the FP8 attention/GDN planes~~ | ~~tg~~ | retracted — softmax amplification + GDN error accumulation | — | `wontdo/20261204_nvfp4-attention-gdn-planes.md` |
 
 Sequencing note: 1 and 2 are both default flips gated on rulings, and **2 changes the placement**,
 so a flip of 2 invalidates the anchor rows for 1. Run 1's quality gate at the split setting that
 will ship, not at today's default, or the gate is measuring a configuration nobody will run.
 
-Cheap-first ordering if only one thing gets done this week: **3, then 4, then 5** — all three are
-measurement before engineering. 3 is a single env pin against an already-measured 1.47× kernel win
-that the model side never adopted; 4 is an env thread-through plus a sweep; 5 tells us whether the 33%
-spec gap is a kernel or a bookkeeping cost before anyone writes a kernel. None of the three needs a
-ruling, and none needs the quality harness that lever 1 is waiting on.
+Cheap-first ordering if only one thing gets done this week: **3, then 4** — both are measurement,
+neither needs a ruling, and neither needs the quality harness that lever 1 is waiting on. Lever 9 is
+cheaper still and is the one that stops this class of finding recurring.
+
+**Ceiling check, so nobody over-plans:** greedy n=1 decode is at 90% of the DRAM roofline at 8k and
+73% at 117k (Finding 6/8, from the measured 11,226 MiB/card arena). The entire remaining
+single-token decode prize at depth is **1.37×**, and at 8k it is ~1.1×. Real tg growth has to come
+from amortization — spec depth (lever 3) and the spec-round gap (lever 4) — not from a faster n=1
+step.

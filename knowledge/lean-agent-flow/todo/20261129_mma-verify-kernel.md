@@ -1,9 +1,9 @@
 ---
 id: T-20261129-01
 date: 2026-11-29
-status: parked
-trigger: The MMA port landed 2026-12-01; what is left is the splits depth rule, which unparks when an
-  ids-at-depth flip measurement can run (see the 2026-12-04 annotation).
+status: closed
+trigger: Closed 2026-12-04 — MMA port landed 2026-12-01, and the remaining splits hypothesis was
+  refuted by measurement (see the Result section). Reopen only with a new n=1-shape measurement.
 areas: [gpu, qwen38, spec-decode]
 question: How to cut the verify attention's arithmetic term so 258k spec passes llama.cpp's 79-82?
 ---
@@ -122,3 +122,34 @@ D-20261203-01 that is a flip-distance/flip-rate measurement rather than a hard b
 L-20261204-01 it must cover more than one slice. Also note the partial-state buffer is sized by
 `max(attn_splits_, attn_splits_deep_)` (`decoder.cu:1085`) and a `QWEN38_SPLITS` pin escapes the wave
 cap, so VRAM grows with the pin.
+
+## Result 2026-12-04 — the splits remainder is REFUTED, row closed
+
+A/B run on supra, `model_qwen38_bench`, gen 64, greedy n=1, flock per run, 11 runs, logs in
+`/home/tisaak/qwen38-par/splits-ab/`. Run-to-run variance <0.1% (20.30/20.30 ms, 20.53/20.55 ms).
+
+| depth | splits 23 (wave rule) | splits 70 | delta |
+|---|---|---|---|
+| 117,000 | 49.3 tok/s (20.30 ms) | 48.7 (20.53) | **−1.2%** |
+| 32,768 | 62.6 (15.97) | 61.0 (16.40) | **−2.6%** |
+| 8,192 | 67.9 (14.74) | 65.4 (15.28) | **−3.7%** |
+
+70 is slower at every depth and the loss grows as depth shrinks — the signature of combine-pass
+overhead dominating once there is less KV work to partition. An explicit `QWEN38_SPLITS=23` pin
+reproduced the wave-rule default (49.2 vs 49.3), confirming `min(sm_count_/3, kMaxSplits)` = 23 is
+what ships.
+
+The hypothesis in the annotation above was wrong because it transferred an **n=4 MMA verify**
+measurement (0.912 vs 1.336 ms) to the **n=1 FFMA decode** path — and the verify path already
+receives 70 through `attn_splits_deep_`. `splits_at()` discarding `pos` is therefore a dead
+parameter, not a defect: both paths already sit at their separately-measured optima. **Do not retry
+this without a new measurement on the n=1 shape.** See L-20261204-05.
+
+Same run, positive result: `QWEN38_GDN_SPLIT=1` gives **51.7 tok/s @117k vs 49.3 default (+4.9%)**,
+rounds/token **352 → 256** exactly as `decoder.h:441-444` says (retiring the "384→288" in
+`todo/20261203_gdn-split-ship-bar.md`). In-situ round cost ≈ 10 µs inside a captured graph
+(0.97 ms / 96 rounds), not the 22.3 µs the standalone `bench_exchange` reports — the graph amortizes
+the launch. Also measured: weights are **11,226 MiB/card** (`23.54 GB crossed, 1861 tensors,
+333 vision skipped`), putting greedy decode at **90% of the DRAM roofline @8k** and 73% @117k, so the
+whole remaining depth prize is 1.37× and no config knob reaches it. Details in
+`reviews/20261204_qwen38-pp-tg-headroom.md` Findings 6, 8, 11; host guidance in `/BUILD.md`.
