@@ -1,0 +1,261 @@
+# DET2 — real-model cross-instance nondeterminism: static pass + probe plan
+
+Follow-on to `20261204_decode-nondeterminism-fix.md` (RC1 closed). Investigated 2026-12-04 on
+`main` at `6ea56c5`, static-first (no engine edits), plus four GPU runs of the existing
+`model_ep_spec` canary in a locally free window (2× 36-SM cards, ~13.5/15.7 GB). All
+claims are file:line, measured receipts (§3), or `[INFERENCE]`.
+
+## 0. Headline
+
+FIX-A/B/C closed the synthetic surfaces, but the real-checkpoint two-device plain arm is
+confirmed unstable **beyond the reach of `CUDA_LAUNCH_BLOCKING` and beyond the reach of the
+per-process algo cache**: two fresh plain generators in one process diverge from token 2, AND
+two *identical fresh processes* diverge from each other at the same point, AND the divergence
+pattern itself changes run to run (r1 vs r1b vs r1c, §3). The token streams collapse into
+fixed-point attractors (`197001 197001 …`, `68051 × 15`) — the defect report's §3.2
+"index/ring-state hazard, not floating-point" signature — so the mechanism corrupts
+**state positions/cache rows**, not just 1-ULP logit jitter.
+
+What survives from the suspect list after reading + measuring:
+
+- **H1 (top)**: a schedule-dependent ordering hole in the captured two-device step path that
+  API-level launch blocking cannot close (graph child-node concurrency, CUDA-graph
+  programmatic-edge semantics with PDL launches, or copy-engine overlap). Real-model-only
+  because the synthetic canary never opens a second device (no hop child graphs) — file:line
+  anchors in §2.1.
+- **H2**: uninitialized/stale-value reads in the second-device planes (dirty `cudaMalloc`
+  reuse across generator instances). Every plane I fully audited is guarded; initcheck was
+  attempted but the sanitizer shadow OOMed the 16 GB cards (§3.4) — unresolved, needs a
+  bigger window (P4).
+- **H3**: per-process cuBLASLt heuristic drift — explains cross-process movement ONLY
+  (cache is process-static, `prefill/gemm.cpp:36-56`), not the in-process plain-vs-plain fail.
+- **H4 (refuted as the surface, confirmed as hygiene)**: the CS probe anomaly is a red
+  herring; and the ep_spec spec arm is additionally confounded by an **unseeded RNG** (§2.5).
+
+## 1. What the failing configuration actually is (bounds the search)
+
+`native/tests/model/test_ep_spec.cpp:56-67`: `max_ctx=4096`, `dense_fp8=true`, `kv_fp8=true`,
+`second_gpu` set, residency split[19..23]=0 (whole layers remote). **`kv_split` is false**
+(`generator.h:184`) — so `Decoder::kv_split_` is off (decoder.cpp:99) and the device-1
+`full_attn_split` child (packet→shard_attn, the PSS-after-memcpy case I first suspected,
+`attn.cu:415` reads `p.pos` before `griddepcontrol.wait` at `:533`, `launch_config` always sets
+`programmaticStreamSerializationAllowed=1` at `attn.cu:1347-1348`, `decoder.cpp:776-777`)
+**does not run in the failing test.** It remains a live surface for the serving profile
+(`--kv-split`, the commit-message pp rows) — P9.
+
+Prompt = 39-40 tokens, one chunk (`prefill_chunk=3072`, T<64): `gemm.cpp:183` `run_fp8` is
+never called; prefill GEMMs are the BF16 `Gemm::run` shapes (M=40) — still per-process
+heuristic queries (`prefill/gemm.cpp:128`) sharing the static cache. `nvfp4_moe_prefill()`
+(prefill.cpp:127-133, default ON, T≥32) and the whole-layer `expert_hop` (prefill.cpp:965-1002
+eager events; decode decoder.cpp:572-618 kStep child graph) DO run. Plain arm: no `Drafter`,
+no `Bf16Gemm` (generator.cpp:75-79) → `draft/gemm.cpp:54`'s per-instance plan cache is
+**not touched by the failing line** — it only affects spec arms (§2.4).
+
+Static audits that came back clean (so probes must target what is left):
+
+- fork/join wiring: `fork_child` parents the child on the live capture frontier
+  (decoder.cpp:228-236), `join_child` adds it to the frontier (`:612`, `:695-699`,
+  `:838-843`) — packet/staging rewrites order after the child's reads, both in-graph and
+  across replays (whole-graph stream barrier).
+- prefill split-hop pinned `work` ring: the next visit's D2H (`hop_copy_stream_`) transitively
+  waits the previous visit's device-1 work-list H2D through `hop_work_ready_ → hop_part_ →
+  combine_add → mix(N+1) → hop_ready_(N+1)` (prefill.cpp:1003-1086) — no gap found.
+- prefill `moe_route` cursor atomics are intra-CTA and the combine re-reads slots by fixed
+  (t, k) index, so slot permutation cannot reorder FP adds (kernels/prefill/moe.cu:63-92,
+  100-119).
+- decode workspace: every CS slot's partial is published by its own block before the cluster
+  barrier even for zero-key blocks (attn.cu:826-843 M=1, ~:1035-1050 M>1; combine reads
+  `g*CS + q` q∈[0,CS) `:1146-1157`); the int counter is only used at M>1 && sliding
+  (`:1142-1148`) — plain M=1 never touches it.
+- load-time numerics: `to_fp8`/`fp8_rows_kernel` (weights.cpp:247-251, gemv.cu:403) and host
+  factor math (weights.cpp:418-429) are fixed-order; `cudaMalloc` gives ≥256 B alignment so
+  per-instance addresses cannot differ in alignment (§2 suspect 2 alignment variant — refuted).
+- greedy sampling does not consume the RNG: `sample()` returns `argmax` for `temperature ≤ 0`
+  before any `rng` use (head.cu:844-853, :811-819) — the unseeded `rng.seed` at
+  generator.cpp:148-149 cannot move plain ids (it does move the spec arm:
+  `drafter_->set_seed(rng.seed)` :172).
+
+## 2. Ranked causes
+
+### H1 — ordering hole in the captured two-device step (graph/PDL/copy-engine class)
+Evidence:
+- In-process cross-instance FAIL *and* identical-process streams differ (r1 vs r1b vs r1c,
+  §3) → schedule-dependent, not allocator-history-dependent.
+- `CUDA_LAUNCH_BLOCKING=1` does not fix it (§3.2) — rules out nothing on GPU side: graph
+  replay is one API call whose child-node concurrency and programmatic edges are untouched by
+  launch blocking, and copy engines on `hop_stream_`/`hop_copy_stream_` stay async.
+- Both decode arms are red: KS=1 cluster path (r0/r1) and KS=2 flat grid+reduce (r4) → the
+  hazard is not inside the cluster barrier/DSMEM machinery.
+- Synthetic single-device fresh-instance/process canaries are green ⇒ the mechanism lives in
+  code the synthetic never runs: the second-device child graphs in the step
+  (`decoder.cpp:572-618`, instantiated `runtime.cpp:235-290`, `capture_child`
+  `decoder.cpp:213-227`) or the prefill hop with T=40.
+- State-collapse attractors (§3 receipts) fit *stale position/cache-row reads*, exactly the
+  class the attn kernel's documented contract enables when a precondition is wrong:
+  `pos`/`kpos`/cache rows `< p0` are read **before** `griddepcontrol.wait`
+  (attn.cu:33-44 comment, `:415`, wait at `:533`) on the strength of "writers ran ≥2 kernels
+  back", which the plan's §3.6 induction proved only for the pure kernel chain. Two gaps the
+  induction never covered: (a) programmatic edges when a PSS launch is captured **into a
+  graph** (child-node join edges, `decoder.cpp:228-237` + `:611-613`), (b) PSS launches whose
+  predecessor is a `cudaMemcpy2DAsync` D2D/H2D node (device-0: the post-hop `attn_out`/conv
+  restore copies `decoder.cpp:859-866` precede `proj_conv`, which loads its inputs
+  **before its wait**: `gemv.cu:181`). `[INFERENCE]` — that specific adjacency reads
+  `b.attn_out` after `proj_conv`'s wait? (it reads activations after the wait, `cluster.cuh:28-30`)
+  — the open question is whether graph-captured programmatic edges honor predecessor
+  completion identically to stream mode. P2/P3 resolve in minutes of GPU time.
+- Secondary H1 anchor (serving profile only, NOT the failing test): device-1 `shard_attn`
+  runs a PSS launch whose whole input packet was just written by H2D memcpys
+  (`decoder.cpp:773-857`), including the 8-byte `pos` the kernel reads pre-wait
+  (`attn.cu:415`). Same patch (P3) tests both.
+
+### H2 — uninitialized/stale-content reads in second-device planes (dirty cudaMalloc reuse)
+Evidence: the generator blocks destroy before the next construct (`test_ep_spec.cpp:96-113`),
+so instance N+1's planes alias instance N's dirty bytes (`core/arena.cu:92-115` raw
+`cudaMalloc`, no zeroing; `MappedHostBuffer` is zero-filled `host_memory.cpp:129` — host side
+clean). My audit found full write-before-read for every device-1 plane
+(`decoder.cpp:109-115` + `fill(0)` `:123`; hop planes rewritten per visit `:599-605`),
+so H2 survives only where the audit is incomplete — initcheck on the real binary was
+**attempted and blocked by sanitizer shadow OOM** (§3.4). P4 settles it.
+
+### H3 — per-process cuBLASLt heuristic drift (cross-process component only)
+`prefill/gemm.cpp:36-56` pins the choice *within* a process; each fresh process re-queries
+`results[0]` (`:128`, `:183`). If co-tenant load changes the library's ranking (clocks/SM
+availability under MPS-style contention), prefill bits differ across processes → different
+greedy trajectory from the first decoded token while the confident prompt keeps token 1
+(`test_ep_spec.cpp:31-33` says the prompt was chosen argmax-robust). Cannot explain the
+in-process plain-vs-plain fail. P5 dumps algo IDs across processes — zero-risk, log-only
+(`CUBLASLT_LOG_LEVEL=2`).
+
+### H4 — per-instance `draft::Bf16Gemm` plans (`draft/gemm.cpp:19`, `:36-65`: per-object
+`plans_`, per-object handle + workspace, no reduction-mask pin, `:44-54` vs
+`prefill/gemm.cpp:131-137`) — real per-instance surface, **spec arms only**; FIX-A's own
+hunk-sketch (plan §4) named `draft/gemm.cpp plan(...)` for the same static cache but it did
+not land. Not the failing line's cause; fold into the PR that touches spec.
+
+### H5 (refuted) — the OBLINFER_ATTN_CS anomaly
+`attn_cluster_size()` caches per device, static-once (`attn.cu:1389-1406`); on these 36-SM
+cards `probe_cluster_size()` returns 8 (`:1355-1357` documents 16-block rejection), so
+`OBLINFER_ATTN_CS=8` **is the default** and cannot move token 1 relative to it — the observed
+move was the H1/H3-class run-to-run instability (r0 vs r4 shows exactly that: token 1 stable,
+everything after unstable). `=16` aborts because the env override skips the capability guard
+(`:1359-1362` returns 16 unconditionally → invalid cluster size at `:1601` → `CUDA_CHECK`
+throw) — hygiene: clamp the env to the probed maximum. The "Same numbers either way" comment
+(`:1354-1355`) is true only in the accuracy sense: CS changes which keys each block groups
+into its online softmax partial (`:1146-1157` combine over CS slots), so CS-8 vs CS-16 streams
+are **not bitwise equal** — the cross-rig hash caveat in the FIX commit is load-bearing.
+
+### H6 (refuted) — per-generator load/allocation order affecting VALUES
+Alignment-identical allocations (`cudaMalloc` ≥ 256 B, fixed intra-buffer offsets), fixed-order
+quantization, host-side factor math, memoized pointer tables per Decoder
+(`decoder.cpp:198-206`). No mechanism found that makes an allocation order change a *value*
+without an H2-class hole.
+
+## 3. Measured receipts (this session; 2× 36-SM cards, llama-swap unloaded, `native/build-det`
+binaries @ `6ea56c5` — binary predates the in-flight `attn.cu` edits; profile line: "device 1
+(15751 MiB free) + second_gpu 0 (13585 MiB free)")
+
+1. **r0 baseline** (`OBLINFER_RESIDENCY_TEST=1 ./model_ep_spec`, /tmp/det2-r0b.log):
+   `plain: 165179 197 149860 …` vs `plain2: 165179 196993 152020 …` — FAIL from token 2;
+   spec `165179 71082 …`; positions-equal 1/16. Reproduces the commit's residual exactly.
+2. **r1/r1b/r1c** (`CUDA_LAUNCH_BLOCKING=1`, ×3 fresh processes): plain-vs-plain FAILs every
+   run; the three processes disagree with each other (plain: `…197 220 68020` / `…166415
+   68586 324` / `…220 197017 220`); plain2 collapses to `197001`-cycles in r1/r1b.
+   ⇒ survives launch blocking; ⇒ cross-process nondeterminism; ⇒ state-index signature.
+3. **r4** (`OBLINFER_ATTN_KS=2`): FAILs, spec arm constant-loops (`68051 ×15`); plain streams
+   match neither r0 nor r1. ⇒ KS=1 cluster path is not the only arm affected.
+4. **r2 initcheck** (`compute-sanitizer --tool initcheck`): the test skipped with
+   "no VRAM … cudaMalloc failed … device=1 bytes=150994944" — sanitizer shadow + 16.5 GB
+   model exceeds the 16 GB pair. ERROR SUMMARY 0 (nothing was inspected). initcheck on the
+   real model needs ≥ ~24 GB free per card (P4).
+5. No remote run: the 70-SM pair held ~2.6 GB free/card behind the per-run lock
+   (verified, not fought).
+
+## 4. Probe plan (falsifiable, ordered by information/cost)
+
+All GPU commands assume the two-GPU profile picks itself; add
+`OBLINFER_TEST_DEV/OBLINFER_TEST_DEV2` pins for cross-run comparability. Local window is
+transient (the serving stack reloads its models within seconds of an unload); remote runs go
+through `/tmp/gpu-run.sh` **per binary invocation**, never around a script. Build dirs: use a
+fresh `native/build-det2` — do NOT rebuild `build-det` (another agent's in-flight `attn.cu`).
+
+**P1 — intra-instance repeat (race vs content). Test-side only, ~15 min GPU.**
+Copy `test_ep_spec.cpp` → `test_det2_probe.cpp`: construct ONE plain generator, generate 16
+twice (each `generate()` on the same prompt takes the `Reuse::None` path, generator.cpp:325+),
+plus a second fresh generator; print all three streams; register as `model_det2_probe`.
+- run2 ≠ run1 (same generator) ⇒ live schedule race (H1) — content can be eliminated.
+- run1 = run2 but fresh ≠ first ⇒ H2 content contamination (or the reuse machinery
+  diverges — cross-check against `model_reuse`'s equalities).
+
+**P2 — eager fallback (graph-specific vs ordering-class in general). Engine probe patch,
+2 lines, scratch tree.**
+`runtime.cpp:262` → `decoder_->decode(b, pos(), history, stream_, Decoder::Capture::kNone)`
+(disable the kStep graph while keeping the hop event pairs; `run_step` then falls to
+`run_step_eager`). Rerun P1's binary + `model_ep_spec`'s plain blocks ×3 processes.
+- green under eager, red under graph ⇒ the hole is graph-edge/child-node/programmatic-edge
+  capture semantics (H1a) — take the receipts + this diff to NVIDIA repro or avoid graphs for
+  two-device steps as a hotfix.
+- still red ⇒ ordering is wrong in the eager event protocol too (H1b) or content (H2) —
+  go P3/P4.
+
+**P3 — PDL off. Engine probe patch, 3 lines, scratch tree.**
+`attn.cu:1348` `…Allowed = 0;`, plus `OBLINFER_DENSE_PDL=0` short-circuit at the `launch_ex`
+/`pdl_launch` call sites (or flip the literal), rebuild, rerun P1 ×3.
+- green ⇒ programmatic edges (kernel→kernel and memcpy→kernel) are the mechanism; the
+  `attn.cu:33-44` pre-wait-read contract is unsound under graph capture and/or with memcpy
+  predecessors — fix = move `pos`/`kpos` reads after the wait on device-1 launches, or drop
+  PSS for split/child launches (cost: ~µs per visit, measure).
+- red ⇒ back to P2/P4.
+
+**P4 — sanitizer window (content, final arbiter). Needs ~24 GB free per GPU** (bigger cards,
+or idle both cards with the serving stack stopped — coordinate with the owner; NEVER kill it).
+`OBLINFER_RESIDENCY_TEST=1 compute-sanitizer --tool initcheck ./model_ep_spec` and
+`--tool memcheck`; a run that only must survive is the two-plain-generator half.
+- any `Uninitialized __global__ memory read of size …` names device+allocation → the §1
+  table reopens with a named buffer (the design doc's §5.2 spirit); 0 errors + P1 intra-stable
+  ⇒ H2 dead, H1 confirmed class.
+
+**P5 — cuBLASLt algo receipt (cross-process component). Zero-risk, log-only.**
+`CUBLASLT_LOG_LEVEL=2 CUBLASLT_LOG_FILE=/tmp/lt.$i.log OBLINFER_RESIDENCY_TEST=1
+./model_ep_spec` ×4 fresh processes (idle cards, then ×4 with a co-tenant decoder on the
+other card). Diff the per-shape `algo=` / config-ids from the heuristic lines for the M=40
+BF16 shapes.
+- ids differ across processes ⇒ H3 real — the fix is a checked-in pinned-algo table (plan §4
+  item 3, already designed), not just a process cache.
+
+**P6 — contention matrix.** Run P1's binary ×2 with (a) both cards quiet, (b) a bandwidth hog
+on the *second* card (e.g. `model_runtime` synthetic on the other device), (c) the same on the
+primary. Divergence rate vs load quantifies the schedule-sensitivity and can make a PDL/graph
+race fire on demand (also feeds P3/P4 interpretation).
+
+**P7 — arm matrix on the real model (cheap, env-only, each ×2 processes, one command each):**
+`OBLINFER_ATTN_KS=1|2` (done: both red), `OBLINFER_PREFILL_ATTN_BR=160` (Pr-2 ladder — expect
+different-but-self-stable streams: opt-in arm), `OBLINFER_HOP_RETURN=f32|exact` +
+`OBLINFER_HOP_COMPACT=0` + `OBLINFER_DEC_HOP_EXACT=1` (hop return paths — note these only
+bite on 64/64 splits, i.e. the reuse/serving profile: run `model_reuse` alongside),
+`OBLINFER_PREFILL_NVFP4_MOE=0`, `OBLINFER_PREFILL_FP8_DENSE=0` (no-op at T=40 — control).
+Any arm that goes stably green across processes isolates the subsystem.
+
+**P8 — spec-line deconfounding (test-side). ~0 GPU extra.**
+In `test_det2_probe.cpp` (and later ep_spec) set `greedy.seed = 7`: the spec arm currently
+re-seeds from `std::random_device` per generate (generator.cpp:148-149 → :172
+`drafter_->set_seed(rng.seed)`), so "spec vs plain" and "positions equal" rows are seed noise,
+NOT evidence of an engine defect. r1/r1b/r1c spec streams differing is fully explained.
+
+**P9 — serving-profile kv-split race (H1 anchor (b)).** On a window with ≥2×16 GB free:
+bench `--kv-split --second-gpu` twice per config; compare P3 (PDL-off) builds vs stock.
+The `packet_h2d → shard_attn` memcpy-predecessor/PSS adjacency (`decoder.cpp:773-857`,
+`attn.cu:415/:533/:1347-1348`) is a concrete, named, *untested* hazard even if the failing
+test (kv_split=false) doesn't exercise it.
+
+**Follow-up fixes this plan licenses once localized** (not mine to write): static-cache mirror
+in `draft/gemm.cpp` (H4); clamp `OBLINFER_ATTN_CS` to the probed capability (H5); move
+`pos`/`kpos` staging reads after the wait or drop PSS for child launches (H1); pinned-algo
+table (H3); seed the canary's spec arm (H4/test).
+
+## 5. What ran vs designed
+
+Ran (local, quiet window): r0 baseline (red, reproduces), CUDA_LAUNCH_BLOCKING ×3
+(red, cross-process unstable — the session's key result), `OBLINFER_ATTN_KS=2` (red),
+initcheck attempt (skip: sanitizer OOM), remote rig inspected (locked out by serving memory —
+not queued). Designed-only: P1–P9 (P1/P5/P6/P7/P8 need ≤ the existing binaries + test-side
+files and one normal two-GPU window; P2/P3 one scratch build; P4 needs the big card).
