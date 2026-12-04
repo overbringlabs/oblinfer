@@ -56,12 +56,23 @@ struct TensorSize {
 
 enum class SplitAxis : std::uint8_t { Replicated, Output, Input, OutputHead };
 
-// QWEN38_GDN_SPLIT=1 (plans/20261202_gdn-head-split.md): one reader for uploader AND decoder — the
-// placement and the body math MUST agree or the model computes garbage, so the flag lives here.
+// GDN head split (plans/20261202_gdn-head-split.md, D-20261204-03): one reader for uploader AND
+// decoder — the placement and the body math MUST agree or the model computes garbage, so the flag
+// lives here and is read exactly once per process.
+//
+// DEFAULT ON since 2026-12-04 (Isaak). Per-card GDN head halves delete the linear layers' wide qkvz
+// reduce, taking the exchange from 176 to 128 logical rounds/token (kRoundsPerToken ->
+// kRoundsPerTokenSplit, decoder.h) — measured +4.9% greedy tg @117k (49.3 -> 51.7 tok/s) and +13.1%
+// pp. QWEN38_GDN_SPLIT=0 opts out, for A/B and as the escape hatch.
+//
+// Accepted cost: the two deep spec near-tie slots re-roll (mid-60k L+35 margin 0.003, ses-117k L+5
+// margin 0.12) — the exposure D-20261203-02 quantified and held opt-in for. Isaak accepted it, which
+// is that ruling's own reopen trigger, and the tolerance gate (D-20261203-01) permits near-tie flips.
+// Greedy/plain streams are bitwise-equal across both configs at every measured window.
 inline bool gdn_split_enabled() {
   static const bool on = [] {
     const char* e = std::getenv("QWEN38_GDN_SPLIT");
-    return e && e[0] == '1';
+    return !(e && e[0] == '0');
   }();
   return on;
 }

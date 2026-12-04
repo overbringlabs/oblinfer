@@ -150,7 +150,7 @@ this pack a broken shipped path once already.
 | Env | Shipped default | Effect |
 |---|---|---|
 | `QWEN38_CHUNK_MODE` | **F16** (mode 1: W4A16 + W8A16) | `FFMA` / `FP4` / `FP8` / `FAST`. `FAST` = NVFP4 tensor-core MLP + FP8 QMMA on GDN/Attn, and is what every pp figure in the ledgers was measured with — it is **not** the default. |
-| `QWEN38_GDN_SPLIT` | **off** | `1` = per-card GDN head halves; 176 → 128 logical exchange rounds/token. Changes the placement, so it must be identical at load and at run. |
+| `QWEN38_GDN_SPLIT` | **on** | `0` opts out. Per-card GDN head halves; 176 → 128 logical exchange rounds/token, measured +4.9% greedy tg @117k and +13.1% pp. Default ON since 2026-12-04 (D-20261204-03). Changes the placement, so it must be identical at load and at run — one reader, `placement.h`, serves both. |
 | `QWEN38_PREFILL_CHUNK` | **512** (`kChunkRows`) | pins the ingest width 8..512; 8 is the legacy bisection hatch. |
 | `QWEN38_GDN_WY` | **on for n ≥ 128** | `0` opts out of the chunkwise WY tensor-core scan; `1` forces it from n ≥ 32. |
 | `QWEN38_BATCH_GRAPH` | **on** | `0` runs `step_batch` eager. Implicitly off under `QWEN38_STEP_TRACE` / `QWEN38_NOCOLL`. |

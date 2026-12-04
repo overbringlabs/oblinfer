@@ -201,7 +201,7 @@ The ones that matter for performance, with measurements:
 | Flag | Default | Recommendation | Evidence |
 |---|---|---|---|
 | `QWEN38_SPLITS` | unset → 23 (supra) / 12 (turbo) | **leave unset.** 70 is slower at every depth: −1.2% @117k, −2.6% @32k, −3.7% @8k | 2026-12-04 A/B, 11 runs, <0.1% run-to-run variance |
-| `QWEN38_GDN_SPLIT` | off | `1` — **+4.9% tg @117k** (49.3→51.7), rounds/token 352→256. Changes the placement, so it must be identical at load and run. Default flip is an owner call (D-20261203-02) | measured |
+| `QWEN38_GDN_SPLIT` | **on** (since 2026-12-04) | leave on. `0` is the A/B / escape hatch. **+4.9% greedy tg @117k** (49.3→51.7), rounds/token 352→256; **+13.1% pp**. Changes the placement, so it must be identical at load and at run — one reader in `placement.h` serves both. Flipped by owner ruling D-20261204-03, superseding D-20261203-02 | measured 2026-12-04 |
 | `QWEN38_CHUNK_MODE` | **F16** | `FAST` is ~1.3-1.5× pp and is what every pp number in the ledgers was measured with — but it is **not** the shipped default, and the flip is gated on a real-model PPL/KL gate that qwen38 does not yet have a harness for (T-20261204-04) | measured arms; gate missing |
 | `QWEN38_MMA_OFF` | off (MMA verify ON) | leave off. MMA verify is default for n∈[3,4] at depth ≥16384, 0.652-0.774× of the pair shape at every depth | `batch_attn.cu:1356-1366` |
 | `QWEN38_VERIFY_SHAPES` | off | leave off — it breaks width-bitwise identity across verify widths | `batch_attn.cu:1340-1346` |
