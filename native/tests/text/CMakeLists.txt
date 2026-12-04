@@ -10,4 +10,6 @@ oblinfer_add_test(NAME text_render_cache SOURCES test_render_cache.cpp LIBS obli
 set(OBLINFER_TRACE_DIRS "" CACHE STRING "Directories of captured chat requests for text_traces (;-separated)")
 oblinfer_add_test(NAME text_traces SOURCES trace_render.cpp LIBS oblinfer_text ARGS ${OBLINFER_TRACE_DIRS} TIMEOUT 600)
 
+# Plain-mode (Qwen-family) tool calls: synthetic model dir, no Qwen checkpoint needed.
+oblinfer_add_test(NAME text_tool_plain SOURCES test_tool_plain.cpp LIBS oblinfer_text TIMEOUT 300)
 oblinfer_add_test(NAME text_qwen38_tokenizer SOURCES test_qwen38_tokenizer.cpp LIBS oblinfer_text TIMEOUT 300)

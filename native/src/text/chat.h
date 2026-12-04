@@ -80,7 +80,10 @@ struct Delta {
 };
 
 struct ToolCall {
-  std::string id, name, arguments;  // arguments: JSON object text; a call the model left without one is dropped
+  std::string id, name, arguments;  // arguments: object text when the body was parsed whole; a call the model
+                                    // left without a name or an object `arguments` is dropped. A body that
+                                    // matched the canonical prefix streams its arguments as they arrive, so a
+                                    // malformed tail is passed through (finish_reason "tool_calls").
   bool operator==(const ToolCall&) const = default;
 };
 
@@ -127,6 +130,7 @@ class StreamParser {
     std::optional<std::string> name;
     std::optional<std::size_t> args_start;
     std::string emitted;
+    bool arguments_key = false;  // body key is "arguments" (Qwen), not "args" (Inkling)
   };
 
   StreamParser(std::shared_ptr<const detail::FormatData> fmt, std::vector<std::string> stop,

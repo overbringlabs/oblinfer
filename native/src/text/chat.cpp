@@ -42,6 +42,8 @@ struct FormatData {
   int32_t content_text = -1, end_message = -1, end_sampling = -1, endoftext = -1;
   std::unordered_set<int32_t> stop_ids;
   std::unordered_map<int32_t, int> content_kind;  // tag id -> StreamParser kind (1 thinking, 2 text, 3 tool json)
+  int32_t tool_call_close = -1;  // plain mode only: the tag that ends a tool-call body
+  bool tool_args_key = false;    // plain mode: the body's argument key is "arguments" (Qwen), not "args"
   std::unique_ptr<RenderCache> cache = std::make_unique<RenderCache>();
 };
 }  // namespace detail
@@ -105,13 +107,14 @@ Json normalize_tool_call(const Json& tc) {
   return out;
 }
 
-// Re-matching chat._TOOL_PREFIX: \s*\{\s*"name"\s*:\s*("(?:[^"\\]|\\.)*")\s*,\s*"args"\s*:\s* (re.S, Python \s).
+// Re-matching chat._TOOL_PREFIX: \s*\{\s*"name"\s*:\s*("(?:[^"\\]|\\.)*")\s*,\s*KEY\s*:\s* (re.S, Python \s),
+// where KEY is "args" (Inkling) or "arguments" (Qwen).
 struct PrefixMatch {
   std::string name_literal;
   std::size_t end = 0;
 };
 
-std::optional<PrefixMatch> match_tool_prefix(std::string_view s) {
+std::optional<PrefixMatch> match_tool_prefix(std::string_view s, std::string_view key) {
   std::size_t pos = 0;
   const auto skip_ws = [&] {
     while (pos < s.size()) {
@@ -150,7 +153,7 @@ std::optional<PrefixMatch> match_tool_prefix(std::string_view s) {
   skip_ws();
   if (!literal(",")) return std::nullopt;
   skip_ws();
-  if (!literal("\"args\"")) return std::nullopt;
+  if (!literal("\"" + std::string(key) + "\"")) return std::nullopt;
   skip_ws();
   if (!literal(":")) return std::nullopt;
   skip_ws();
@@ -398,6 +401,15 @@ ChatFormat ChatFormat::load(const std::filesystem::path& model_dir) {
     if (data->stop_ids.empty()) throw std::invalid_argument("tokenizer.json lacks an end-of-turn token");
     if (const auto think = tok.token_id("<think>")) data->content_kind[*think] = 1;       // Kind::Thinking
     if (const auto end_think = tok.token_id("</think>")) data->content_kind[*end_think] = 2;  // Kind::Text
+    // The Qwen-family templates emit `<tool_call>{"name":…,"arguments":{…}}</tool_call>`; the tags are
+    // added tokens, so detect them by content and reuse the tool-call body machinery.
+    if (const auto open = tok.token_id("<tool_call>")) {
+      if (const auto close = tok.token_id("</tool_call>")) {
+        data->content_kind[*open] = 3;  // Kind::ToolJson
+        data->tool_call_close = *close;
+        data->tool_args_key = true;
+      }
+    }
     return ChatFormat(std::move(data));
   }
   data->message_model = require_id(tok, MESSAGE_MODEL);
@@ -596,6 +608,10 @@ std::vector<Delta> StreamParser::feed(int32_t tok) {
     begin_body(static_cast<Kind>(kind->second));
     return out;
   }
+  if (tok == fmt.tool_call_close) {
+    end_body(out);
+    return out;
+  }
   if (fmt.tokenizer.is_special(tok)) {
     if (tok == fmt.message_model) {
       end_body(out);
@@ -670,6 +686,7 @@ void StreamParser::begin_body(Kind kind) {
     tool_->index = static_cast<int>(tool_calls_.size());
     tool_->id = new_id_();
     tool_->header = std::string(uni::py_strip(header_));
+    tool_->arguments_key = fmt_->tool_args_key;
   }
 }
 
@@ -687,8 +704,9 @@ void StreamParser::end_body(std::vector<Delta>& out) {
   } else if (kind_ == Kind::ToolJson && tool_) {
     close_tool(out);
   }
-  state_ = State::Outside;
-  kind_ = Kind::None;
+  // Plain mode has no message structure: a closed tool body returns to ordinary text.
+  state_ = fmt_->plain ? State::Body : State::Outside;
+  kind_ = fmt_->plain ? Kind::Text : Kind::None;
 }
 
 void StreamParser::route(const std::string& text, std::vector<Delta>& out) {
@@ -744,7 +762,7 @@ void StreamParser::tool_text(const std::string& text, std::vector<Delta>& out) {
   ToolState& t = *tool_;
   t.body += text;
   if (!t.args_start) {
-    const auto m = match_tool_prefix(t.body);
+    const auto m = match_tool_prefix(t.body, t.arguments_key ? "arguments" : "args");
     if (!m) return;
     std::string name;
     try {
@@ -790,7 +808,7 @@ void StreamParser::close_tool(std::vector<Delta>& out) {
   const Json* n = get(*obj, "name");
   if (n != nullptr && n->is_string() && !n->get_ref<const std::string&>().empty()) name = n->get<std::string>();
   if (name.empty()) return;
-  const Json* args = get(*obj, "args");
+  const Json* args = t.arguments_key ? get(*obj, "arguments") : get(*obj, "args");
   if (args != nullptr && !args->is_object()) return;
   t.name = name;
   announce(t, out);
