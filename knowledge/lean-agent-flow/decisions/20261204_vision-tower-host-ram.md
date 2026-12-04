@@ -48,13 +48,20 @@ reclaimable under pressure).
 - `Encoder`/`VisionEncoder` gain `Residency`/`TowerResidency` + `release_arena()`; generators build the
   tower LAZILY on the first request that carries images and hold the device arena only across the
   image-encode phase (RAII, with a synchronous pool trim before the prefill and any graph capture).
-- Measured on supra at 262k/Q8_0: card1 free at boot is 2,189 MiB; the borrowed arena (893) + cuBLASLt
-  context (~176) + chunk prefill (~194) fit, but the dual-card CUDA-graph capture pool (~1.7-2.0 GiB)
-  and the arena do NOT coexist - which one wins would be request-order luck. The ruling forbids paying
-  for the tower with KV, so qwen35moe advertises image input only at `--max-ctx <= 131072`
-  (`kVisionMaxCtx`); at 262144 the server is text and image requests get a 400 that says why.
-  Vision at 131k/Q8_0 is measured green (supra). inkling (GPU1 ~5.9 GB free at 262k) and qwen38
-  (serve ceiling 65536) keep vision at their full profiles.
+- Measured on supra at 262k/Q8_0 (final, interposer-attributed): card0 boots with 421 MiB free, card1 with
+  2,189 MiB. Text costs card0 ~319 MiB (chunk scratch ~180, lazy on first >8-row prefill, + verify-graph
+  pool ~139) and card1 ~568 MiB (chunk ~180 + pool ~388) — the pool is NOT the giant. The giant is
+  cuBLASLt: the tower's Lt handle costs ~146 MiB on card 0 (module/context init the trunk never pays,
+  because the trunk's prefill GEMMs are hand-written cp.async kernels, not Lt) plus ~176 MiB on card 1,
+  and the lazy tower build takes it mid-request. card0's arithmetic fails in every order:
+  421 - 146(Lt) - 180(chunk) - 139(pool) < 0. So qwen35moe advertises image input only at
+  `--max-ctx <= 131072` (`kVisionMaxCtx`); at 262144 the server is text and image requests get a 400
+  stating the reason. KV is never the currency. Vision at 131k/Q8_0 is measured green (supra).
+  inkling (GPU1 ~5.9 GB free at 262k) and qwen38 (serve ceiling 65536, text-side) keep vision at their
+  full profiles.
+- The path to 262k vision (follow-up project, no KV compromise): drop cuBLASLt from the tower (a bf16 tile
+  GEMM in the pack's own hand-written style, gated bitwise against the current Lt results) and warm the
+  lazy allocations at boot (tower build, chunk scratch, verify graphs) so every request sees a stable
+  memory state. Without the Lt card0 hit the budget closes: 421 - 180 - 139 - ~60 vision staging ≈ 40 MiB
+  spare.
 - The vision gates and serve smokes run the RAM path by default.
-- Reopen condition: a smaller graph pool (or an arena sharing the pool's VA) could re-open 262k vision
-  on this hardware; nothing about the KV format may.
