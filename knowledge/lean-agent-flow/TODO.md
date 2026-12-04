@@ -42,6 +42,8 @@ question: What is pending
 | **inkling decode verdict** | 🟡 | Decode at the memory wall (93.7 vs ~106 floor). DSpark +77% @8k, 0% @250k, and not bitwise-plain. Isaak decides: keep DSpark at depth, or plain when ctx > 128k. | `reviews/20261203_inkling-decode-acceptance.md` |
 | **inkling pp strikes** | ✅ | Executed 2026-12-03: compact return +17.4% pp @250k, KV 4/8 +5.6%, combined 2722→3336. ids bitwise for compaction. llama bar 2354 @3072 (engine 1.6×). | `reviews/20261203_inkling-pp-strikes-adversarial.md` |
 
+| **Prompt-progress seam (logging)** | ⚪ | Needs a `Generator` prefill callback (5 implementors, 8 files); cost nil — one throttled host callback per chunk, no CUDA sync. Unpark when no IN_FLIGHT claim names any pack `model/generator.cpp` and all four are clean. | `todo/20261204_llama-pp-progress-seam.md` |
+
 ## Rebrand migration (e7833e5, 2026-12-04)
 
 | **Config + env rename per box** | ⚪ | At next serve start: `~/.config/ingine` → `oblinfer`, `INGINE_*` exports → `OBLINFER_*`, `~/.local/bin/ingine` symlink, systemd unit `inkling-ingine`, stale `50-ingine` NVIDIA profile file. | `todo/20261204_rebrand-config-env-migration.md` |
