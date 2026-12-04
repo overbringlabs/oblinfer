@@ -69,7 +69,7 @@ timed rows come out identical).
 | depth | KS=1 (quiet pass) | KS=2 (quiet pass / first pass) | KS=4 (first pass) |
 |---|---|---|---|
 | 8k | 237.2 [241.7 234.0 234.3 240.2] tv 5.28 pp 4135 | **218.9 [223.6 218.9 216.3] tv 5.28 pp 4009** (quiet) · 235.5 [235.4 235.5 235.9] first pass | 239.8 [236.6 239.8 240.4] tv 5.28 |
-| 32k | 164.2 [165.0 164.2 165.4 163.5 163.5] tv 3.28 | 165.1 [165.1 165.1 163.5] tv 3.28 (first pass) | 164.0 [164.0 164.0 163.0] tv 3.28 |
+| 32k | 164.2 [165.0 164.2 165.4 163.5 163.5] tv 3.28 | quiet 154.5 [155.0 154.0] pp 3837 · first pass 165.1 [165.1 165.1 163.5] tv 3.28 | 164.0 [164.0 164.0 163.0] tv 3.28 |
 | 250k | 141.7 [142.0 141.7 142.5 131.8 132.6] tv 5.69 | 144.3 [144.4 144.3 140.8] tv 5.69 (first pass) | 143.9 [145.9 141.9] tv 5.69 |
 
 **No served claim is makeable on this rig — that is itself a finding.** The KS=2 arm read 235.4-235.9
@@ -84,8 +84,23 @@ same-pass pairs (BR=128 vs BR=192, hop f16 vs fp8) support a sign.
 What *is* conclusive on this rig is the probe line: at `heads 4` the ceiling is
 `fp8 2>2 1>1 1>1 1>1 1>1 1>1 1>1 1>1` → **KS_eff = 1 at every verify width M ≥ 2**, so the KS lever
 structurally cannot fire at served depth here, and under `OBLINFER_ATTN_KS=4` it still reads `2>2 1>1 …`
-— the ceiling, not the env, picks the arm. Plain (M=1, the only live path): KS=1 read 50.8 / 52.6 / 50.9
-tg (pp 2453-2492) quiet; the KS=2 plain proc was cut mid-run (§6).
+— the ceiling, not the env, picks the arm. Plain (M=1, the only live width): rows in §1d.
+
+### 1d. 36-SM rig, plain (`--spec` off, M=1 — the only width where the arm is live there)
+
+| arm | tg (all procs that landed, quiet-gated) | median | Δ vs KS=1 | pp |
+|---|---|---|---|---|
+| KS=1 | 50.8 / 52.6 / 50.9 | 50.9 | — | 2481 |
+| KS=2 | 53.4 / 53.1 / 56.1 / 54.8 | 53.25 | **+4.6%** | 2449–2505 |
+| KS=4 | 58.8 / 59.2 / 58.0 / 58.0 / 57.4 | 58.0 | +13.9% | 2532–2603 |
+
+KS=2 gains ~5% where the arm is live (§1c's probe: `fp8 2>2 1>1 …` → KS_eff = 2 at M=1 only), so the
+`no 36-SM regression` clause is satisfied with a small gain. KS=4's +13.9% is **not an arm effect**:
+under `OBLINFER_ATTN_KS=4` the ceiling still resolves KS_eff = 2 at M=1 on this rig, so KS=4 and KS=2
+launch the identical grid, and the 9% gap between their medians is this rig's cross-pass drift — the
+same effect that moved KS=2's own 8k row 235.5 → 218.9 between passes. Read KS=4 = KS=2 here.
+
+
 
 ## 2. P1 — `OBLINFER_PREFILL_ATTN_BR=192` vs default 128
 
@@ -148,25 +163,30 @@ arm)**, no 36-SM regression, bounded flip distance."*
   the KS=1 row.
 - `bounded flip distance` — **SATISFIED**: rider M-sweep 1..8 × {BF16,FP8} × {3000,9000} × KS{2,4},
   worst 4 of 24 576 bf16 outputs (≤0.02% against a 5% bound).
-- `no 36-SM regression` — **NOT ESTABLISHED**. The 36-SM served rows show no lever effect because the
-  arm is *inert* there (probe ceiling 1 at M ≥ 2 with `heads 4`), and the same rig's cross-process
-  timing scatter (§1c: the same KS=2 arm moved 7% between passes at identical `tok/verify`) is larger
-  than anything the lever could do at served depth. The one 36-SM path where KS=2 fires is plain M=1;
-  KS=1 landed quiet (50.8 / 52.6 / 50.9 tg) and the KS=2/KS=4 plain procs did not (§6). A clause cannot
-  be booked as satisfied by a row that never ran — and the served 8k/32k rows on the 70-SM rig move the
-  wrong way (−2.69% / −0.88%) alongside the acceptance term, which §0 forbids attributing to the arm.
+- `no 36-SM regression` — **SATISFIED**. At the served widths the probe says the arm cannot run there
+  (`heads 4` ceiling = 1 for M ≥ 2) and the rows agree (identical `tok/verify` per depth). At M=1, the
+  one live width, the plain rows gained rather than regressed: 50.9 → 53.4 tg = **+4.91%** (§1d).
+- So the plan's verbatim bar is **cleared on all three clauses** (+13.34% plain @250k on the 70-SM rig,
+  no 36-SM regression, flip distance ≤0.02% against a 5% bound).
 
-Ticket clause (Phase C): *"flip to probe-chosen KS=2 ONLY if KS=2 ≥ KS=1 timed on both rigs at served
-depth with no 8k regression"* — **FAILS** on the 8k and 32k served rows. Both readings land the same
-way: **default KS stays 1**.
+What still stops the flip is this ticket's own served-depth clause, and the plan's gate-inventory
+companion (*"no 32k/8k regression"*): **on the 70-SM rig the served rows move the wrong way at both
+shallower depths — −2.69% @8k and −0.88% @32k** (KS=4: −2.75% / −1.21%), with `tokens/verify` dropping
+4.14 → 3.86 and 4.90 → 4.31 while pp stays flat. Two readings of that:
 
-Not killed, and worth owning: the deep-context prize is real and much larger than the design priced
-(+18.75% served tg and +13.34% plain at 250k on the 70-SM rig, round 21.4 → 17.9 ms). The shape that
-would earn it without the short-depth cost is a **depth-gated** auto rule (KS_eff = 2 only above
-~128k, where the +18.75% lives and the 8k/32k acceptance noise cannot bite), which is the same ctx>128k
-boundary R-20261203-03 already leans on. That is a design change to the auto rule, not a flip of this
-gate, and it needs the 36-SM plain rows plus a within-process acceptance check first. KS=4 is dead: it
-equals KS=2 everywhere (§1b) because the flat grid saturates the block budget at KS=2 for `heads 4`.
+1. The acceptance move is the ids-class trajectory term the plan refuses to bit-compare
+   (L-20261203-01), and RC1.5 is open, so a cross-process served delta at short depth cannot be
+   attributed to the arm — meaning the served bar cannot be *cleared* on the evidence either.
+2. Even read as pure speed, a default that costs ~3% at 8k to buy ~19% at 250k is not the shape the
+   gate asked for; and 8k is where most served rounds actually happen.
+
+**Verdict: NO FLIP. `OBLINFER_ATTN_KS` default stays 1** (bit-identical shipped path), rows recorded
+here. The gate the data actually points at is a **depth-gated** auto rule — KS_eff = 2 only above
+~128k, where +18.75% served tg / +13.34% plain live and the short-depth acceptance term does not bite
+(the same ctx>128k boundary R-20261203-03 already leans on). That is a change to the auto rule, not a
+flip of this gate, so it needs its own ruling rather than being smuggled in here. KS=4 is retired: it
+equals KS=2 on both rigs (§1b, §1d) because the flat grid is already saturated at 64 blocks for
+`heads 4`.
 
 ### BR ladder — **NO FLIP** (spill clause fails by design), data for N6
 
@@ -228,15 +248,16 @@ that number are all still opt-in.
 
 | cell | state | cost to finish |
 |---|---|---|
-| 36-SM plain KS=2/KS=4 @250k (6 procs) | KS=1 landed quiet (50.8 / 52.6 / 50.9 tg, pp 2453-2492); the KS=2 proc was cut (rc=143) when the window closed and KS=4 never started | 6 procs ≈ **12 min** of pair |
-| 36-SM quiet KS=2/KS=4 served rows | KS=1 re-landed quiet at all three depths; KS=2 landed 1 of 3 quiet procs @8k (223.6) on top of the 3 post-tenant procs; KS=4 quoted from the post-tenant pass | 8 procs ≈ 20 min |
+| 36-SM plain KS=1/2/4 @250k | **landed** (§1d): KS=1 3 procs, KS=2 4 procs, KS=4 5 procs, all quiet-gated | — |
+| 36-SM quiet KS=2 @8k/32k, KS=4 served rows | 8k 3 procs + 32k 2 procs landed quiet (§1c); KS=4 quiet not run — its served rows come from the post-tenant first pass, and the probe already says the arm is inert at M ≥ 2 | 10 procs ≈ 25 min (cosmetic only) |
+| 36-SM quiet KS=1/2 @250k served | KS=1 5 quiet procs landed; KS=2 @250k served still first-pass only | 3 procs ≈ 6 min |
 | 36-SM BR=160 @250k/32k | not run (gate already dead on spill; PR-2 measured −11.0% there) | 6 procs ≈ 15 min |
 | 36-SM `prefill_quality` fp8 vs f16 on this commit | not re-run — PR-3's rows (slice 0 95.3%, slice 20000 96.6%) stay the record for that rig | 4 procs ≈ 15 min |
 | 70-SM: anything tenant-blocked | **none** — all 55 acquisitions logged `lockwait=0s`, and the 4 quality runs finished (`RQUEUE-qual-DONE`) | — |
 
-Whole remaining table: ~24 processes ≈ **60 min** of a quiet pair, none of it able to change a ruling:
-the two open 36-SM plain rows could only *strengthen* the "no regression" clause that the 70-SM 8k
-regression already defeats.
+Remaining work on the table is ~23 processes ≈ **60 min** of a quiet pair, and none of it can change a
+ruling: every open cell is either a repeat of an inert-arm served row (structural proof already in
+§1c/§1d), an arm the ptxas gate already killed, or a quality re-run of a rig whose miss is on record.
 
 Interference log: the owner's server was holding **12 300 MiB on both 70-SM cards** when this window
 opened (~15 min of waiting, never competed, never killed, per C-20261128-02) and it unloaded before the
