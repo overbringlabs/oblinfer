@@ -1,7 +1,7 @@
 ---
 id: P-20261204-02
 date: 2026-12-04
-status: proposed
+status: active
 areas: [logging, serving]
 question: Should ingine log the same way llama.cpp does — end-of-request timings plus the two throttled live progress lines — without touching any GPU path?
 ---
@@ -54,21 +54,26 @@ not its features. Nothing about the GPU path, the graphs, or the flag set change
 
 | item | status |
 |------|--------|
-| snapshot of tree pushed (ab679b) | done 2026-12-04 |
-| plan written | this file, status `proposed` |
-| step 1 (eval block) | open |
-| step 2 (live lines) | open — gated on owner ruling |
+| owner ruling 2026-12-04 | "1. yes, 2. yes" — live lines in, custom lines stay |
+| step 1 (eval block) | done — f263881, corrected in the follow-up fix commit |
+| step 2 (live `n_gen` line) | done — f263881 |
+| step 2 (live `prompt processing` line) | not started — needs a callback seam in `Generator::generate` (prefill has no callback); awaiting an owner ruling |
 | step 3 (bench) | not in scope |
+| smoke run on GPU | not run (no GPU window); build green and `serve_scheduler` passes |
 
 ## Status table
 
 | # | state | owner | note |
 |---|---|---|---|
-| 1 | proposed | — | awaiting owner ruling |
-| 2 | proposed | — | gated on #1 |
+| 1 | done | agent | prompt count = `prompt_tokens - reused_tokens` (llama.cpp's `n_prompt_processed`); `/max(…, 1)` guards |
+| 2a | done | agent | `n_gen >= 100`, at most one print per 3 s |
+| 2b | blocked | owner | the pp line needs a generator-level callback (contract change across 4 packs), not a scheduler-only edit |
 | 3 | out of scope | — | — |
 
-Gating line: do not start step 1 until the owner rules on questions 1-3.
+Open question 3 is superseded: `total time` = `prefill_seconds + decode_seconds` from `GenerateStats`.
+A submit-time stamp would add queue wait, and `prefill_seconds` already measures the phase itself.
+
+Status table last updated: 2026-12-04
 
 ## Rollback
 
@@ -76,10 +81,8 @@ Additive log lines. Revert the 2-file diff; nothing else changes.
 
 ## Note on performance
 
-The three end-of-eval lines are host-side formatting and need no GPU work. The two live lines are
+The three end-of-eval lines are host-side formatting and need no GPU work. The live line(s) are
 throttled (>= 3 s, one print per throttle window) and carry host-side wall-clock arithmetic; no
 `cudaStreamSynchronize` or event is added, so the async pipeline and CUDA-graph paths are untouched.
 The one thing that would cost performance — a live progress line driven by a GPU sync — is what this plan
 explicitly does not do.
-
-Status table last updated: 2026-12-04
