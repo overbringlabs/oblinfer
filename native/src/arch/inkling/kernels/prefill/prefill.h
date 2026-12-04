@@ -162,7 +162,8 @@ struct MoeWork {
   int* offs_split = nullptr;  // [1] pairs of experts < split (the 64/64 hop's owned-count boundary)
 };
 // (token, expert) pairs per grouped-GEMM tile: 32 for small chunks (few pairs per expert: deeper weight
-// prefetch), 128 otherwise. OBLINFER_MOE_TILE_ROWS (32 or 128) overrides it (benchmarks).
+// prefetch), 64 otherwise. OBLINFER_MOE_TILE_ROWS (32, 64 or 128) overrides it (benchmarks; 128 halves
+// occupancy on the FP4 path — its SMEM exceeds the occ-2 budget).
 int moe_tile_rows(int T);
 inline int moe_max_tiles(int T) { return (T * kTopK + moe_tile_rows(T) - 1) / moe_tile_rows(T) + kExperts; }
 // tile-list capacity for every chunk size up to max_T
