@@ -80,7 +80,7 @@ struct Delta {
 };
 
 struct ToolCall {
-  std::string id, name, arguments;  // arguments: JSON object text
+  std::string id, name, arguments;  // arguments: JSON object text; a call the model left without one is dropped
   bool operator==(const ToolCall&) const = default;
 };
 

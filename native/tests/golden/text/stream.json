@@ -3669,28 +3669,7 @@
     "finished": false
    },
    {
-    "deltas": [
-     {
-      "reasoning_content": "",
-      "content": "",
-      "tool_call": {
-       "index": 0,
-       "id": "call_0",
-       "name": "real",
-       "arguments": ""
-      }
-     },
-     {
-      "reasoning_content": "",
-      "content": "",
-      "tool_call": {
-       "index": 0,
-       "id": null,
-       "name": null,
-       "arguments": "[1,2.5,Infinity]"
-      }
-     }
-    ],
+    "deltas": [],
     "finished": false
    },
    {
@@ -3705,27 +3684,10 @@
   "result": {
    "reasoning_content": "",
    "content": "",
-   "tool_calls": [
-    {
-     "id": "call_0",
-     "name": "real",
-     "arguments": "[1,2.5,Infinity]"
-    }
-   ],
-   "finish_reason": "tool_calls"
+   "tool_calls": [],
+   "finish_reason": "stop"
   },
-  "merged": [
-   {
-    "reasoning_content": "",
-    "content": "",
-    "tool_call": {
-     "index": 0,
-     "id": "call_0",
-     "name": "real",
-     "arguments": "[1,2.5,Infinity]"
-    }
-   }
-  ]
+  "merged": []
  },
  {
   "note": "tool call invalid JSON body",
@@ -3782,28 +3744,7 @@
     "finished": false
    },
    {
-    "deltas": [
-     {
-      "reasoning_content": "",
-      "content": "",
-      "tool_call": {
-       "index": 0,
-       "id": "call_0",
-       "name": "hdr",
-       "arguments": ""
-      }
-     },
-     {
-      "reasoning_content": "",
-      "content": "",
-      "tool_call": {
-       "index": 0,
-       "id": null,
-       "name": null,
-       "arguments": "{\"name\": broken"
-      }
-     }
-    ],
+    "deltas": [],
     "finished": false
    },
    {
@@ -3818,27 +3759,10 @@
   "result": {
    "reasoning_content": "",
    "content": "",
-   "tool_calls": [
-    {
-     "id": "call_0",
-     "name": "hdr",
-     "arguments": "{\"name\": broken"
-    }
-   ],
-   "finish_reason": "tool_calls"
+   "tool_calls": [],
+   "finish_reason": "stop"
   },
-  "merged": [
-   {
-    "reasoning_content": "",
-    "content": "",
-    "tool_call": {
-     "index": 0,
-     "id": "call_0",
-     "name": "hdr",
-     "arguments": "{\"name\": broken"
-    }
-   }
-  ]
+  "merged": []
  },
  {
   "note": "tool call invalid JSON, no header",

@@ -776,25 +776,25 @@ void StreamParser::close_tool(std::vector<Delta>& out) {
     }
     return;
   }
-  // The body never matched the canonical prefix: parse it whole.
+  // The body never matched the canonical prefix, so nothing has been announced yet: parse it whole. A call
+  // is emitted only with a name and an object `args` — the stripped body is not JSON, and a strict client
+  // rejects the whole message over one unparseable `arguments`, so drop the call instead of shipping it.
   std::string name = t.header;
-  std::string arguments(uni::py_strip(t.body));
   std::optional<Json> obj;
   try {
     obj = py::json_loads(t.body);
   } catch (const py::JsonDecodeError&) {
     obj.reset();
   }
-  if (obj && obj->is_object()) {
-    const Json* n = get(*obj, "name");
-    if (n != nullptr && n->is_string() && !n->get_ref<const std::string&>().empty()) name = n->get<std::string>();
-    const Json* args = get(*obj, "args");
-    arguments = py::json_dumps(args != nullptr ? *args : Json::object());
-  }
+  if (!obj || !obj->is_object()) return;
+  const Json* n = get(*obj, "name");
+  if (n != nullptr && n->is_string() && !n->get_ref<const std::string&>().empty()) name = n->get<std::string>();
   if (name.empty()) return;
+  const Json* args = get(*obj, "args");
+  if (args != nullptr && !args->is_object()) return;
   t.name = name;
   announce(t, out);
-  tool_args(t, arguments, out);
+  tool_args(t, py::json_dumps(args != nullptr ? *args : Json::object()), out);
 }
 
 }  // namespace oblinfer::text

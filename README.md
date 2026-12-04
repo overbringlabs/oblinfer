@@ -132,8 +132,13 @@ a time; 4 wait; then HTTP 503. `GET /health`, `GET /v1/models`. Streaming last c
 `timings` (`prompt_ms`, `predicted_ms`, `cache_n`, `draft_n`) when `stream_options.include_usage` is set.
 
 `POST /v1/chat/completions`: `reasoning_effort` (`none` … `max` or 0–0.99), `enable_thinking: false`, `tools`,
-`stop`, `max_tokens`, `temperature` / `top_p` / `top_k` / `seed`, `stream`. Reasoning arrives as
-`reasoning_content`. Images work if you drop `--no-vision` (see below).
+`tool_choice` (`auto` or `none`), `stop`, `max_tokens`, `temperature` / `top_p` / `top_k` / `seed`, `stream`.
+Reasoning arrives as `reasoning_content`. Images work if you drop `--no-vision` (see below).
+
+There is no constrained decoding: `tool_choice: "required"`, a named-function `tool_choice`, and
+`response_format` other than `{"type": "text"}` are rejected with HTTP 400 naming the field, rather than
+ignored. Tool-call arguments are sampled, so a request that needs a schema-exact object must validate
+client-side.
 
 ```bash
 curl -s http://127.0.0.1:8003/v1/chat/completions -H 'Content-Type: application/json' -d '{

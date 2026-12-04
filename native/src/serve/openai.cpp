@@ -207,6 +207,32 @@ ChatRequest parse_request(const Json& body, const text::ChatFormat& fmt, int max
   if (num_int(body, "n", Bound{1, "1"}, Bound{1, "1"}).value_or(1) != 1) {
     throw BadRequest("only n=1 is supported", "n");
   }
+  // `tool_choice` and `response_format` name constraints this server cannot enforce: Sampling carries no
+  // grammar or schema mask (oblinfer/generator.h), and a plain-mode checkpoint has no tool-call parser at
+  // all. Dropping them answered 200 with free-form prose to a client that asked for a call or for JSON, so
+  // name the field and refuse. `tool_choice: "none"` is the one shape honoured: no declarations rendered.
+  bool allow_tools = true;
+  if (const Json* choice = get(body, "tool_choice")) {
+    if (!choice->is_string()) throw BadRequest("'tool_choice' must be 'auto', 'none' or a function object", "tool_choice");
+    const std::string& mode = choice->get_ref<const std::string&>();
+    if (mode == "none") {
+      allow_tools = false;
+    } else if (mode != "auto") {
+      throw BadRequest("unsupported tool_choice " + dump(*choice) + ": this server cannot force a tool call",
+                       "tool_choice");
+    }
+  }
+  if (const Json* format = get(body, "response_format")) {
+    const Json* type = get(*format, "type");
+    if (!format->is_object() || type == nullptr || !type->is_string()) {
+      throw BadRequest("'response_format' must be an object with a string 'type'", "response_format");
+    }
+    if (type->get_ref<const std::string&>() != "text") {
+      throw BadRequest("unsupported response_format " + dump(*format) +
+                           ": this server has no constrained decoding (json_object and json_schema are not enforced)",
+                       "response_format");
+    }
+  }
   Json kwargs = Json::object();
   if (auto it = body.find("chat_template_kwargs"); it != body.end() && truthy(*it)) {
     if (!it->is_object()) {
@@ -232,7 +258,8 @@ ChatRequest parse_request(const Json& body, const text::ChatFormat& fmt, int max
   options.enable_thinking = enable_thinking.get<bool>();
   options.template_kwargs = std::move(kwargs);
   const auto messages = body.find("messages");
-  const auto tools = body.find("tools");
+  // tool_choice "none": the declarations are not rendered, so the model is not offered the tools.
+  const auto tools = allow_tools ? body.find("tools") : body.end();
   static const Json kAbsent;  // null: no messages/tools key (passed by reference, not a deep copy of the body)
   const std::vector<ImagePart> image_parts = collect_images(messages == body.end() ? kAbsent : *messages);
   if (!image_parts.empty() && !image_options.enabled) {

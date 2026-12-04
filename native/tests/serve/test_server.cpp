@@ -390,6 +390,44 @@ void test_tool_call_streaming() {
   CHECK(arg_chunks > 1);  // arguments really stream
 }
 
+// tool_choice / response_format name constraints the server cannot enforce (no constrained decoding, and
+// plain-mode checkpoints have no tool-call parser): it names the field and 400s instead of answering 200
+// with prose. tool_choice "none" is the one honoured shape: the declarations are not rendered.
+void test_tool_constraints() {
+  auto s = serve();
+  const std::vector<std::pair<Json, std::string>> cases = {
+      {{{"tool_choice", "required"}}, "tool_choice"},
+      {{{"tool_choice", Json::array({{{"type", "function"}, {"function", {{"name", "get_weather"}}}}})}}, "tool_choice"},
+      {{{"tool_choice", 5}}, "tool_choice"},
+      {{{"response_format", {{"type", "json_object"}}}}, "response_format"},
+      {{{"response_format", {{"type", "json_schema"}, {"json_schema", {{"name", "x"}}}}}}, "response_format"},
+      {{{"response_format", "json_object"}}, "response_format"},
+      {{{"response_format", {{"type", 5}}}}, "response_format"},
+  };
+  for (const auto& [body, param] : cases) {
+    Chat r = chat(s->port(), body);
+    if (!(r.status == 400 && r.body["error"]["param"] == param)) {
+      std::fprintf(stderr, "tool constraint %s -> %d %s\n", body.dump().c_str(), r.status, r.body.dump().c_str());
+    }
+    CHECK(r.status == 400 && r.body["error"]["param"] == param && r.body["error"]["type"] == "invalid_request_error");
+    CHECK(r.body["error"]["code"] == 400);
+  }
+  CHECK(s->gen->calls().empty());  // nothing reached the generator
+
+  // the accepted shapes are passed through and the tools are still declared
+  Chat r = chat(s->port(), {{"tool_choice", "auto"}, {"response_format", {{"type", "text"}}}, {"tools", TOOLS}});
+  CHECK(r.status == 200);
+  const std::string declared = g_fmt->tokenizer().decode(s->gen->calls().back().prompt_ids);
+  CHECK(declared.find("tool_declare") != std::string::npos);
+
+  // tool_choice "none" drops the declarations, so the prompt differs and no call is parsed
+  r = chat(s->port(), {{"tool_choice", "none"}, {"tools", TOOLS}});
+  CHECK(r.status == 200 && r.body["choices"][0]["finish_reason"] == "stop");
+  const std::string undeclared = g_fmt->tokenizer().decode(s->gen->calls().back().prompt_ids);
+  CHECK(undeclared.find("tool_declare") == std::string::npos && undeclared != declared);
+  CHECK(!r.body["choices"][0]["message"].contains("tool_calls"));
+}
+
 void test_tool_round_trip_prompt() {
   Json msgs = MSGS;
   msgs.push_back({{"role", "assistant"},
@@ -835,6 +873,7 @@ int main() {
       {"streaming_matches_non_streaming[False]", [] { test_streaming_matches_non_streaming(false); }},
       {"streaming_matches_non_streaming[True]", [] { test_streaming_matches_non_streaming(true); }},
       {"tool_call_streaming", test_tool_call_streaming},
+      {"tool_constraints", test_tool_constraints},
       {"tool_round_trip_prompt", test_tool_round_trip_prompt},
       {"thinking_controls", test_thinking_controls},
       {"sampling_and_max_tokens", test_sampling_and_max_tokens},
