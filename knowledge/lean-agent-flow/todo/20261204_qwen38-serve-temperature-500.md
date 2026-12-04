@@ -1,5 +1,5 @@
 ---
-id: T-20261204-09
+id: T-20261204-12
 date: 2026-12-04
 status: open
 trigger: Any qwen38 serving run. This 500s every request that omits `temperature`, so it blocks the

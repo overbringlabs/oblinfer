@@ -89,7 +89,7 @@ FAST-as-default, and both are green:
 
 Still outstanding, and unchanged: no real-model PPL/KL instrument for this pack (T-20261204-04), and
 the static activation scales remain unverified against real per-layer amax. Separately, serving
-qwen38 at all currently 500s unless the client sends `temperature: 0` — T-20261204-09, unrelated to
+qwen38 at all currently 500s unless the client sends `temperature: 0` — T-20261204-12, unrelated to
 this flip but it blocks the end-to-end confirmation of it.
 
 ## Rollback

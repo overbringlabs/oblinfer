@@ -265,11 +265,15 @@ spec decode.
   passes a value, so the qwen38 generator's own 262144 fallback never fires.
 - `--temperature 0`. The checkpoint's `generation_config.json` publishes `temperature: 1.0`, serve
   adopts it as the default for requests that omit it (`main.cpp:49-53` → `openai.cpp:255`), and the
-  qwen38 generator is greedy-only — so a stock OpenAI client gets **HTTP 500**. T-20261204-09.
+  qwen38 generator is greedy-only — so a stock OpenAI client gets **HTTP 500**. T-20261204-12.
 
-**Servable ceiling today: 131,072** (the handover records a working 131k serve; the decode ladder
-above reaches 262,136 because `model_qwen38_bench` never allocates prefill scratch). The gap between
-those two numbers *is* the scratch problem.
+**Servable ceiling measured by bisect** (`--spec`, one request per boot, logs
+`/home/tisaak/qwen38-par/ctx-max/bisect-*.log`): **131,072 / 163,840 / 196,608 all serve OK**
+(boot 13,320 / 13,796 / 14,204 MiB per card), 262,144 boots but OOMs on the first request. So the
+ceiling is between 196,608 and 262,144, and the shortfall is only **~150-300 MiB/card** — a small,
+well-priced fix, not a redesign. The decode ladder reaches 262,136 because `model_qwen38_bench`
+never allocates prefill scratch; that gap *is* the problem. Full plan, priced levers and rejected
+options: `knowledge/lean-agent-flow/todo/20261204_qwen38-ctx-262k-plan.md` (T-20261204-10).
 
 ### turbo — 2× RTX 5060 Ti 16 GB, asymmetric
 
