@@ -84,13 +84,21 @@ INGINE_* (shared: HOP_* for inkling, not here).
 2. `kernels_qwen38_gdn_split` parity (44 bitwise checks) + gdn siblings
 3. b-load: ids `2739 1822 363 313 198 262 737 307 514 198 262 8611 53029 2031 77 8`, determinism, plane
    provenance (flag-aware head_plane_case); prints `memfree` per span now
-4. spec_depth pair vs banked streamhash anchors — **re-anchored 2026-12-04 on head `aecc7a3391` with
-   `QWEN38_GDN_SPLIT` default ON** (D-20261204-03): k2 `e91d700c090ad803`, tail `eec29f86c214d266`,
-   mid greedy `bfc61d62dfe3f38c` (was `af5b3b64f791e945`, stale), ses-117k greedy `1b950e93a46cbbf2`
-   (new). All four windows: spec == greedy, `first diverge: -1`, ALL PASS. Greedy hashes are
-   bitwise-identical with `QWEN38_GDN_SPLIT=0`; the split-OFF *spec* arm at ses diverges
-   (`5101adfe7ff3259`, `first diverge: 5`) — that is the failure the flip removed. Margins via
-   `QWEN38_SPEC_MARGINS`.
+4. spec_depth pair vs banked streamhash anchors — **re-anchored twice on 2026-12-04**, first for the
+   `QWEN38_GDN_SPLIT` default flip (D-20261204-03) and then for the `QWEN38_CHUNK_MODE=FAST` default
+   flip (D-20261204-06). Current anchors at **shipped defaults** (split ON, FAST):
+   k2 `e91d700c090ad803` (unchanged — F16 and FAST are bitwise-identical at 2k),
+   mid greedy `d8353bf9b4341940` (F16 arm: `bfc61d62dfe3f38c`; the pre-2026-12-04 `af5b3b64f791e945`
+   was already stale), ses-117k greedy `4504c839c6d008c2` (F16 arm: `1b950e93a46cbbf2`).
+   **tail (`ids-tail56.bin`) has not been re-run under FAST** — its banked `eec29f86c214d266` is the
+   F16/split-on value and needs one run before it can be trusted as a FAST anchor.
+   At gen=64 all four windows give spec == greedy, `first diverge: -1`, ALL PASS in both modes. At
+   **gen=512** the F16 arm FAILS (spec diverges from its own greedy at index 209) while FAST passes —
+   so long-generation rows must state their gen length, and `QWEN38_CHUNK_MODE` must be stated too.
+   Greedy ids are bitwise-identical across GDN-split configs at every window; the split-OFF *spec* arm
+   at ses diverges (`5101adfe7ff3259`, `first diverge: 5`), which is the failure the split flip
+   removed. Margins via `QWEN38_SPEC_MARGINS` (FAST @117k min 0.1038, F16 min 0.3917 — both inside
+   the D-20261203-01 tie envelope).
 5. bench tg @117k + rounds/token (**352 default-off / 256 split-on**, i.e. `kRoundsPerToken` /
    `kRoundsPerTokenSplit`; the "384 / 288" in older rows predates the Wave-1 QGate head split)
 Supra mechanics: /tmp/gpu-run.sh per-run lock, timeout-wrapped, artifacts to DISK (supra /tmp is tmpfs —

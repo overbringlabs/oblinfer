@@ -86,6 +86,56 @@ get here".
 
 ## Last completed
 
+- 2026-12-04: `qwen38` **`QWEN38_CHUNK_MODE` DEFAULT FLIPPED TO FAST — the 13% pp gap is reversed, not
+  just closed** (agent qwen38-pp-and-ctx, D-20261204-06 supersedes D-20261130-01; Isaak: "close the
+  13% pp gap"). `chunk.cu` fallback `return 1` → `return 4`; `F16`/`MMA` are now explicit opt-outs.
+  Supra, head, real corpora, GDN split on, logs `/home/tisaak/qwen38-par/pp-fast/`:
+  **pp 1,535 → 2,139 tok/s @117k (1.39×), 1,682 → 2,431 @60k, 1,862 → 2,926 @2k** — vs llama.cpp's
+  1,760 bar that is **+21.5%**, so R-20261204-01 F11's deficit is gone. **spec tg @117k 60.57 → 77.49
+  (+27.9%)**, E 2.20 → 2.75: F16's tally is `a3=0/29` (third drafted token *never* accepted at depth)
+  vs FAST's `a3=9/23` — the drafter's planes are filled by the same prefill GEMMs, so F16 prefill was
+  producing a cache the BF16 drafter could not predict past two tokens. Greedy decode unchanged
+  (51.67/51.66, 61.28/61.28, 75.15/75.13), as expected for a prefill-only flag. **FAST is the more
+  self-consistent arm**: at 2k gen=512 F16's spec diverges from its own greedy at index 209, FAST does
+  not diverge. Greedy ids bitwise-identical between modes at 2k (`e91d700c090ad803`), re-roll at ≥60k
+  (mid `bfc61d62dfe3f38c`→`d8353bf9b4341940`, ses `1b950e93a46cbbf2`→`4504c839c6d008c2`); FAST min
+  top1−top2 margin @117k = 0.1038, inside the D-20261203-01 tie envelope. Deep anchors re-anchored in
+  handover §5; **tail not re-run under FAST**.
+  **Not fully gated — condition, not hidden:** `model_qwen38_load` and `model_qwen38_chunk_audit` were
+  not re-run under FAST-as-default (owner's `ingine-serve` held both cards); `placement` and the
+  `kernels_*` units are mode-independent and green. qwen38 still has **no real-model PPL/KL
+  instrument** — T-20261204-04 re-scoped to porting `prefill_quality` and checking the static
+  activation scales (`kFp8ActInvScale=4.0f`, `kFp4ActInvScale=1.0f`). Rollback: `QWEN38_CHUNK_MODE=F16`.
+
+- 2026-12-04: `qwen38` **max ctx measured — 262,144 fits for decode; serving is ~100 MiB short**
+  (same agent, `BUILD.md` §"Maximum context on 2×16GB", logs `/home/tisaak/qwen38-par/ctx-max/`).
+  Ladder all rc=0: 131,072 → 49.9 tok/s · 163,840 → 46.1 · 196,608 → 42.8 · 229,376 → 39.9 ·
+  245,760 → 38.6 · 255,000 → 38.0 · **262,136 → 37.4**. Per-card budget at 262,144: weights 11,226 +
+  KV 3,328 (13,312 B/pos/card = K q8_0 8,704 + V q4_0 4,608, ×16 full layers) + Acts ~77 + ChunkActs
+  ~262 + `kv_f16` 512 + CUDA ctx ~800 = **~16,205 of 16,303 MiB**. `kv_f16` is OOM-safe and
+  `chunk.cu:479` then **silently drops `prefill_flash_v2` for v1 MMA** — a tight boot costs pp without
+  reporting it. Traps: `--max-ctx` defaults to **65536** (`apps/serve/main.cpp:69`) so the generator's
+  262144 fallback never fires; and the flock reads *free* while the owner's `ingine-serve` holds
+  14.7 GB, so check free VRAM, not just the lock. Biggest lever: **`embed_tokens` is 2.543 GB
+  REPLICATED = 1,242 MiB/card** (7.6% of a card for a BF16 lookup table, while `lm_head` is already
+  NVFP4 *and* vocab-split) → vocab-split or FP8 buys **−621 MiB/card**, turning ~100 MiB of margin
+  into ~720 and keeping v2 alive at 262k without touching K precision. K q8_0→q4_0 saves 1,024 MiB but
+  is last resort per W-20261204-01 (K feeds the softmax score). End-to-end serve at 262k **not yet
+  confirmed**; probe staged at `/home/tisaak/qwen38-par/serve-ctx-test.sh`.
+
+- 2026-12-04: `qwen38` **reasoning verified ON + preserved by default, one serving defect fixed.**
+  From the real `DaisyRose-27B-NVFP4/chat_template.jinja`: `enable_thinking` undefined counts as true,
+  `reasoning_effort|default('xhigh')` makes **xhigh the default**, the generation prompt opens
+  `<think>`, and `preserve_thinking` undefined keeps prior turns' reasoning. `openai.cpp:222` defaults
+  `enable_thinking = true`; `chat.cpp:363-369` derives plain-mode stop ids from the tokenizer
+  (`<|fim_suffix|>`, `<|fim_middle|>`) not `generation_config.json`'s `[248046, 248044]` — so the old
+  eos-mismatch suspicion was a dead end. **Fixed:** the template accepts only `xhigh|medium|low` and
+  `raise_exception`s otherwise, while `EFFORT_LEVELS` (`chat.h:46`) advertises
+  `none|minimal|low|medium|high|xhigh|max` plus [0, 0.99] — so `"high"`, `"none"`, `0.5` and the
+  `minimal` that the README's own OMP effort map sends all passed C++ validation then blew up inside
+  Jinja. Added `clamp_effort()` in `native/src/text/chat.cpp`, plain-mode only so inkling keeps the
+  full vocabulary: none/minimal/low→low, medium→medium, high/xhigh/max→xhigh, numbers banded likewise.
+
 - 2026-12-04: **Wave-3 execute-plan P-20261204-02 — six levers measured, zero quality-blind flips, one
   default win (determinism).** Landed: PR-1 tile-rows opt-in (+0.21% vs +2% bar) · PR-2 BR ladder opt-in
   (+5.54% pp @250k 70-SM *despite* ptxas-forced spills — N6 fuel) · PR-3 FP8 hop-return opt-in (speed
@@ -186,6 +236,7 @@ get here".
   unsatisfiable when the high-occupancy variant landed. The FP64-oracle checks pass at rel 2.5e-06 and
   the `steps`/`chunk` bitwise checks (one templated kernel across widths) still pass. Filed as
   **T-20261204-07**; `src/kernels/gdn/` is shared with other packs, so the fix is a policy call.
+
 - 2026-12-04: `qwen35moe` **pp/tg headroom investigated and MEASURED; own headline lever falsified**
   (agent qwen35moe-headroom-docs, R-20261204-02, no engine code). Read-only fan-out (5 scouts, 3 of which
   returned load-bearing errors that were re-derived and corrected) plus two ablation sweeps on a clean

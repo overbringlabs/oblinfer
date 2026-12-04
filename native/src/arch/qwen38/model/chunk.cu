@@ -290,17 +290,28 @@ bool Decoder::step_chunk(const int* ids, int n, int pos, int* next, std::string*
 
     // GEMM mode selection:
     //   0 = FFMA (exact reference)
-    //   1 = F16  (default: fast occ-2 pre-staged W4A16 + W8A16, ~1.8e-4 error, 93% FP16 TC peak)
+    //   1 = F16  (fast occ-2 pre-staged W4A16 + W8A16, ~1.8e-4 error, 93% FP16 TC peak)
     //   2 = FP4  (fast occ-2 W4A4 NVFP4 TC on MLP + W8A16 on FP8)
     //   3 = FP8  (fast occ-2 W8A8 FP8 QMMA on GDN/Attn + W4A16 on MLP)
-    //   4 = FAST (fast occ-2 W4A4 NVFP4 TC on MLP + W8A8 FP8 QMMA on GDN/Attn)
+    //   4 = FAST (fast occ-2 W4A4 NVFP4 TC on MLP + W8A8 FP8 QMMA on GDN/Attn) <- DEFAULT
+    //
+    // FAST is the default as of 2026-12-04 (D-20261204-06, Isaak: "close the 13% pp gap"). Measured on
+    // supra at head, real corpora, GDN split on: pp 1,535 -> 2,139 tok/s @117k (1.39x), 1,682 -> 2,431
+    // @60k (1.44x), 1,862 -> 2,926 @2k (1.57x); spec tg @117k 60.57 -> 77.49 (E 2.20 -> 2.75, and F16's
+    // a3=0/29 third-draft-position starvation disappears). Greedy decode is unchanged (this is a
+    // prefill-only path). Pin F16 for the old behaviour; it remains the reference arm for parity rows.
+    // Greedy ids are bitwise-identical between the modes at 2k and re-roll at >=60k, where FAST's own
+    // min top1-top2 margin is 0.1038 - inside the tie class D-20261203-01 tolerates. FAST is also the
+    // more self-consistent arm: at gen=512 F16's spec stream diverges from its own greedy at index 209
+    // while FAST's does not diverge at all. Outstanding: no real-model PPL/KL gate exists for this pack
+    // yet (T-20261204-04) - the static activation scales below are the thing that gate must check.
     static const int gemm_mode = [] {
       const char* e = std::getenv("QWEN38_CHUNK_MODE");
       if (e && std::strcmp(e, "FFMA") == 0) return 0;
+      if (e && (std::strcmp(e, "F16") == 0 || std::strcmp(e, "MMA") == 0)) return 1;
       if (e && std::strcmp(e, "FP4") == 0) return 2;
       if (e && std::strcmp(e, "FP8") == 0) return 3;
-      if (e && std::strcmp(e, "FAST") == 0) return 4;
-      return 1;
+      return 4;  // FAST, and anything unrecognised: the fast path is the product
     }();
     constexpr float kFp8ActInvScale = 4.0f;  // lifts typical activations into e4m3 mid-range (max 112)
     constexpr float kFp4ActInvScale = 1.0f;  // ue4m3 block scale handles amax up to 2688 directly

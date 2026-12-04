@@ -176,6 +176,67 @@ partition. **Leave `QWEN38_SPLITS` unset.** The 1.47× that once argued for it
 (`batch_attn.cu:1352-1355`) is an n=4 MMA-verify measurement, and that path already receives 70 via
 `attn_splits_deep_`. See lesson L-20261204-05.
 
+### Maximum context on 2× 16 GB
+
+**262,144 fits for decode.** Measured ladder, `model_qwen38_bench` on supra, greedy n=1, shipped
+defaults, every row rc=0:
+
+| depth | tok/s | ms/tok |
+|---|---|---|
+| 131,072 | 49.9 | 20.04 |
+| 163,840 | 46.1 | 21.71 |
+| 196,608 | 42.8 | 23.38 |
+| 229,376 | 39.9 | 25.07 |
+| 245,760 | 38.6 | 25.89 |
+| 255,000 | 38.0 | 26.34 |
+| **262,136** | **37.4** | **26.73** |
+
+**Serving is the tight case**, because prefill allocates scratch the decode path never touches.
+Per-card budget at `max_pos = 262,144`:
+
+| term | MiB/card | source |
+|---|---|---|
+| weights arena | 11,226 | measured load line (`11226 + 11226 MiB arenas`) |
+| KV, 16 full layers | 3,328 | `kv_cache_bytes`: 13,312 B/position/card (K q8_0 8,704 + V q4_0 4,608) |
+| decode `Acts` (GDN state 72, conv 2.8, logits, partials) | ~77 | `decoder.cu` alloc block |
+| `ChunkActs` at `kChunkRows=512` | ~262 | CH_AL fields 205 + `flash_partial` 48 + `a_stage` 9 |
+| `kv_f16` pre-dequant scratch | 512 | `prefill_kv_f16_bytes(max_pos, 2)` = `max_pos × 1024 B` |
+| CUDA context + modules | ~800 | derived: 16,303 − 4,146 memfree − 11,226 weights at the load gate |
+| **total** | **~16,205 of 16,303** | **~100 MiB to spare** |
+
+That ~100 MiB is why 262k is marginal and why the older note said "262k OOMs": whether it boots
+depends on allocation order and fragmentation. `kv_f16` is the pressure valve — it is allocated
+OOM-safely (`chunk.cu:145-158` frees and clears the error on failure), and `chunk.cu:479` then drops
+`prefill_flash_v2` for the v1 MMA path. So a tight boot **silently costs pp** rather than failing,
+which is worse than an OOM because nothing reports it.
+
+Two operational notes:
+
+- `--max-ctx` defaults to **65536** (`native/apps/serve/main.cpp:69`). The qwen38 generator's own
+  `262144` fallback never fires, because serve always passes a value. You must pass
+  `--max-ctx 262144` explicitly.
+- Check **free VRAM, not just the flock**, before booting. The owner's `ingine-serve` does not take
+  `/tmp/supra-gpu.lock`, so the lock reads free while 14.7 GB is resident and a qwen38 boot dies with
+  `cudaMalloc of 11226 MiB on device 0 failed`.
+
+Levers to buy real headroom, priced at 262k:
+
+| lever | MiB/card saved | cost / risk |
+|---|---|---|
+| **`embed_tokens`: vocab-split or FP8** | **−621** | It is 2.543 GB **replicated** (1,242 MiB/card, from the load gate's `2544198656 replicated`) — 7.6% of the card for a BF16 lookup table, while `lm_head` is already NVFP4 *and* vocab-split. Lowest-risk lever here; vocab-parallel embedding costs one extra reduce per token (~10 µs against 128 already). |
+| `kChunkRows` 512 → 256 above some depth | −131 | ~6% pp (qwen35moe measured 512 vs 256 = +6.4% pp @258k). Could be depth-conditional. |
+| Cap `kv_f16` deliberately above ~128k | −512 | Makes the v2→v1 prefill cliff explicit and under your control instead of allocation-order-dependent. |
+| K `q8_0` → `q4_0` | −1,024 | **Last resort.** K feeds the softmax score directly, so error is exponentiated — the same mechanism W-20261204-01 rejects for the projection planes. V is already q4_0 because it is a payload, not a score input. |
+
+Recommended: quantize or vocab-split `embed_tokens`. It buys ~620 MiB/card — turning ~100 MiB of
+margin into ~720 MiB, enough to keep `prefill_flash_v2` alive at 262,144 — without touching K
+precision or the chunk width.
+
+**Not yet confirmed end-to-end:** booting the *server* at `--max-ctx 262144` and serving a real
+prompt. The decode ladder proves weights + KV + context fit; the prefill scratch on top is the
+~100 MiB question. The probe is staged at `/home/tisaak/qwen38-par/serve-ctx-test.sh` and needs a GPU
+window (the owner's `ingine-serve` held both cards when this was written).
+
 ### turbo — 2× RTX 5060 Ti 16 GB, asymmetric
 
 AMD Ryzen 7 5700X (**AM4, Zen 3**, "Starship/Matisse"), **62 GB host RAM**.
@@ -245,7 +306,7 @@ The ones that matter for performance, with measurements:
 |---|---|---|---|
 | `QWEN38_SPLITS` | unset → 23 (supra) / 12 (turbo) | **leave unset.** 70 is slower at every depth: −1.2% @117k, −2.6% @32k, −3.7% @8k | 2026-12-04 A/B, 11 runs, <0.1% run-to-run variance |
 | `QWEN38_GDN_SPLIT` | **on** (since 2026-12-04) | leave on. `0` is the A/B / escape hatch. **+4.9% greedy tg @117k** (49.3→51.7), rounds/token 352→256; **+13.1% pp**. Changes the placement, so it must be identical at load and at run — one reader in `placement.h` serves both. Flipped by owner ruling D-20261204-03, superseding D-20261203-02 | measured 2026-12-04 |
-| `QWEN38_CHUNK_MODE` | **F16** | `FAST` is ~1.3-1.5× pp and is what every pp number in the ledgers was measured with — but it is **not** the shipped default, and the flip is gated on a real-model PPL/KL gate that qwen38 does not yet have a harness for (T-20261204-04) | measured arms; gate missing |
+| `QWEN38_CHUNK_MODE` | **FAST** (since 2026-12-04) | leave on. `F16`/`MMA` restores the old default. pp 1,535 → **2,139 tok/s** @117k (1.39×), spec tg 60.57 → **77.49** (E 2.20 → 2.75); greedy decode unchanged. Greedy ids are bitwise-identical to F16 at 2k but re-roll at ≥60k, so **deep streamhash anchors are mode-specific**. Flipped by D-20261204-06; a real-model PPL/KL gate for this pack still does not exist (T-20261204-04) | measured 2026-12-04 |
 | `QWEN38_MMA_OFF` | off (MMA verify ON) | leave off. MMA verify is default for n∈[3,4] at depth ≥16384, 0.652-0.774× of the pair shape at every depth | `batch_attn.cu:1356-1366` |
 | `QWEN38_VERIFY_SHAPES` | off | leave off — it breaks width-bitwise identity across verify widths | `batch_attn.cu:1340-1346` |
 | `QWEN38_BF16_WIRE` / `QWEN38_DMA_WIRE` | on / on | leave on for prefill. Note both are gated on payload size (`n ≥ 32·HIDDEN` / `n ≥ 64·HIDDEN`), so **decode rounds stay fp32**; that is correct, because the decode wire is latency-bound (~10 µs/round in a captured graph, flat in payload), not byte-bound | measured |

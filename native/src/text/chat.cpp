@@ -262,6 +262,35 @@ Json normalize_effort(const Json& effort) {
   return Json(value.get<double>());
 }
 
+// The Qwen3-family chat templates that every plain-mode checkpoint ships accept only
+// xhigh / medium / low and call raise_exception on anything else, while EFFORT_LEVELS plus the numeric
+// [0, 0.99] form is the contract this server advertises (and what the documented OMP effort map sends —
+// its `minimal` lands on `none`). Without this map, `reasoning_effort: "high"`, `"none"` or `0.5` passes
+// normalize_effort and then fails inside Jinja at render time, as a template exception rather than a
+// clean 400. Nearest supported level, so the advertised scale works end to end and reasoning stays on.
+// Inkling (not plain) keeps the full EFFORT_LEVELS vocabulary and is passed through untouched.
+Json clamp_effort(const Json& effort, bool plain) {
+  if (!plain || effort.is_null()) return effort;
+  double rank = -1.0;  // position on the documented none..max scale; -1 = unrecognised
+  if (effort.is_number()) {
+    rank = effort.get<double>() * double(EFFORT_LEVELS.size() - 1);
+  } else if (effort.is_string()) {
+    const std::string& key = effort.get_ref<const std::string&>();
+    for (std::size_t i = 0; i < EFFORT_LEVELS.size(); ++i) {
+      if (key == EFFORT_LEVELS[i]) {
+        rank = double(i);
+        break;
+      }
+    }
+  }
+  if (rank < 0.0) return effort;  // not ours to interpret: let the template raise, with its own message
+  // low = index 2, medium = 3, xhigh = 5. none/minimal/low -> low, medium -> medium, high/xhigh/max ->
+  // xhigh; a numeric effort maps onto the same three bands.
+  if (rank < 2.5) return Json("low");
+  if (rank < 4.0) return Json("medium");
+  return Json("xhigh");
+}
+
 Json normalize_messages(const Json& messages) {
   if (!messages.is_array() || messages.empty()) throw ChatError("'messages' must be a non-empty list");
   Json out = Json::array();
@@ -473,7 +502,7 @@ RenderedPrompt ChatFormat::render(const Json& messages, const Json& tools, const
   context["documents"] = nullptr;
   context["add_generation_prompt"] = data_->plain;
   if (data_->plain) context["enable_thinking"] = py::truthy(options.enable_thinking);
-  if (!data_->plain || !effort.is_null()) context["reasoning_effort"] = effort;
+  if (!data_->plain || !effort.is_null()) context["reasoning_effort"] = clamp_effort(effort, data_->plain);
   RenderedPrompt prompt;
   try {
     prompt.text = data_->chat_template.render(context);
