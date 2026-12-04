@@ -92,15 +92,37 @@ measurement and is void: there was no re-roll to accept.
 
 ### Honest 117k numbers on head (real 116,984-id session, chain 4, gen 64)
 
-| metric | new default (split ON) | old default (split OFF) | llama.cpp bar |
-|---|---|---|---|
-| greedy tg | **51.65 tok/s** | ~49.2 (derived from the 49.3/51.7 bench ratio) | 49.90 (spec on) |
-| spec tg | **62.73 tok/s**, E=2.20 | **fails the ids contract** | 49.90 |
-| rounds/token | 256 | 352 | — |
+`model_qwen38_spec_depth` prefills the whole real session before decoding, so the same runs give an
+honest real-corpus pp row — no fake depth, no pinned GEMM mode, shipped defaults throughout:
 
-Fake-depth bench on the same build, both arms, for cross-checking against the pre-flip A/B: 8k
-**72.6** (13.78 ms) vs 67.9 (14.74); 117k **51.7** (19.34 ms) vs 49.3 (20.30). Head reproduces the
-pre-rebrand `ob-38` A/B to within 0.1% on all four arms, so that A/B was sound.
+| metric | new default (split ON) | old default (split OFF) | flip gain | llama.cpp bar | vs bar |
+|---|---|---|---|---|---|
+| **pp** (prefill + MTP fill, 116,984 ids) | **1,531 tok/s** (76.4 s) | 1,163 (100.6 s) | **+31.6%** | 1,760 | **−13.0%** |
+| pp @60k (60,048 ids) | **1,677 tok/s** (35.8 s) | 1,246 (48.2 s) | **+34.6%** | — | — |
+| **greedy tg @117k** | **51.65 tok/s** | **49.27** | +4.8% | 49.90 (spec on) | **+3.5%** |
+| **spec tg @117k** | **62.73 tok/s**, E=2.20 | 62.45, E=2.36 — **but the stream is wrong** | — | 49.90 | **+25.7%** |
+| rounds/token | 256 | 352 | −27% | — | — |
+
+Three things worth stating plainly:
+
+1. **The pp gain from this flip is far larger than the +13.1% in the old battery** — +31.6% at 117k,
+   +34.6% at 60k. The old figure was taken at a different chunk width and build; this is head,
+   real corpus, shipped defaults.
+2. **The old default's greedy tg was 49.27 tok/s — below the 49.90 bar**, exactly as R-20261204-01
+   Finding 11 predicted from the fake-depth A/B. The flip puts it above (+3.5%).
+3. **pp is still 13% behind llama.cpp at the shipped default**, because `QWEN38_CHUNK_MODE` is still
+   F16 (Finding 1 / T-20261204-04). 1,531 × the measured FAST/F16 ratio of ~1.30 lands near 1,990,
+   which would clear the 1,760 bar — but that flip needs the PPL/KL harness this pack does not have.
+   This is now the only large pp lever left, and it is gated on infrastructure, not on a ruling.
+
+Spec throughput is essentially unchanged by the flip (62.73 vs 62.45); the split-OFF arm's higher
+nominal E (2.36 vs 2.20) is not a win — it is measured against a stream that has already diverged from
+greedy at index 5.
+
+Fake-depth bench on the same build, for cross-checking against the pre-flip A/B: 8k **72.6** vs 67.9
+split-off (+6.9%), 117k **51.7** vs 49.3 (+4.9%). Head reproduces the pre-rebrand `ob-38` A/B to
+within 0.1% on all four arms, so that A/B was sound.
+
 
 **Anchor maintenance:** the banked mid greedy anchor `af5b3b64f791e945` is **stale** — both configs
 now produce `bfc61d62dfe3f38c`. Re-anchored in `plans/20261203_qwen38-architecture-handover.md` §5,

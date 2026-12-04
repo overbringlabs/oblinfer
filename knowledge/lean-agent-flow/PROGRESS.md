@@ -106,9 +106,16 @@ get here".
   was believed to have fixed: it was fixed for the split config, which is what every Wave 1-3 gate row
   ran under, and the shipped default kept carrying it. So there were no re-rolled ties to accept — the
   trade this flip was priced against does not exist on head.
-  **Honest 117k rows, real 116,984-id session, chain 4, gen 64, new default**: greedy **51.65 tok/s**,
-  spec **62.73 tok/s** at **E=2.20**. vs the llama.cpp bar (pp 1,760 / tg 49.90 spec-on): greedy
-  **+3.5%**, spec **+25.7%**. Acceptance falls with depth (E 3.67 @2k → 3.14 @2.1k → 2.87 @60k →
+  **Honest 117k rows, real 116,984-id session, chain 4, gen 64, shipped defaults** (`spec_depth`
+  prefills the whole session, so pp is real-corpus too, no fake depth): **pp 1,531 tok/s** (76.4 s,
+  vs 1,163 split-off = **+31.6%** — far above the old battery's +13.1%, which was a different chunk
+  width/build), **greedy tg 51.65**, **spec tg 62.73 at E=2.20**, rounds/token 256. At 60k: pp
+  **1,677** (vs 1,246 = +34.6%). vs the llama.cpp bar (pp 1,760 / tg 49.90 spec-on): **pp −13.0%**,
+  greedy **+3.5%**, spec **+25.7%**. The old default's greedy was **49.27 — below the bar**, exactly
+  as Finding 11 predicted; the flip puts it above. **pp is still 13% behind purely because
+  `QWEN38_CHUNK_MODE` defaults to F16**: 1,531 × the measured ~1.30 FAST/F16 ratio ≈ 1,990 would
+  clear 1,760, so T-20261204-04 (the missing PPL/KL harness) is now the only large pp lever left.
+  Acceptance falls with depth (E 3.67 @2k → 3.14 @2.1k → 2.87 @60k →
   2.20 @117k). Fake-depth bench on the same build: 8k **72.6** vs 67.9 split-off (+6.9%), 117k
   **51.7** vs 49.3 (+4.9%), rounds/token **256 vs 352** exactly matching `decoder.h:441-444`; head
   reproduces the pre-rebrand `ob-38` A/B within 0.1% on all four arms. Roofline: greedy is at **96% of

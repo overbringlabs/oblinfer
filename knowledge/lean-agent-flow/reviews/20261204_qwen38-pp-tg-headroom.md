@@ -556,8 +556,18 @@ numbers, measured on the real 116,984-id session at chain 4, gen 64:
 
 | metric | new default | old default | llama.cpp bar | vs bar |
 |---|---|---|---|---|
-| greedy tg @117k | **51.65 tok/s** | ~49.2 `[D]` | 49.90 (spec on) | **+3.5%** |
-| spec tg @117k | **62.73 tok/s**, E=2.20 | **fails the ids contract** | 49.90 | **+25.7%** |
+| **pp @117k** (real session, prefill+fill) | **1,531 tok/s** (76.4 s) | 1,163 (100.6 s) | 1,760 | **−13.0%** |
+| greedy tg @117k | **51.65 tok/s** | **49.27** (measured, not derived) | 49.90 (spec on) | **+3.5%** |
+| spec tg @117k | **62.73 tok/s**, E=2.20 | 62.45, E=2.36 — **stream diverges at index 5** | 49.90 | **+25.7%** |
+
+The old default's 49.27 greedy confirms this finding's prediction to within 0.1% (it derived ~49.2
+from the fake-depth ratio). The flip puts greedy above the bar and makes spec correct.
+
+The **pp** half of this finding is now measured rather than inferred, and it is still open: the
+shipped default is **1,531 tok/s at 117k, 13.0% behind llama.cpp's 1,760**, purely because
+`QWEN38_CHUNK_MODE` still defaults to F16. 1,531 × the measured ~1.30 FAST/F16 ratio ≈ 1,990, which
+clears the bar — so T-20261204-04 (port the PPL/KL harness, then flip) is now **the** remaining large
+pp lever, and it is gated on missing test infrastructure rather than on anyone's ruling.
 
 Acceptance decays with depth (E 3.67 @2k, 3.14 @2.1k, 2.87 @60k, 2.20 @117k), so the spec advantage
 narrows at depth but never inverts. Fake-depth bench on the same build: 8k 72.6 vs 67.9 (+6.9%),

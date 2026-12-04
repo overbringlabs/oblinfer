@@ -144,17 +144,23 @@ decode — the kernels touch the same bytes regardless of content — and it agr
 run to within 0.2%. The honest real-text rows, `model_qwen38_spec_depth` on the 116,984-id session
 and friends, gen 64, chain 4, new default:
 
-| window | depth | greedy tok/s | spec tok/s | E (tok/verify) |
-|---|---|---|---|---|
-| 2k | 2,048 | 75.15 | 128.75 | 3.67 |
-| tail | 2,104 | 75.06 | 111.43 | 3.14 |
-| mid | 60,048 | 61.27 | 90.00 | 2.87 |
-| **ses** | **116,984** | **51.65** | **62.73** | **2.20** |
+| window | depth | pp tok/s (prefill+fill) | greedy tok/s | spec tok/s | E (tok/verify) |
+|---|---|---|---|---|---|
+| 2k | 2,048 | 1,862 | 75.15 | 128.75 | 3.67 |
+| tail | 2,104 | 1,753 | 75.06 | 111.43 | 3.14 |
+| mid | 60,048 | **1,677** | 61.27 | 90.00 | 2.87 |
+| **ses** | **116,984** | **1,531** | **51.65** | **62.73** | **2.20** |
 
-Against the llama.cpp bar at 117k (pp 1,760, tg 49.90 spec-on): greedy **+3.5%**, spec **+25.7%**.
-Note that acceptance `E` falls steeply with depth (3.67 → 2.20), so the spec advantage narrows at
-depth even though it never inverts. Before the flip the shipped default produced ~49.2 greedy at
-117k — *below* the bar — and its spec arm diverged from greedy at `first diverge: 5`.
+pp comes from the same runs — `model_qwen38_spec_depth` prefills the whole real session before
+decoding, so these are real-corpus numbers at shipped defaults, not fake-depth. Against the
+llama.cpp bar at 117k (pp 1,760, tg 49.90 spec-on): **pp −13.0%**, greedy tg **+3.5%**, spec tg
+**+25.7%**. The pp gap is `QWEN38_CHUNK_MODE` still defaulting to F16; the measured FAST/F16 ratio of
+~1.30 would put it near 1,990 and clear the bar, but that flip is gated on a PPL/KL harness this pack
+does not have (T-20261204-04).
+
+Acceptance `E` falls steeply with depth (3.67 → 2.20), so the spec advantage narrows at depth even
+though it never inverts. Before the flip the shipped default produced 49.27 greedy at 117k — *below*
+the bar — pp 1,163, and its spec arm diverged from greedy at `first diverge: 5`.
 
 The pre-flip wave rule, for reference — measured on the same host, `QWEN38_SPLITS` A/B
 (`/home/tisaak/qwen38-par/splits-ab/`), split OFF, 11 runs:
