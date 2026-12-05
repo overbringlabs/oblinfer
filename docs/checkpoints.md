@@ -17,6 +17,7 @@ repo that has not been inspected at all; its rows carry no size or precision cla
 | `arch/qwen35moe` | Qwen3.6-35B-A3B (`qwen3_5_moe`) | NVIDIA NVFP4, Ornith NVFP4 |
 | `arch/qwen38` | Qwen3.8/3.6-27B dense hybrid (`qwen3_5_text`) | NVIDIA 3.6-27B, NVIDIA 3.8-27B QAD, DaisyRose, DSpark drafter |
 | `arch/nemotron_h` | Nemotron 3.5 Lightning 30B-A3B | NVFP4, DFlash drafter |
+| `arch/qwen4` | Qwen4-35B-A3B (`qwen4_moe`) | RadixArk NVFP4 (first target, verified 2026-12-05) |
 
 ## `arch/inkling` — running
 
@@ -80,6 +81,18 @@ Shape per `docs/arch/nemotron-lightning-30b-a3b.config.json`: 52 layers (23 Mamb
 6 attention), hidden 2688, 128 experts top-6, shared expert 3712, 1,048,576 ctx, `relu2` experts.
 The config says **one** nextn layer; the earlier note of two physical MTP layers came from the pack
 README and is wrong. Experts ship per expert: 17,920 expert tensors (`backbone.layers.*.mixer.*`).
+## `arch/qwen4` — first target
+
+| Checkpoint | What | Size | Precision / KV | Spec | Status |
+|---|---|---|---|---|---|
+| `RadixArk/Qwen4-35B-A3B-NVFP4` | Qwen4-35B-A3B, ModelOpt NVFP4, rev `7d83fac3c8f0` | 46.91 GB, 11 shards | experts NVFP4 (U8, 32.21 GB) + PLE table FP8 (F8_E4M3, 20.48 GB) + BF16 glue 4.13 GB; **KV FP8** (trained for NVFP4 KV) | MTP head, 1 layer, hybrid | **first target** (verified) |
+
+Shape per `text_config`: 40 layers (30 GDN + 10 QSA, `full_attention_interval: 4`), hidden 2048,
+16 Q / 2 KV heads, head_dim 256, 256 experts top-8 + 1 shared, moe_inter 512, vocab 248320,
+1,048,576 ctx, conv_k 4, linear 16×128 key / 32×128 value, partial rotary 0.25, mrope `[11,11,10]`,
+θ=1e7, untied. New vs qwen35moe: QSA (indexer 4×128 Q / 1 KV, compress 4, budget 2048), GR
+(4 streams, lowrank 256), PLE (layer 2, 20.48 GB hashed n-gram table, `split_ngram_parts: 128`).
+The PLE table is host-resident (turbo) / NVMe-mmap (supra), never VRAM — D-20261205-01.
 
 ## Later / in development
 
