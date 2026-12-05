@@ -123,7 +123,11 @@ class NemotronGenerator final : public Generator {
       try {
         if (!cfg_.draft_dir.empty()) {
           dflash_ = std::make_unique<NemotronDflash>();
-          if (!dflash_->load(options.model_dir, cfg_, &error)) throw std::runtime_error("nemotron_h DFlash: " + error);
+          // shortcut: the draft context ring is capped at 65536 positions (384 MB of BF16 K/V); a longer
+          // request keeps the newest rows only. Raise the cap if long-context acceptance ever needs the tail.
+          const int ctx_cap = std::min(limit_, 65536);
+          if (!dflash_->load(options.model_dir, cfg_, ctx_cap, &error))
+            throw std::runtime_error("nemotron_h DFlash: " + error);
         } else if (cfg_.has_mtp) {
           mtp_ = std::make_unique<NemotronMtp>();
           if (!mtp_->load(options.model_dir, &error)) throw std::runtime_error("nemotron_h MTP: " + error);
@@ -171,11 +175,19 @@ class NemotronGenerator final : public Generator {
     if (const char* path = std::getenv("NEMOTRON_H_SPEC_TRACE"); path != nullptr && *path != '\0')
       trace_out.open(path, std::ios::app);
     stats.prompt_tokens = static_cast<int>(ids.size());
+    // Every trunk position the draft attends to must be injected once, in order.
+    const auto inject_rows = [&](std::int64_t p0, int rows) {
+      if (!dflash_) return;
+      const float* taps[6];
+      decoder_->aux_rows(taps);
+      dflash_->inject(taps, rows, p0, nullptr);
+    };
     auto begin = Clock::now();
     if (ids.size() > 1)
-      prefill_chunked(decoder_.get(), ids.first(ids.size() - 1), 0, options_.prefill_chunk, nullptr);
+      prefill_chunked(decoder_.get(), ids.first(ids.size() - 1), 0, options_.prefill_chunk, nullptr, inject_rows);
     std::vector<float> logits;
     decoder_->step(ids.back(), static_cast<std::int64_t>(ids.size()) - 1, &logits);
+    inject_rows(static_cast<std::int64_t>(ids.size()) - 1, 1);
     int32_t token = forced(sampling, 0, sampler.draw(logits));
     stats.prefill_seconds = elapsed(begin);
     begin = Clock::now();
@@ -197,6 +209,7 @@ class NemotronGenerator final : public Generator {
       if (!emit({token})) break;
       if (produced >= max_new_tokens || stopped(token, stop_ids)) break;
       decoder_->step(token, pos, &logits);
+      inject_rows(pos, 1);
       ++pos;
       if (stopped(token, stop_ids)) break;
 
@@ -210,7 +223,7 @@ class NemotronGenerator final : public Generator {
           const int room = max_new_tokens - produced;
           const int width = std::min(7, room - 1);
           std::vector<int32_t> drafts(static_cast<std::size_t>(width));
-          dflash_->draft_block(aux.data(), next, pos, drafts.data(), width, nullptr);
+          dflash_->draft_block(next, pos, drafts.data(), width, nullptr);
           ++stats.spec_rounds;
           bool client_stop = false;
           const DraftRound round = verify_draft_round(
@@ -218,6 +231,7 @@ class NemotronGenerator final : public Generator {
               [&](int32_t tok, std::int64_t at, int output_index) {
                 std::vector<float> verified;
                 decoder_->step(tok, at, &verified);
+                inject_rows(at, 1);
                 return forced(sampling, output_index, sampler.draw(verified));
               },
               [&](int32_t tok) { return stopped(tok, stop_ids); },

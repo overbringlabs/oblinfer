@@ -77,18 +77,19 @@ void moe_step(const MoeStepArgs& args, cudaStream_t stream) {
       const int e = host_ids[size_t(t) * args.cfg.top_k + k];
       const float w = host_w[size_t(t) * args.cfg.top_k + k];
       const auto eup = PackedWeights{nibble(up_w, size_t(e) * I * hidden / 2),
-                                     scale_ptr(up_s, size_t(e) * I * hidden / 16), args.up.scale};
+                                     scale_ptr(up_s, size_t(e) * I * hidden / 16), args.expert_up_scale[e]};
       const auto edown = PackedWeights{nibble(down_w, size_t(e) * hidden * I / 2),
-                                       scale_ptr(down_s, size_t(e) * hidden * I / 16), args.down.scale};
+                                       scale_ptr(down_s, size_t(e) * hidden * I / 16), args.expert_down_scale[e]};
       gemv(eup, I, hidden, x, up, stream);
       relu2(up, act, I, stream);
       gemv(edown, hidden, I, act, down, stream);
-      axpy(out, down, w, hidden, stream);
+      // routed_scaling_factor multiplies the routed sum (llama: expert_weights_scale); the shared expert adds raw.
+      axpy(out, down, w * args.cfg.routed_scaling, hidden, stream);
     }
     gemv(args.shared_up, S, hidden, x, up, stream);
     relu2(up, act, S, stream);
     gemv(args.shared_down, hidden, S, act, down, stream);
-    axpy(out, down, args.cfg.routed_scaling, hidden, stream);
+    axpy(out, down, 1.0f, hidden, stream);
   }
   cudaFreeAsync(up, stream);
   cudaFreeAsync(act, stream);

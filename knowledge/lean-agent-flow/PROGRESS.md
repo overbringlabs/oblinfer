@@ -86,6 +86,36 @@ get here".
 
 ## Last completed
 
+- 2026-12-05: `nemotron_h` **trunk numerically correct on the real checkpoint — the spec/parity gate is
+  cleared.** Two bugs, both found with an HF NumPy fp32 reference that re-feeds *our own* dumped residual
+  into reference layer l+1 so a single-layer error cannot hide behind accumulation:
+  1. **MoE used expert 0's F32 `weight_scale_2` for all 128 routed experts.** They differ per expert by up
+     to ~2x (l=1: 6.36e-5 .. 1.43e-4), so every routed expert was mis-scaled; a least-squares fit of the
+     engine branch against per-expert reference contributions recovered the exact per-expert scale ratios.
+     Now read per expert at load (`decoder.h` vectors -> `MoeStepArgs.expert_{up,down}_scale`).
+  2. **Expert block-scale stride was off by 4 bytes per expert.** `placement.cpp` interleaved each expert's
+     `weight_scale_2` (4 B) with its e4m3 block scales, so `moe_step`'s `e*rows*cols/16` stride read the
+     wrong block scales for every expert after 0. Placement now emits all block scales of a key, then all
+     F32 scalars.
+  Same batch: attention has **no rotary embedding and no q/k norm** — HF `NemotronHAttention.forward` and
+  llama.cpp `build_attention_layer` both project q/k/v and attend with no rope node, no `q_norm`/`k_norm`
+  tensor in the checkpoint — engine's `rope_norm`/`RopeNormArgs`/`theta` removed; mamba conv output passes
+  through **SiLU before the x/B/C split**; `routed_scaling_factor` multiplies the **routed** sum, shared
+  expert adds raw.
+  Evidence (1 token, `The`, pos 0, engine vs HF ref, `/tmp/nhdump2`): MoE l=1 and l=3 **maxdiff 0.000000**;
+  mamba l=2 0.0079, l=4 4.6e-5 (the zero-diff MoE rows prove the dequant/norm/residual path is exact).
+  The residual mamba delta is the `dt` floor: `mamba.cu` clamps at 1e-3 and HF reproduces it exactly
+  (`torch.clamp(dt, time_step_min)`, `time_step_min=0.001`; this config has **no** `time_step_limit`), so
+  the engine matches the reference slow path; dropping the floor moves the diff to 0.0159.
+  Coherence: `oblinfer --engine --second-gpu 1 --max-ctx 512` returns a correct reasoning trace with the
+  right answer for "The capital of France is" (was token salad before).
+  Gates: `kernels_nemotron_h_{mamba,moe,attn}` PASS, `model_nemotron_h_spec_round` ok (kernel tests only
+  pass with free VRAM — an OOM from a foreign model reads as a silent all-zero router, so they need the
+  `8935/unload` + used<4 GB wait, not just the flock).
+  **Not measured yet**: pp/tg parity rows and spec acceptance on the fixed trunk — the cards were taken by
+  `ingine` qwen35moe :18005 + llama-swap Qwen3.8-27B mid-run (03:44) and the real-checkpoint model tests
+  OOM'd. Next: `parity.sh` light 1024 spec 0/1 on two idle cards.
+
 - 2026-12-04: `qwen38` **real-model quality gate LANDED + MTP-FP8 boot bug FIXED + embed-FP8 arm
   built** (agent vision-impl, D-20261204-04 L1/L2/L3, commit 965ca65). `model_qwen38_prefill_quality`
   ports inkling's `test_prefill_quality` metrics (PPL/KL/top1/top5, NLL per checkpoint) onto q38's

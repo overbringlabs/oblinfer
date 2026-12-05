@@ -42,7 +42,8 @@ __global__ void conv_kernel(const float* __restrict__ proj, const __nv_bfloat16*
   for (int k = 0; k < conv_k; ++k)
     sum += __bfloat162float(weight[size_t(i) * conv_k + k]) *
            (k == conv_k - 1 ? input : history[size_t(k) * conv_dim + i]);
-  out[i] = sum;
+  // The reference applies mamba_hidden_act (silu) to the whole conv output, so x, B and C are all activated.
+  out[i] = sum / (1.0f + expf(-sum));
   for (int k = 0; k < conv_k - 2; ++k) history[size_t(k) * conv_dim + i] = history[size_t(k + 1) * conv_dim + i];
   history[size_t(conv_k - 2) * conv_dim + i] = input;
 }

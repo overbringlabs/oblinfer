@@ -42,6 +42,7 @@ constexpr int kInter = 6144;
 constexpr int kLayers = 6;
 constexpr int kTaps = 6;
 constexpr int kMaxBlock = dfl::kDFlashMaxBlock;
+constexpr int kInjectRows = 64;  // feature rows fused per inject pass; bounds the staging buffers
 constexpr int kThreads = 256;
 constexpr float kEps = 1.0e-6f;
 constexpr float kRopeTheta = 10000.0f;
@@ -51,7 +52,6 @@ constexpr float kYarnBetaFast = 32.0f;
 constexpr float kYarnBetaSlow = 1.0f;
 constexpr int kTargetIds[6] = {1, 5, 19, 29, 41, 51};
 constexpr int kAuxIds[6] = {2, 6, 20, 30, 42, 52};
-constexpr int kTapSlots[6] = {0, 2, 4, 6, 8, 10};
 
 void check(cudaError_t err, const std::string& what) {
   if (err != cudaSuccess) throw std::runtime_error("nemotron_h DFlash: " + what + ": " + cudaGetErrorString(err));
@@ -130,6 +130,7 @@ __global__ void add_bias_kernel(float* logits, const float* bias, int vocab) {
 
 struct NemotronDflash::Impl {
   int max_pos = 0;
+  int ctx_cap = 0;
   int mask = 990;
   bool dspark = false;
   int rank = 0;
@@ -175,6 +176,7 @@ struct NemotronDflash::Impl {
   float markov_w2_scale = 1.0f;
 
   float* taps = nullptr;
+  float* in_feat = nullptr;
   int* block_ids = nullptr;
   float* x = nullptr;
   float* normed = nullptr;
@@ -215,10 +217,12 @@ struct NemotronDflash::Impl {
 NemotronDflash::NemotronDflash() = default;
 NemotronDflash::~NemotronDflash() = default;
 
-bool NemotronDflash::load(const std::filesystem::path& dir, const ResolvedConfig& target, std::string* error) {
+bool NemotronDflash::load(const std::filesystem::path& dir, const ResolvedConfig& target, int ctx_cap,
+                          std::string* error) {
   impl_.reset();
   try {
     check(cudaSetDevice(0), "cudaSetDevice");
+    if (ctx_cap < 1) throw std::runtime_error("draft context ring must be positive");
     if (target.shape != ShapeId::Lightning30) throw std::runtime_error("Lightning checkpoint required");
     if (target.draft_dir.empty()) throw std::runtime_error("no sibling DFlash checkpoint");
     const json target_cfg = read_json(dir / "config.json");
@@ -254,6 +258,7 @@ bool NemotronDflash::load(const std::filesystem::path& dir, const ResolvedConfig
 
     auto p = std::make_unique<Impl>();
     p->max_pos = target.max_pos;
+    p->ctx_cap = ctx_cap;
     p->mask = draft_cfg.at("dflash_config").value("mask_token_id", 990);
     const SafetensorsModel draft(target.draft_dir);
     const SafetensorsModel base(dir);
@@ -323,8 +328,8 @@ bool NemotronDflash::load(const std::filesystem::path& dir, const ResolvedConfig
       layer.down_s = load_packed(draft, pre + "mlp.down_proj.weight_scale", "F8_E4M3",
                                  shape_of({kHidden, kInter / 16}));
       layer.down_scale = scalar(draft, pre + "mlp.down_proj.weight_scale_2");
-      layer.k_cache = p->alloc(static_cast<std::size_t>(kKvDim) * sizeof(__nv_bfloat16));
-      layer.v_cache = p->alloc(static_cast<std::size_t>(kKvDim) * sizeof(__nv_bfloat16));
+      layer.k_cache = p->alloc(static_cast<std::size_t>(ctx_cap) * kKvDim * sizeof(__nv_bfloat16));
+      layer.v_cache = p->alloc(static_cast<std::size_t>(ctx_cap) * kKvDim * sizeof(__nv_bfloat16));
     }
 
     // Plain DFlash ships no DSpark weights. When they exist, only the Markov logit fixup is used; the DSpark
@@ -341,10 +346,10 @@ bool NemotronDflash::load(const std::filesystem::path& dir, const ResolvedConfig
       p->markov_w2_scale = scalar(draft, "markov_head.markov_w2.weight_scale_2");
     }
 
-    p->taps = p->alloc_f32<float>(static_cast<std::size_t>(kTaps * kHidden));
-    p->fused = p->alloc_f32<float>(kHidden);
-    p->ctx_k = p->alloc_f32<float>(kKvDim);
-    p->ctx_v = p->alloc_f32<float>(kKvDim);
+    p->in_feat = p->alloc_f32<float>(static_cast<std::size_t>(kInjectRows) * kTaps * kHidden);
+    p->fused = p->alloc_f32<float>(static_cast<std::size_t>(kInjectRows) * kHidden);
+    p->ctx_k = p->alloc_f32<float>(static_cast<std::size_t>(kInjectRows) * kKvDim);
+    p->ctx_v = p->alloc_f32<float>(static_cast<std::size_t>(kInjectRows) * kKvDim);
     p->block_ids = static_cast<int*>(p->alloc(static_cast<std::size_t>(kMaxBlock) * sizeof(int)));
     p->x = p->alloc_f32<float>(static_cast<std::size_t>(kMaxBlock) * kHidden);
     p->normed = p->alloc_f32<float>(static_cast<std::size_t>(kMaxBlock) * kHidden);
@@ -376,9 +381,59 @@ bool NemotronDflash::load(const std::filesystem::path& dir, const ResolvedConfig
   }
 }
 
-void NemotronDflash::draft_block(const void* aux[12], int32_t anchor, int64_t pos, int32_t* out, int n,
-                                 cudaStream_t stream) {
-  if (impl_ == nullptr || aux == nullptr || out == nullptr || n <= 0 || n + 1 > kMaxBlock)
+void NemotronDflash::inject(const float* const taps[6], int rows, int64_t pos0, cudaStream_t stream) {
+  if (impl_ == nullptr || taps == nullptr || rows <= 0)
+    throw std::runtime_error("nemotron_h DFlash: inject before load or empty batch");
+  if (pos0 < 0 || pos0 + rows > impl_->max_pos)
+    throw std::runtime_error("nemotron_h DFlash: inject position out of range");
+  Impl& m = *impl_;
+  check(cudaSetDevice(0), "cudaSetDevice");
+
+  for (int base = 0; base < rows; base += kInjectRows) {
+    const int n = std::min(kInjectRows, rows - base);
+    // Gather the six per-tap slabs into [n, kTaps, kHidden] so fc sees the trained column order.
+    for (int k = 0; k < kTaps; ++k)
+      check(cudaMemcpy2DAsync(m.in_feat + std::size_t(k) * kHidden,
+                              std::size_t(kTaps) * kHidden * sizeof(float), taps[k] + std::size_t(base) * kHidden,
+                              std::size_t(kHidden) * sizeof(float), std::size_t(kHidden) * sizeof(float), n,
+                              cudaMemcpyDeviceToDevice, stream),
+            "gather target features");
+    for (int r = 0; r < n; ++r) {
+      quant::Nvfp4GemvArgs fc;
+      fc.w = m.fc_w;
+      fc.scales = m.fc_scales;
+      fc.scale = m.fc_scale;
+      fc.x = m.in_feat + std::size_t(r) * kTaps * kHidden;
+      fc.y = m.fused + std::size_t(r) * kHidden;
+      fc.rows = kHidden;
+      fc.cols = kTaps * kHidden;
+      check(quant::nvfp4_gemv(fc, stream), "feature fusion");
+    }
+    check(dfl::dflash_rms_norm_rows(m.fused, m.hidden_norm, m.fused, n, kHidden, kEps, stream), "feature norm");
+
+    for (int l = 0; l < kLayers; ++l) {
+      const Impl::Layer& layer = m.layers[static_cast<std::size_t>(l)];
+      check(dfl::gemv_bf16_rows(layer.k, m.fused, m.ctx_k, kKvDim, kHidden, n, stream), "context k");
+      check(dfl::gemv_bf16_rows(layer.v, m.fused, m.ctx_v, kKvDim, kHidden, n, stream), "context v");
+      qk_norm_yarn_rope<<<dim3(kKvHeads, n), kHeadDim, 0, stream>>>(
+          m.ctx_k, layer.k_norm, n, kKvHeads, static_cast<int>(pos0 + base));
+      check(cudaGetLastError(), "context rope");
+      dfl::DFlashKvStoreArgs store;
+      store.k_cache = layer.k_cache;
+      store.v_cache = layer.v_cache;
+      store.k = m.ctx_k;
+      store.v = m.ctx_v;
+      store.rows = n;
+      store.width = kKvDim;
+      store.pos = static_cast<int>(pos0 + base);
+      store.cache_rows = m.ctx_cap;
+      check(dfl::dflash_kv_store_rows(store, stream), "context kv store");
+    }
+  }
+}
+
+void NemotronDflash::draft_block(int32_t anchor, int64_t pos, int32_t* out, int n, cudaStream_t stream) {
+  if (impl_ == nullptr || out == nullptr || n <= 0 || n + 1 > kMaxBlock)
     throw std::runtime_error("nemotron_h DFlash: draft before load or bad block size");
   if (anchor < 0 || anchor >= VOCAB || pos < 1 || pos >= impl_->max_pos)
     throw std::runtime_error("nemotron_h DFlash: token/position out of range");
@@ -386,13 +441,6 @@ void NemotronDflash::draft_block(const void* aux[12], int32_t anchor, int64_t po
   const int block = n + 1;
   check(cudaSetDevice(0), "cudaSetDevice");
 
-  for (int k = 0; k < kTaps; ++k) {
-    if (aux[static_cast<std::size_t>(kTapSlots[k])] == nullptr)
-      throw std::runtime_error("nemotron_h DFlash: missing target hidden state");
-    check(cudaMemcpyAsync(m.taps + std::size_t(k) * kHidden, aux[static_cast<std::size_t>(kTapSlots[k])],
-                          static_cast<std::size_t>(kHidden) * sizeof(float), cudaMemcpyDeviceToDevice, stream),
-          "copy target features");
-  }
   std::array<int, kMaxBlock> ids{};
   ids[0] = anchor;
   for (int t = 1; t < block; ++t) ids[static_cast<std::size_t>(t)] = m.mask;
@@ -401,36 +449,9 @@ void NemotronDflash::draft_block(const void* aux[12], int32_t anchor, int64_t po
         "copy block tokens");
   check(cudaMemcpyAsync(m.anchor_dev, &anchor, sizeof(int), cudaMemcpyHostToDevice, stream), "copy anchor");
 
-  quant::Nvfp4GemvArgs fc;
-  fc.w = m.fc_w;
-  fc.scales = m.fc_scales;
-  fc.scale = m.fc_scale;
-  fc.x = m.taps;
-  fc.y = m.fused;
-  fc.rows = kHidden;
-  fc.cols = kTaps * kHidden;
-  check(quant::nvfp4_gemv(fc, stream), "feature fusion");
-  check(dfl::dflash_rms_norm_rows(m.fused, m.hidden_norm, m.fused, 1, kHidden, kEps, stream), "feature norm");
-
   check(dfl::dflash_embedding_rows(m.embed, m.block_ids, m.x, block, kHidden, stream), "block embedding");
   for (int l = 0; l < kLayers; ++l) {
     const Impl::Layer& layer = m.layers[static_cast<std::size_t>(l)];
-    check(dfl::gemv_bf16_rows(layer.k, m.fused, m.ctx_k, kKvDim, kHidden, 1, stream), "context k");
-    check(dfl::gemv_bf16_rows(layer.v, m.fused, m.ctx_v, kKvDim, kHidden, 1, stream), "context v");
-    qk_norm_yarn_rope<<<dim3(kKvHeads, 1), kHeadDim, 0, stream>>>(m.ctx_k, layer.k_norm, 1, kKvHeads,
-                                                                  static_cast<int>(pos - 1));
-    check(cudaGetLastError(), "context rope");
-    dfl::DFlashKvStoreArgs store;
-    store.k_cache = layer.k_cache;
-    store.v_cache = layer.v_cache;
-    store.k = m.ctx_k;
-    store.v = m.ctx_v;
-    store.rows = 1;
-    store.width = kKvDim;
-    store.pos = static_cast<int>(pos - 1);
-    store.cache_rows = 1;
-    check(dfl::dflash_kv_store_rows(store, stream), "context kv store");
-
     check(dfl::dflash_rms_norm_rows(m.x, layer.norm, m.normed, block, kHidden, kEps, stream), "attn norm");
     check(dfl::gemv_bf16_rows(layer.q, m.normed, m.q, kQDIM, kHidden, block, stream), "q proj");
     check(dfl::gemv_bf16_rows(layer.k, m.normed, m.k, kKvDim, kHidden, block, stream), "k proj");
@@ -452,9 +473,9 @@ void NemotronDflash::draft_block(const void* aux[12], int32_t anchor, int64_t po
     attn.heads = kHeads;
     attn.kv_heads = kKvHeads;
     attn.head_dim = kHeadDim;
-    attn.ctx_rows = 1;
+    attn.ctx_rows = static_cast<int>(std::min<std::int64_t>(pos, m.ctx_cap));
     attn.block_start = static_cast<int>(pos);
-    attn.cache_rows = 1;
+    attn.cache_rows = m.ctx_cap;
     attn.window = 0;
     check(dfl::dflash_block_attention(attn, stream), "block attention");
     check(dfl::gemv_bf16_rows(layer.o, m.attn, m.y, kHidden, kQDIM, block, stream), "o proj");

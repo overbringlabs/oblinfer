@@ -45,6 +45,9 @@ bool placement_less(const Item& a, const Item& b) {
     const bool aw = a.info.scale == ScaleKind::None;
     const bool bw = b.info.scale == ScaleKind::None;
     if (aw != bw) return aw > bw;  // packed weights before their block scales
+    // All block scales of a key, then all its F32 weight_scale_2 scalars: moe_step strides expert e's block
+    // scale as e * (rows * cols / 16) bytes and reads the per-expert tensor scale separately.
+    if (a.info.scale != b.info.scale) return a.info.scale < b.info.scale;
     if (a.info.expert != b.info.expert) return a.info.expert < b.info.expert;
     return a.name < b.name;
   }

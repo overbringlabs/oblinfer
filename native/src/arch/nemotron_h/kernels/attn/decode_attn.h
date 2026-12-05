@@ -1,5 +1,6 @@
-// Nemotron-H full attention: 32 query heads, 2 KV heads, head_dim 128, full rotary (theta 10000), FP8 E4M3 KV
-// cache with one F32 scale per K and V tensor. Positions are int64_t end to end; no int arithmetic wraps.
+// Nemotron-H full attention: 32 query heads, 2 KV heads, head_dim 128. No rotary embedding and no q/k norm
+// (llama.cpp calls build_qkv then build_attn with no rope node). FP8 E4M3 KV cache with one F32 scale per K
+// and V tensor. Positions are int64_t end to end; no int arithmetic wraps.
 #pragma once
 
 #include <cstdint>
@@ -11,24 +12,9 @@ namespace oblinfer::arch::nemotron_h::kernels {
 inline constexpr int NH_ATTN_HEADS = 32;
 inline constexpr int NH_KV_HEADS = 2;
 inline constexpr int NH_HEAD_DIM = 128;
-inline constexpr float NH_ROPE_THETA = 10000.0f;
-
-struct RopeNormArgs {
-  float* q = nullptr;       // [heads, head_dim], normalised and rotated in place
-  float* k = nullptr;       // [kv_heads, head_dim]
-  const float* q_weight = nullptr;
-  const float* k_weight = nullptr;
-  int heads = NH_ATTN_HEADS;
-  int kv_heads = NH_KV_HEADS;
-  int head_dim = NH_HEAD_DIM;
-  std::int64_t pos = 0;
-  float eps = 1e-5f;
-};
-
-void rope_norm(const RopeNormArgs& args, cudaStream_t stream);
 
 struct AttnArgs {
-  const float* q = nullptr;    // [heads, head_dim], post rope_norm
+  const float* q = nullptr;    // [heads, head_dim]
   const float* k_new = nullptr;// [kv_heads, head_dim]
   const float* v_new = nullptr;// [kv_heads, head_dim]
   void* k_cache = nullptr;     // [cache_rows, kv_heads, head_dim] FP8 E4M3 (or FP32 when kv_fp8 is false)

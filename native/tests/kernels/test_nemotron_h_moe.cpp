@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -53,6 +54,7 @@ struct Case {
   MoeBlockConfig cfg{};
   std::vector<float> gate, bias, x;
   std::vector<std::uint8_t> up_w, up_s, down_w, down_s, su_w, su_s, sd_w, sd_s;
+  std::vector<float> expert_scale;  // per-routed-expert F32 weight_scale_2
   float tensor_scale = 0.01f;
 };
 
@@ -66,6 +68,8 @@ Case make_case(const MoeBlockConfig& cfg, bool tie) {
   c.gate.resize(size_t(cfg.experts) * kHidden);
   c.bias.resize(cfg.experts);
   c.x.resize(kHidden);
+  c.expert_scale.resize(size_t(cfg.experts));
+  for (int e = 0; e < cfg.experts; ++e) c.expert_scale[size_t(e)] = c.tensor_scale * (1.0f + 0.25f * float(e % 3));
   for (auto& v : c.gate) v = tie ? 0.0f : r.normal() * 0.1f;
   for (auto& v : c.bias) v = tie ? 0.0f : r.normal() * 0.2f;
   for (auto& v : c.x) v = r.normal() * 0.2f;
@@ -146,26 +150,27 @@ Ref reference(const Case& c) {
     const int e = r.ids[k];
     const auto up = gemv_ref(c.up_w.data() + size_t(e) * packed(c.cfg.intermediate, kHidden),
                              c.up_s.data() + size_t(e) * blocks(c.cfg.intermediate, kHidden), c.cfg.intermediate,
-                             kHidden, x, c.tensor_scale);
+                             kHidden, x, c.expert_scale[size_t(e)]);
     std::vector<double> act(up.size());
     for (std::size_t i = 0; i < up.size(); ++i) act[i] = up[i] > 0.0 ? up[i] * up[i] : 0.0;
     const auto down = gemv_ref(c.down_w.data() + size_t(e) * packed(kHidden, c.cfg.intermediate),
                                c.down_s.data() + size_t(e) * blocks(kHidden, c.cfg.intermediate), kHidden,
-                               c.cfg.intermediate, act, c.tensor_scale);
-    for (int i = 0; i < kHidden; ++i) r.out[i] += r.weights[k] * down[i];
+                               c.cfg.intermediate, act, c.expert_scale[size_t(e)]);
+    for (int i = 0; i < kHidden; ++i) r.out[i] += c.cfg.routed_scaling * r.weights[k] * down[i];
   }
   const auto su = gemv_ref(c.su_w.data(), c.su_s.data(), c.cfg.shared_intermediate, kHidden, x, c.tensor_scale);
   std::vector<double> sa(su.size());
   for (std::size_t i = 0; i < su.size(); ++i) sa[i] = su[i] > 0.0 ? su[i] * su[i] : 0.0;
   const auto sd = gemv_ref(c.sd_w.data(), c.sd_s.data(), kHidden, c.cfg.shared_intermediate, sa, c.tensor_scale);
-  for (int i = 0; i < kHidden; ++i) r.out[i] += c.cfg.routed_scaling * sd[i];
+  for (int i = 0; i < kHidden; ++i) r.out[i] += sd[i];  // shared expert adds raw
   return r;
 }
 
 template <typename T>
 T* dev(const std::vector<T>& host) {
   T* p = nullptr;
-  cudaMalloc(&p, host.size() * sizeof(T));
+  if (cudaMalloc(&p, host.size() * sizeof(T)) != cudaSuccess)
+    throw std::runtime_error("cudaMalloc " + std::to_string(host.size() * sizeof(T)) + " bytes failed");
   cudaMemcpy(p, host.data(), host.size() * sizeof(T), cudaMemcpyHostToDevice);
   return p;
 }
@@ -187,7 +192,13 @@ void run_case(const MoeBlockConfig& cfg, bool tie) {
   std::vector<float> got_weights(cfg.top_k);
   cudaMemcpy(got_ids.data(), ids, got_ids.size() * sizeof(int), cudaMemcpyDeviceToHost);
   cudaMemcpy(got_weights.data(), weights, got_weights.size() * sizeof(float), cudaMemcpyDeviceToHost);
-  expect(got_ids == ref.ids, "ids E=" + std::to_string(cfg.experts));
+  auto dump_ids = [](const std::vector<int>& v) {
+    std::string s;
+    for (int i : v) s += std::to_string(i) + " ";
+    return s;
+  };
+  expect(got_ids == ref.ids,
+         "ids E=" + std::to_string(cfg.experts) + " got=" + dump_ids(got_ids) + "ref=" + dump_ids(ref.ids));
 
   std::vector<float> out(kHidden, 0.0f);
   float* out_d = nullptr;
@@ -198,6 +209,9 @@ void run_case(const MoeBlockConfig& cfg, bool tie) {
   a.down = {down_w, down_s, c.tensor_scale};
   a.shared_up = {su_w, su_s, c.tensor_scale};
   a.shared_down = {sd_w, sd_s, c.tensor_scale};
+  // Routed experts read their own F32 weight_scale_2 (make_case gives each expert a different one).
+  a.expert_up_scale = c.expert_scale.data();
+  a.expert_down_scale = c.expert_scale.data();
   a.ids = ids;
   a.weights = weights;
   a.tokens = 1;
@@ -210,7 +224,7 @@ void run_case(const MoeBlockConfig& cfg, bool tie) {
 
   double sum_w = 0.0;
   for (float w : got_weights) sum_w += w;
-  expect(std::fabs(sum_w - 1.0) < 1e-4, "weights sum to 1");
+  expect(std::fabs(sum_w - 1.0) < 1e-4, "weights sum to 1, got " + std::to_string(sum_w));
 
   double sq = 0.0, maxd = 0.0;
   for (int i = 0; i < kHidden; ++i) sq += ref.out[i] * ref.out[i];

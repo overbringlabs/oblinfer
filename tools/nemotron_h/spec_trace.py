@@ -40,7 +40,7 @@ def summarise(rounds):
         for i, d in enumerate(drafts):
             same += i < len(targets) and d == targets[i]
             ahead += i + 1 < len(targets) and d == targets[i + 1]
-            behind += i > 0 and d == targets[i - 1]
+            behind += i > 0 and i - 1 < len(targets) and d == targets[i - 1]
     return {
         "rounds": len(rounds),
         "drafted": drafted,
@@ -74,10 +74,13 @@ def selftest():
     aligned = [rnd(10, [8, 9], [8, 9, 10], 2, -1)]
     shifted = [rnd(10, [9, 10], [8, 9, 10], 0, 0)]
     unrelated = [rnd(10, [5, 6], [8, 9, 10], 0, 0)]
-    a, s, u = (summarise(x) for x in (aligned, shifted, unrelated))
+    # The engine stops at the first mismatch, so an early rejection leaves targets shorter than drafts.
+    early = [rnd(10, [5, 6], [8], 0, 0)]
+    a, s, u, e = (summarise(x) for x in (aligned, shifted, unrelated, early))
     assert a["accepted"] == 2 and a["first_draft_hits"] == 1 and verdict(a).startswith("aligned"), a
     assert s["accepted"] == 0 and s["draft_eq_target_one_ahead"] == 2 and verdict(s).startswith("OFFSET"), s
     assert u["draft_eq_target_same_index"] == 0 and "unrelated" in verdict(u), u
+    assert e["accepted"] == 0 and "unrelated" in verdict(e), e
     assert summarise([])["acceptance"] is None
     print("spec_trace selftest: ok")
 

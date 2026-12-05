@@ -111,7 +111,7 @@ void ref_token(const Weights& w, const float* input, std::vector<double>& conv, 
     for (int k = 0; k < S.conv_k; ++k)
       sum += double(bf16(w.conv_w[size_t(i) * S.conv_k + k])) *
              (k == S.conv_k - 1 ? proj[S.inner + i] : conv[size_t(k) * S.conv_dim + i]);
-    conv_out[i] = sum;
+    conv_out[i] = sum / (1.0 + std::exp(-sum));  // SiLU on the conv output, then split into x / B / C
     for (int k = 0; k < S.conv_k - 2; ++k) conv[size_t(k) * S.conv_dim + i] = conv[size_t(k + 1) * S.conv_dim + i];
     conv[size_t(S.conv_k - 2) * S.conv_dim + i] = proj[S.inner + i];
   }

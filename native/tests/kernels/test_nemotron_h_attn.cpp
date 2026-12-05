@@ -100,56 +100,6 @@ void compare(const std::vector<float>& got, const std::vector<double>& want, con
   expect(rel <= 5e-3, what + " rel=" + std::to_string(rel));
 }
 
-void rope_case() {
-  Rng r;
-  std::vector<float> q(size_t(H) * D), k(size_t(KVH) * D), qw(D), kw(D);
-  for (auto& v : q) v = r.normal();
-  for (auto& v : k) v = r.normal();
-  for (auto& v : qw) v = 1.0f;
-  for (auto& v : kw) v = 1.0f;
-  float* qd = dev(q);
-  float* kd = dev(k);
-  float* qwd = dev(qw);
-  float* kwd = dev(kw);
-  RopeNormArgs a;
-  a.q = qd;
-  a.k = kd;
-  a.q_weight = qwd;
-  a.k_weight = kwd;
-  a.heads = H;
-  a.kv_heads = KVH;
-  a.head_dim = D;
-  a.pos = 3;
-  rope_norm(a, nullptr);
-  std::vector<float> got_q(size_t(H) * D), got_k(size_t(KVH) * D);
-  cudaMemcpy(got_q.data(), qd, got_q.size() * sizeof(float), cudaMemcpyDeviceToHost);
-  cudaMemcpy(got_k.data(), kd, got_k.size() * sizeof(float), cudaMemcpyDeviceToHost);
-
-  const double freq = 1.0 / std::pow(10000.0, 2.0 / D);
-  double worst = 0.0;
-  for (int head = 0; head < H + KVH; ++head) {
-    const bool is_q = head < H;
-    const int idx = is_q ? head : head - H;
-    const float* src = is_q ? q.data() + size_t(idx) * D : k.data() + size_t(idx) * D;
-    const float* got = is_q ? got_q.data() + size_t(idx) * D : got_k.data() + size_t(idx) * D;
-    double ss = 0.0;
-    for (int d = 0; d < D; ++d) ss += double(src[d]) * src[d];
-    const double inv = 1.0 / std::sqrt(ss / D + 1e-5);  // q/k weights are one in this case
-    const double rms = std::sqrt(ss / D);
-    std::vector<double> v(D);
-    for (int d = 0; d < D; ++d) v[d] = double(src[d]) * inv;
-    for (int pair = 0; pair < D / 2; ++pair) {
-      const double angle = 3.0 * std::pow(freq, pair);
-      const double c = std::cos(angle), s = std::sin(angle);
-      const double x = v[pair], y = v[pair + D / 2];
-      worst = std::max(worst, std::fabs(double(got[pair]) - (x * c - y * s)) / rms);
-      worst = std::max(worst, std::fabs(double(got[pair + D / 2]) - (x * s + y * c)) / rms);
-    }
-  }
-  expect(worst <= 2e-3, "RoPE rotates all 128 dims, theta 10000, worst=" + std::to_string(worst));
-  cudaFree(qd); cudaFree(kd); cudaFree(qwd); cudaFree(kwd);
-}
-
 void decode_case(std::int64_t begin, std::int64_t position, std::int64_t max_pos, const std::string& what) {
   const std::int64_t rows = position - begin + 1;
   Rng r;
@@ -285,7 +235,6 @@ int main() {
     std::printf("skip: CUDA attention needs sm_120\n");
     return 77;
   }
-  rope_case();
   decode_case(0, 95, 1048576, "decode at 96 cached positions");
   decode_case(1048000, 1048575, 1048576, "decode at Lightning ceiling slot");
   prefill_case();

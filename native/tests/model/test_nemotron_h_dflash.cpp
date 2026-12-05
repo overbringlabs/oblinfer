@@ -392,7 +392,7 @@ void check_hidden_mismatch(const fs::path& target, const ResolvedConfig& cfg) {
   { std::ofstream out(bad.path / "config.json"); out << j; }
   NemotronDflash flash;
   std::string err;
-  expect(!flash.load(bad.path, cfg, &err), "draft with hidden_size 4096 rejected");
+  expect(!flash.load(bad.path, cfg, 65536, &err), "draft with hidden_size 4096 rejected");
   expect(err.find("hidden") != std::string::npos, "error names hidden mismatch: " + err);
 }
 
@@ -412,32 +412,35 @@ void check_dspark_fixture(const fs::path& target, const fs::path& draft_dir, con
   with_fixture.draft_dir = fixture.path;
   NemotronDflash flash;
   std::string err;
-  expect(flash.load(target, with_fixture, &err), "DSpark config fields accepted: " + err);
+  expect(flash.load(target, with_fixture, 65536, &err), "DSpark config fields accepted: " + err);
 }
 
 void check_block(const fs::path& draft_dir, const fs::path& target, const ResolvedConfig& cfg) {
   check_config(draft_dir);
   NemotronDflash flash;
   std::string err;
-  if (!flash.load(target, cfg, &err)) throw std::runtime_error("load failed: " + err);
+  if (!flash.load(target, cfg, 65536, &err)) throw std::runtime_error("load failed: " + err);
   expect(!flash.has_dspark(), "NVIDIA DFlash repo has no DSpark fixup");
 
-  std::array<const void*, 12> dev{};
-  for (int s = 0; s < 12; ++s) {
-    const auto host = aux_row(kTapAux[s / 2], 0);  // slots 0,2,4,.. are the six target taps
+  std::array<const float*, 6> taps{};
+  std::vector<void*> owned;
+  for (int k = 0; k < kTaps; ++k) {
+    const auto host = aux_row(kTapAux[k], 0);
     void* p = nullptr;
     if (cudaMalloc(&p, host.size() * sizeof(float)) != cudaSuccess ||
         cudaMemcpy(p, host.data(), host.size() * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess)
       throw std::runtime_error("aux allocation failed");
-    dev[static_cast<std::size_t>(s)] = p;
+    owned.push_back(p);
+    taps[static_cast<std::size_t>(k)] = static_cast<const float*>(p);
   }
+  flash.inject(taps.data(), 1, kPos - 1, nullptr);
   std::vector<int> got(static_cast<std::size_t>(kDraft), -1);
-  flash.draft_block(dev.data(), kAnchor, kPos, got.data(), kDraft, nullptr);
+  flash.draft_block(kAnchor, kPos, got.data(), kDraft, nullptr);
   const auto want = reference(draft_dir, target);
   for (int t = 0; t < kDraft; ++t)
     std::printf("draft %d got=%d oracle=%d\n", t, got[static_cast<std::size_t>(t)], want[static_cast<std::size_t>(t)]);
   expect(got == want, "all seven draft rows match the FP64 host oracle");
-  for (const void* p : dev) cudaFree(const_cast<void*>(p));
+  for (void* p : owned) cudaFree(p);
 }
 
 }  // namespace

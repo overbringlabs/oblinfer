@@ -34,6 +34,9 @@ class NemotronDecoder {
   // Advances Mamba states and attention caches for `n` consecutive positions starting at `start_pos`.
   void prefill_chunk(const int32_t* ids, int64_t start_pos, int n, cudaStream_t stream = nullptr);
   void capture_aux(std::array<void*, 12>* out) const;
+  // The six DFlash target features for the last step/prefill_chunk, one [rows, hidden] FP32 slab per tap on
+  // device 0, in dflash.target_layers order.
+  void aux_rows(const float* out[6]) const;
   int layer_device(int layer) const;
   const ResolvedConfig& config() const { return cfg_; }
 
@@ -63,6 +66,8 @@ class NemotronDecoder {
     kernels::PackedWeights down{};
     kernels::PackedWeights shared_up{};
     kernels::PackedWeights shared_down{};
+    std::vector<float> expert_up_scale;    // per-expert F32 weight_scale_2, host
+    std::vector<float> expert_down_scale;
     MoeBlockConfig moe{};
 
     // Full attention block.
@@ -103,7 +108,8 @@ class NemotronDecoder {
   float* final_norm_ = nullptr;
   kernels::PackedWeights head_{};
   std::array<float*, 12> aux_{};
-  float* ones_[2] = {nullptr, nullptr};
+  float* aux_rows_[6] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
+  int aux_rows_cap_ = 0;
   int hidden_ = 0;
   int heads_ = 0;
   int max_topk_ = 1;
@@ -115,6 +121,8 @@ class NemotronDecoder {
   float scalar(const std::string& name, int span) const;
   float* f32_from_bf16(const std::string& name, int span, int count);
   void own(int device, void* p);
+  void ensure_aux_rows(int rows);
+  void capture_tap(int tap, int span, const float* src, int rows);
   void add_into(int span, float* x, const float* y, int n);
   int hop_to(int to, int from, int tokens = 1);
   int hop_to(int to, int from, float* dst, const float* src, int tokens);

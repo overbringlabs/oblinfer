@@ -93,6 +93,10 @@ NemotronDecoder::NemotronDecoder(WeightBlock&& block, const ResolvedConfig& cfg,
 }
 
 NemotronDecoder::~NemotronDecoder() {
+  cudaSetDevice(dev_[0]);
+  for (float* p : aux_rows_) {
+    if (p != nullptr) cudaFree(p);
+  }
   for (const auto& entry : owned_) {
     cudaSetDevice(entry.first);
     cudaFree(entry.second);
@@ -128,6 +132,35 @@ float NemotronDecoder::scalar(const std::string& name, int span) const {
 
 void NemotronDecoder::own(int device, void* p) {
   if (p != nullptr) owned_.emplace_back(device, p);
+}
+
+void NemotronDecoder::ensure_aux_rows(int rows) {
+  if (rows <= aux_rows_cap_) return;
+  check(cudaSetDevice(dev_[0]), "cudaSetDevice");
+  for (float*& slab : aux_rows_) {
+    if (slab != nullptr) check(cudaFree(slab), "aux rows free");
+    check(cudaMalloc(&slab, static_cast<std::size_t>(rows) * hidden_ * sizeof(float)), "aux rows alloc");
+  }
+  aux_rows_cap_ = rows;
+}
+
+// The tap slabs live on device 0. A span-0 tap copies straight on that stream. A span-1 tap needs the copy
+// bridged between the streams so it lands after this layer and before the next layer overwrites the slab.
+void NemotronDecoder::capture_tap(int tap, int span, const float* src, int rows) {
+  const std::size_t bytes = static_cast<std::size_t>(rows) * hidden_ * sizeof(float);
+  if (span == 0) {
+    check(cudaMemcpyAsync(aux_rows_[tap], src, bytes, cudaMemcpyDeviceToDevice, stream_[0]), "aux tap");
+    return;
+  }
+  check(cudaSetDevice(dev_[1]), "cudaSetDevice");
+  check(cudaEventRecord(event_[1], stream_[1]), "event record");
+  check(cudaSetDevice(dev_[0]), "cudaSetDevice");
+  check(cudaStreamWaitEvent(stream_[0], event_[1], 0), "event wait");
+  check(cudaMemcpyAsync(aux_rows_[tap], src, bytes, cudaMemcpyDeviceToDevice, stream_[0]), "aux tap");
+  check(cudaEventRecord(event_[0], stream_[0]), "event record");
+  check(cudaSetDevice(dev_[1]), "cudaSetDevice");
+  check(cudaStreamWaitEvent(stream_[1], event_[0], 0), "event wait");
+  check(cudaSetDevice(dev_[span]), "cudaSetDevice");
 }
 
 void NemotronDecoder::add_into(int span, float* x, const float* y, int n) {
@@ -199,6 +232,16 @@ void NemotronDecoder::build_tables() {
       layer.shared_down = {ptr(prefix + "shared_experts.down_proj.weight", layer.span),
                            ptr(prefix + "shared_experts.down_proj.weight_scale", layer.span),
                            scalar(prefix + "shared_experts.down_proj.weight_scale_2", layer.span)};
+      // Each routed expert has its own F32 weight_scale_2 (they differ by up to ~2x), so the per-tensor scalar in
+      // `up`/`down` cannot stand in for the routed sum.
+      layer.expert_up_scale.resize(static_cast<std::size_t>(layer.moe.experts));
+      layer.expert_down_scale.resize(static_cast<std::size_t>(layer.moe.experts));
+      for (int e = 0; e < layer.moe.experts; ++e) {
+        const std::string xp = prefix + "experts." + std::to_string(e) + ".";
+        layer.expert_up_scale[static_cast<std::size_t>(e)] = scalar(xp + "up_proj.weight_scale_2", layer.span);
+        layer.expert_down_scale[static_cast<std::size_t>(e)] =
+            scalar(xp + "down_proj.weight_scale_2", layer.span);
+      }
     } else {
       layer.q_w = static_cast<const __nv_bfloat16*>(ptr(p + "mixer.q_proj.weight", layer.span));
       layer.k_w = static_cast<const __nv_bfloat16*>(ptr(p + "mixer.k_proj.weight", layer.span));
@@ -214,6 +257,9 @@ void NemotronDecoder::build_tables() {
   final_norm_ = f32_from_bf16("backbone.norm_f.weight", 0, hidden_);
   head_ = {ptr("lm_head.weight", 0), ptr("lm_head.weight_scale", 0), scalar("lm_head.weight_scale_2", 0)};
 
+  // DFlash's target_layers are [2, 6, 20, 30, 42, 52] and llama reads t_layer_inp[il] = inpL (the residual
+  // stream entering layer il). Capturing the residual after layer L - 1 is the same tensor, so the even slots
+  // land one layer early: [1, 5, 19, 29, 41, 51].
   constexpr int kAuxLayers[12] = {1, 2, 5, 6, 19, 20, 29, 30, 41, 42, 51, 52};
   for (int i = 0; i < 12; ++i) {
     aux_final_[i] = false;
@@ -245,9 +291,6 @@ void NemotronDecoder::build_buffers() {
     a.out = static_cast<float*>(alloc(span, static_cast<std::size_t>(hidden_) * sizeof(float)));
     a.ids = static_cast<int*>(alloc(span, static_cast<std::size_t>(max_topk_) * sizeof(int)));
     a.weights = static_cast<float*>(alloc(span, static_cast<std::size_t>(max_topk_) * sizeof(float)));
-    std::vector<float> ones(static_cast<std::size_t>(HEAD_DIM), 1.0f);
-    ones_[span] = static_cast<float*>(alloc(span, ones.size() * sizeof(float)));
-    check(cudaMemcpy(ones_[span], ones.data(), ones.size() * sizeof(float), cudaMemcpyHostToDevice), "ones copy");
   }
   acts_[0].logits = static_cast<float*>(alloc(0, static_cast<std::size_t>(VOCAB) * sizeof(float)));
 
@@ -280,6 +323,10 @@ void NemotronDecoder::capture_aux(std::array<void*, 12>* out) const {
   for (int i = 0; i < 12; ++i) (*out)[static_cast<std::size_t>(i)] = aux_[static_cast<std::size_t>(i)];
 }
 
+void NemotronDecoder::aux_rows(const float* out[6]) const {
+  for (int t = 0; t < 6; ++t) out[t] = aux_rows_[t];
+}
+
 int NemotronDecoder::layer_device(int layer) const {
   if (layer < 0 || layer >= cfg_.layers) return -1;
   return layers_[static_cast<std::size_t>(layer)].span;
@@ -292,7 +339,15 @@ void NemotronDecoder::step(int32_t token, int64_t pos, std::vector<float>* logit
                              std::to_string(cfg_.max_pos) + ")");
 
   check(cudaSetDevice(dev_[0]), "cudaSetDevice");
+  ensure_aux_rows(1);
   check(oblinfer::kernels::dense::embedding_row(embed_, token, acts_[0].x, hidden_, stream_[0]), "embedding");
+  if (std::getenv("NEMOTRON_H_DUMP_LAYERS") != nullptr) {
+    float head[3] = {0, 0, 0}, tail[3] = {0, 0, 0};
+    check(cudaMemcpy(head, acts_[0].x, 3 * sizeof(float), cudaMemcpyDeviceToHost), "dump emb");
+    check(cudaMemcpy(tail, acts_[0].x + hidden_ - 3, 3 * sizeof(float), cudaMemcpyDeviceToHost), "dump emb");
+    std::printf("EMB pos=%lld %9.5f %9.5f %9.5f | %9.5f %9.5f %9.5f\n", static_cast<long long>(pos), head[0],
+                head[1], head[2], tail[0], tail[1], tail[2]);
+  }
 
   int span = 0;
   for (int l = 0; l < cfg_.layers; ++l) {
@@ -301,6 +356,13 @@ void NemotronDecoder::step(int32_t token, int64_t pos, std::vector<float>* logit
     Acts& a = acts_[static_cast<std::size_t>(span)];
     check(cudaSetDevice(dev_[span]), "cudaSetDevice");
     check(rms_norm(a.x, layer.norm, a.h, hidden_, EPS, stream_[span]), "layer norm");
+    if (std::getenv("NEMOTRON_H_DUMP_LAYERS") != nullptr) {
+      float head[3] = {0, 0, 0}, tail[3] = {0, 0, 0};
+      check(cudaMemcpy(head, a.h, 3 * sizeof(float), cudaMemcpyDeviceToHost), "dump norm");
+      check(cudaMemcpy(tail, a.h + hidden_ - 3, 3 * sizeof(float), cudaMemcpyDeviceToHost), "dump norm");
+      std::printf("NORM pos=%lld l=%d %9.5f %9.5f %9.5f | %9.5f %9.5f %9.5f\n", static_cast<long long>(pos), l,
+                  head[0], head[1], head[2], tail[0], tail[1], tail[2]);
+    }
 
     switch (kind_of(cfg_.shape, l)) {
       case LayerKind::Mamba: {
@@ -325,12 +387,24 @@ void NemotronDecoder::step(int32_t token, int64_t pos, std::vector<float>* logit
       }
       case LayerKind::Moe: {
         kernels::route_moe(layer.gate, layer.bias, a.h, 1, hidden_, layer.moe, a.ids, a.weights, stream_[span]);
+        // TEMP diagnostic: the router's expert ids and normalised weights.
+        if (std::getenv("NEMOTRON_H_DUMP_FULL") != nullptr) {
+          std::vector<int> ids(static_cast<std::size_t>(layer.moe.top_k));
+          std::vector<float> ws(ids.size());
+          check(cudaMemcpy(ids.data(), a.ids, ids.size() * sizeof(int), cudaMemcpyDeviceToHost), "dump ids");
+          check(cudaMemcpy(ws.data(), a.weights, ws.size() * sizeof(float), cudaMemcpyDeviceToHost), "dump w");
+          std::printf("ROUTE l=%d", l);
+          for (std::size_t i = 0; i < ids.size(); ++i) std::printf(" %d(%.4f)", ids[i], ws[i]);
+          std::printf("\n");
+        }
         kernels::MoeStepArgs args;
         args.x = a.h;
         args.up = layer.up;
         args.down = layer.down;
         args.shared_up = layer.shared_up;
         args.shared_down = layer.shared_down;
+        args.expert_up_scale = layer.expert_up_scale.data();
+        args.expert_down_scale = layer.expert_down_scale.data();
         args.ids = a.ids;
         args.weights = a.weights;
         args.tokens = 1;
@@ -344,16 +418,8 @@ void NemotronDecoder::step(int32_t token, int64_t pos, std::vector<float>* logit
         check(gemv_bf16(layer.q_w, a.h, a.q, Q_DIM, hidden_, stream_[span]), "q gemv");
         check(gemv_bf16(layer.k_w, a.h, a.k, KV_DIM, hidden_, stream_[span]), "k gemv");
         check(gemv_bf16(layer.v_w, a.h, a.v, KV_DIM, hidden_, stream_[span]), "v gemv");
-        kernels::RopeNormArgs rope;
-        rope.q = a.q;
-        rope.k = a.k;
-        rope.q_weight = ones_[span];
-        rope.k_weight = ones_[span];
-        rope.heads = heads_;
-        rope.kv_heads = KV_HEADS;
-        rope.head_dim = HEAD_DIM;
-        rope.pos = pos;
-        kernels::rope_norm(rope, stream_[span]);
+        // Nemotron-H attention has no rotary embedding and no q/k norm: llama.cpp's nemotron-h graph calls
+        // build_qkv then build_attn with no rope node, and the checkpoint carries no q_norm/k_norm tensors.
         kernels::AttnArgs attn;
         attn.q = a.q;
         attn.k_new = a.k;
@@ -378,12 +444,36 @@ void NemotronDecoder::step(int32_t token, int64_t pos, std::vector<float>* logit
       }
     }
     add_into(span, a.x, a.out, hidden_);
+    // TEMP diagnostic: per-layer branch output (pre-residual) and residual head/tail for llama-debug comparison.
+    if (std::getenv("NEMOTRON_H_DUMP_LAYERS") != nullptr) {
+      float bh[3] = {0, 0, 0}, bt[3] = {0, 0, 0}, head[3] = {0, 0, 0}, tail[3] = {0, 0, 0};
+      check(cudaMemcpy(bh, a.out, 3 * sizeof(float), cudaMemcpyDeviceToHost), "dump branch");
+      check(cudaMemcpy(bt, a.out + hidden_ - 3, 3 * sizeof(float), cudaMemcpyDeviceToHost), "dump branch");
+      check(cudaMemcpy(head, a.x, 3 * sizeof(float), cudaMemcpyDeviceToHost), "dump head");
+      check(cudaMemcpy(tail, a.x + hidden_ - 3, 3 * sizeof(float), cudaMemcpyDeviceToHost), "dump tail");
+      std::printf("BRANCH pos=%lld l=%d %9.5f %9.5f %9.5f | %9.5f %9.5f %9.5f\n", static_cast<long long>(pos), l,
+                  bh[0], bh[1], bh[2], bt[0], bt[1], bt[2]);
+      std::printf("LAYER pos=%lld l=%d %9.5f %9.5f %9.5f | %9.5f %9.5f %9.5f\n", static_cast<long long>(pos), l,
+                  head[0], head[1], head[2], tail[0], tail[1], tail[2]);
+    }
+    // TEMP diagnostic: full fp32 residual and branch vectors for the NumPy HF reference.
+    if (const char* dir = std::getenv("NEMOTRON_H_DUMP_FULL")) {
+      std::vector<float> x(hidden_), branch(hidden_);
+      check(cudaMemcpy(x.data(), a.x, hidden_ * sizeof(float), cudaMemcpyDeviceToHost), "full dump x");
+      check(cudaMemcpy(branch.data(), a.out, hidden_ * sizeof(float), cudaMemcpyDeviceToHost), "full dump branch");
+      char path[512];
+      std::snprintf(path, sizeof(path), "%s/l%02d_p%lld_x.bin", dir, l, static_cast<long long>(pos));
+      if (FILE* f = std::fopen(path, "wb")) { std::fwrite(x.data(), sizeof(float), hidden_, f); std::fclose(f); }
+      std::snprintf(path, sizeof(path), "%s/l%02d_p%lld_b.bin", dir, l, static_cast<long long>(pos));
+      if (FILE* f = std::fopen(path, "wb")) { std::fwrite(branch.data(), sizeof(float), hidden_, f); std::fclose(f); }
+    }
     for (int i = 0; i < 12; ++i) {
       if (aux_final_[i] || aux_layer_[i] != l) continue;
       check(cudaMemcpyAsync(aux_[static_cast<std::size_t>(i)], a.x,
                             static_cast<std::size_t>(hidden_) * sizeof(float), cudaMemcpyDeviceToDevice,
                             stream_[span]),
             "aux capture");
+      if (i % 2 == 0) capture_tap(i / 2, span, a.x, 1);
     }
   }
 
@@ -405,12 +495,31 @@ void NemotronDecoder::step(int32_t token, int64_t pos, std::vector<float>* logit
   check(cudaMemcpyAsync(logits->data(), a.logits, static_cast<std::size_t>(VOCAB) * sizeof(float),
                         cudaMemcpyDeviceToHost, stream_[0]), "logits copy");
   check(cudaStreamSynchronize(stream_[0]), "logits sync");
+  if (std::getenv("NEMOTRON_H_DUMP_LAYERS") != nullptr) {
+    const std::vector<float>& l = *logits;
+    float nh[3] = {0, 0, 0}, nt[3] = {0, 0, 0};
+    check(cudaMemcpy(nh, a.h, 3 * sizeof(float), cudaMemcpyDeviceToHost), "dump fnorm");
+    check(cudaMemcpy(nt, a.h + hidden_ - 3, 3 * sizeof(float), cudaMemcpyDeviceToHost), "dump fnorm");
+    std::printf("FNORM pos=%lld %9.5f %9.5f %9.5f | %9.5f %9.5f %9.5f\n", static_cast<long long>(pos), nh[0], nh[1],
+                nh[2], nt[0], nt[1], nt[2]);
+    std::printf("LOGITS %9.5f %9.5f %9.5f | %9.5f %9.5f %9.5f\n", l[0], l[1], l[2], l[VOCAB - 3], l[VOCAB - 2],
+                l[VOCAB - 1]);
+    std::vector<float> copy = l;
+    std::printf("TOP5");
+    for (int i = 0; i < 5; ++i) {
+      const auto at = std::max_element(copy.begin(), copy.end());
+      std::printf(" %d(%.3f)", static_cast<int>(at - copy.begin()), *at);
+      *at = -1e30f;
+    }
+    std::printf("\n");
+  }
 }
 
 void NemotronDecoder::prefill_chunk(const int32_t* ids, int64_t pos0, int n, cudaStream_t) {
   if (ids == nullptr || n <= 0) throw std::runtime_error("nemotron_h prefill: empty chunk");
   if (pos0 < 0 || pos0 + n > cfg_.max_pos)
     throw std::runtime_error("nemotron_h prefill: position range outside config ceiling");
+  ensure_aux_rows(n);
 
   struct Batch {
     float* x = nullptr;
@@ -518,6 +627,8 @@ void NemotronDecoder::prefill_chunk(const int32_t* ids, int64_t pos0, int n, cud
         args.down = layer.down;
         args.shared_up = layer.shared_up;
         args.shared_down = layer.shared_down;
+        args.expert_up_scale = layer.expert_up_scale.data();
+        args.expert_down_scale = layer.expert_down_scale.data();
         args.ids = b[span].ids;
         args.weights = b[span].weights;
         args.tokens = n;
@@ -536,16 +647,6 @@ void NemotronDecoder::prefill_chunk(const int32_t* ids, int64_t pos0, int n, cud
                           stream_[span]), "k gemv");
           check(gemv_bf16(layer.v_w, b[span].h + row * hidden_, b[span].v + row * KV_DIM, KV_DIM, hidden_,
                           stream_[span]), "v gemv");
-          kernels::RopeNormArgs rope;
-          rope.q = b[span].q + row * Q_DIM;
-          rope.k = b[span].k + row * KV_DIM;
-          rope.q_weight = ones_[span];
-          rope.k_weight = ones_[span];
-          rope.heads = heads_;
-          rope.kv_heads = KV_HEADS;
-          rope.head_dim = HEAD_DIM;
-          rope.pos = pos0 + t;
-          kernels::rope_norm(rope, stream_[span]);
         }
         kernels::AttnPrefillArgs args;
         args.q = b[span].q;
@@ -582,6 +683,7 @@ void NemotronDecoder::prefill_chunk(const int32_t* ids, int64_t pos0, int n, cud
       check(cudaMemcpyAsync(aux_[static_cast<std::size_t>(i)], b[span].x + (rows - 1) * hidden_,
                             static_cast<std::size_t>(hidden_) * sizeof(float), cudaMemcpyDeviceToDevice,
                             stream_[span]), "aux capture");
+      if (i % 2 == 0) capture_tap(i / 2, span, b[span].x, rows);
     }
     lap(stage.resid, t0, stream_[span]);
     (void)a;
