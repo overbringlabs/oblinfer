@@ -106,9 +106,10 @@ KV precision, which is what llama.cpp achieves on the same box.
 - **`kCapacityWorkspaceBytes` is 512 MiB/card against ~324 MiB actually used** (supra: 13,743 used − 12,059
   weights − 1,360 KV). The preflight decides fit from the reservation, so 188 MiB/card is pure pessimism —
   and on turbo that alone is a quarter of the K4V4 shortfall.
-- **The context ladder only halves** (`capacity.cpp:111`), so reachable contexts are 262144/131072/65536/…
-  A 5% overshoot costs 50% of the context. Solving for the exact maximum `P` from free bytes is a few lines —
-  `capacity_kv_bytes` is already linear in `max_pos`.
+- ~~**The context ladder only halves**~~ **LANDED 2026-12-05**: `resolve_capacity` now solves the largest
+  fitting `max_pos` from the linear cache size (binary search, rounded down to a 1024 boundary, floor
+  `kCapacityMinPos`). A 5% overshoot no longer costs 50% of the context. `model_qwen35moe_capacity` case
+  `exact_fit_case` pins it.
 - **`upload_tensor_parallel` has no context ladder at all**: it degrades KV then fails, telling the operator
   to lower `--max-ctx` by hand. `resolve_capacity` (the EP path) does halve. Unifying them would make the
   megatron default degrade gracefully instead of refusing to boot.

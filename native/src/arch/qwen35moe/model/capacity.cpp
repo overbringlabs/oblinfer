@@ -105,19 +105,28 @@ CapacityDecision resolve_capacity(const CapacityInputs& in, CacheType k_want, Ca
     return out;
   }
 
-  // Rung 3: halve the context, with the cheap value cache if that rung already spent it. Every position removed
-  // is both a cache byte and, later, attention time, so this is the rung that costs the least for the most room.
-  CacheType v_floor = (v_want == CacheType::Q4_0) ? CacheType::Q4_0 : CacheType::Q4_0;
-  for (std::uint64_t pos = max_pos_want / 2; pos >= kCapacityMinPos; pos /= 2) {
-    if (fits(in, request(k_want, v_floor, pos))) {
-      out.v = v_floor;
-      out.max_pos = pos;
-      out.degraded = true;
-      out.fits = true;
-      out.note = std::string("cache value degraded to q4_0 and context halved to ") + std::to_string(pos) +
-                 " to fit";
-      return out;
+  // Rung 3: shrink the context to the largest that fits. The cache is linear in `max_pos`, so solve for it
+  // instead of halving: the old ladder only halved, so a 5% overshoot cost 50% of the context. The result is
+  // rounded down to a 1024-position boundary (a context is a request count, not a byte count) and never goes
+  // below the floor.
+  const CacheType v_floor = CacheType::Q4_0;
+  auto pos_fits = [&](std::uint64_t pos) { return fits(in, request(k_want, v_floor, pos)); };
+  if (pos_fits(kCapacityMinPos)) {
+    std::uint64_t lo = kCapacityMinPos;  // fits
+    std::uint64_t hi = max_pos_want;     // does not fit: rung 2 proved it
+    while (hi - lo > 1) {
+      const std::uint64_t mid = lo + (hi - lo) / 2;
+      if (pos_fits(mid)) lo = mid;
+      else hi = mid;
     }
+    const std::uint64_t pos = std::max<std::uint64_t>(kCapacityMinPos, lo / 1024 * 1024);
+    out.v = v_floor;
+    out.max_pos = pos;
+    out.degraded = true;
+    out.fits = true;
+    out.note = "cache value degraded to q4_0 and context reduced to " + std::to_string(pos) + " (asked " +
+               std::to_string(max_pos_want) + ") to fit";
+    return out;
   }
 
   // Nothing fits. Report the request's shortfall against the smallest rung, which is the most room available.

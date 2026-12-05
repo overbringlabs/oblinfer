@@ -86,6 +86,15 @@ get here".
 
 ## Last completed
 
+- 2026-12-05: `qwen35moe` **capacity ladder solves the exact context instead of halving**
+  (T-20261204-09 "also worth doing" item 2). `resolve_capacity` rung 3 binary-searches the largest
+  `max_pos` that fits the linear cache size, rounds down to a 1024-position boundary and keeps the
+  `kCapacityMinPos` floor; the note now says "context reduced to N (asked M)". The old ladder only
+  halved, so a 5% overshoot cost 50% of the context — on turbo that is 131072 vs ~173k at the same
+  free bytes. Gate: `model_qwen35moe_capacity` ok, new `exact_fit_case` (free_span[0]=12000 MiB gives
+  a fit strictly between half and full context, `%1024==0`, one more boundary fails). No GPU held.
+  The 262144 serve boot is blocked: no Inkling-2-Mini snapshot on turbo or supra (only GGUFs and
+  `unsloth-qwen36-35b`), and both supra cards carry 8.2 GB of foreign allocations.
 - 2026-12-05: `qwen35moe` **Fix 2 of T-20261204-09 landed — the arena no longer reserves the MTP block when
   serving does not upload it.** `plan_placement` walked `LAYERS + MTP_LAYERS` unconditionally, while
   `upload_tensor_parallel` skips `lp.layer == LAYERS` when `include_mtp=false` (serving, `generator.cpp:214`);

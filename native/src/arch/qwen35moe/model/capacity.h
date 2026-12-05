@@ -5,7 +5,8 @@
 // own (which is how a fit and an allocation came to disagree).
 //
 // The ladder is the one the owner set: keep the request if it fits, otherwise drop V to q4_0 (K8V4 against K8V8),
-// otherwise halve the context, otherwise fail with the shortfall. Nothing here touches CUDA; the caller hands in
+// otherwise shrink the context to the largest that fits (solved from the linear cache size, rounded down to a
+// 1024-position boundary), otherwise fail with the shortfall. Nothing here touches CUDA; the caller hands in
 // the free bytes it measured and the bytes its weights need.
 
 #include <cstdint>

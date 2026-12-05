@@ -80,7 +80,7 @@ void value_degrades_case() {
 }
 
 void context_halves_case() {
-  // Tight enough that even K8V4 at full context is short: the context must halve, repeatedly, until it fits.
+  // Tight enough that even K8V4 at full context is short: the context must shrink until it fits.
   qwen::CapacityInputs in = turbo_like();
   in.free_span[0] = 11'400 * MiB;
   in.free_span[1] = 13'000 * MiB;
@@ -93,6 +93,25 @@ void context_halves_case() {
   CHECK(d.max_pos >= qwen::kCapacityMinPos);
   // The accepted size really is the largest that fits: doubling it must fail.
   const std::uint64_t kv = qwen::capacity_kv_bytes(d.k, d.v, d.max_pos * 2);
+  CHECK(in.free_span[0] < in.weights_span[0] + qwen::kCapacityWorkspaceBytes +
+                              qwen::capacity_kv_bytes_on_span(kv, 0));
+}
+
+void exact_fit_case() {
+  // A card short by less than half the context: the ladder must take the largest context that fits, not the
+  // halved one. The old ladder only halved, so this request lost 50% of the context for a 5% overshoot.
+  qwen::CapacityInputs in = turbo_like();
+  in.free_span[0] = 12'000 * MiB;
+  const qwen::CapacityDecision d =
+      qwen::resolve_capacity(in, qwen::CacheType::Q8_0, qwen::CacheType::Q8_0, kMaxPos);
+  CHECK(d.fits);
+  CHECK(d.degraded);
+  CHECK(d.v == qwen::CacheType::Q4_0);
+  CHECK(d.max_pos > kMaxPos / 2);
+  CHECK(d.max_pos < kMaxPos);
+  CHECK(d.max_pos % 1024 == 0);
+  // One more boundary must not fit, or the solve rounded up.
+  const std::uint64_t kv = qwen::capacity_kv_bytes(d.k, d.v, d.max_pos + 1024);
   CHECK(in.free_span[0] < in.weights_span[0] + qwen::kCapacityWorkspaceBytes +
                               qwen::capacity_kv_bytes_on_span(kv, 0));
 }
@@ -133,6 +152,7 @@ int main() {
   request_fits_case();
   value_degrades_case();
   context_halves_case();
+  exact_fit_case();
   does_not_fit_case();
   reserve_is_honoured_case();
   std::printf("qwen35moe capacity: ok\n");
