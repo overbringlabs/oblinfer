@@ -60,6 +60,7 @@ add_subdirectory(src/core)
 #   src/arch/qwen38                 -> qwen38_data | qwen38_data_check (always built)
 #   src/arch/nemotron_h             -> nemotron_h_data | nemotron_h_data_check (header-only, always built)
 #   src/arch/lfm3                   -> lfm3_data | lfm3_names | lfm3_data_check (header-only, always built)
+#   src/arch/qwen4                  -> qwen4_data | qwen4_names | qwen4_data_check  (header-only, always built)
 #   src/engine                      -> oblinfer_engine
 #   src/serve                       -> oblinfer_serve
 #   apps/serve|bench|validate       -> oblinfer | oblinfer-bench | oblinfer-validate
@@ -80,14 +81,14 @@ oblinfer_add_component(src/vision/qwen3vl)
 
 # One pack is built at a time: Inkling unless -DOBLINFER_ARCH_PACK names another directory under src/arch. A pack
 # that has no sources yet contributes its header-only data target only.
-set(OBLINFER_ARCH_PACK inkling CACHE STRING "Model pack under src/arch (inkling, qwen35moe, qwen38, nemotron_h, lfm3)")
+set(OBLINFER_ARCH_PACK inkling CACHE STRING "Model pack under src/arch (inkling, qwen35moe, qwen38, nemotron_h, lfm3, qwen4)")
 if(NOT EXISTS ${PROJECT_SOURCE_DIR}/src/arch/${OBLINFER_ARCH_PACK})
   message(FATAL_ERROR "OBLINFER_ARCH_PACK=${OBLINFER_ARCH_PACK}: no such directory under src/arch")
 endif()
 
 # Header-only packs (constants and layer tables, no model or kernel sources yet): add_subdirectory always, so their
 # headers compile with any pack selected, and nothing from them reaches oblinfer unless that pack is selected.
-set(OBLINFER_HEADER_ONLY_PACKS qwen35moe qwen38 nemotron_h lfm3)
+set(OBLINFER_HEADER_ONLY_PACKS qwen35moe qwen38 nemotron_h lfm3 qwen4)
 foreach(pack ${OBLINFER_HEADER_ONLY_PACKS})
   if(EXISTS ${PROJECT_SOURCE_DIR}/src/arch/${pack}/CMakeLists.txt)
     add_subdirectory(src/arch/${pack})

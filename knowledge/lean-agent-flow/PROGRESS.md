@@ -86,6 +86,17 @@ get here".
 
 ## Last completed
 
+- 2026-12-06: `qwen4` **T-20261205-01 slice 1 landed — pack scaffold, verified against the live
+  index** (agent qwen4-scaffold). `native/src/arch/qwen4/` now carries the constants + layer tables
+  (30 linear / 10 full on the `l % 4 == 3` cycle, QSA indexer 4×128 / budget 2048, GR hc_count 4 /
+  lowrank 256, PLE 128-shard FP8 table feeding layer 2, MTP at layer 40) and the tensor-name
+  classifier for the RadixArk NVFP4 export: trunk, GR on three mixers, QSA indexer, shard-indexed
+  PLE, packed MTP experts, vision catch-all; names the export does not publish (per-layer norms,
+  final norm, dense MLP) are rejected, not guessed. Gate `model_qwen4_names`: synthetic set green,
+  and the live 124,267-tensor index (rev `7d83fac`, refetched 2026-12-06) classifies **0 rejected**.
+  Header-only pack registered in the always-built list; nothing links into oblinfer yet. Slices
+  2-5 (placement/capacity, QSA/GR/PLE kernels, PLE host/NVMe path, gates) remain.
+
 - 2026-12-05: `inkling` **decode verdict RE-RULED from the T1 row — DSpark stays on at every depth**
   (D-20261205-02, owner). No ctx>128k switch to plain: the depth gate (D-20261204-06) picks the
   attention *arm* (KS=2 ≥128k), never the spec/plain choice. R-20261203-03 §Physics is retired —

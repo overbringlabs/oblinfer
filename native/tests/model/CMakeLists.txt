@@ -4,6 +4,8 @@ oblinfer_add_test(NAME model_nemotron_h_spec_round SOURCES test_nemotron_h_spec_
                 LIBS oblinfer_core TIMEOUT 60)
 # both Qwen3.6-35B-A3B export dialects map onto one set of typed tensor keys (host only)
 oblinfer_add_test(NAME model_qwen35moe_names SOURCES test_qwen35moe_names.cpp LIBS qwen35moe_names TIMEOUT 120)
+# RadixArk Qwen4 NVFP4: one exporter; typed keys cover GR, the QSA indexer, PLE shards and packed MTP experts (host only)
+oblinfer_add_test(NAME model_qwen4_names SOURCES test_qwen4_names.cpp LIBS qwen4_names TIMEOUT 120)
 # dense slots and packed expert blocks from both export dialects (host only)
 oblinfer_add_test(NAME model_qwen35moe_placement SOURCES test_qwen35moe_placement.cpp
                 LIBS qwen35moe_placement qwen35moe_names TIMEOUT 120)
