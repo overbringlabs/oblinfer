@@ -162,9 +162,19 @@ get here".
   documented MTP technical debt) — arenas stay 11226+11226 MiB, so the "+1.0/+0.19 GiB/card" was
   wrong; the VRAM win needs a placement slot-shrink, and composes with T-20261204-10 step 1
   (vocab-split embed, agent qwen38-ctx-step01, live claim on the same files in its own tree).
-  Pending: the three-arm GPU battery (zero-delta recheck + MTP-FP8 + embed-FP8 vs the saved supra
-  golden) is queued through `/tmp/q38-gate-waiter.sh` (seat-aware, honors `supra-gpu.lock`) — the
-  user's llama-swap seats hold both rigs' cards; the q38 ctest battery follows at the join.
+  **Battery MEASURED on supra 2026-12-05** (seat-aware waiter, per-run `supra-gpu.lock`, logs
+  `/tmp/q38qual-supra-{default,mtpfp8,embedfp8}.log`, golden `~/keep/q38-quality/ref-default-prose-off0.bin`):
+  default **PASS** (KL 0.0000, top1/top5 100% both sections — the wrapper refactor is bit-exact);
+  `QWEN38_MTP_FP8=1` **PASS** — all eight matrices now convert (relmaxdev 0.030-0.036, scale
+  6.1e-4..2.7e-3) and the drafter boots, PPL 3.6674 -> 3.6674, mean_KL 0.0000e+00, top1 100%;
+  `QWEN38_EMBED_FP8=1` **FAIL by the envelope, and that is the honest result**: prefill checkpoints
+  PPL 3.6674 -> 3.8015 (+3.657% > 1.5%), mean_KL 1.54e-02, max_KL 1.15e-01, top1 still 100%, and
+  post-prefill decode actually *improves* (-0.292%, top1 96.9%) — the embedding is the one plane
+  where a 3.5% relative error is visible at depth 0 but washes out once the trunk runs.
+  **Rulings: L3 stays opt-in** (quality-clean, capacity-neutral until the placement shrink, speed
+  payoff still unmeasured), **L2 stays opt-in and is NOT a default candidate** in its current form
+  (fails the gate; it only becomes interesting after a slot-shrink or the vocab split). The q38 ctest
+  battery + `spec_depth` MTP-FP8 A/B remain queued on seats.
 
 - 2026-12-04: `qwen38` **`QWEN38_CHUNK_MODE` DEFAULT FLIPPED TO FAST — the 13% pp gap is reversed, not
   just closed** (agent qwen38-pp-and-ctx, D-20261204-06 supersedes D-20261130-01; Isaak: "close the

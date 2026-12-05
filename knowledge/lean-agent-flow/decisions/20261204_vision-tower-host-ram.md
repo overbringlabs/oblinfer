@@ -74,11 +74,23 @@ llama.cpp's repack is 17.9 GiB vs this checkpoint's 20.4 GiB, and the difference
   vocab-split first — T-20261204-10 step 1, -621 MiB/card bitwise-identical, claimed by
   qwen38-ctx-step01; the two compose to ~-1.83 GiB/card if FP8 follows the split). What this
   commit delivers: conversion + dequantizing gather kernels + the gate, all opt-in.
+  **RULED 2026-12-05 (measured, supra): L2 stays opt-in and is NOT a default candidate.**
+  `QWEN38_EMBED_FP8=1` fails the L1 envelope at the prefill checkpoints: PPL 3.6674 -> 3.8015
+  (+3.657%), mean_KL 1.54e-02, max_KL 1.15e-01, while top1 stays 100% and the post-prefill decode
+  *improves* (-0.292%). So the embedding plane is the one place a ~3.5% relative weight error is
+  visible at depth 0 and washes out once the trunk runs — exactly the class of change this gate was
+  built to catch. Revisit only after a placement slot-shrink (or the vocab split) makes it a real
+  capacity win, and then re-gate.
 - L3: QWEN38_MTP_FP8=1 default-on: +0.19 GiB/card. Flag exists, off, gated by L1.
   **CORRECTED 2026-12-04: the flag could never boot** — the uploader converted only Input-split
   planes (fc/o/down) while q/k/v/gate/up are Output-split (fixed in 965ca65, axis-agnostic
   dispatch). And like L2, the footprint stays BF16-sized: no capacity win; the real payoff is
   halved drafter gemv reads (speed), to be measured with spec_depth before any default flip.
+  **RULED 2026-12-05 (measured, supra): L3 stays opt-in, not default-on.** Quality is clean —
+  PPL 3.6674 -> 3.6674, mean_KL 0.0000e+00, top1/top5 100%, all eight matrices converting at
+  relmaxdev 0.030-0.036 — but with the BF16-sized slot there is no capacity win to bank, and the
+  drafter-bandwidth payoff is still unmeasured (`spec_depth` A/B queued). Flip only on a measured
+  speed gain with the quality row above on record.
 - L4 (vision-at-262k only): per-layer streaming window for the arena (880 -> ~150 MiB transient) or
   a chunk-scratch diet; closes the last ~0.5-1 GB so the borrowed arena coexists with scratch+pool.
 
