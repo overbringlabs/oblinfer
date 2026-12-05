@@ -465,6 +465,63 @@ cudaError_t embedding_rows(const __nv_bfloat16* table, const int* row_ids, float
   return cudaGetLastError();
 }
 
+// Vocab-split lookup: `lo`/`hi` are this span's row range in the *stored* table. A row outside it
+// is the peer's, and is written as exact zeros so the round that follows can add the peer's copy in
+// without changing a bit of the row that is local (x + 0.0f == x).
+__global__ __launch_bounds__(kThreads) void embedding_rows_vocab_kernel(const __nv_bfloat16* table,
+                                                                       const int* row_ids, float* x, int width,
+                                                                       int lo, int hi) {
+  const int t = blockIdx.y;
+  const int i = blockIdx.x * kThreads + threadIdx.x;
+  if (i >= width) return;
+  const int row = row_ids[t];
+  const std::size_t at = std::size_t(t) * width + i;
+  x[at] = row >= lo && row < hi ? __bfloat162float(table[std::size_t(row - lo) * width + i]) : 0.0f;
+}
+
+__global__ __launch_bounds__(kThreads) void embedding_row_vocab_dev_kernel(const __nv_bfloat16* table,
+                                                                          const int* row_dev, float* x, int width,
+                                                                          int lo, int hi) {
+  const int i = blockIdx.x * kThreads + threadIdx.x;
+  if (i >= width) return;
+  const int row = *row_dev;
+  x[i] = row >= lo && row < hi ? __bfloat162float(table[std::size_t(row - lo) * width + i]) : 0.0f;
+}
+
+cudaError_t embedding_rows_vocab(const __nv_bfloat16* table, const int* row_ids, float* x, int rows, int width,
+                                 int lo, int hi, cudaStream_t stream) {
+  if (!table || !row_ids || !x || rows < 1 || rows > BATCH_MAX || width <= 0) return cudaErrorInvalidValue;
+  if (lo < 0 || hi < lo) return cudaErrorInvalidValue;
+  const dim3 grid((width + kThreads - 1) / kThreads, rows);
+  embedding_rows_vocab_kernel<<<grid, kThreads, 0, stream>>>(table, row_ids, x, width, lo, hi);
+  return cudaGetLastError();
+}
+
+cudaError_t embedding_row_vocab_dev(const __nv_bfloat16* table, const int* row_dev, float* x, int width, int lo,
+                                    int hi, cudaStream_t stream) {
+  if (!table || !row_dev || !x || width <= 0) return cudaErrorInvalidValue;
+  if (lo < 0 || hi < lo) return cudaErrorInvalidValue;
+  embedding_row_vocab_dev_kernel<<<(width + kThreads - 1) / kThreads, kThreads, 0, stream>>>(table, row_dev, x,
+                                                                                          width, lo, hi);
+  return cudaGetLastError();
+}
+
+__global__ __launch_bounds__(kThreads) void embedding_row_vocab_kernel(const __nv_bfloat16* table, int row,
+                                                                      float* x, int width, int lo, int hi) {
+  const int i = blockIdx.x * kThreads + threadIdx.x;
+  if (i >= width) return;
+  x[i] = row >= lo && row < hi ? __bfloat162float(table[std::size_t(row - lo) * width + i]) : 0.0f;
+}
+
+cudaError_t embedding_row_vocab(const __nv_bfloat16* table, int row, float* x, int width, int lo, int hi,
+                                cudaStream_t stream) {
+  if (!table || !x || row < 0 || width <= 0) return cudaErrorInvalidValue;
+  if (lo < 0 || hi < lo) return cudaErrorInvalidValue;
+  embedding_row_vocab_kernel<<<(width + kThreads - 1) / kThreads, kThreads, 0, stream>>>(table, row, x, width, lo,
+                                                                                      hi);
+  return cudaGetLastError();
+}
+
 cudaError_t argmax_rows(const float* x, int rows, int width, int* index, cudaStream_t stream) {
   if (!x || !index || rows < 1 || rows > BATCH_MAX || width <= 0) return cudaErrorInvalidValue;
   argmax_rows_kernel<<<rows, kThreads, 0, stream>>>(x, width, index);

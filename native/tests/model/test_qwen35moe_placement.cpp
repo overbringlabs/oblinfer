@@ -618,24 +618,30 @@ int mtp_span0_case() {
   check_arena_rebuild(*ornith);
 
   // (e) Serving passes include_mtp=false and loads the drafter from its own arena, so the block must not be
-  // reserved at all: span 1 is untouched (it never held the block) and span 0 drops by the layer's planes plus
-  // the plane alignment they stop paying. The MTP glue (layer < 0, `mtp.fc.*`) stays in the model area in both
-  // plans, so the drop is the layer's bytes alone. Reserving the block was 1,646 MiB of dead arena on the
-  // serving card (T-20261204-09, Fix 2).
+  // reserved at all: span 0 drops by the layer's planes plus the plane alignment they stop paying, and span 1
+  // drops by the embedding's peer half (Fix 4, case f). The MTP glue (layer < 0, `mtp.fc.*`) stays in the model
+  // area in both plans. Reserving the block was 1,646 MiB of dead arena on the serving card (Fix 2).
   std::uint64_t mtp_layer_bytes = 0;
   for_each_slot(*plan, [&](const char*, const qwen::TensorSlot& s) {
     const auto key = qwen::parse_tensor_name(s.source);
     if (key.has_value() && key->layer == qwen::LAYERS) mtp_layer_bytes += s.split.bytes[0];
   });
+  const qwen::TensorSlot* replicated_embed = find(*plan, "model.language_model.embed_tokens.weight");
+  CHECK(replicated_embed != nullptr);
+  const std::uint64_t embed_half = replicated_embed->split.bytes[0] / 2;
   std::optional<qwen::PlacementPlan> serving =
       qwen::plan_placement(tensors, &error, qwen::PlacementMode::TensorParallelMegatron, /*include_mtp=*/false);
   if (!serving) std::fprintf(stderr, "megatron plan failed (include_mtp=false): %s\n", error.c_str());
   CHECK(serving.has_value());
-  CHECK(serving->total_bytes_span[1] == plan->total_bytes_span[1]);
+  CHECK(serving->total_bytes_span[1] < plan->total_bytes_span[1]);
+  const std::uint64_t saved_span1 = plan->total_bytes_span[1] - serving->total_bytes_span[1];
+  CHECK(saved_span1 >= embed_half);
+  CHECK(saved_span1 - embed_half < 256ull * 4);
   CHECK(serving->total_bytes_span[0] < plan->total_bytes_span[0]);
   const std::uint64_t saved = plan->total_bytes_span[0] - serving->total_bytes_span[0];
-  CHECK(saved >= mtp_layer_bytes);
-  CHECK(saved - mtp_layer_bytes < 256ull * std::size_t(planes + 4));
+  // Span 0 drops the block and its own embedding half; span 1 only the embedding half (case f).
+  CHECK(saved >= mtp_layer_bytes + embed_half);
+  CHECK(saved - mtp_layer_bytes - embed_half < 256ull * std::size_t(planes + 4));
   const qwen::LayerPlan& serving_mtp = layer(*serving, qwen::LAYERS);
   CHECK(!serving_mtp.has_experts);
   CHECK(serving_mtp.dense.empty());
@@ -646,6 +652,27 @@ int mtp_span0_case() {
               static_cast<double>(saved) / 1048576.0,
               static_cast<double>(serving->total_bytes_span[0]) / 1048576.0,
               static_cast<double>(serving->total_bytes_span[1]) / 1048576.0);
+
+  // (f) Fix 4: the serving plan vocab-splits the embedding, the replicated plan (include_mtp=true, the
+  // drafter borrows card 0's whole table) does not. The split is the head's shape: Output axis, whole
+  // rows, the two spans covering the vocabulary exactly once.
+  const qwen::TensorSlot* serving_embed = find(*serving, "model.language_model.embed_tokens.weight");
+  CHECK(replicated_embed != nullptr);
+  CHECK(serving_embed != nullptr && replicated_embed != nullptr);
+  CHECK(replicated_embed->split.axis == qwen::SplitAxis::Replicated);
+  CHECK_BYTES(replicated_embed->split.bytes[0] == replicated_embed->split.bytes[1], "embed replicated", "embed",
+              replicated_embed->split.bytes[0], replicated_embed->split.bytes[1],
+              replicated_embed->split.bytes[0], replicated_embed->split.bytes[1]);
+  CHECK(serving_embed->split.axis == qwen::SplitAxis::Output);
+  CHECK(serving_embed->split.begin[0] == 0);
+  CHECK(serving_embed->split.count[0] == serving_embed->split.extent / 2);
+  CHECK(serving_embed->split.begin[1] == serving_embed->split.count[0]);
+  CHECK(serving_embed->split.count[1] == serving_embed->split.extent - serving_embed->split.count[0]);
+  CHECK(serving_embed->split.bytes[0] + serving_embed->split.bytes[1] == replicated_embed->split.bytes[0]);
+  CHECK(serving_embed->split.bytes[0] == serving_embed->split.bytes[1]);
+  std::printf("megatron embedding: %.0f MiB/card (was %.0f)\n",
+              static_cast<double>(serving_embed->split.bytes[0]) / 1048576.0,
+              static_cast<double>(replicated_embed->split.bytes[0]) / 1048576.0);
   return 0;
 }
 

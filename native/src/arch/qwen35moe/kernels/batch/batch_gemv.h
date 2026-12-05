@@ -152,6 +152,20 @@ cudaError_t rms_norm_rows(const float* x, const float* weight, float* y, int row
 cudaError_t embedding_rows(const __nv_bfloat16* table, const int* row_ids, float* x, int rows, int width,
                            cudaStream_t stream);
 
+// The vocab-split form: this span's table holds rows [lo, hi), so a row outside that range is
+// written as exact zeros. One exchange round after the lookup then gives both spans the whole row
+// (x + 0.0f == x bitwise), which is what makes the split ids-identical to the replicated table.
+cudaError_t embedding_rows_vocab(const __nv_bfloat16* table, const int* row_ids, float* x, int rows, int width,
+                                 int lo, int hi, cudaStream_t stream);
+
+// The same rule for one row held in device memory (the captured decode graph's token id).
+cudaError_t embedding_row_vocab_dev(const __nv_bfloat16* table, const int* row_dev, float* x, int width, int lo,
+                                    int hi, cudaStream_t stream);
+
+// The same rule for one row given by value (the eager path's host token id).
+cudaError_t embedding_row_vocab(const __nv_bfloat16* table, int row, float* x, int width, int lo, int hi,
+                                cudaStream_t stream);
+
 // index[t] = argmax(x[t, 0..width)), ties to the lower index, as dense::argmax.
 cudaError_t argmax_rows(const float* x, int rows, int width, int* index, cudaStream_t stream);
 

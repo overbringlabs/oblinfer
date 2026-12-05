@@ -86,6 +86,18 @@ get here".
 
 ## Last completed
 
+- 2026-12-05: `qwen35moe` **Fix 4 landed — vocab-split embedding, −485 MiB/card, ids bitwise-identical.**
+  `plan_placement(include_mtp=false)` now Output-splits `embed_tokens` (replicated while the drafter may
+  borrow card 0's whole table). The lookup zero-fills rows outside the span's half
+  (`embedding_rows_vocab` / `embedding_row_vocab_dev` / `chunk_embedding_vocab_kernel`), then one
+  `post_sum` round restores the whole row (x + 0.0f == x). The round is chunked by `ring.cols()/HIDDEN`
+  rows; `QWEN35MOE_EMBED_REPLICATED=1` is the A/B back to the replicated table.
+  Verified on turbo at 262144: weights 10,464/10,448 → **9,979/9,963 MiB/card**, and a 64-token greedy
+  answer **byte-identical** to the replicated run (`serve-long.log` vs `serve-split2.log`).
+  Gates: `model_qwen35moe_placement` ok (case f pins the split; case e now accounts the embedding half on
+  both spans). Spec/MTP still untestable: the nvidia repo has no `mtp.safetensors`, and the unsloth export
+  is a different dialect (`weight_packed`/`weight_global_scale`/`input_global_scale`, 112,020 tensors) that
+  `parse_tensor_name` rejects.
 - 2026-12-05: `qwen35moe` **262144 SERVES on turbo — T-20261204-09 Fix 1+2 verified on real weights.**
   Checkpoint: `/mnt/nvme/llm/huggingface/hub/models--nvidia--Qwen3.6-35B-A3B-NVFP4/snapshots/1355…`
   (`model.language_model.layers.*`, 124,468 tensors, 23.4 GB; the repo has **no** `mtp.safetensors`).

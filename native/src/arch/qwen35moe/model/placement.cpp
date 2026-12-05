@@ -100,7 +100,7 @@ bool mtp_span0_only() {
 // plane is a whole output row, so the block the verify block assembles is disjoint and a gather moves half of
 // what a sum would. Every other tensor, the shared expert and the MTP block included, keeps the input axis.
 TensorSplit plan_tensor_split(const TensorSize& tensor, const TensorName& parsed, PlacementMode mode,
-                              bool mtp_span0) {
+                              bool mtp_span0, bool replicated_embed) {
   TensorSplit split = whole_tensor(tensor);
   if (mode == PlacementMode::LayerParallel) {
     const int owner = layer_parallel_owner(parsed.role == Role::Embedding || parsed.role == Role::Vision,
@@ -138,10 +138,14 @@ TensorSplit plan_tensor_split(const TensorSize& tensor, const TensorName& parsed
       }
       return split;
     }
-    if (parsed.role == Role::Norm || parsed.role == Role::Router || parsed.role == Role::Embedding) return split;
+    // The embedding is replicated while the drafter may borrow it (it reads card 0's whole table), and
+    // vocab-split when serving does not upload the block: each span holds half the rows and the lookup
+    // zero-fills the peer's half, so one exchange round restores the whole row bitwise (T-20261204-09 Fix 4).
+    if (parsed.role == Role::Norm || parsed.role == Role::Router) return split;
+    if (parsed.role == Role::Embedding && replicated_embed) return split;
     if (parsed.projection == Projection::SharedGate) return split;
     SplitAxis axis = SplitAxis::Replicated;
-    if (parsed.role == Role::Head) {
+    if (parsed.role == Role::Head || (parsed.role == Role::Embedding && !replicated_embed)) {
       axis = SplitAxis::Output;
     } else if (parsed.role == Role::GdnParam) {
       axis = SplitAxis::Output;  // A_log / dt_bias [32] -> 16 per card
@@ -223,12 +227,12 @@ TensorSplit plan_tensor_split(const TensorSize& tensor, const TensorName& parsed
 // MTP block. Without that second case the block's scales would stay replicated after its weights had moved to
 // span 0 alone, which is a plane on the card that never reads it and a plan whose span totals do not add up.
 TensorSplit plan_artifact_split(const TensorSize& tensor, const TensorName& parsed, const TensorSplit* weight,
-                                PlacementMode mode, bool mtp_span0) {
+                                PlacementMode mode, bool mtp_span0, bool replicated_embed) {
   const bool mtp_block = mode == PlacementMode::TensorParallelMegatron && (parsed.mtp || parsed.layer == LAYERS);
   if (mode == PlacementMode::LayerParallel || (mtp_span0 && mtp_block)) {
-    return plan_tensor_split(tensor, parsed, mode, mtp_span0);
+    return plan_tensor_split(tensor, parsed, mode, mtp_span0, replicated_embed);
   }
-  if (weight == nullptr) return plan_tensor_split(tensor, parsed, mode, mtp_span0);
+  if (weight == nullptr) return plan_tensor_split(tensor, parsed, mode, mtp_span0, replicated_embed);
   const TensorSplit& it_value = *weight;
   TensorSplit split = whole_tensor(tensor);
   if (it_value.axis == SplitAxis::Replicated) return split;
@@ -300,6 +304,9 @@ std::optional<PlacementPlan> plan_placement(std::span<const TensorSize> tensors,
   plan.dialect = detect_dialect(names);
   // Read once for the whole inventory, not once per tensor: this function plans 124,000 of them.
   const bool mtp_span0 = mtp_span0_only();
+  // QWEN35MOE_EMBED_REPLICATED=1 is the A/B back to the replicated table with the MTP block still dropped,
+  // so the vocab split can be diffed against it on the same weights.
+  const bool replicated_embed = include_mtp || std::getenv("QWEN35MOE_EMBED_REPLICATED") != nullptr;
 
   std::set<std::string> seen;
   std::vector<LayerPlan> layers(LAYERS + MTP_LAYERS);
@@ -319,7 +326,7 @@ std::optional<PlacementPlan> plan_placement(std::span<const TensorSize> tensors,
     const std::optional<TensorName> parsed = parse_tensor_name(t.name);
     if (!parsed || parsed->role == Role::Vision || parsed->artifact != Artifact::Weight) continue;
     if (!include_mtp && parsed->layer >= LAYERS) continue;
-    weight_split[group_key(*parsed)] = plan_tensor_split(t, *parsed, mode, mtp_span0);
+    weight_split[group_key(*parsed)] = plan_tensor_split(t, *parsed, mode, mtp_span0, replicated_embed);
   }
 
   for (const TensorSize& t : tensors) {
@@ -333,9 +340,9 @@ std::optional<PlacementPlan> plan_placement(std::span<const TensorSize> tensors,
       TensorSlot slot{t.name, parsed->projection, parsed->artifact, 0};
       const auto group = weight_split.find(group_key(*parsed));
       slot.split = parsed->artifact == Artifact::Weight
-                       ? plan_tensor_split(t, *parsed, mode, mtp_span0)
+                       ? plan_tensor_split(t, *parsed, mode, mtp_span0, replicated_embed)
                        : plan_artifact_split(t, *parsed, group == weight_split.end() ? nullptr : &group->second,
-                                             mode, mtp_span0);
+                                             mode, mtp_span0, replicated_embed);
       if (parsed->layer < 0) {
         model_bytes = align_up(model_bytes, kDenseSlotAlign);
         slot.offset = model_bytes;
@@ -379,10 +386,10 @@ std::optional<PlacementPlan> plan_placement(std::span<const TensorSize> tensors,
       tmpl.slots.emplace(key, std::make_pair(t.name, t.bytes));
       const auto group = weight_split.find(group_key(*parsed));
       tmpl.splits.emplace(key, parsed->artifact == Artifact::Weight
-                                   ? plan_tensor_split(t, *parsed, mode, mtp_span0)
+                                   ? plan_tensor_split(t, *parsed, mode, mtp_span0, replicated_embed)
                                    : plan_artifact_split(t, *parsed,
                                                          group == weight_split.end() ? nullptr : &group->second,
-                                                         mode, mtp_span0));
+                                                         mode, mtp_span0, replicated_embed));
     } else if (it->second.second != t.bytes) {
       return fail("expert artifact size differs between experts: " + t.name);
     }

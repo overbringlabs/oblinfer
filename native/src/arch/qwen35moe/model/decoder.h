@@ -392,6 +392,8 @@ class Decoder {
   void tp_linear_layer(int l, int pos);
   void tp_full_layer(int l, int pos);
   void tp_moe(int l);
+  // One exchange round that turns the vocab-split lookup's zero-filled rows into the whole row on both spans.
+  void tp_embed_round(int d, float* x, int rows, cudaStream_t st);
   void tp_step_batch(const int* ids, int n, int pos, int* next_tokens);
   // QWEN35MOE_TP_COLLTEST=N: prices one round at every payload width the call sites use, N rounds each.
   // Measurement only.
@@ -1076,6 +1078,12 @@ class Decoder {
   bool tp_nocoll_ = false;             // QWEN35MOE_TP_NOCOLL: price the step without its exchange
   float* tp_own_[2] = {nullptr, nullptr};  // [span]: the output rows this span computed, before a gather
   const __nv_bfloat16* tp_embed_[2] = {nullptr, nullptr};
+  // Vocab-split embedding (T-20261204-09 Fix 4): when serving does not upload the MTP block the table is
+  // Output-split, so this span holds rows [embed_lo_[d], embed_hi_[d]) of the stored table and the lookup
+  // zero-fills the peer's half; one exchange round then restores the whole row bitwise.
+  int embed_lo_[2] = {0, 0};
+  int embed_hi_[2] = {0, 0};
+  bool embed_split_ = false;
   const float* tp_final_norm_[2] = {nullptr, nullptr};
   TpMatmul tp_lm_head_;
   int tp_collectives_ = 0;             // count of rounds enqueued, reported once

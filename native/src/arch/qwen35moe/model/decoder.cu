@@ -749,6 +749,19 @@ __global__ __launch_bounds__(kChunkThreads) void chunk_embedding_kernel(const __
   x[std::size_t(t) * width + i] = __bfloat162float(table[std::size_t(row_ids[t]) * width + i]);
 }
 
+// The vocab-split chunk lookup: rows outside [lo, hi) are the peer's and are written as exact zeros, so the
+// round that follows restores the whole row (x + 0.0f == x).
+__global__ __launch_bounds__(kChunkThreads) void chunk_embedding_vocab_kernel(const __nv_bfloat16* table,
+                                                                             const int* row_ids, float* x,
+                                                                             int width, int lo, int hi) {
+  const int t = blockIdx.y;
+  const int i = blockIdx.x * kChunkThreads + threadIdx.x;
+  if (i >= width) return;
+  const int row = row_ids[t];
+  x[std::size_t(t) * width + i] =
+      row >= lo && row < hi ? __bfloat162float(table[std::size_t(row - lo) * width + i]) : 0.0f;
+}
+
 // The causal conv1d with its SiLU over `n` rows: the history rolls forward once per row inside the block, so a
 // row equals kernels/gdn/conv.cu's output for that position.
 __global__ __launch_bounds__(kChunkThreads) void chunk_conv_kernel(const float* x, const float* weight,
@@ -6012,9 +6025,17 @@ void Decoder::tp_chunk_trunk(const int* ids, int n, int pos) {
     check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "tp chunk device");
     const cudaStream_t st = d == 0 ? s_ : s1_;
     check(cudaMemcpyAsync(ca_[d].dev_ids, ids, std::size_t(n) * 4, cudaMemcpyHostToDevice, st), "tp chunk ids");
-    chunk_embedding_kernel<<<dim3((HIDDEN + kChunkThreads - 1) / kChunkThreads, n), kChunkThreads, 0, st>>>(
-        tp_embed_[d], ca_[d].dev_ids, ca_[d].x, HIDDEN);
+    if (embed_split_) {
+      chunk_embedding_vocab_kernel<<<dim3((HIDDEN + kChunkThreads - 1) / kChunkThreads, n), kChunkThreads, 0, st>>>(
+          tp_embed_[d], ca_[d].dev_ids, ca_[d].x, HIDDEN, embed_lo_[d], embed_hi_[d]);
+    } else {
+      chunk_embedding_kernel<<<dim3((HIDDEN + kChunkThreads - 1) / kChunkThreads, n), kChunkThreads, 0, st>>>(
+          tp_embed_[d], ca_[d].dev_ids, ca_[d].x, HIDDEN);
+    }
     check(cudaGetLastError(), "tp chunk embedding");
+  }
+  if (embed_split_) {
+    for (int d = 0; d < 2; ++d) tp_embed_round(d, ca_[d].x, n, d == 0 ? s_ : s1_);
   }
   chunk_inject_vision();  // no-op on text chunks
 
@@ -7337,10 +7358,17 @@ void Decoder::build_tp_tables() {
   check(cudaSetDevice(dev0_), "tp tables");
 
   for (int d = 0; d < 2; ++d) {
-    tp_embed_[d] = reinterpret_cast<const __nv_bfloat16*>(
-        static_cast<const std::uint8_t*>(span_base(d)) +
-        plane("model.language_model.embed_tokens.weight", d)->offset);
+    const PlacedTensor* embed = plane("model.language_model.embed_tokens.weight", d);
+    tp_embed_[d] = reinterpret_cast<const __nv_bfloat16*>(static_cast<const std::uint8_t*>(span_base(d)) +
+                                                          embed->offset);
+    // The vocab-split table's row range: `begin` is this span's first row in the stored table, `count` its rows.
+    embed_lo_[d] = int(embed->split.begin[std::size_t(d)]);
+    embed_hi_[d] = embed_lo_[d] + int(embed->split.count[std::size_t(d)]);
+    embed_split_ = embed_split_ || embed->split.axis == SplitAxis::Output;
     tp_final_norm_[d] = f32_on("model.language_model.norm.weight", true, d);
+  }
+  if (embed_split_ && (embed_lo_[0] != 0 || embed_hi_[1] != VOCAB)) {
+    throw std::runtime_error("vocab-split embedding: the spans do not cover the vocabulary");
   }
   // The head is 286 MB per token and is replicated on both spans: one card runs it, so the other's bandwidth
   // is not spent on a second copy of the same argmax.
@@ -8173,6 +8201,22 @@ void Decoder::tp_moe(int l) {
   }
 }
 
+// The vocab-split lookup leaves the peer's half of each row at exact zeros, so a sum round gives both spans
+// the whole row: x + 0.0f == x, bitwise. Slot 0 is the same slot the layer rounds use; a round is sequential,
+// so the reuse is safe (and the captured graph pairs the two cards' calls by order). A round moves at most
+// `cols()` floats, so a multi-row chunk goes in `cols() / HIDDEN`-row blocks.
+void Decoder::tp_embed_round(int d, float* x, int rows, cudaStream_t st) {
+  if (!embed_split_ || tp_nocoll_) return;
+  // post_sum refuses to run unless this card's device is current (collective.cu check_target).
+  check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "tp embed device");
+  const int per = std::max(1, tp_ring_.cols() / HIDDEN);
+  for (int r = 0; r < rows; r += per) {
+    const int n = std::min(per, rows - r);
+    float* block = x + std::size_t(r) * HIDDEN;
+    check(tp_ring_.post_sum(d, 0, block, block, n * HIDDEN, st), "tp embed round");
+  }
+}
+
 void Decoder::tp_body(int token, int pos) {
   const bool dump = std::getenv("QWEN35MOE_TP_DUMP") != nullptr && pos == 0;
   auto save = [&](const char* path, const float* buffer, int count) {
@@ -8187,7 +8231,16 @@ void Decoder::tp_body(int token, int pos) {
   };
   for (int d = 0; d < 2; ++d) {
     check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "span device");
-    check(dense::embedding_row(tp_embed_[d], token, acts_[d].x, HIDDEN, d == 0 ? s_ : s1_), "tp embedding");
+    const cudaStream_t st = d == 0 ? s_ : s1_;
+    if (embed_split_) {
+      check(kernels::embedding_row_vocab(tp_embed_[d], token, acts_[d].x, HIDDEN, embed_lo_[d], embed_hi_[d], st),
+            "tp embedding (vocab)");
+    } else {
+      check(dense::embedding_row(tp_embed_[d], token, acts_[d].x, HIDDEN, st), "tp embedding");
+    }
+  }
+  if (embed_split_) {
+    for (int d = 0; d < 2; ++d) tp_embed_round(d, acts_[d].x, 1, d == 0 ? s_ : s1_);
   }
   if (dump) save("/tmp/qwen_tp_embed.bin", x_, HIDDEN);
   const bool skip_attn = std::getenv("QWEN35MOE_SKIP_ATTN") != nullptr;
@@ -8275,7 +8328,14 @@ void Decoder::tp_body(int token, int pos) {
 // host ring flags inside the kernels, so both graphs replay concurrently with zero host launch overhead.
 void Decoder::meg_enqueue_card(int d, int pos, cudaStream_t st, DecodeGraphCapture* cap) {
   const Acts& a = acts_[d];
-  check(embedding_row_dev(tp_embed_[d], meg_token_dev_[d], a.x, HIDDEN, st), "meg graph embed");
+  if (embed_split_) {
+    check(kernels::embedding_row_vocab_dev(tp_embed_[d], meg_token_dev_[d], a.x, HIDDEN, embed_lo_[d],
+                                          embed_hi_[d], st),
+          "meg graph embed (vocab)");
+    tp_embed_round(d, a.x, 1, st);
+  } else {
+    check(embedding_row_dev(tp_embed_[d], meg_token_dev_[d], a.x, HIDDEN, st), "meg graph embed");
+  }
   const bool skip_attn = std::getenv("QWEN35MOE_SKIP_ATTN") != nullptr;
   const bool skip_moe = std::getenv("QWEN35MOE_SKIP_MOE") != nullptr;
   const bool fused_ring = !skip_attn && !skip_moe && !tp_nocoll_;
@@ -9307,7 +9367,16 @@ void Decoder::tp_batch_trunk(const int* ids, int n, int pos) {
     check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "tp batch device");
     const cudaStream_t st = d == 0 ? s_ : s1_;
     check(cudaMemcpyAsync(tb_[d].dev_ids, ids, std::size_t(n) * 4, cudaMemcpyHostToDevice, st), "tp batch ids");
-    check(kernels::embedding_rows(tp_embed_[d], tb_[d].dev_ids, tb_[d].x, n, HIDDEN, st), "tp batch embedding");
+    if (embed_split_) {
+      check(kernels::embedding_rows_vocab(tp_embed_[d], tb_[d].dev_ids, tb_[d].x, n, HIDDEN, embed_lo_[d],
+                                          embed_hi_[d], st),
+            "tp batch embedding (vocab)");
+    } else {
+      check(kernels::embedding_rows(tp_embed_[d], tb_[d].dev_ids, tb_[d].x, n, HIDDEN, st), "tp batch embedding");
+    }
+  }
+  if (embed_split_) {
+    for (int d = 0; d < 2; ++d) tp_embed_round(d, tb_[d].x, n, d == 0 ? s_ : s1_);
   }
   const bool skip_attn = std::getenv("QWEN35MOE_SKIP_ATTN") != nullptr;
   const bool skip_moe = std::getenv("QWEN35MOE_SKIP_MOE") != nullptr;
@@ -9626,7 +9695,16 @@ void Decoder::meg_batch_trunk(const int* ids, int n, int pos) {
     check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "meg batch emb dev");
     const cudaStream_t st = d == 0 ? s_ : s1_;
     check(cudaMemcpyAsync(tb_[d].dev_ids, ids, std::size_t(n) * 4, cudaMemcpyHostToDevice, st), "meg batch ids");
-    check(kernels::embedding_rows(tp_embed_[d], tb_[d].dev_ids, tb_[d].x, n, HIDDEN, st), "meg batch emb");
+    if (embed_split_) {
+      check(kernels::embedding_rows_vocab(tp_embed_[d], tb_[d].dev_ids, tb_[d].x, n, HIDDEN, embed_lo_[d],
+                                          embed_hi_[d], st),
+            "meg batch emb (vocab)");
+    } else {
+      check(kernels::embedding_rows(tp_embed_[d], tb_[d].dev_ids, tb_[d].x, n, HIDDEN, st), "meg batch emb");
+    }
+  }
+  if (embed_split_) {
+    for (int d = 0; d < 2; ++d) tp_embed_round(d, tb_[d].x, n, d == 0 ? s_ : s1_);
   }
   const bool skip_attn = std::getenv("QWEN35MOE_SKIP_ATTN") != nullptr;
   const bool skip_moe = std::getenv("QWEN35MOE_SKIP_MOE") != nullptr;
@@ -9700,7 +9778,13 @@ void Decoder::meg_batch_enqueue_card(int d, int n, int pos, cudaStream_t st, Dec
   static constexpr int kSplitCounts[3] = {2, 2, 1};
 
   const bool fused_ring = !tp_nocoll_ && !skip_attn && !skip_moe;
-  check(kernels::embedding_rows(tp_embed_[d], a.dev_ids, a.x, n, HIDDEN, st), "meg bgraph emb");
+  if (embed_split_) {
+    check(kernels::embedding_rows_vocab(tp_embed_[d], a.dev_ids, a.x, n, HIDDEN, embed_lo_[d], embed_hi_[d], st),
+          "meg bgraph emb (vocab)");
+    tp_embed_round(d, a.x, n, st);
+  } else {
+    check(kernels::embedding_rows(tp_embed_[d], a.dev_ids, a.x, n, HIDDEN, st), "meg bgraph emb");
+  }
   if (fused_ring) {
     check(kernels::rms_norm_rows(a.x, tp_layers_[0].input_norm[d], a.h, n, HIDDEN, EPS, st), "meg bgraph in0");
   }
