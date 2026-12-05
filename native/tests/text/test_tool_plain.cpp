@@ -115,6 +115,31 @@ int main() {
     }
   }
 
+  // the XML body (the Qwen templates whose tool_call_format defaults to "xml"): one parameter per
+  // argument, the value the text between the tags, surrounding text kept as content
+  const std::string close_param = "</" + std::string("parameter>");
+  const std::string close_fn = "</" + std::string("function>");
+  {
+    std::vector<Delta> ds;
+    const std::string body = "before <tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n" +
+                             close_param + "\n" + close_fn + "\n</tool_call> after";
+    const Completion r = run(body, ds);
+    c.expect(r.tool_calls.size() == 1 && r.tool_calls[0].name == "get_weather", "XML name");
+    c.expect(r.tool_calls.size() == 1 && r.tool_calls[0].arguments == "{\"city\":\"Paris\"}", "XML arguments");
+    c.expect(r.finish_reason == "tool_calls", "XML finish_reason");
+    c.expect(decode(fmt, ds) == "before  after", "XML surrounding text");
+  }
+
+  // two XML parameters, and a value spanning lines
+  {
+    std::vector<Delta> ds;
+    const std::string body = "<tool_call><function=f><parameter=a>1" + close_param + "<parameter=b>two\nlines" +
+                             close_param + close_fn + "</tool_call>";
+    const Completion r = run(body, ds);
+    c.expect(r.tool_calls.size() == 1 && r.tool_calls[0].arguments == "{\"a\":\"1\",\"b\":\"two\\nlines\"}",
+             "XML two parameters");
+  }
+
   // a noncanonical body (the prefix does not match, so nothing has streamed) with a non-object
   // `arguments` is dropped rather than shipped
   {

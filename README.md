@@ -141,9 +141,11 @@ ignored. Tool-call arguments are sampled, so a request that needs a schema-exact
 client-side.
 
 Plain-mode checkpoints (the Qwen3.5/3.8, Nemotron-H and LFM3 packs, whose tokenizers carry no Inkling
-response grammar) parse the Qwen body `<tool_call>{"name":…,"arguments":{…}}</tool_call>` into the same
-`tool_calls` deltas, provided the tokenizer has `<tool_call>` / `</tool_call>` as added tokens. A body that
-is not a JSON object with an object `arguments` is dropped rather than shipped as an unparseable call.
+response grammar) parse both Qwen tool-call bodies into the same `tool_calls` deltas, provided the tokenizer
+has `<tool_call>` / `</tool_call>` as added tokens: the JSON form `{"name":…,"arguments":{…}}` and the XML
+form the templates whose `tool_call_format` defaults to "xml" ask for — a `function` tag naming the tool and
+one `parameter` tag per argument. A body that is neither, or whose `arguments` is not an object, is dropped
+rather than shipped as an unparseable call.
 
 ```bash
 curl -s http://127.0.0.1:8003/v1/chat/completions -H 'Content-Type: application/json' -d '{

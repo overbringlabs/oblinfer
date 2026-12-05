@@ -168,6 +168,57 @@ std::string args_candidate(std::string_view tail) {
   return std::string(tail);
 }
 
+// The Qwen XML tool body, used by the templates whose tool_call_format defaults to "xml": a function
+// tag naming the tool, then one parameter tag per argument, each value the text up to its closing tag.
+// Returns the name and an object of string values, or nullopt when the body is not that shape.
+std::optional<std::pair<std::string, Json>> parse_xml_tool(std::string_view body) {
+  std::size_t pos = 0;
+  const auto skip_ws = [&] {
+    while (pos < body.size()) {
+      const auto cp = uni::utf8_codepoint_at(body, pos, "tool call");
+      if (!uni::is_py_space(cp.value)) break;
+      pos += cp.length;
+    }
+  };
+  const auto starts = [&](std::string_view lit) { return body.compare(pos, lit.size(), lit) == 0; };
+  const auto tag_end = [&](std::size_t& value) {
+    const std::size_t gt = body.find('>', pos);
+    if (gt == std::string::npos) return false;
+    value = gt + 1;
+    return true;
+  };
+  skip_ws();
+  if (!starts("<function=")) return std::nullopt;
+  pos += std::strlen("<function=");
+  const std::size_t name_start = pos;
+  const std::size_t name_end = body.find('>', pos);
+  if (name_end == std::string::npos) return std::nullopt;
+  std::string name(uni::py_strip(body.substr(name_start, name_end - name_start)));
+  pos = name_end + 1;
+  Json args = Json::object();
+  for (;;) {
+    skip_ws();
+    if (starts("</function")) break;
+    if (!starts("<parameter=")) return std::nullopt;
+    pos += std::strlen("<parameter=");
+    const std::size_t key_start = pos;
+    const std::size_t key_end = body.find('>', pos);
+    if (key_end == std::string::npos) return std::nullopt;
+    const std::string key(uni::py_strip(body.substr(key_start, key_end - key_start)));
+    pos = key_end + 1;
+    const std::size_t close = body.find("</parameter", pos);
+    if (close == std::string::npos) return std::nullopt;
+    std::string value(uni::py_strip(body.substr(pos, close - pos)));
+    std::size_t after = 0;
+    if (!tag_end(after)) return std::nullopt;
+    pos = after;
+    if (key.empty()) return std::nullopt;
+    args[std::move(key)] = std::move(value);
+  }
+  if (name.empty()) return std::nullopt;
+  return std::make_pair(std::move(name), std::move(args));
+}
+
 std::string random_call_id() {
   thread_local std::mt19937_64 rng{std::random_device{}() ^ (static_cast<std::uint64_t>(std::random_device{}()) << 32)};
   static constexpr char kHex[] = "0123456789abcdef";
@@ -794,25 +845,34 @@ void StreamParser::close_tool(std::vector<Delta>& out) {
     }
     return;
   }
-  // The body never matched the canonical prefix, so nothing has been announced yet: parse it whole. A call
-  // is emitted only with a name and an object `args` — the stripped body is not JSON, and a strict client
-  // rejects the whole message over one unparseable `arguments`, so drop the call instead of shipping it.
+  // The body never matched the canonical JSON prefix, so nothing has been announced yet: parse it whole.
+  // A call is emitted only with a name and an object `arguments`; anything else is dropped, because a
+  // strict client rejects the whole message over one unparseable `arguments`.
   std::string name = t.header;
-  std::optional<Json> obj;
-  try {
-    obj = py::json_loads(t.body);
-  } catch (const py::JsonDecodeError&) {
-    obj.reset();
+  Json arguments = Json::object();
+  if (const auto xml = parse_xml_tool(t.body)) {
+    name = xml->first;
+    arguments = std::move(xml->second);
+  } else {
+    std::optional<Json> obj;
+    try {
+      obj = py::json_loads(t.body);
+    } catch (const py::JsonDecodeError&) {
+      obj.reset();
+    }
+    if (!obj || !obj->is_object()) return;
+    const Json* n = get(*obj, "name");
+    if (n != nullptr && n->is_string() && !n->get_ref<const std::string&>().empty()) name = n->get<std::string>();
+    const Json* args = t.arguments_key ? get(*obj, "arguments") : get(*obj, "args");
+    if (args != nullptr) {
+      if (!args->is_object()) return;
+      arguments = *args;
+    }
   }
-  if (!obj || !obj->is_object()) return;
-  const Json* n = get(*obj, "name");
-  if (n != nullptr && n->is_string() && !n->get_ref<const std::string&>().empty()) name = n->get<std::string>();
   if (name.empty()) return;
-  const Json* args = t.arguments_key ? get(*obj, "arguments") : get(*obj, "args");
-  if (args != nullptr && !args->is_object()) return;
   t.name = name;
   announce(t, out);
-  tool_args(t, py::json_dumps(args != nullptr ? *args : Json::object()), out);
+  tool_args(t, py::json_dumps(arguments), out);
 }
 
 }  // namespace oblinfer::text
