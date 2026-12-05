@@ -76,7 +76,10 @@ NemotronDecoder::NemotronDecoder(WeightBlock&& block, const ResolvedConfig& cfg,
     : block_(std::move(block)), cfg_(cfg) {
   hidden_ = hidden_of(cfg_.shape);
   heads_ = heads_of(cfg_.shape);
-  for (const MoeBlockConfig& m : cfg_.moe) max_topk_ = std::max(max_topk_, m.top_k);
+  for (const MoeBlockConfig& m : cfg_.moe) {
+    max_topk_ = std::max(max_topk_, m.top_k);
+    max_experts_ = std::max(max_experts_, m.experts);
+  }
 
   dev_[0] = block_.spans.size() > 0 ? block_.spans[0].cuda_device : 0;
   dev_[1] = block_.spans.size() > 1 ? block_.spans[1].cuda_device : second_gpu;
@@ -93,6 +96,15 @@ NemotronDecoder::NemotronDecoder(WeightBlock&& block, const ResolvedConfig& cfg,
 }
 
 NemotronDecoder::~NemotronDecoder() {
+  for (int span = 0; span < 2; ++span) {
+    cudaSetDevice(dev_[span]);
+    const PrefillBatch& b = prefill_[span];
+    for (void* p : {static_cast<void*>(b.x), static_cast<void*>(b.h), static_cast<void*>(b.q),
+                    static_cast<void*>(b.k), static_cast<void*>(b.v), static_cast<void*>(b.attn),
+                    static_cast<void*>(b.out), static_cast<void*>(b.ids), static_cast<void*>(b.weights),
+                    static_cast<void*>(b.route_scores)})
+      if (p != nullptr) cudaFree(p);
+  }
   cudaSetDevice(dev_[0]);
   for (float* p : aux_rows_) {
     if (p != nullptr) cudaFree(p);
@@ -142,6 +154,33 @@ void NemotronDecoder::ensure_aux_rows(int rows) {
     check(cudaMalloc(&slab, static_cast<std::size_t>(rows) * hidden_ * sizeof(float)), "aux rows alloc");
   }
   aux_rows_cap_ = rows;
+}
+
+void NemotronDecoder::ensure_prefill_rows(int rows) {
+  if (rows <= prefill_rows_cap_) return;
+  const std::size_t r = static_cast<std::size_t>(rows);
+  for (int span = 0; span < 2; ++span) {
+    check(cudaSetDevice(dev_[span]), "cudaSetDevice");
+    PrefillBatch& b = prefill_[span];
+    for (void* p : {static_cast<void*>(b.x), static_cast<void*>(b.h), static_cast<void*>(b.q),
+                    static_cast<void*>(b.k), static_cast<void*>(b.v), static_cast<void*>(b.attn),
+                    static_cast<void*>(b.out), static_cast<void*>(b.ids), static_cast<void*>(b.weights),
+                    static_cast<void*>(b.route_scores)})
+      if (p != nullptr) check(cudaFree(p), "prefill scratch free");
+    b = PrefillBatch{};
+    check(cudaMalloc(reinterpret_cast<void**>(&b.x), r * hidden_ * sizeof(float)), "prefill scratch alloc");
+    check(cudaMalloc(reinterpret_cast<void**>(&b.h), r * hidden_ * sizeof(float)), "prefill scratch alloc");
+    check(cudaMalloc(reinterpret_cast<void**>(&b.q), r * Q_DIM * sizeof(float)), "prefill scratch alloc");
+    check(cudaMalloc(reinterpret_cast<void**>(&b.k), r * KV_DIM * sizeof(float)), "prefill scratch alloc");
+    check(cudaMalloc(reinterpret_cast<void**>(&b.v), r * KV_DIM * sizeof(float)), "prefill scratch alloc");
+    check(cudaMalloc(reinterpret_cast<void**>(&b.attn), r * Q_DIM * sizeof(float)), "prefill scratch alloc");
+    check(cudaMalloc(reinterpret_cast<void**>(&b.out), r * hidden_ * sizeof(float)), "prefill scratch alloc");
+    check(cudaMalloc(reinterpret_cast<void**>(&b.ids), r * max_topk_ * sizeof(int)), "prefill scratch alloc");
+    check(cudaMalloc(reinterpret_cast<void**>(&b.weights), r * max_topk_ * sizeof(float)), "prefill scratch alloc");
+    check(cudaMalloc(reinterpret_cast<void**>(&b.route_scores), r * max_experts_ * sizeof(float)),
+          "prefill scratch alloc");
+  }
+  prefill_rows_cap_ = rows;
 }
 
 // The tap slabs live on device 0. A span-0 tap copies straight on that stream. A span-1 tap needs the copy
@@ -291,6 +330,7 @@ void NemotronDecoder::build_buffers() {
     a.out = static_cast<float*>(alloc(span, static_cast<std::size_t>(hidden_) * sizeof(float)));
     a.ids = static_cast<int*>(alloc(span, static_cast<std::size_t>(max_topk_) * sizeof(int)));
     a.weights = static_cast<float*>(alloc(span, static_cast<std::size_t>(max_topk_) * sizeof(float)));
+    a.route_scores = static_cast<float*>(alloc(span, static_cast<std::size_t>(max_experts_) * sizeof(float)));
   }
   acts_[0].logits = static_cast<float*>(alloc(0, static_cast<std::size_t>(VOCAB) * sizeof(float)));
 
@@ -386,7 +426,8 @@ void NemotronDecoder::step(int32_t token, int64_t pos, std::vector<float>* logit
         break;
       }
       case LayerKind::Moe: {
-        kernels::route_moe(layer.gate, layer.bias, a.h, 1, hidden_, layer.moe, a.ids, a.weights, stream_[span]);
+        kernels::route_moe(layer.gate, layer.bias, a.h, 1, hidden_, layer.moe, a.ids, a.weights, stream_[span],
+                           a.route_scores);
         // TEMP diagnostic: the router's expert ids and normalised weights.
         if (std::getenv("NEMOTRON_H_DUMP_FULL") != nullptr) {
           std::vector<int> ids(static_cast<std::size_t>(layer.moe.top_k));
@@ -540,38 +581,10 @@ void NemotronDecoder::prefill_chunk(const int32_t* ids, int64_t pos0, int n, cud
     throw std::runtime_error("nemotron_h prefill: position range outside config ceiling");
   ensure_aux_rows(n);
 
-  struct Batch {
-    float* x = nullptr;
-    float* h = nullptr;
-    float* q = nullptr;
-    float* k = nullptr;
-    float* v = nullptr;
-    float* attn = nullptr;
-    float* out = nullptr;
-    int* ids = nullptr;
-    float* weights = nullptr;
-  };
-  Batch b[2]{};
-  std::vector<void*> scratch[2];
-  const auto alloc = [&](int span, std::size_t bytes) -> void* {
-    check(cudaSetDevice(dev_[span]), "cudaSetDevice");
-    void* p = nullptr;
-    check(cudaMalloc(&p, bytes), "prefill scratch alloc");
-    scratch[static_cast<std::size_t>(span)].push_back(p);
-    return p;
-  };
+  using Batch = PrefillBatch;
+  ensure_prefill_rows(n);
   const std::size_t rows = static_cast<std::size_t>(n);
-  for (int span = 0; span < 2; ++span) {
-    b[span].x = static_cast<float*>(alloc(span, rows * hidden_ * sizeof(float)));
-    b[span].h = static_cast<float*>(alloc(span, rows * hidden_ * sizeof(float)));
-    b[span].q = static_cast<float*>(alloc(span, rows * Q_DIM * sizeof(float)));
-    b[span].k = static_cast<float*>(alloc(span, rows * KV_DIM * sizeof(float)));
-    b[span].v = static_cast<float*>(alloc(span, rows * KV_DIM * sizeof(float)));
-    b[span].attn = static_cast<float*>(alloc(span, rows * Q_DIM * sizeof(float)));
-    b[span].out = static_cast<float*>(alloc(span, rows * hidden_ * sizeof(float)));
-    b[span].ids = static_cast<int*>(alloc(span, rows * max_topk_ * sizeof(int)));
-    b[span].weights = static_cast<float*>(alloc(span, rows * max_topk_ * sizeof(float)));
-  }
+  Batch b[2]{prefill_[0], prefill_[1]};
 
   check(cudaSetDevice(dev_[0]), "cudaSetDevice");
   // NEMOTRON_H_CHUNK_TIME=1 attributes a chunk's wall time to its stages. Every segment is synchronised, so the
@@ -639,7 +652,7 @@ void NemotronDecoder::prefill_chunk(const int32_t* ids, int64_t pos0, int n, cud
       }
       case LayerKind::Moe: {
         kernels::route_moe(layer.gate, layer.bias, b[span].h, n, hidden_, layer.moe, b[span].ids, b[span].weights,
-                           stream_[span]);
+                           stream_[span], b[span].route_scores);
         kernels::MoeStepArgs args;
         args.x = b[span].h;
         args.up = layer.up;
@@ -714,11 +727,6 @@ void NemotronDecoder::prefill_chunk(const int32_t* ids, int64_t pos0, int n, cud
                  "%.2f resid %.2f\n",
                  n, static_cast<long long>(pos0), stage.embed, stage.hop, stage.norm, stage.mamba, stage.moe,
                  stage.attn, stage.resid);
-  }
-
-  for (int span = 0; span < 2; ++span) {
-    check(cudaSetDevice(dev_[span]), "cudaSetDevice");
-    for (void* p : scratch[static_cast<std::size_t>(span)]) check(cudaFree(p), "prefill scratch free");
   }
 }
 

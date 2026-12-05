@@ -11,8 +11,9 @@ namespace oblinfer::arch::nemotron_h::kernels {
 using nemotron_h::MoeBlockConfig;
 
 // gate is F32 [experts, hidden], bias F32 [experts], x F32 [tokens, hidden]. ids and weights are
-// [tokens, top_k] and come out ordered by descending biased score.
+// [tokens, top_k] and come out ordered by descending biased score. `scores` is caller scratch of
+// [tokens, experts] floats; a null scratch allocates, which syncs the device - pass one from the hot path.
 void route_moe(const void* gate, const void* bias, const void* x, int tokens, int hidden,
-               const MoeBlockConfig& cfg, int* ids, float* weights, cudaStream_t stream);
+               const MoeBlockConfig& cfg, int* ids, float* weights, cudaStream_t stream, float* scores = nullptr);
 
 }  // namespace oblinfer::arch::nemotron_h::kernels

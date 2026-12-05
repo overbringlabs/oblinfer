@@ -82,6 +82,20 @@ class NemotronDecoder {
     int attn_index = -1;
   };
 
+  // Prefill chunk buffers, kept across chunks: the shape only changes when the chunk grows.
+  struct PrefillBatch {
+    float* x = nullptr;
+    float* h = nullptr;
+    float* q = nullptr;
+    float* k = nullptr;
+    float* v = nullptr;
+    float* attn = nullptr;
+    float* out = nullptr;
+    int* ids = nullptr;
+    float* weights = nullptr;
+    float* route_scores = nullptr;  // [rows, experts] router scratch, kept so route_moe never allocates
+  };
+
   struct Acts {
     float* x = nullptr;
     float* h = nullptr;
@@ -92,6 +106,7 @@ class NemotronDecoder {
     float* out = nullptr;
     int* ids = nullptr;
     float* weights = nullptr;
+    float* route_scores = nullptr;  // [1, experts] router scratch
     float* logits = nullptr;
   };
 
@@ -104,6 +119,8 @@ class NemotronDecoder {
   std::vector<Layer> layers_;
   std::vector<std::pair<int, void*>> owned_;
   Acts acts_[2]{};
+  PrefillBatch prefill_[2];
+  int prefill_rows_cap_ = 0;
   const __nv_bfloat16* embed_ = nullptr;
   float* final_norm_ = nullptr;
   kernels::PackedWeights head_{};
@@ -113,6 +130,7 @@ class NemotronDecoder {
   int hidden_ = 0;
   int heads_ = 0;
   int max_topk_ = 1;
+  int max_experts_ = 0;
   int aux_layer_[12] = {};
   bool aux_final_[12] = {};
 
@@ -122,6 +140,7 @@ class NemotronDecoder {
   float* f32_from_bf16(const std::string& name, int span, int count);
   void own(int device, void* p);
   void ensure_aux_rows(int rows);
+  void ensure_prefill_rows(int rows);
   void capture_tap(int tap, int span, const float* src, int rows);
   void add_into(int span, float* x, const float* y, int n);
   int hop_to(int to, int from, int tokens = 1);
