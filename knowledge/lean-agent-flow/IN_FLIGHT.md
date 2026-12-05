@@ -196,3 +196,22 @@ R-20261203-02 landed. 1 KILL, 3 KILL, 2 REWORK. No GPU, no engine edits.
 R-20261203-03 + L-20261203-04. Acceptance is text (not depth); spec not bitwise-plain; decode at
 the memory wall. Lookup drafter landed env-gated, default off. Cards FREE.
 ```
+
+```
+## agent: qwen4-qsa   since: 2026-12-06T01:2xZ
+writing: native/src/arch/qwen4/kernels/qsa/** (NEW: qsa_ref.{h,cpp} CPU reference, qsa_indexer.cu|.h,
+         qsa_attn.cu|.h decode kernels), native/src/arch/qwen4/kernels/CMakeLists.txt
+         native/tests/{kernels/test_qwen4_qsa.cpp, model/test_qwen4_qsa_ref.cpp} + tests CMakeLists
+         native/src/arch/qwen4/CMakeLists.txt + README.md
+         knowledge/lean-agent-flow/{IN_FLIGHT,PROGRESS,TODO}.md + todo/20261205_qwen4-pack.md
+why:     Isaak "go ahead" on T-20261205-01 slice 2 (QSA kernels). Numerical semantics from the local
+         transformers 5.20.2 qwen4_exp module (ground truth); decomposition + tie-break rules from
+         basalt (~/build/basalt src/models/qwen4exp/kernels/qsa*.cu, parity suite, oracle vectors);
+         llama.cpp ggml-cuda/lightning-indexer.cu as the second reference. Decode path first;
+         prefill indexer (chunked topk, prefill/decode selection consistency) = sub-slice 2b.
+refs:    ~/build/basalt qwen4exp pack (kernels, tests/models/qwen4exp/kernels/*_parity.cpp,
+         tools/qwen4_golden.py, docs/precision/qwen4-35b-a3b.md); ~/build/llama.cpp qwen4exp.cpp.
+gpu:     local GPU0 (turbo, bus 04:00.0, 16.4 GB free per cudaMemGetInfo, CC 12.0) PER-RUN only.
+         GPU1 = strata-q4-lite (owner, do not touch). supra DARK: owner llama-server on both 5070 Ti.
+aware:   qwen38/nemotron_h/qwen35moe dirty files foreign, untouched; qwen4 scaffold (53263c2) is mine.
+```

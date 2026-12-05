@@ -10,6 +10,19 @@ bullets move into the journal; the head answers "where are we", not "how did we
 get here".
 
 ## In flight
+- `qwen4` **T-20261205-01 slice 2 landed in code** (agent qwen4-qsa): QSA decode kernels — indexer query
+  norm+rope, per-block pooled scores, radix top-512 block selection, block-sparse gated attend — plus
+  FP64 host oracles; `kernels_qwen4_qsa` is **ALL PASS** through the full 262144-cell radix case on
+  sm_120. Three kernel bugs found and fixed en route: the score dot was missing its warp reduction
+  (each lane wrote its 4-dim partial, relu applied per lane); the radix recount's write-base scan
+  accumulated the gt-prefix instead of the per-thread write counts, so any tie mass at the threshold
+  (zero-score blocks are common: relu saturates when all four head dots are negative) corrupted the
+  selection set; and the attend softmax sum stage dropped warp 0. Gate design that fell out: selection
+  self-consistency (kernel sel == top-k of the kernel's own scores, score desc / index asc) is the
+  noise-immune gate at depth; oracle set-equality runs only when the boundary gap exceeds 2x the
+  measured score noise — fp32 rope at 262k carries ~3e-3 of angle-quantisation the double oracle does
+  not (the model's own fp32 chain has the same), so set-equality there would measure noise. Next:
+  GR kernels, PLE host path, placement/load gates.
 
 - `qwen35moe` layer-split: all faults + nondeterminism resolved and gated (see the 2026-12-01 entry);
   next is plan step 4 (chunk_trunk wiring), awaiting the operator's go. Agent qwen35moe-layersplit,

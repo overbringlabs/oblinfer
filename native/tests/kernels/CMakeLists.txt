@@ -245,3 +245,10 @@ endif()
 # versus plain tf32. Pins the two facts the attention kernel is built on (fp16 Q/K fails the 32k
 # anchor; single-pass tf32 is ~1e-2).
 oblinfer_add_test(NAME kernels_lfm3_attn_tf32 SOURCES test_lfm3_attn_tf32.cu LIBS CUDA::cudart TIMEOUT 120)
+
+# Qwen4-35B-A3B QSA decode (indexer query norm+rope, block scores, radix selection, block-sparse gated
+# attend) against FP64 host oracles, the full 262k-cell radix case included. The CUDA half skips off sm_120.
+if(TARGET qwen4_qsa)
+  oblinfer_add_test(NAME kernels_qwen4_qsa SOURCES test_qwen4_qsa.cpp
+                  LIBS qwen4_qsa CUDA::cudart ORACLE TIMEOUT 600)
+endif()

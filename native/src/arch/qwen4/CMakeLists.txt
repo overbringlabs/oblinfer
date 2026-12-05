@@ -15,3 +15,11 @@ target_link_libraries(qwen4_data_check PRIVATE qwen4_data)
 add_library(qwen4_names OBJECT model/tensor_names.cpp)
 target_include_directories(qwen4_names PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(qwen4_names PRIVATE qwen4_data)
+
+# Slice 2 (T-20261205-01): QSA decode kernels - indexer query norm+rope, per-block scores, radix block
+# selection, block-sparse gated attend - and their FP64 host oracles. OBJECT library, built on every build
+# like the pack's header targets; the kernels_qwen4_qsa test links it.
+add_library(qwen4_qsa OBJECT kernels/qsa/qsa_indexer.cu kernels/qsa/qsa_ref.cpp)
+oblinfer_cuda_target(qwen4_qsa)
+target_include_directories(qwen4_qsa PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(qwen4_qsa PRIVATE qwen4_data CUDA::cudart)
