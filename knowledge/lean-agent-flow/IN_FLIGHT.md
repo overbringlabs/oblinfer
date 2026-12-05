@@ -7,21 +7,6 @@ This file is a whiteboard, not a ledger.
 
 
 ```
-## agent: inkling-ks-envfix   since: 2026-12-05T20:1xZ
-writing: native/tests/model/test_ks_gate.cpp (NEW) + native/tests/model/CMakeLists.txt
-         knowledge/lean-agent-flow/{IN_FLIGHT,PROGRESS,TODO}.md
-         (the KsEnvFix engine edits in native/src/arch/inkling/{kernels/attn/attn.cu|.h,model/runtime.cpp|.h}
-         were already in the tree from the interrupted session - I verify and commit them, not rewrite them)
-why:     finish the KsEnvFix the review of 504002e asked for: the env tri-state (unset/negative = no pin,
-         1 = the KS=1 control pin, 2/4 = the arm, anything else warns and acts as unset) and a test for the
-         arm-capture / arm-0 fallbacks (D-20261204-06 "fallbacks now covered by a test after KsEnvFix").
-gates:   model_ks_gate (NEW, 10 env configs + 2 runtime arm modes) -> kernels_attn -> model_runtime ->
-         model_determinism -> model_loopcd -> model_layer/model_reuse (MODEL: skip without the checkpoint).
-gpu-window: GPU 1 (turbo), per-run, nothing held.
-aware:   qwen38-ctx-step01's block above is foreign and untouched; its q38 files are not in my write-set.
-```
-
-```
 ## agent: vision-impl   since: 2026-12-04T~now (plan P-20261204-01, order: qwen35moe -> qwen38 -> inkling)
 landed:  40da3e1 phase 0+2 (oracle tool + shared image/serve layer, CPU gates green, bicubic bitwise=torch)
          ab11339 phase 3 (oblinfer_qwen3vl_vision: kernels ALL PASS, model gate PASS vs BOTH checkpoints)
