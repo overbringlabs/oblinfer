@@ -252,3 +252,11 @@ if(TARGET qwen4_qsa)
   oblinfer_add_test(NAME kernels_qwen4_qsa SOURCES test_qwen4_qsa.cpp
                   LIBS qwen4_qsa CUDA::cudart ORACLE TIMEOUT 600)
 endif()
+
+# Qwen4-35B-A3B gated residual (hyper-connection) decode kernels against FP64 oracles: the rival-reading
+# catalogue as oracle switches, the zero-injection-is-a-plain-add property, and the scalar fixture that
+# pins the device to the fp32 activation contract. The CUDA half skips off sm_120.
+if(TARGET qwen4_gr)
+  oblinfer_add_test(NAME kernels_qwen4_gr SOURCES test_qwen4_gr.cpp
+                  LIBS qwen4_gr CUDA::cudart ORACLE TIMEOUT 300)
+endif()

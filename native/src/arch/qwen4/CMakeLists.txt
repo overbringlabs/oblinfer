@@ -23,3 +23,11 @@ add_library(qwen4_qsa OBJECT kernels/qsa/qsa_indexer.cu kernels/qsa/qsa_ref.cpp)
 oblinfer_cuda_target(qwen4_qsa)
 target_include_directories(qwen4_qsa PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(qwen4_qsa PRIVATE qwen4_data CUDA::cudart)
+
+# Slice 3 (T-20261205-01): gated residual (hyper-connection) decode kernels - build_hc_mix / build_hc_combine
+# - and their FP64 host oracles with the rival-reading switches. OBJECT library; the kernels_qwen4_gr test
+# links it. Shapes are runtime arguments, so no qwen4_data dependency.
+add_library(qwen4_gr OBJECT kernels/gr/gr.cu kernels/gr/gr_ref.cpp)
+oblinfer_cuda_target(qwen4_gr)
+target_include_directories(qwen4_gr PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(qwen4_gr PRIVATE qwen4_data CUDA::cudart)
