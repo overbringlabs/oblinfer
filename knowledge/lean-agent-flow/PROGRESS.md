@@ -86,6 +86,14 @@ get here".
 
 ## Last completed
 
+- 2026-12-05: `qwen35moe` **262144 SERVES on turbo — T-20261204-09 Fix 1+2 verified on real weights.**
+  Checkpoint: `/mnt/nvme/llm/huggingface/hub/models--nvidia--Qwen3.6-35B-A3B-NVFP4/snapshots/1355…`
+  (`model.language_model.layers.*`, 124,468 tensors, 23.4 GB; the repo has **no** `mtp.safetensors`).
+  Boot: `oblinfer --engine --max-ctx 262144` on the 2× 5060 Ti 16 GB pair, GPU0 desktop-loaded.
+  Placement 10,464 + 10,448 MiB/card (21.90 GB, 124,120 planes), KV q8_0/q8_0 banded 1,426 MB/card,
+  GPU0 12,683 MiB free → **~297 MiB spare** (before Fix 2 the same span needed +1,646 MiB and hard-failed).
+  Served twice: 8-token 139.4 tok/s and 64-token 134.3 tok/s decode, 198.6 tok/s prefill, coherent answer.
+  Logs `~/keep/q35srv/serve-{now,long}.log`. Not covered: spec/MTP (no drafter file), quality gate.
 - 2026-12-05: `qwen35moe` **capacity ladder solves the exact context instead of halving**
   (T-20261204-09 "also worth doing" item 2). `resolve_capacity` rung 3 binary-searches the largest
   `max_pos` that fits the linear cache size, rounds down to a 1024-position boundary and keeps the
