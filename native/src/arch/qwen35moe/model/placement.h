@@ -171,8 +171,12 @@ struct PlacementPlan {
 // identical sizes, and every dense layer present in the checkpoint is planned.
 // `mode` chooses the axis the tensor-parallel layout is computed with; the layout itself is filled in every
 // mode, from the inventory alone, so a caller can inspect it before switching (`PlacementPlan::mode`).
+// `include_mtp = false` drops the MTP block from the plan entirely, so the arena does not reserve it. Serving
+// passes `include_mtp = false` (generator.cpp) and loads the drafter separately; reserving it there cost
+// 1,646 MiB on span 0 that was never written (T-20261204-09).
 std::optional<PlacementPlan> plan_placement(std::span<const TensorSize> tensors, std::string* error,
-                                           PlacementMode mode = PlacementMode::ExpertParallel);
+                                           PlacementMode mode = PlacementMode::ExpertParallel,
+                                           bool include_mtp = true);
 
 // --------------------------------------------------------------- routed-expert split between the two spans
 

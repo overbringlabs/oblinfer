@@ -581,7 +581,7 @@ bool upload_text_model(const std::filesystem::path& snapshot_dir, bool include_m
   if (!resolve_device_pair(primary_device, secondary_device, devs, error)) return false;
 
   std::string plan_error;
-  const auto planned = plan_placement(sizes, &plan_error, mode);
+  const auto planned = plan_placement(sizes, &plan_error, mode, include_mtp);
   if (!planned) return fail("placement: " + plan_error);
   const PlacementPlan& plan = *planned;
   if (mode != PlacementMode::ExpertParallel) {

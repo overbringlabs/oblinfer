@@ -86,6 +86,18 @@ get here".
 
 ## Last completed
 
+- 2026-12-05: `qwen35moe` **Fix 2 of T-20261204-09 landed — the arena no longer reserves the MTP block when
+  serving does not upload it.** `plan_placement` walked `LAYERS + MTP_LAYERS` unconditionally, while
+  `upload_tensor_parallel` skips `lp.layer == LAYERS` when `include_mtp=false` (serving, `generator.cpp:214`);
+  `cudaMalloc(span.bytes)` therefore took the full span on card 0 for bytes never written — 1,646 MiB on the
+  real checkpoint, on top of the drafter's own ~1.69 GB load. `plan_placement` now takes `include_mtp`
+  (default true) and drops the layer's tensors in both passes; the layer entry stays in `plan.layers` but empty,
+  so the span cursor never advances over it. The MTP glue (`layer < 0`, `mtp.fc.*`) stays in the model area:
+  it is 16 MiB and outside this fix.
+  Gate: `model_qwen35moe_placement` ok — new case (e) pins span 1 unchanged, span 0 down by the layer's bytes
+  (fixture: 1,041 MiB saved, arenas 3251/2194 → 2211/2195), MTP entry empty, arena rebuild exact;
+  `model_qwen35moe_upload` ok (real-model arm skips without `QWEN35MOE_SNAPSHOT`). No GPU held, no serve boot
+  yet — the turbo 262144 boot is the remaining check.
 - 2026-12-05: `nemotron_h` **trunk numerically correct on the real checkpoint — the spec/parity gate is
   cleared.** Two bugs, both found with an HF NumPy fp32 reference that re-feeds *our own* dumped residual
   into reference layer l+1 so a single-layer error cannot hide behind accumulation:

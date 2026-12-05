@@ -5,6 +5,7 @@ A claim older than ~15 minutes with no matching fresh write is stale — delete 
 
 This file is a whiteboard, not a ledger.
 
+
 ```
 ## agent: vision-impl   since: 2026-12-04T~now (plan P-20261204-01, order: qwen35moe -> qwen38 -> inkling)
 landed:  40da3e1 phase 0+2 (oracle tool + shared image/serve layer, CPU gates green, bicubic bitwise=torch)
@@ -41,18 +42,6 @@ f16 opcode rate on sm_120a; dense GEMM 1.5-1.9x; pp +7.1% @32768 / +3.9% @258048
 every expert-parallel dense plane to a 16-byte base (numerics identical, addresses shifted) in ob-lay's build.
 ```
 
-```
-## agent: qwen35moe-p1-remnant   since: 2026-12-03T~now
-writing: native/src/arch/qwen35moe/kernels/attn/prefill_flash.cu  (Q-as-B transposed MMA variant
-         `prefill_flash_mma2_kernel` behind QWEN35MOE_ATTN_MMA2, default OFF = byte-identical)
-         knowledge/lean-agent-flow/{IN_FLIGHT.md,PROGRESS.md (only if ship),
-         reviews/20261201_qwen35moe-pp-tg-lever-map.md (item #8 result row)}
-next:    implement -> supra build -> FP64 gate (kernels_qwen35moe_prefill_attn, all mma shapes +
-         head split) -> timed rows splits pinned 2/4 @32768+258048 x >=3 runs -> decode row +
-         ids parity 4096/16384. <=4% at controlled blocks = null result, flag stays off, no commit.
-aware:   lfm3-beat-llama live on native/src/arch/lfm3/** — foreign; qwen38-gdn-split knowledge/**
-         plan files — foreign. llama-swap outranks; GPU per-run only via /tmp/gpu-run.sh.
-gpu-window: expect ~60-90 min of per-run gpu needs (gate + ~24 bench runs), FIFO.
 ```
 
 ```

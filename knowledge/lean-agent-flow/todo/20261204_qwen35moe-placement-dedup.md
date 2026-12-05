@@ -2,7 +2,7 @@
 id: T-20261204-09
 date: 2026-12-04
 status: open
-trigger: Ready now. Instrumentation and the K8V4 rung are landed; this is the VRAM they exposed. Needed before turbo can serve 262144 at all — turbo currently hard-fails at that context even on the K4V4 rung.
+trigger: Fix 1 + Fix 2 landed; remaining is Fix 3 (serve borrows the drafter via `init_from_arena`) or Fix 4 (vocab-split embedding), plus a real turbo boot at 262144.
 areas: [qwen35moe, serving, gpu, memory]
 question: Recover the ~1.31 GiB/card of duplicated placement so 262144 fits on a desktop-loaded 16 GB card.
 ---

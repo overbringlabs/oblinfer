@@ -287,7 +287,7 @@ std::optional<PlacementMode> parse_placement_mode(std::string_view text) {
 }
 
 std::optional<PlacementPlan> plan_placement(std::span<const TensorSize> tensors, std::string* error,
-                                            PlacementMode mode) {
+                                            PlacementMode mode, bool include_mtp) {
   auto fail = [&](const std::string& what) -> std::optional<PlacementPlan> {
     if (error) *error = what;
     return std::nullopt;
@@ -318,6 +318,7 @@ std::optional<PlacementPlan> plan_placement(std::span<const TensorSize> tensors,
   for (const TensorSize& t : tensors) {
     const std::optional<TensorName> parsed = parse_tensor_name(t.name);
     if (!parsed || parsed->role == Role::Vision || parsed->artifact != Artifact::Weight) continue;
+    if (!include_mtp && parsed->layer >= LAYERS) continue;
     weight_split[group_key(*parsed)] = plan_tensor_split(t, *parsed, mode, mtp_span0);
   }
 
@@ -326,6 +327,7 @@ std::optional<PlacementPlan> plan_placement(std::span<const TensorSize> tensors,
     const std::optional<TensorName> parsed = parse_tensor_name(t.name);
     if (!parsed) return fail("unknown tensor name: " + t.name);
     if (parsed->role == Role::Vision) continue;  // loaded separately by the vision path when enabled
+    if (!include_mtp && parsed->layer >= LAYERS) continue;  // not uploaded: do not reserve it either
 
     if (parsed->role != Role::Expert) {
       TensorSlot slot{t.name, parsed->projection, parsed->artifact, 0};

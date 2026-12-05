@@ -616,6 +616,36 @@ int mtp_span0_case() {
               scale->source.c_str(), scale->split.bytes[0], scale->split.bytes[1], scale_bytes, 0);
   CHECK(layer(*ornith, qwen::LAYERS).experts.bytes_span[1] == 0);
   check_arena_rebuild(*ornith);
+
+  // (e) Serving passes include_mtp=false and loads the drafter from its own arena, so the block must not be
+  // reserved at all: span 1 is untouched (it never held the block) and span 0 drops by the layer's planes plus
+  // the plane alignment they stop paying. The MTP glue (layer < 0, `mtp.fc.*`) stays in the model area in both
+  // plans, so the drop is the layer's bytes alone. Reserving the block was 1,646 MiB of dead arena on the
+  // serving card (T-20261204-09, Fix 2).
+  std::uint64_t mtp_layer_bytes = 0;
+  for_each_slot(*plan, [&](const char*, const qwen::TensorSlot& s) {
+    const auto key = qwen::parse_tensor_name(s.source);
+    if (key.has_value() && key->layer == qwen::LAYERS) mtp_layer_bytes += s.split.bytes[0];
+  });
+  std::optional<qwen::PlacementPlan> serving =
+      qwen::plan_placement(tensors, &error, qwen::PlacementMode::TensorParallelMegatron, /*include_mtp=*/false);
+  if (!serving) std::fprintf(stderr, "megatron plan failed (include_mtp=false): %s\n", error.c_str());
+  CHECK(serving.has_value());
+  CHECK(serving->total_bytes_span[1] == plan->total_bytes_span[1]);
+  CHECK(serving->total_bytes_span[0] < plan->total_bytes_span[0]);
+  const std::uint64_t saved = plan->total_bytes_span[0] - serving->total_bytes_span[0];
+  CHECK(saved >= mtp_layer_bytes);
+  CHECK(saved - mtp_layer_bytes < 256ull * std::size_t(planes + 4));
+  const qwen::LayerPlan& serving_mtp = layer(*serving, qwen::LAYERS);
+  CHECK(!serving_mtp.has_experts);
+  CHECK(serving_mtp.dense.empty());
+  CHECK(serving_mtp.dense_bytes_span[0] == 0 && serving_mtp.dense_bytes_span[1] == 0);
+  CHECK(serving_mtp.experts.bytes_span[0] == 0 && serving_mtp.experts.bytes_span[1] == 0);
+  check_arena_rebuild(*serving);
+  std::printf("megatron serving plan: %.0f MiB saved on span 0, arenas %.0f / %.0f MiB\n",
+              static_cast<double>(saved) / 1048576.0,
+              static_cast<double>(serving->total_bytes_span[0]) / 1048576.0,
+              static_cast<double>(serving->total_bytes_span[1]) / 1048576.0);
   return 0;
 }
 
