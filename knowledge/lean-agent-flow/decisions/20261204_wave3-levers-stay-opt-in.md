@@ -7,7 +7,15 @@ question: Do Wave-3's three env levers — decode key-split (T1), flash-prefill 
   return (P5) — flip their defaults on the measured both-rig rows?
 ---
 
-# Wave-3 levers stay opt-in: KS=1, BR=128, hop=f16
+# Wave-3 levers stay opt-in
+
+> **Amended 2026-12-04:** §4's KS "default 1" is superseded **at depth** by D-20261204-06
+> (`504002e` + KsEnvFix): auto KS=2 ≥128k, +18.70% served @250k, short depth bit-identical.
+> "Nothing here moved a default" held at filing; it no longer holds above 131k. The served
+> round at 250k (70-SM pair) is ~17.9 ms / tv 5.50 on the deep arm, not 21.4 ms — PR-6's
+> pricing rebases to that baseline.
+
+**Ruling (at filing):** KS=1, BR=128, hop=f16
 
 All three gates were run to the plan's letter on both rigs (rows and per-process receipts in
 `reviews/20261204_inkling-wave3-sweep-rows.md`, R-20261204-05). None flips.

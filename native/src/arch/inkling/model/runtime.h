@@ -312,8 +312,9 @@ class Runtime {
   std::int64_t* tokens() { return static_cast<std::int64_t*>(token_.p); }  // the shared int64 [8] input tokens
   // ---- key-split graph arms (the depth gate of kernels::attn)
   // Arm 0 is the shipped step (KS = 1); arm 1 is the same step captured with the key-split arm the gate
-  // asks for at long context. Arm 1 exists for a width only when the gate is live (no env force), the
-  // profile can reach the threshold (max_ctx) and the device's ceiling allows the arm for that width.
+  // asks for at long context. Arm 1 exists for a width only when the gate is live (no OBLINFER_ATTN_KS
+  // pin — 1/2/4 pin one arm at every depth), the profile can reach the threshold (max_ctx) and the
+  // ceiling allows the arm for that width on EVERY device it runs on.
   static constexpr int kArms = 2;
   // The arm to replay for width m at the current host depth: 0 when arm 1 was not captured for it.
   int graph_arm(int m) const;
@@ -333,7 +334,9 @@ class Runtime {
   // the key-split arm baked into it; arm 1 of graphs_ is captured with the deep arm of deep_ks().
   void capture(int m, bool history, int ks);
   // The key-split arm worth baking for width m at the deepest depth this profile runs (1 = none).
-  int deep_ks(int m) const;
+  // `ceiling`, when given, receives the MIN single-wave ceiling over both cards — the value the arm was
+  // clamped by (the graph-arm log line prints it, review of 504002e).
+  int deep_ks(int m, int* ceiling = nullptr) const;
   StatePtrs state_ptrs() const;
 
   // Declared first: destroying a DeviceContext leaves its own device current, so it must outlive every
@@ -353,6 +356,7 @@ class Runtime {
   // width -> the step graph exec of each key-split arm (kArms; arm 1 stays null where it is not captured)
   std::map<int, std::array<cudaGraphExec_t, kArms>> graphs_;
   std::map<int, int> deep_ks_;  // width -> the KS arm arm 1 bakes (absent = no arm-1 graph)
+  std::map<int, int> deep_ceil_;  // width -> the cross-card ceiling min deep_ks_ was clamped by (log)
   std::int64_t depth_ = 0;      // host-side context depth: rows in the full caches (set_inputs, chain_advance)
   std::vector<int> verify_widths_;
   // rollback scratch (VerifyBackup) and the width-1 undo records (StepUndo by position parity)

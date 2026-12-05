@@ -15,6 +15,10 @@ oblinfer_add_test(NAME model_layer SOURCES test_layer.cpp LIBS oblinfer_model GP
 # the decode runtime (graphs, verify widths, rollback, pipelined steps, device-selected verify) and the Generator's
 # stop/cancel/budget exactness on a synthetic model (< 2 GB of GPU memory)
 oblinfer_add_test(NAME model_runtime SOURCES test_runtime.cpp LIBS oblinfer_model GPU TIMEOUT 600)
+# the KS depth gate's host rule and graph-arm fallback (D-20261204-06): the binary re-executes itself
+# once per OBLINFER_ATTN_KS / OBLINFER_ATTN_KS_MIN_CTX configuration (the env is read once a process)
+# and once per runtime arm mode on the synthetic model (single device, < 2 GB; no model files)
+oblinfer_add_test(NAME model_ks_gate SOURCES test_ks_gate.cpp LIBS oblinfer_model GPU TIMEOUT 600)
 # the cross-process determinism canary: the binary re-executes itself with --child twice, and the parent
 # compares the sha256 of the two fresh processes' greedy id streams on the synthetic model (single device,
 # < 2 GB; no model files, no env pins - it runs in the default ctest set; exit 77 only without a GPU)

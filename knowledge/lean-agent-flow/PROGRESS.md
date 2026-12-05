@@ -86,6 +86,24 @@ get here".
 
 ## Last completed
 
+- 2026-12-05: `inkling` **KsEnvFix landed — the KS env is a tri-state pin and the graph-arm fallbacks are
+  gated** (agent inkling-ks-envfix; the engine edits were in the tree from the interrupted session, this
+  step verifies them and adds the test D-20261204-06 promised). `OBLINFER_ATTN_KS` unset or negative = no
+  pin, the depth gate decides; `1` pins the shipped KS = 1 path at every depth — the A/B control column the
+  timed sweep and the plan's fallback rows need, and with the gate live the only way to run it; `2` / `4`
+  pin the key-split arm; **anything else warns once and acts as unset, never as the KS = 1 pin** (`atoi`
+  turned `junk` into a silent pin — the review of 504002e). The probe line reads `forced1` for the control
+  pin, a pure `ks_ceiling` query prints nothing, a capture under a ceiling of 1 has nothing to report, and
+  the `graph arm` line prints the cross-card ceiling MIN the arm was clamped by (device 0 alone mislabeled
+  a mixed pair). An explicit `DecodeArgs::ks` runs on ANY cluster size now; only the AUTO rule keeps the
+  CS = 8 policy. New gate `model_ks_gate`: the binary re-executes itself once per env configuration (the
+  env is read once a process) and once per runtime arm mode on the synthetic model — 10 tri-state cases
+  (gate live / off, pin 1 / 2 / 4, `0` / `junk` / `2x` warn, `-1` silent) and the arm bookkeeping (arm 0
+  below the threshold, arm 1 only where it was captured, the pin captures none) plus the arm-0 fallback
+  replaying bit-identical to the eager step and the same on every replay. Gates on turbo GPU 1:
+  `model_ks_gate` PASS, `kernels_attn` ALL PASS, `model_runtime` ALL PASS, `model_determinism` PASS
+  (24505ab4…), `model_loopcd` PASS, `model_layer` PASS, `model_reuse` ALL PASS (two cards).
+
 - 2026-12-05: `qwen35moe` **Fix 4 landed — vocab-split embedding, −485 MiB/card, ids bitwise-identical.**
   `plan_placement(include_mtp=false)` now Output-splits `embed_tokens` (replicated while the drafter may
   borrow card 0's whole table). The lookup zero-fills rows outside the span's half

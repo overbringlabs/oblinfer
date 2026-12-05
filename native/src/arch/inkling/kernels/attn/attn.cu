@@ -1,6 +1,7 @@
 // Attention core of one Inkling-2-Mini layer visit for M = 1..8 consecutive decode tokens, in ONE kernel
-// (KS = 1, the default) or TWO (OBLINFER_ATTN_KS ∈ {2, 4} forces the arm at every context depth, and the
-// depth gate of OBLINFER_ATTN_KS_MIN_CTX takes it automatically at long context — ks_auto in attn.h;
+// (KS = 1) or TWO (OBLINFER_ATTN_KS pins an arm at every context depth — 1 the shipped cluster path,
+// 2/4 the key-split flat grid; unset lets the depth gate of OBLINFER_ATTN_KS_MIN_CTX take key-split
+// automatically at long context — ks_auto in attn.h;
 // full layers only: a flat-grid kernel A streams per-split partials, attn_split_reduce_kernel reduces
 // them with the sink and gate; see WS-T1 of plans/20261204_inkling-ludicrous3.md).
 // Contract: native/KERNELS.md, area `attn`.
@@ -1402,13 +1403,25 @@ int attn_cluster_size() {
     return cs;
 }
 
-// OBLINFER_ATTN_KS ∈ {1, 2, 4}: full-attention decode key-split (WS-T1). 1 (default) is the shipped
-// cluster path, bit-identical; >1 runs the flat-grid A + reduce B on FULL layers.
+// OBLINFER_ATTN_KS tri-state (WS-T1 pin, carried through the Wave-3b gate): 0 = no pin, the depth gate
+// below decides (unset, or a negative value — an explicit "no pin"); 1 = the shipped cluster path pinned
+// at EVERY depth — the A/B control column the timed sweep protocol and the plan's fallback rows rely on,
+// which with the gate live is only reachable through this pin; 2 / 4 pin the flat-grid A + reduce B arm
+// on FULL layers (clamped to the device ceiling). Anything else warns once and acts as no pin — never
+// silently as the KS = 1 pin.
 int ks_env() {
     static const int v = [] {
         const char* e = std::getenv("OBLINFER_ATTN_KS");
-        const int x = e ? std::atoi(e) : 1;
-        return x == 2 || x == 4 ? x : 1;
+        if (!e) return 0;
+        char* end = nullptr;
+        const long x = std::strtol(e, &end, 10);
+        if (end != e && *end == '\0') {
+            if (x == 1 || x == 2 || x == 4) return int(x);
+            if (x < 0) return 0;
+        }
+        std::fprintf(stderr, "attn: OBLINFER_ATTN_KS='%s' is not 1, 2 or 4: treating it as unset "
+                             "(the depth gate decides), not as the KS = 1 pin\n", e);
+        return 0;
     }();
     return v;
 }
@@ -1431,11 +1444,13 @@ std::int64_t gate_min_ctx() {
 // The depth the rule was made at, for the probe line: the gate is a host-side int compare, so the log
 // records the input that decided the arm, not just the arm (R-20261204-05 proved its rows by this line).
 enum KsKind {
-    KS_FORCED = 0,  // OBLINFER_ATTN_KS > 1: one arm at every depth (the A-B harness)
-    KS_SHALLOW,     // gate armed, depth below the threshold: the shipped KS = 1 cluster path
-    KS_DEEP,        // gate fired: the key-split arm, clamped to the ceiling
-    KS_CAPTURED,    // gate fired but the stream is capturing: a capture bakes KS = 1 (DecodeArgs::ks
-                    // is how a caller asks for the other arm in its own graph)
+    KS_FORCED = 0,  // OBLINFER_ATTN_KS pins 1/2/4: one arm at every depth (the A-B harness; the probe
+                    // line reads `forced1` for the KS = 1 control pin, `forced` for the key-split pins)
+    KS_SHALLOW,     // no pin, gate armed, depth below the threshold: the shipped KS = 1 cluster path
+    KS_DEEP,        // no pin, gate fired: the key-split arm, clamped to the ceiling
+    KS_CAPTURED,    // no pin, gate fired but the stream is capturing: a capture bakes KS = 1
+                    // (DecodeArgs::ks is how a caller asks for the other arm in its own graph)
+    KS_QUIET        // pure ceiling query (ks_ceiling): fills the cache, prints no decision line
 };
 
 // Single-wave ceiling for the flat KS > 1 grid: A's blocks are independent (no cluster attribute, no
@@ -1491,7 +1506,7 @@ int probe_ks_m(int M, int heads) {
 int ks_probe_ceil(int M, bool f8, int heads, std::int64_t depth, KsKind kind) {
     static std::mutex mu;
     static std::array<int, size_t(kMaxKernelDevices) * MAXM * 2 * HKV + HKV> tab{};
-    static std::array<bool, size_t(kMaxKernelDevices) * (HKV + 1) * 4> printed{};
+    static std::array<bool, size_t(kMaxKernelDevices) * (HKV + 1) * 5> printed{};
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= kMaxKernelDevices) {
         (void)cudaGetLastError();
@@ -1503,32 +1518,40 @@ int ks_probe_ceil(int M, bool f8, int heads, std::int64_t depth, KsKind kind) {
     };
     // one line per (device, head slice, decision): the first visit of a profile is the shallow eager
     // warm-up, the capture of the same profile is a separate decision worth its own line
-    bool& done = printed[(size_t(dev) * (HKV + 1) + size_t(heads)) * 4 + size_t(kind)];
+    bool& done = printed[(size_t(dev) * (HKV + 1) + size_t(heads)) * 5 + size_t(kind)];
     if (!done) {
-        done = true;
         for (int m = 1; m <= MAXM; ++m) {
             int& fp8 = at(m, true);
             if (fp8 == 0) fp8 = probe_ks_m<true>(m, heads);
             int& f16 = at(m, false);
             if (f16 == 0) f16 = probe_ks_m<false>(m, heads);
         }
-        const int env = ks_env();
-        // what the AUTO path asks for before the ceiling clamps it: the forced env arm, the gated 2, or
-        // 1 (below the threshold, or a capture that the gate must not move)
+        const int env = ks_env();  // 0 = no pin: the gate decides
+        // what the AUTO path asks for before the ceiling clamps it: the pinned env arm (1/2/4), the
+        // gated 2, or 1 (below the threshold, or a capture that the gate must not move)
         const int want = kind == KS_FORCED ? env : kind == KS_DEEP ? 2 : 1;
         const int ceil_ks = at(M, f8);
-        std::fprintf(stderr, "attn: OBLINFER_ATTN_KS=%d, depth %lld gate %lld -> ks %d (ceiling %d) %s,"
-                             " single-wave ceiling>KS_eff (dev %d, heads %d, M %d, %s): fp8",
-                     env, static_cast<long long>(depth), static_cast<long long>(gate_min_ctx()),
-                     want < ceil_ks ? want : ceil_ks, ceil_ks,
-                     kind == KS_FORCED ? "forced" : kind == KS_DEEP ? "deep"
-                                          : kind == KS_CAPTURED ? "captured->ks1" : "shallow",
-                     dev, heads, M, f8 ? "fp8" : "bf16");
-        auto eff = [want](int c) { return c < want ? c : want; };
-        for (int m = 1; m <= MAXM; ++m) std::fprintf(stderr, " %d>%d", at(m, true), eff(at(m, true)));
-        std::fprintf(stderr, " | bf16");
-        for (int m = 1; m <= MAXM; ++m) std::fprintf(stderr, " %d>%d", at(m, false), eff(at(m, false)));
-        std::fprintf(stderr, "\n");
+        // a line only where the decision CHANGED an outcome: a quiet ceiling query prints nothing, and a
+        // capture under a ceiling of 1 has nothing to report either — the gate had no arm to bake there,
+        // so the capture ran exactly what the shallow path runs (review of 504002e). The printed slot is
+        // consumed only when a line goes out: a later capture where the ceiling allows the arm still logs.
+        const bool show = kind != KS_QUIET && (kind != KS_CAPTURED || ceil_ks >= 2);
+        if (show) {
+            done = true;
+            std::fprintf(stderr, "attn: OBLINFER_ATTN_KS=%d, depth %lld gate %lld -> ks %d (ceiling %d) %s,"
+                                 " single-wave ceiling>KS_eff (dev %d, heads %d, M %d, %s): fp8",
+                         env, static_cast<long long>(depth), static_cast<long long>(gate_min_ctx()),
+                         want < ceil_ks ? want : ceil_ks, ceil_ks,
+                         kind == KS_FORCED ? (env == 1 ? "forced1" : "forced")
+                                           : kind == KS_DEEP ? "deep"
+                                                 : kind == KS_CAPTURED ? "captured->ks1" : "shallow",
+                         dev, heads, M, f8 ? "fp8" : "bf16");
+            auto eff = [want](int c) { return c < want ? c : want; };
+            for (int m = 1; m <= MAXM; ++m) std::fprintf(stderr, " %d>%d", at(m, true), eff(at(m, true)));
+            std::fprintf(stderr, " | bf16");
+            for (int m = 1; m <= MAXM; ++m) std::fprintf(stderr, " %d>%d", at(m, false), eff(at(m, false)));
+            std::fprintf(stderr, "\n");
+        }
     }
     return at(M, f8);
 }
@@ -1543,15 +1566,17 @@ bool stream_capturing(cudaStream_t stream) {
     return st != cudaStreamCaptureStatusNone;
 }
 
-// The AUTO rule (the priority order of attn.h): 1) the env force, one arm at every depth; 2) the depth
-// gate, min(2, ceiling) at/above OBLINFER_ATTN_KS_MIN_CTX; 3) the shipped KS = 1 cluster path.
+// The AUTO rule (the priority order of attn.h): 1) an OBLINFER_ATTN_KS pin (1/2/4) — one arm at every
+// depth, 1 pinning the shipped path itself; 2) with no pin, the depth gate: min(2, ceiling) at/above
+// OBLINFER_ATTN_KS_MIN_CTX; 3) the shipped KS = 1 cluster path.
 // A capturing stream never lets the GATE decide: the arm is baked into the graph at capture and the
-// positions are patched at replay, so a capture-time depth means nothing (KS_CAPTURED logs it). A
-// caller that wants the key-split arm in a graph captures its own graph with DecodeArgs::ks.
+// positions are patched at replay, so a capture-time depth means nothing (KS_CAPTURED logs it, and only
+// where the ceiling had an arm to bake). A caller that wants the key-split arm in a graph captures its
+// own graph with DecodeArgs::ks.
 // `stream` is the stream the launch goes to (nullptr: the host asks what the rule decides, not capturing).
 int ks_rule(int M, bool f8, int heads, std::int64_t depth, cudaStream_t stream) {
     const int env = ks_env();
-    if (env > 1) {
+    if (env >= 1) {  // a pin, 1 included: min(pin, ceiling) at every depth — the gate never fires
         const int c = ks_probe_ceil(M, f8, heads, depth, KS_FORCED);
         return env < c ? env : c;
     }
@@ -1569,24 +1594,26 @@ int ks_rule(int M, bool f8, int heads, std::int64_t depth, cudaStream_t stream) 
     return c < 2 ? c : 2;
 }
 
-// One line per (device, head slice) that a REPLAYED decode graph ran the key-split arm. A captured step
-// holds the arm baked at capture, so the live depth-gated decision of the graph path is otherwise
-// invisible in the kernel layer's own log; this is the proof the gate fired during the run.
-void log_graph_arm(int M, bool f8, int heads, std::int64_t depth, int arm) {
+// One line per (device, head slice, width) that a REPLAYED decode graph ran the key-split arm. A captured
+// step holds the arm baked at capture, so the live depth-gated decision of the graph path is otherwise
+// invisible in the kernel layer's own log; this is the proof the gate fired during the run. `ceiling`
+// (0 = not supplied, probe this device) is the MIN single-wave ceiling over both cards — the arm the
+// graph ran was clamped by that min, not by device 0 alone (review of 504002e).
+void log_graph_arm(int M, bool f8, int heads, std::int64_t depth, int arm, int ceiling) {
     static std::mutex mu;
-    static std::array<bool, size_t(kMaxKernelDevices) * (HKV + 1)> printed{};
+    static std::array<bool, size_t(kMaxKernelDevices) * (HKV + 1) * (MAXM + 1)> printed{};
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= kMaxKernelDevices) {
         (void)cudaGetLastError();
         dev = 0;
     }
     std::lock_guard<std::mutex> lock(mu);
-    bool& done = printed[size_t(dev) * (HKV + 1) + size_t(heads)];
+    bool& done = printed[(size_t(dev) * (HKV + 1) + size_t(heads)) * (MAXM + 1) + size_t(M)];
     if (done) return;
     done = true;
-    const int c = ks_probe_ceil(M, f8, heads, depth, KS_DEEP);
-    std::fprintf(stderr, "attn: depth %lld gate %lld -> ks %d (ceiling %d) graph arm (dev %d, heads %d)\n",
-                 static_cast<long long>(depth), static_cast<long long>(gate_min_ctx()), arm, c, dev, heads);
+    const int c = ceiling > 0 ? ceiling : ks_probe_ceil(M, f8, heads, depth, KS_DEEP);
+    std::fprintf(stderr, "attn: depth %lld gate %lld -> ks %d (ceiling %d) graph arm (dev %d, heads %d, M %d)\n",
+                 static_cast<long long>(depth), static_cast<long long>(gate_min_ctx()), arm, c, dev, heads, M);
 }
 
 }  // namespace
@@ -1611,7 +1638,7 @@ int max_active_clusters(int M, int window) {
 
 std::int64_t ks_min_ctx() { return gate_min_ctx(); }
 
-bool ks_gate_live() { return gate_min_ctx() > 0 && ks_env() == 1; }
+bool ks_gate_live() { return gate_min_ctx() > 0 && ks_env() == 0; }
 
 int ks_auto(int M, bool cache_fp8, int heads, std::int64_t depth, cudaStream_t stream) {
     if (M < 1 || M > MAXM || heads < 1 || heads > HKV) return 1;
@@ -1619,9 +1646,17 @@ int ks_auto(int M, bool cache_fp8, int heads, std::int64_t depth, cudaStream_t s
     return ks_rule(M, cache_fp8, heads, depth, stream);
 }
 
-void ks_log_graph_arm(int M, bool cache_fp8, int heads, std::int64_t depth, int arm) {
+// The device's cached single-wave ceiling for this profile, no decision line (KS_QUIET): the same
+// probe ks_auto fills. Runtime prints the cross-card MIN of it with a graph arm, because the arm the
+// graph baked was clamped by both cards, not by device 0 alone (review of 504002e).
+int ks_ceiling(int M, bool cache_fp8, int heads) {
+    if (M < 1 || M > MAXM || heads < 1 || heads > HKV) return 1;
+    return ks_probe_ceil(M, cache_fp8, heads, gate_min_ctx(), KS_QUIET);
+}
+
+void ks_log_graph_arm(int M, bool cache_fp8, int heads, std::int64_t depth, int arm, int ceiling) {
     if (heads < 1 || heads > HKV) return;
-    log_graph_arm(M, cache_fp8, heads, depth, arm);
+    log_graph_arm(M, cache_fp8, heads, depth, arm, ceiling);
 }
 
 void attn_decode(const DecodeArgs& a, cudaStream_t stream) {
@@ -1672,14 +1707,21 @@ void attn_decode(const DecodeArgs& a, cudaStream_t stream) {
     p.out_head0 = a.out_head0;
     p.out_stride = a.out_stride;
     const int cs = attn_cluster_size();
-    // Key-split (WS-T1), FULL layers only, on the CS = 8 instantiations (a CS = 16 device already gets
-    // 128 blocks from the shipped grid). The arm is ks_auto's priority order: the OBLINFER_ATTN_KS force
-    // (one arm at every depth), then the depth gate min(2, single-wave ceiling) at/above
+    // Key-split (WS-T1), FULL layers only. An explicit DecodeArgs::ks forces its arm on ANY cluster size:
+    // the split arms are the CS = 8 instantiations launched on a cluster-free flat (8 * KS, head) grid,
+    // the device's CS never enters, and the workspace holds HKV x MAX_CS x KS_MAX slot triples so the
+    // widest split here (8 * 4 = 32 <= 16 * 4) reads inside it. Only the AUTO rule is a CS = 8 policy
+    // (a CS = 16 device already gets 128 blocks from the shipped grid, so the gate never fires there).
+    // The auto arm is ks_auto's priority order: the OBLINFER_ATTN_KS pin (1 = the KS = 1 control, 2/4 the
+    // key-split arm, one arm at every depth), then the depth gate min(2, single-wave ceiling) at/above
     // OBLINFER_ATTN_KS_MIN_CTX, then KS = 1, the shipped cluster launch, untouched. A capture takes the
-    // force path, never the gate (DecodeArgs::ks is how the capturer names the arm it bakes). Sliding
+    // pin path, never the gate (DecodeArgs::ks is how the capturer names the arm it bakes). Sliding
     // layers never split keys.
     int ks = 1;
-    if (full && cs == 8) ks = a.ks > 0 ? a.ks : ks_rule(M, a.cache_fp8, a.head_count, a.depth, stream);
+    if (full) {
+        if (a.ks > 0) ks = a.ks;
+        else if (cs == 8) ks = ks_rule(M, a.cache_fp8, a.head_count, a.depth, stream);
+    }
     const Kernel k = ks > 1 ? (a.cache_fp8 ? select_ks<true>(M, ks) : select_ks<false>(M, ks))
                             : full ? (a.cache_fp8 ? select<true, true>(M, cs) : select<true>(M, cs))
                                    : select<false>(M, cs);

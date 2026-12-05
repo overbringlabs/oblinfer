@@ -180,9 +180,10 @@ void Runtime::init() {
   //
   // Key-split arms (the depth gate, kernels::attn): the arm is baked into a captured step and the
   // positions are patched at replay, so the gate cannot decide at capture time. When it is live (no
-  // OBLINFER_ATTN_KS force), this profile can reach the threshold, and the device's single-wave ceiling
-  // allows the arm for a width, a SECOND graph is captured per width with that arm and run_step picks
-  // between them on the host depth (R-20261204-05 §1a: KS = 2 is +18.75% tg at 250k, -2.69% at 8k).
+  // OBLINFER_ATTN_KS pin — a pin of 1/2/4 runs its arm at every depth), this profile can reach the
+  // threshold, and the cross-card ceiling allows the arm for a width, a SECOND graph is captured per
+  // width with that arm and run_step picks between them on the host depth (R-20261204-05 §1a: KS = 2 is
+  // +18.75% tg at 250k, -2.69% at 8k).
   const bool gated = kernels::attn::ks_gate_live() &&
                      std::int64_t(options_.max_ctx) >= kernels::attn::ks_min_ctx();
   for (const auto& [m, history] : history_) {
@@ -194,11 +195,13 @@ void Runtime::init() {
       graphs_[m][0] = nullptr;
       continue;  // no shipped graph: the eager step already carries the live gate
     }
-    const int ks = gated ? deep_ks(m) : 0;
+    int ceil_ks = 0;
+    const int ks = gated ? deep_ks(m, &ceil_ks) : 0;
     if (ks <= 1) continue;  // the ceiling clamps the arm away at this width (a 36-SM pair: every M >= 2)
     try {
       capture(m, history, ks);
       deep_ks_[m] = ks;
+      deep_ceil_[m] = ceil_ks;
     } catch (const std::exception& e) {
       std::fprintf(stderr, "oblinfer: width %d: key-split capture failed (%s): the depth gate stays off there\n",
                    m, e.what());
@@ -210,16 +213,21 @@ void Runtime::init() {
 
 // The key-split arm a long-context step graph would bake for width m, or 1 when the gate has nothing to
 // offer there: ks_auto at the deepest this profile runs, over both devices' KV-head slices (a mixed pair's
-// second card can be a different model, and the split gives each card its own head count).
-int Runtime::deep_ks(int m) const {
+// second card can be a different model, and the split gives each card its own head count). `ceiling`,
+// when given, receives the MIN single-wave ceiling over the cards — the value the arm was clamped by;
+// the graph-arm log line prints that, not device 0's alone (review of 504002e).
+int Runtime::deep_ks(int m, int* ceiling) const {
   const bool f8 = state_.kv_fp8;
   const std::int64_t deep = std::int64_t(options_.max_ctx);
   int ks = kernels::attn::ks_auto(m, f8, state_.kv_heads, deep);
+  int ceil = kernels::attn::ks_ceiling(m, f8, state_.kv_heads);
   if (ks > 1 && state_.kv_heads_hi > 0 && second_device_) {
     second_device_->bind_to_current_thread();
     ks = std::min(ks, kernels::attn::ks_auto(m, f8, state_.kv_heads_hi, deep));
+    ceil = std::min(ceil, kernels::attn::ks_ceiling(m, f8, state_.kv_heads_hi));
     CUDA_CHECK(cudaSetDevice(device_));  // the ceiling is a per-device query; ask it on each card
   }
+  if (ceiling) *ceiling = ceil;
   return ks;
 }
 
@@ -362,7 +370,11 @@ const float* Runtime::run_step(int m) {
     if (!ep_) throw std::invalid_argument("no decode graph for width " + std::to_string(m));
     return run_step_eager(m);
   }
-  if (arm) kernels::attn::ks_log_graph_arm(m, state_.kv_fp8, state_.kv_heads, depth_, graph_ks(m, 1));
+  if (arm) {
+    auto ce = deep_ceil_.find(m);
+    kernels::attn::ks_log_graph_arm(m, state_.kv_fp8, state_.kv_heads, depth_, graph_ks(m, 1),
+                                    ce == deep_ceil_.end() ? 0 : ce->second);
+  }
   CUDA_CHECK(cudaGraphLaunch(exec, stream_));
   return static_cast<const float*>(buffers(m).logits.data);
 }
