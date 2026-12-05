@@ -93,8 +93,12 @@ get here".
   halved, so a 5% overshoot cost 50% of the context — on turbo that is 131072 vs ~173k at the same
   free bytes. Gate: `model_qwen35moe_capacity` ok, new `exact_fit_case` (free_span[0]=12000 MiB gives
   a fit strictly between half and full context, `%1024==0`, one more boundary fails). No GPU held.
-  The 262144 serve boot is blocked: no Inkling-2-Mini snapshot on turbo or supra (only GGUFs and
-  `unsloth-qwen36-35b`), and both supra cards carry 8.2 GB of foreign allocations.
+  The 262144 serve boot is blocked on the checkpoint: the only Inkling snapshot either host has is
+  `/DATA/llm/ingine/Inkling-2-Mini` on supra, which is `Inkling2LoopForConditionalGeneration`
+  (`model.llm.attn_res.*`, 19.5 GB) — the inkling pack's model, not qwen35moe's
+  (`model.language_model.layers.*`, 22.514 GB text payload). No qwen35moe checkpoint exists on turbo
+  or supra. Both supra cards also carry 8.2 GB of one foreign `llama-server` (pid 395188).
+  supra tree `/home/tisaak/work/ob-mtpres` is built (HEAD + Fix 1/2 + ladder) and ready for the boot.
 - 2026-12-05: `qwen35moe` **Fix 2 of T-20261204-09 landed — the arena no longer reserves the MTP block when
   serving does not upload it.** `plan_placement` walked `LAYERS + MTP_LAYERS` unconditionally, while
   `upload_tensor_parallel` skips `lp.layer == LAYERS` when `include_mtp=false` (serving, `generator.cpp:214`);
