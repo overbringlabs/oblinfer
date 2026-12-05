@@ -7,6 +7,10 @@ question: Where does inkling single-stream decode lose speed on real agentic tex
 ---
 
 # inkling decode at depth: acceptance is text, spec is not bitwise
+> **Superseded in part 2026-12-05 (D-20261205-02):** §Physics and the "memory wall / ≤12% left"
+> framing are retired — the 8.3 GB expert term is the M = 8 verify figure; plain M = 1 moves
+> 1.84 GB over the pair (R-20261204-03 §0), giving a 178 tok/s ceiling at 53% measured. The
+> ruling on DSpark is unchanged in direction (on at every depth) but no longer rests on a wall.
 
 Same-suffix probe (identical 4 KB tail, different prefix), supra, EP 64/64 + KV 4/8 + compact hop.
 

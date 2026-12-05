@@ -86,6 +86,19 @@ get here".
 
 ## Last completed
 
+- 2026-12-05: `inkling` **decode verdict RE-RULED from the T1 row — DSpark stays on at every depth**
+  (D-20261205-02, owner). No ctx>128k switch to plain: the depth gate (D-20261204-06) picks the
+  attention *arm* (KS=2 ≥128k), never the spec/plain choice. R-20261203-03 §Physics is retired —
+  its ~106 tok/s floor counted **8.3 GB of expert bytes/token over two cards**, which is the M=8
+  *verify* figure; plain M=1 moves **1.84 GB over the pair** (R-20261204-03 §0), so the corrected
+  primary budget is ≈5.04 GB/token → **178 tok/s ceiling** and the measured 93.7 is **53% of
+  peak**, not at a wall. The "0% at 250k" row was one low-acceptance corpus (tv 1.41) and
+  acceptance is text-dependent (1.4–3.0 across 8k–250k; 116,932 tokens read 2.38), so a
+  depth-triggered plain switch would forfeit spec on deep high-acceptance text. T1's served row
+  (KS=1 258.7 → KS=2 307.2 tok/s, +18.75%, round 21.4→17.9 ms @250k `ctx250k_same`) shows the deep
+  deficit was an occupancy/arm problem, now fixed at depth. Spec ids stay not-a-correctness-reference
+  (verify path not bitwise plain, RC1.5 open) — gate on plain. Next decode levers: N6 and PR-6.
+
 - 2026-12-05: `inkling` **KsEnvFix landed — the KS env is a tri-state pin and the graph-arm fallbacks are
   gated** (agent inkling-ks-envfix; the engine edits were in the tree from the interrupted session, this
   step verifies them and adds the test D-20261204-06 promised). `OBLINFER_ATTN_KS` unset or negative = no
