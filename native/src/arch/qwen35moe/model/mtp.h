@@ -175,7 +175,8 @@ class MtpDrafter {
   // attends over every earlier row, so a run that starts mid-context needs rows 0..pos-1 filled with the same
   // (token, trunk hidden) pairs a chain would have written. `hidden` is [n, HIDDEN] FP32 device rows, row i
   // being the trunk residual of position pos + i - 1.
-  bool fill_cache(const int* tokens, const float* hidden, int n, int pos, std::string* error);
+  bool fill_cache(const int* tokens, const float* hidden, int n, int pos, std::string* error,
+                  const float* embed_rows = nullptr, int embed_row = 0);
 
   // The batched form of fill_cache: the same rows, the same bytes, one pass over the projections' weights per
   // kFillTokens positions instead of one per position. It is the reference's arithmetic to the bit — a Q4_0
@@ -188,7 +189,8 @@ class MtpDrafter {
   bool fill_cache_batch(const int* tokens, const float* hidden, int n, int pos, std::string* error,
                         const std::int32_t* pos_t = nullptr, const std::int32_t* pos_h = nullptr,
                         const std::int32_t* pos_w = nullptr,
-                        std::span<const vision::qwen3vl::VisionChunkSlice> vision_slices = {});
+                        std::span<const vision::qwen3vl::VisionChunkSlice> vision_slices = {},
+                        const float* embed_rows = nullptr, int embed_row = 0);
 
   // The logits row the last draft's argmax came from, on the device [VOCAB].
   const float* logits() const { return logits_; }
@@ -259,7 +261,7 @@ class MtpDrafter {
   // `token_dev` overrides `token` with a device id, which is how draft_auto embeds the token the previous
   // draft's fused argmax left on the device.
   bool forward(int token, const __nv_bfloat16* hidden, int pos, float* out_row, bool timed, std::string* error,
-               const int* token_dev = nullptr);
+               const int* token_dev = nullptr, const float* embed_row = nullptr);
 
   // The six phase times of the last timed forward: dense before the cache store, attention, dense after the
   // merge, routed experts, shared expert with the residual adds, mtp.norm. Requires the recording stream to have

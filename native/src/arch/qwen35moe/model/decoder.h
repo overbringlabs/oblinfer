@@ -145,6 +145,13 @@ class Decoder {
   const float* residual_dev() const { return x_; }
   const float* batch_residual_dev(int t) const;
   const float* chunk_residual_dev(int t) const;
+  // Row `t` of the last chunk's embedding rows on card 0 (the vocab-split table's local half, already
+  // reduced across the pair), which is what the drafter's fill needs for the same position.
+  const float* chunk_embed_dev(int t) const;
+  // Row `t` of the last verify block's embedding rows on card 0.
+  const float* batch_embed_dev(int t) const;
+  // The trunk's embedding row for the current token on card 0, valid until the next step.
+  const float* embed_row_dev() const { return embed_row_; }
   // Host copy of the trunk residual the last step() left (HIDDEN floats), for comparing a batch pass against
   // the sequential path. A measurement path: it forces a device-to-host copy.
   bool read_residual(std::vector<float>* out, std::string* error);
@@ -1084,6 +1091,9 @@ class Decoder {
   int embed_lo_[2] = {0, 0};
   int embed_hi_[2] = {0, 0};
   bool embed_split_ = false;
+  // The trunk's embedding row for the current token, kept on card 0 so the drafter can reuse it instead of
+  // looking the id up in a table that, under the vocab split, holds only half the rows on that card.
+  float* embed_row_ = nullptr;
   const float* tp_final_norm_[2] = {nullptr, nullptr};
   TpMatmul tp_lm_head_;
   int tp_collectives_ = 0;             // count of rounds enqueued, reported once

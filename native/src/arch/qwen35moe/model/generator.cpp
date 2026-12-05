@@ -641,7 +641,7 @@ class Qwen35MoeGenerator final : public Generator {
       if (dr_ && greedy) {
         // Keep drafter cache warm on plain steps if drafter is alive.
         const float* h = (p == pos) ? last_hidden_dev_ : dec_->residual_dev();
-        if (h) dr_->fill_cache(&tok, h, 1, p, error);
+        if (h) dr_->fill_cache(&tok, h, 1, p, error, dec_->embed_row_dev());
       }
       int next_greedy = -1;
       if (!dec_->step(tok, p, &next_greedy, error)) return true;
@@ -691,7 +691,7 @@ class Qwen35MoeGenerator final : public Generator {
 
       if (k <= 0) {
         if (hidden) {
-          if (!dr_->fill_cache(&pending, hidden, 1, p, error)) break;
+          if (!dr_->fill_cache(&pending, hidden, 1, p, error, dec_->embed_row_dev())) break;
         }
         const auto t0 = clock::now();
         int next = -1;
@@ -758,7 +758,7 @@ class Qwen35MoeGenerator final : public Generator {
         const float* before = dec_->batch_residual_dev(k - 1);
         if (before) {
           int row_tok = cand[std::size_t(k - 1)];
-          if (!dr_->fill_cache(&row_tok, before, 1, p + k, error)) break;
+          if (!dr_->fill_cache(&row_tok, before, 1, p + k, error, dec_->batch_embed_dev(k - 1))) break;
         }
       }
       if (accepted < k) {

@@ -1675,8 +1675,19 @@ const void* Decoder::weight_on(int card, const std::string& name) const {
 // is absent; under the tensor-parallel one every tensor has a plane on both.
 const PlacedTensor* Decoder::plane(const std::string& name, int span) const {
   const auto it = planes_.find(name);
-  if (it == planes_.end() || !it->second[std::size_t(span)])
-    throw std::runtime_error("tensor not placed on span " + std::to_string(span) + ": " + name);
+  if (it == planes_.end() || !it->second[std::size_t(span)]) {
+    std::string detail;
+    for (const TensorSlot& s : arena_->plan.model)
+      if (s.source == name)
+        detail = " model axis=" + std::to_string(int(s.split.axis)) +
+                 " bytes=" + std::to_string(s.split.bytes[0]) + "/" + std::to_string(s.split.bytes[1]);
+    for (const LayerPlan& lp : arena_->plan.layers)
+      for (const TensorSlot& s : lp.dense)
+        if (s.source == name)
+          detail = " layer axis=" + std::to_string(int(s.split.axis)) +
+                   " bytes=" + std::to_string(s.split.bytes[0]) + "/" + std::to_string(s.split.bytes[1]);
+    throw std::runtime_error("tensor not placed on span " + std::to_string(span) + ": " + name + detail);
+  }
   return it->second[std::size_t(span)];
 }
 
@@ -1788,12 +1799,30 @@ bool Decoder::init(const TextArena& arena, int max_pos, std::string* error) {
     // One entry per (name, span). The expert-parallel arena has one entry per name; the tensor-parallel one has
     // a plane on each span, and `placed_` keeps the first so every single-span lookup (scalars, the ep path)
     // keeps resolving to the tensor's own placement.
+    // The unsloth NVFP4 export spells three artifacts differently (`weight_packed`, `weight_global_scale`,
+    // `input_global_scale`); the decoder asks for the Nvidia spelling, so each plane is registered under both.
+    auto canonical = [](std::string name) {
+      auto swap = [&name](const std::string& from, const std::string& to) {
+        if (name.size() > from.size() && name.compare(name.size() - from.size(), from.size(), from) == 0)
+          name.replace(name.size() - from.size(), from.size(), to);
+      };
+      swap(".weight_packed", ".weight");
+      swap(".weight_global_scale", ".weight_scale_2");
+      swap(".input_global_scale", ".input_scale");
+      return name;
+    };
     for (const PlacedTensor& p : arena.placed) {
       planes_[p.name][std::size_t(p.span)] = &p;
       // Under the layer split a tensor has a real plane on its owner and a zero-byte one on the other span; every
       // single-span lookup means the real one, or a norm resolves to a null pointer.
       const auto hit = placed_.find(p.name);
       if (hit == placed_.end() || (hit->second->bytes == 0 && p.bytes != 0)) placed_[p.name] = &p;
+      const std::string alias = canonical(p.name);
+      if (alias != p.name) {
+        planes_[alias][std::size_t(p.span)] = &p;
+        const auto other = placed_.find(alias);
+        if (other == placed_.end() || (other->second->bytes == 0 && p.bytes != 0)) placed_[alias] = &p;
+      }
     }
     // The layer split is its own executor: each layer runs whole on one card, so the tensor-parallel step (every
     // stage on both cards) and its tables are not what it uses.
@@ -3247,7 +3276,21 @@ const float* Decoder::batch_residual_dev(int t) const {
   return base + std::size_t(t) * HIDDEN;
 }
 
+const float* Decoder::batch_embed_dev(int t) const {
+  if (!embed_split_) return nullptr;
+  const float* base = tp_ ? tb_[0].x : ba_.x;
+  if (!base || t < 0 || t >= kernels::BATCH_MAX) return nullptr;
+  return base + std::size_t(t) * HIDDEN;
+}
+
 const float* Decoder::chunk_residual_dev(int t) const {
+  const float* base = ca_[chunk_set(0)].x;
+  if (!base || t < 0 || t >= kPrefillRows) return nullptr;
+  return base + std::size_t(t) * HIDDEN;
+}
+
+const float* Decoder::chunk_embed_dev(int t) const {
+  if (!embed_split_) return nullptr;
   const float* base = ca_[chunk_set(0)].x;
   if (!base || t < 0 || t >= kPrefillRows) return nullptr;
   return base + std::size_t(t) * HIDDEN;
@@ -7370,6 +7413,10 @@ void Decoder::build_tp_tables() {
   if (embed_split_ && (embed_lo_[0] != 0 || embed_hi_[1] != VOCAB)) {
     throw std::runtime_error("vocab-split embedding: the spans do not cover the vocabulary");
   }
+  if (embed_split_) {
+    check(cudaSetDevice(dev0_), "tp embed row device");
+    embed_row_ = static_cast<float*>(alloc(std::size_t(HIDDEN) * sizeof(float)));
+  }
   // The head is 286 MB per token and is replicated on both spans: one card runs it, so the other's bandwidth
   // is not spent on a second copy of the same argmax.
   tp_lm_head_ = tp_matmul("lm_head", VOCAB, HIDDEN, true);
@@ -7424,6 +7471,11 @@ void Decoder::tp_exchange_free() {
     cudaSetDevice(d == 0 ? dev0_ : dev1_);
     cudaFree(tp_own_[d]);
     tp_own_[d] = nullptr;
+  }
+  if (embed_row_) {
+    cudaSetDevice(dev0_);
+    cudaFree(embed_row_);
+    embed_row_ = nullptr;
   }
   if (have_current && current >= 0) cudaSetDevice(current);
 }
@@ -8214,6 +8266,11 @@ void Decoder::tp_embed_round(int d, float* x, int rows, cudaStream_t st) {
     const int n = std::min(per, rows - r);
     float* block = x + std::size_t(r) * HIDDEN;
     check(tp_ring_.post_sum(d, 0, block, block, n * HIDDEN, st), "tp embed round");
+  }
+  // Card 0 keeps row 0 for the drafter, which runs on that card and cannot look the id up in a half table.
+  if (d == 0 && embed_row_) {
+    check(cudaMemcpyAsync(embed_row_, x, std::size_t(HIDDEN) * sizeof(float), cudaMemcpyDeviceToDevice, st),
+          "tp embed keep");
   }
 }
 

@@ -887,7 +887,7 @@ bool MtpDrafter::init_from_arena(const TextArena& arena, const MtpTrunkHead& tru
 }
 
 bool MtpDrafter::forward(int token, const __nv_bfloat16* hidden, int pos, float* out_row, bool timed,
-                         std::string* error, const int* token_dev) {
+                         std::string* error, const int* token_dev, const float* embed_row) {
   const cudaStream_t s = stream_;
   auto mark = [&](int index) {
     if (timed) check(cudaEventRecord(events_[index], s), "event record");
@@ -896,7 +896,12 @@ bool MtpDrafter::forward(int token, const __nv_bfloat16* hidden, int pos, float*
     mark(0);
 
     // ---- dense, up to the cache store: embedding, both pre-fc norms, fc, the attention projections ----
-    if (token_dev) {
+    if (embed_row) {
+      // The trunk already embedded this token; copying its row avoids a second lookup and, with a
+      // vocab-split table, is the only correct source (card 0 holds half the rows).
+      check(cudaMemcpyAsync(e_, embed_row, std::size_t(HIDDEN) * sizeof(float), cudaMemcpyDeviceToDevice, s),
+            "embedding (trunk row)");
+    } else if (token_dev) {
       check(kernels::embedding_rows(embed_tokens_, token_dev, e_, 1, HIDDEN, s), "embedding (device id)");
     } else {
       check(dense::embedding_row(embed_tokens_, token, e_, HIDDEN, s), "embedding");
@@ -1339,7 +1344,8 @@ bool MtpDrafter::draft_auto(int seed, const float* hidden, int n, int pos, int* 
   }
 }
 
-bool MtpDrafter::fill_cache(const int* tokens, const float* hidden, int n, int pos, std::string* error) {
+bool MtpDrafter::fill_cache(const int* tokens, const float* hidden, int n, int pos, std::string* error,
+                            const float* embed_rows, int embed_row) {
   if (!weights_ || !stream_) {
     *error = "not initialised";
     return false;
@@ -1371,7 +1377,9 @@ bool MtpDrafter::fill_cache(const int* tokens, const float* hidden, int n, int p
       // writes; no head and no h' chain, because a cache row does not depend on the draft it belongs to.
       f32_row_to_bf16_kernel<<<HIDDEN / 256, 256, 0, s>>>(hidden + std::size_t(i) * HIDDEN, chain_bf16_, HIDDEN);
       check(cudaGetLastError(), "cache fill hidden row");
-      if (!forward(token, chain_bf16_, pos + i, out_, false, error)) return false;
+      if (!forward(token, chain_bf16_, pos + i, out_, false, error, nullptr,
+                   embed_rows ? embed_rows + std::size_t(embed_row + i) * HIDDEN : nullptr))
+        return false;
     }
     check(cudaStreamSynchronize(s), "cache fill");
     return true;
@@ -1383,7 +1391,8 @@ bool MtpDrafter::fill_cache(const int* tokens, const float* hidden, int n, int p
 
 bool MtpDrafter::fill_cache_batch(const int* tokens, const float* hidden, int n, int pos, std::string* error,
                                   const std::int32_t* pos_t, const std::int32_t* pos_h, const std::int32_t* pos_w,
-                                  std::span<const vision::qwen3vl::VisionChunkSlice> vision_slices) {
+                                  std::span<const vision::qwen3vl::VisionChunkSlice> vision_slices,
+                                  const float* embed_rows, int embed_row) {
   if (!weights_ || !stream_) {
     *error = "not initialised";
     return false;
@@ -1446,8 +1455,14 @@ bool MtpDrafter::fill_cache_batch(const int* tokens, const float* hidden, int n,
       // The two pre-fc norms, straight into the halves of one [rows, 2 * HIDDEN] buffer: `e_n` and `h_n` of the
       // forward, from the token's embedding row and the trunk's FP32 residual row.
       dim3 grid(embed_grid.x, unsigned(rows));
-      mtp_embed_rows_kernel<<<grid, 256, 0, s>>>(embed_tokens_, fill_.ids, fill_.e, HIDDEN);
-      check(cudaGetLastError(), "fill embedding");
+      if (embed_rows) {
+        check(cudaMemcpyAsync(fill_.e, embed_rows + std::size_t(embed_row) * HIDDEN,
+                              std::size_t(rows) * HIDDEN * sizeof(float), cudaMemcpyDeviceToDevice, s),
+              "fill embedding (trunk rows)");
+      } else {
+        mtp_embed_rows_kernel<<<grid, 256, 0, s>>>(embed_tokens_, fill_.ids, fill_.e, HIDDEN);
+        check(cudaGetLastError(), "fill embedding");
+      }
       for (const vision::qwen3vl::VisionChunkSlice& sl : vision_slices) {
         const int begin = std::max(0, sl.row_in_chunk - t0);
         const int end = std::min(rows, sl.row_in_chunk + sl.count - t0);

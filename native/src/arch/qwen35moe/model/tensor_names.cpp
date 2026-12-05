@@ -22,10 +22,12 @@ bool parse_int(std::string_view text, int* out) {
 }
 
 std::optional<Artifact> artifact_of(std::string_view last) {
-  if (last == "weight") return Artifact::Weight;
+  if (last == "weight" || last == "weight_packed") return Artifact::Weight;
   if (last == "weight_scale") return Artifact::WeightScale;
-  if (last == "weight_scale_2") return Artifact::WeightScale2;
-  if (last == "input_scale") return Artifact::InputScale;
+  // The unsloth NVFP4 export spells the per-tensor and input scales with a `_global_` infix; the bytes and the
+  // shapes are the ones the Nvidia names carry, so they map onto the same artifacts.
+  if (last == "weight_scale_2" || last == "weight_global_scale") return Artifact::WeightScale2;
+  if (last == "input_scale" || last == "input_global_scale") return Artifact::InputScale;
   return std::nullopt;
 }
 
@@ -81,6 +83,9 @@ std::optional<TensorName> classify_body(std::string_view body, TensorName base) 
   }
 
   if (p[0] == "self_attn" && n >= 2) {
+    // The unsloth export's per-tensor K/V scales are bare names (no artifact suffix).
+    if (n == 2 && p[1] == "k_scale") return dense("weight", Role::GdnParam, Projection::KScale, base);
+    if (n == 2 && p[1] == "v_scale") return dense("weight", Role::GdnParam, Projection::VScale, base);
     if (n == 3 && p[1] == "q_norm") return dense(p[2], Role::Norm, Projection::QNorm, base);
     if (n == 3 && p[1] == "k_norm") return dense(p[2], Role::Norm, Projection::KNorm, base);
     if (n != 3) return std::nullopt;
@@ -95,6 +100,8 @@ std::optional<TensorName> classify_body(std::string_view body, TensorName base) 
     if (n == 2) {
       if (p[1] == "A_log") return dense("weight", Role::GdnParam, Projection::ALog, base);
       if (p[1] == "dt_bias") return dense("weight", Role::GdnParam, Projection::DtBias, base);
+      if (p[1] == "k_scale") return dense("weight", Role::GdnParam, Projection::KScale, base);
+      if (p[1] == "v_scale") return dense("weight", Role::GdnParam, Projection::VScale, base);
       return std::nullopt;
     }
     if (n != 3) return std::nullopt;
@@ -105,6 +112,10 @@ std::optional<TensorName> classify_body(std::string_view body, TensorName base) 
     if (p[1] == "out_proj") return dense(p[2], Role::Dense, Projection::OutProj, base);
     if (p[1] == "conv1d") return dense(p[2], Role::Dense, Projection::Conv1d, base);
     if (p[1] == "norm") return dense(p[2], Role::Norm, Projection::None, base);
+    // The unsloth export carries a per-tensor K/V scale beside the projection weights; it is a scalar the
+    // attention path reads with the band, so it follows the GDN parameters' placement.
+    if (p[1] == "k_scale") return dense(p[2], Role::GdnParam, Projection::KScale, base);
+    if (p[1] == "v_scale") return dense(p[2], Role::GdnParam, Projection::VScale, base);
     return std::nullopt;
   }
 

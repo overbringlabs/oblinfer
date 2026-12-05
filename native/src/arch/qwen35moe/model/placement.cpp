@@ -304,9 +304,10 @@ std::optional<PlacementPlan> plan_placement(std::span<const TensorSize> tensors,
   plan.dialect = detect_dialect(names);
   // Read once for the whole inventory, not once per tensor: this function plans 124,000 of them.
   const bool mtp_span0 = mtp_span0_only();
-  // QWEN35MOE_EMBED_REPLICATED=1 is the A/B back to the replicated table with the MTP block still dropped,
-  // so the vocab split can be diffed against it on the same weights.
-  const bool replicated_embed = include_mtp || std::getenv("QWEN35MOE_EMBED_REPLICATED") != nullptr;
+  // The table is vocab-split even when the drafter is uploaded: it no longer looks the id up (the trunk's
+  // embedding row is handed to it), so card 0 does not need the peer's half. QWEN35MOE_EMBED_REPLICATED=1 is
+  // the A/B back to the replicated table.
+  const bool replicated_embed = std::getenv("QWEN35MOE_EMBED_REPLICATED") != nullptr;
 
   std::set<std::string> seen;
   std::vector<LayerPlan> layers(LAYERS + MTP_LAYERS);

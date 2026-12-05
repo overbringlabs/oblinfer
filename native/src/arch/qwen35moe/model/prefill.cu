@@ -49,20 +49,21 @@ std::vector<vision::qwen3vl::VisionChunkSlice> slice_window(
 bool fill_drafter_chunk(MtpDrafter& drafter, const int* ids, int start, int rows, int pos, const float* prev,
                         const float* residuals, std::string* error, const std::int32_t* pos_t,
                         const std::int32_t* pos_h, const std::int32_t* pos_w,
-                        std::span<const vision::qwen3vl::VisionChunkSlice> slices) {
+                        std::span<const vision::qwen3vl::VisionChunkSlice> slices,
+                        const float* chunk_embed) {
   const float* first = prev ? prev : residuals;
   // Row windows: the seed row is ids[start]; the batch is ids[start+1 .. start+rows), so the vision arrays
   // and slices shift by one between the two calls (empty slices and null arrays on a text run do nothing).
   if (!drafter.fill_cache_batch(ids + start, first, 1, pos + start, error, pos_t ? pos_t + start : nullptr,
                                 pos_h ? pos_h + start : nullptr, pos_w ? pos_w + start : nullptr,
-                                slice_window(slices, start, start + 1))) {
+                                slice_window(slices, start, start + 1), chunk_embed, start)) {
     return false;
   }
   if (rows > 1 && !drafter.fill_cache_batch(ids + start + 1, residuals, rows - 1, pos + start + 1, error,
                                             pos_t ? pos_t + start + 1 : nullptr,
                                             pos_h ? pos_h + start + 1 : nullptr,
                                             pos_w ? pos_w + start + 1 : nullptr,
-                                            slice_window(slices, start + 1, start + rows))) {
+                                            slice_window(slices, start + 1, start + rows), chunk_embed, start + 1)) {
     return false;
   }
   return true;
@@ -184,7 +185,7 @@ bool prefill(Decoder& decoder, const int* ids, int n, int pos, const std::vector
         const float* residuals = decoder.chunk_residual_dev(0);
         if (!residuals) throw std::runtime_error("prefill: the chunk left no residual rows");
         if (!fill_drafter_chunk(*drafter, ids, start, rows, pos, first, residuals, error, pos_t, pos_h, pos_w,
-                                vision_slices))
+                                vision_slices, decoder.chunk_embed_dev(start)))
           return false;
         if (cudaMemcpy(prev, residuals + std::size_t(rows - 1) * HIDDEN, std::size_t(HIDDEN) * sizeof(float),
                        cudaMemcpyDeviceToDevice) != cudaSuccess) {

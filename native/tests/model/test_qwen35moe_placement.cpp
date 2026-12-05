@@ -519,10 +519,10 @@ int mtp_span0_case() {
               static_cast<unsigned long long>(plan->total_bytes_span[0] >> 20),
               static_cast<unsigned long long>(plan->total_bytes_span[1] >> 20));
 
-  // (c) The tensors both cards read stay replicated, whole on each span: the embedding table (each card looks up
-  // its own `tp_embed_[d]`), the norms and the routers, and the head's 0-D scale.
-  for (const char* name : {"model.language_model.embed_tokens.weight",
-                           "model.language_model.layers.0.input_layernorm.weight",
+  // (c) The tensors both cards read stay replicated, whole on each span: the norms and the routers, and the
+  // head's 0-D scale. The embedding is the exception since Fix 4 — it is vocab-split in every plan, because
+  // the drafter reuses the trunk's embedding row instead of looking the id up (case f).
+  for (const char* name : {"model.language_model.layers.0.input_layernorm.weight",
                            "model.language_model.layers.0.linear_attn.norm.weight",
                            "model.language_model.layers.0.mlp.gate.weight",
                            "model.language_model.layers.0.mlp.shared_expert_gate.weight",
@@ -538,6 +538,9 @@ int mtp_span0_case() {
     CHECK_BYTES(slot->split.bytes[0] == whole && slot->split.bytes[1] == whole, "model/trunk", name,
                 slot->split.bytes[0], slot->split.bytes[1], whole, whole);
   }
+  const qwen::TensorSlot* embed = find(*plan, "model.language_model.embed_tokens.weight");
+  CHECK(embed != nullptr);
+  CHECK(embed->split.axis == qwen::SplitAxis::Output);
   // The vocabulary rule is unchanged too: the head is Output-split for the Megatron layout, not moved to one
   // span, so card 1 still holds its half of it for the drafter's `peer_head_w`.
   const qwen::TensorSlot* head = find(*plan, "lm_head.weight");
@@ -633,15 +636,12 @@ int mtp_span0_case() {
       qwen::plan_placement(tensors, &error, qwen::PlacementMode::TensorParallelMegatron, /*include_mtp=*/false);
   if (!serving) std::fprintf(stderr, "megatron plan failed (include_mtp=false): %s\n", error.c_str());
   CHECK(serving.has_value());
-  CHECK(serving->total_bytes_span[1] < plan->total_bytes_span[1]);
-  const std::uint64_t saved_span1 = plan->total_bytes_span[1] - serving->total_bytes_span[1];
-  CHECK(saved_span1 >= embed_half);
-  CHECK(saved_span1 - embed_half < 256ull * 4);
+  // Both plans vocab-split the table, so span 1 is unchanged; span 0 drops the MTP block alone.
+  CHECK(serving->total_bytes_span[1] == plan->total_bytes_span[1]);
   CHECK(serving->total_bytes_span[0] < plan->total_bytes_span[0]);
   const std::uint64_t saved = plan->total_bytes_span[0] - serving->total_bytes_span[0];
-  // Span 0 drops the block and its own embedding half; span 1 only the embedding half (case f).
-  CHECK(saved >= mtp_layer_bytes + embed_half);
-  CHECK(saved - mtp_layer_bytes - embed_half < 256ull * std::size_t(planes + 4));
+  CHECK(saved >= mtp_layer_bytes);
+  CHECK(saved - mtp_layer_bytes < 256ull * std::size_t(planes + 4));
   const qwen::LayerPlan& serving_mtp = layer(*serving, qwen::LAYERS);
   CHECK(!serving_mtp.has_experts);
   CHECK(serving_mtp.dense.empty());
@@ -653,26 +653,32 @@ int mtp_span0_case() {
               static_cast<double>(serving->total_bytes_span[0]) / 1048576.0,
               static_cast<double>(serving->total_bytes_span[1]) / 1048576.0);
 
-  // (f) Fix 4: the serving plan vocab-splits the embedding, the replicated plan (include_mtp=true, the
-  // drafter borrows card 0's whole table) does not. The split is the head's shape: Output axis, whole
-  // rows, the two spans covering the vocabulary exactly once.
+  // (f) Fix 4: the embedding is vocab-split in every plan (the drafter reuses the trunk's row, so card 0 does
+  // not need the peer's half). QWEN35MOE_EMBED_REPLICATED=1 is the A/B back. The split is the head's shape:
+  // Output axis, whole rows, the two spans covering the vocabulary exactly once.
   const qwen::TensorSlot* serving_embed = find(*serving, "model.language_model.embed_tokens.weight");
-  CHECK(replicated_embed != nullptr);
   CHECK(serving_embed != nullptr && replicated_embed != nullptr);
-  CHECK(replicated_embed->split.axis == qwen::SplitAxis::Replicated);
-  CHECK_BYTES(replicated_embed->split.bytes[0] == replicated_embed->split.bytes[1], "embed replicated", "embed",
-              replicated_embed->split.bytes[0], replicated_embed->split.bytes[1],
-              replicated_embed->split.bytes[0], replicated_embed->split.bytes[1]);
   CHECK(serving_embed->split.axis == qwen::SplitAxis::Output);
   CHECK(serving_embed->split.begin[0] == 0);
   CHECK(serving_embed->split.count[0] == serving_embed->split.extent / 2);
   CHECK(serving_embed->split.begin[1] == serving_embed->split.count[0]);
   CHECK(serving_embed->split.count[1] == serving_embed->split.extent - serving_embed->split.count[0]);
-  CHECK(serving_embed->split.bytes[0] + serving_embed->split.bytes[1] == replicated_embed->split.bytes[0]);
+  CHECK(serving_embed->split.bytes[0] + serving_embed->split.bytes[1] == 2 * serving_embed->split.bytes[0]);
   CHECK(serving_embed->split.bytes[0] == serving_embed->split.bytes[1]);
-  std::printf("megatron embedding: %.0f MiB/card (was %.0f)\n",
+  setenv("QWEN35MOE_EMBED_REPLICATED", "1", 1);
+  std::optional<qwen::PlacementPlan> replicated_env =
+      qwen::plan_placement(tensors, &error, qwen::PlacementMode::TensorParallelMegatron, /*include_mtp=*/true);
+  unsetenv("QWEN35MOE_EMBED_REPLICATED");
+  CHECK(replicated_env.has_value());
+  const qwen::TensorSlot* replicated_slot = find(*replicated_env, "model.language_model.embed_tokens.weight");
+  CHECK(replicated_slot != nullptr);
+  CHECK(replicated_slot->split.axis == qwen::SplitAxis::Replicated);
+  CHECK_BYTES(replicated_slot->split.bytes[0] == replicated_slot->split.bytes[1], "embed replicated", "embed",
+              replicated_slot->split.bytes[0], replicated_slot->split.bytes[1],
+              replicated_slot->split.bytes[0], replicated_slot->split.bytes[1]);
+  std::printf("megatron embedding: %.0f MiB/card (replicated %.0f)\n",
               static_cast<double>(serving_embed->split.bytes[0]) / 1048576.0,
-              static_cast<double>(replicated_embed->split.bytes[0]) / 1048576.0);
+              static_cast<double>(replicated_slot->split.bytes[0]) / 1048576.0);
   return 0;
 }
 

@@ -18,7 +18,9 @@ namespace oblinfer::arch::qwen35moe {
 // ladder is arithmetic, and the decoder translates at the boundary.
 enum class CacheType : int { Bf16 = 0, Q8_0 = 1, Q4_0 = 2 };
 
-// Full-attention scratch the decoder allocates outside the arena: state, bookkeeping, logits.
+// Full-attention scratch the decoder allocates outside the arena: state, bookkeeping, logits. Measured at
+// ~324 MiB/card on supra at 251,658 (R-20261204-02 §0f), but the mixed FP8/NVFP4 export (unsloth) has more
+// planes and its generate path allocates past 384: a 384 reservation OOMed on turbo at 262144. Keep 512.
 inline constexpr std::uint64_t kCapacityWorkspaceBytes = 512ull << 20;
 // Two thirds of the cache on the first span when the cache is banded by head.
 inline constexpr double kCapacityKvBandRatio = 2.0;

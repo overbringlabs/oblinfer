@@ -38,7 +38,7 @@ enum class Role : std::uint8_t {
 enum class Projection : std::uint8_t {
   None,
   InQkv, InZ, InA, InB, OutProj, Conv1d, ALog, DtBias,
-  QProj, KProj, VProj, OProj, QNorm, KNorm,
+  QProj, KProj, VProj, OProj, QNorm, KNorm, KScale, VScale,
   GateProj, UpProj, DownProj, GateUpProj,  // GateUpProj: packed gate and up rows in one tensor
   Router, SharedGate, LmHead,
 };
