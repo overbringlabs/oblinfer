@@ -439,6 +439,25 @@ void NemotronDecoder::step(int32_t token, int64_t pos, std::vector<float>* logit
         attn.head_dim = HEAD_DIM;
         if (!kernels::decode_attn(attn, stream_[span]))
           throw std::runtime_error("nemotron_h decode: attention cache band overrun at " + std::to_string(pos));
+        // TEMP diagnostic: the post-attention buffer (before o_proj) for the NumPy reference.
+        if (const char* dir = std::getenv("NEMOTRON_H_DUMP_FULL")) {
+          std::vector<float> attn_out(static_cast<std::size_t>(Q_DIM));
+          check(cudaMemcpy(attn_out.data(), a.attn, attn_out.size() * sizeof(float), cudaMemcpyDeviceToHost),
+                "full dump attn");
+          std::vector<float> vout(static_cast<std::size_t>(KV_DIM));
+          check(cudaMemcpy(vout.data(), a.v, vout.size() * sizeof(float), cudaMemcpyDeviceToHost), "full dump v");
+          char path[512];
+          std::snprintf(path, sizeof(path), "%s/l%02d_p%lld_attn.bin", dir, l, static_cast<long long>(pos));
+          if (FILE* f = std::fopen(path, "wb")) {
+            std::fwrite(attn_out.data(), sizeof(float), attn_out.size(), f);
+            std::fclose(f);
+          }
+          std::snprintf(path, sizeof(path), "%s/l%02d_p%lld_v.bin", dir, l, static_cast<long long>(pos));
+          if (FILE* f = std::fopen(path, "wb")) {
+            std::fwrite(vout.data(), sizeof(float), vout.size(), f);
+            std::fclose(f);
+          }
+        }
         check(gemv_bf16(layer.o_w, a.attn, a.out, hidden_, Q_DIM, stream_[span]), "o gemv");
         break;
       }
