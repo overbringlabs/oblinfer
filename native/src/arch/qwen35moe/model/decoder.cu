@@ -1686,6 +1686,11 @@ const PlacedTensor* Decoder::plane(const std::string& name, int span) const {
         if (s.source == name)
           detail = " layer axis=" + std::to_string(int(s.split.axis)) +
                    " bytes=" + std::to_string(s.split.bytes[0]) + "/" + std::to_string(s.split.bytes[1]);
+    for (const LayerPlan& lp : arena_->plan.layers)
+      for (const TensorSlot& s : lp.experts.slots)
+        if (s.source == name)
+          detail = " expert layer " + std::to_string(lp.layer) + " axis=" + std::to_string(int(s.split.axis)) +
+                   " bytes=" + std::to_string(s.split.bytes[0]) + "/" + std::to_string(s.split.bytes[1]);
     throw std::runtime_error("tensor not placed on span " + std::to_string(span) + ": " + name + detail);
   }
   return it->second[std::size_t(span)];

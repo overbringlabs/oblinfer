@@ -221,3 +221,24 @@ for the qwen4 pack (slice 4 PLE design input + post-slice backlog); design-input
 /tmp/q4-ctest-turbo.log); record corrected: the lancer re-run was host-oracle only. No engine code,
 no GPU held. Cards FREE.
 ```
+
+```
+## agent: qwen35moe-mmangkad-canonical   since: 2026-12-06T~now
+writing: tools/qwen35moe/mk_canonical.py (new)
+         native/src/arch/qwen35moe/model/tensor_names.cpp (parked mmangkad k_scale fix: KProj/VProj -> KScale/VScale)
+         native/src/arch/qwen35moe/model/decoder.cu (parked plane() expert-detail diagnostic — committing as-is)
+         knowledge/lean-agent-flow/{IN_FLIGHT,PROGRESS}.md
+         supra:/home/tisaak/keep/mm/qwen36-35b-canonical/ + /tmp/mm-boot-can.sh
+why:     Boot the mmangkad export (the one whose MTP block lives in the main file). Its trunk ships BF16
+         dense projections + BF16 shared experts + BF16 lm_head where the engine reads FP8/NVFP4 (the
+         shared_expert.gate_proj.weight_scale plane() throw is only the first symptom). Normalize the
+         checkpoint OFFLINE to the canonical nvidia dialect instead of branching the hot upload/kernel
+         paths: per-tensor FP8 (amax/448) + NVFP4 (block16 e4m3, scale2=amax/(6*448)), RN-even satfinite,
+         and rename k_proj.k_scale -> self_attn.k_scale. MTP/vision pass through (already BF16-native).
+gates:   local: exhaustive e4m3/e2m1 roundtrip + tie table + synthetic-file end-to-end. supra: converter
+         verify (dequant-vs-source bounds), then boot at 262144 K8V8 + spec + a coherent greedy completion.
+aware:   qwen4-pack released its block; ledger collisions gone. Parked dirty qwen38 + nemotron_h trees are
+         foreign, untouched. Supra's ob-mm tree carries the crashed session's dirty qwen35moe files; the
+         converted checkpoint needs only COMMITTED engine behavior.
+gpu-window: one supra boot (~5 min) through /tmp/mm-boot-can.sh, per-run.
+```

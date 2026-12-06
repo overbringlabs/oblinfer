@@ -229,6 +229,14 @@ int main(int argc, char** argv) {
   const auto dt_bias = qwen::parse_tensor_name("model.language_model.layers.0.linear_attn.dt_bias");
   CHECK(dt_bias && dt_bias->role == qwen::Role::GdnParam && dt_bias->projection == qwen::Projection::DtBias);
 
+  // mmangkad's per-projection K/V cache scales parse onto the same keys as the unsloth bare names.
+  const auto bare_k = qwen::parse_tensor_name("model.language_model.layers.11.self_attn.k_scale");
+  const auto mm_k = qwen::parse_tensor_name("model.language_model.layers.11.self_attn.k_proj.k_scale");
+  const auto bare_v = qwen::parse_tensor_name("model.language_model.layers.11.self_attn.v_scale");
+  const auto mm_v = qwen::parse_tensor_name("model.language_model.layers.11.self_attn.v_proj.v_scale");
+  CHECK(bare_k && mm_k && *bare_k == *mm_k && mm_k->projection == qwen::Projection::KScale && mm_k->layer == 11);
+  CHECK(bare_v && mm_v && *bare_v == *mm_v && mm_v->projection == qwen::Projection::VScale);
+
   // Expert weights normalise to the same (layer, projection, expert) set in both dialects.
   CHECK(expert_weight_keys(nvidia) == expert_weight_keys(ornith));
 

@@ -83,9 +83,13 @@ std::optional<TensorName> classify_body(std::string_view body, TensorName base) 
   }
 
   if (p[0] == "self_attn" && n >= 2) {
-    // The unsloth export's per-tensor K/V scales are bare names (no artifact suffix).
+    // Per-tensor K/V scales: bare in the unsloth export, and per-projection in mmangkad's
+    // (`self_attn.k_proj.k_scale`). Both dialects classify to the same KScale/VScale artifact;
+    // the engine places them and quantizes the cache with dynamic scales.
     if (n == 2 && p[1] == "k_scale") return dense("weight", Role::GdnParam, Projection::KScale, base);
     if (n == 2 && p[1] == "v_scale") return dense("weight", Role::GdnParam, Projection::VScale, base);
+    if (n == 3 && p[2] == "k_scale") return dense("weight", Role::GdnParam, Projection::KScale, base);
+    if (n == 3 && p[2] == "v_scale") return dense("weight", Role::GdnParam, Projection::VScale, base);
     if (n == 3 && p[1] == "q_norm") return dense(p[2], Role::Norm, Projection::QNorm, base);
     if (n == 3 && p[1] == "k_norm") return dense(p[2], Role::Norm, Projection::KNorm, base);
     if (n != 3) return std::nullopt;
