@@ -97,6 +97,27 @@ get here".
   is the platform, width is the board, and one-card operation is impossible (weights exceed 16 GB).
   `current_link_speed` reading Gen1 at idle is link power management, not a fault.
 
+- `qwen35moe` **mmangkad dialect support landed + boot gate CLOSED** (agent qwen35moe-mmangkad-canonical,
+  commit 9f7ab4a). Root cause of the 21:26 crash: mmangkad's "NVFP4" export leaves the trunk's dense
+  projections, shared experts and lm_head as BF16 with no scale tensors at all — the
+  `shared_expert.gate_proj.weight_scale` plane() throw was only the first symptom (BF16 bytes read as
+  e4m3 would have been garbage anyway). Fix = offline normalization: `tools/qwen35moe/mk_canonical.py`
+  rewrites the export into the canonical nvidia dialect (FP8 amax/448; NVFP4 block-16 e4m3 +
+  scale2=amax/(6·448); RN-even satfinite matching kernels/quant/gemv.h decode; `k_proj.k_scale` ->
+  `self_attn.k_scale` renames; routed experts, MTP and vision pass through). Classifier maps the
+  per-projection scale names onto KScale/VScale (names test asserts equality with the bare names).
+  Gates: exhaustive e4m3/e2m1 tables + synthetic e2e green; converted checkpoint header-verified +
+  dequant-vs-source verify green (FP8 <=3.6%, NVFP4 <=14% of amax; verify row-chunked after the
+  whole-tensor form OOM-killed supra's 16 GB). **The mmangkad detour was not needed**: the nvidia
+  export on `/DATA/llm` carries the MTP block inline (19 tensors, packed names) — the crashed session
+  reached for mmangkad against the pre-move copy. Boot gate on turbo at HEAD: 262144 K8V8 + spec +
+  MTP drafter ready, 9979+9963 MiB/card, 24.0 s load, graph captured, coherent greedy completion,
+  211.1 tok/s shallow decode (spec 45 accepted / 18 rounds). Orphan: the converted 23.4 GB file at
+  `supra:~/keep/mm/qwen36-35b-canonical/` — operator's call to keep or delete. SIDE FINDING: turbo's
+  unsloth/Qwen3.6-35B-A3B-NVFP4 copy is the `weight_packed` unsloth dialect (e37e123 accepts its
+  naming) but its lm_head is FP8 [248320,2048] with a BF16 [248320,1] weight_scale — whether the
+  NVFP4 head path serves it is open (TODO: unsloth-arm boot).
+
 ## Last completed
 
 - 2026-12-06: `qwen4` **T-20261205-01 slice 1 landed — pack scaffold, verified against the live
