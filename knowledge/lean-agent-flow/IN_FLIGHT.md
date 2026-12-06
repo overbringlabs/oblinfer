@@ -223,22 +223,22 @@ no GPU held. Cards FREE.
 ```
 
 ```
-## agent: qwen35moe-mmangkad-canonical   since: 2026-12-06T~now
-writing: tools/qwen35moe/mk_canonical.py (new)
-         native/src/arch/qwen35moe/model/tensor_names.cpp (parked mmangkad k_scale fix: KProj/VProj -> KScale/VScale)
-         native/src/arch/qwen35moe/model/decoder.cu (parked plane() expert-detail diagnostic — committing as-is)
+## agent: qwen35moe-unsloth-native   since: 2026-12-06T~now (was: mmangkad-canonical)
+writing: tools/qwen35moe/mk_canonical.py (DELETING — operator re-ruled: no conversion, native compat)
          knowledge/lean-agent-flow/{IN_FLIGHT,PROGRESS}.md
-         supra:/home/tisaak/keep/mm/qwen36-35b-canonical/ + /tmp/mm-boot-can.sh
-why:     Boot the mmangkad export (the one whose MTP block lives in the main file). Its trunk ships BF16
-         dense projections + BF16 shared experts + BF16 lm_head where the engine reads FP8/NVFP4 (the
-         shared_expert.gate_proj.weight_scale plane() throw is only the first symptom). Normalize the
-         checkpoint OFFLINE to the canonical nvidia dialect instead of branching the hot upload/kernel
-         paths: per-tensor FP8 (amax/448) + NVFP4 (block16 e4m3, scale2=amax/(6*448)), RN-even satfinite,
-         and rename k_proj.k_scale -> self_attn.k_scale. MTP/vision pass through (already BF16-native).
-gates:   local: exhaustive e4m3/e2m1 roundtrip + tie table + synthetic-file end-to-end. supra: converter
-         verify (dequant-vs-source bounds), then boot at 262144 K8V8 + spec + a coherent greedy completion.
-aware:   qwen4-pack released its block; ledger collisions gone. Parked dirty qwen38 + nemotron_h trees are
-         foreign, untouched. Supra's ob-mm tree carries the crashed session's dirty qwen35moe files; the
-         converted checkpoint needs only COMMITTED engine behavior.
-gpu-window: one supra boot (~5 min) through /tmp/mm-boot-can.sh, per-run.
+         next (this step's write-set): native/src/kernels/quant/gemv.{h,cu} (Fp8GemvArgs.row_scales,
+         fp8_gemv per-row + cpu ref), native/src/arch/qwen35moe/model/{decoder.cu,decoder.h} (init format
+         probe: weight_scale [rows,1] BF16 -> row mode; head format select), batch/chunk/tp call sites,
+         exchange post_sum scale fold; native/tests/kernels/test_qwen35moe_* + new row-scale cases.
+why:     Operator ruling: oblinfer must natively load unsloth/Qwen3.6-35B-A3B-NVFP4 (safetensors, on
+         /DATA/llm/huggingface/hub on both supra and turbo) — Q8-class lm_head is a requirement, so the
+         nvidia NVFP4-head export is out as the target. Also must support Ornith-1.5-35B-A3B-NVFP4
+         (safetensors not on either box yet — GGUF ignored). Gaps: per-row BF16 FP8 scales everywhere
+         + FP8 head path (fp8_gemv + existing dense::argmax wiring). TP: scale after partial sum.
+gates:   host: gemv row-scale oracle vs cpu ref; names/placement for weight_scale [rows,1]. GPU: boot
+         unsloth on turbo at 262144 K8V8 + spec + MTP drafter, coherent greedy completion; nvidia arm
+         stays byte-identical (per-tensor path untouched when row_scales==nullptr).
+aware:   qwen4-ple-slice4 is LIVE on qwen4 files + ledgers — path-selective commits. kernels/quant/gemv
+         is shared by other packs: additive field only, default null = today's behavior.
+gpu-window: turbo per-run boots (~1 min load at 262144); no lock held.
 ```

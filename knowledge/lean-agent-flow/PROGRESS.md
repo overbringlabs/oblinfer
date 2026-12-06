@@ -97,26 +97,24 @@ get here".
   is the platform, width is the board, and one-card operation is impossible (weights exceed 16 GB).
   `current_link_speed` reading Gen1 at idle is link power management, not a fault.
 
-- `qwen35moe` **mmangkad dialect support landed + boot gate CLOSED** (agent qwen35moe-mmangkad-canonical,
-  commit 9f7ab4a). Root cause of the 21:26 crash: mmangkad's "NVFP4" export leaves the trunk's dense
-  projections, shared experts and lm_head as BF16 with no scale tensors at all — the
-  `shared_expert.gate_proj.weight_scale` plane() throw was only the first symptom (BF16 bytes read as
-  e4m3 would have been garbage anyway). Fix = offline normalization: `tools/qwen35moe/mk_canonical.py`
-  rewrites the export into the canonical nvidia dialect (FP8 amax/448; NVFP4 block-16 e4m3 +
-  scale2=amax/(6·448); RN-even satfinite matching kernels/quant/gemv.h decode; `k_proj.k_scale` ->
-  `self_attn.k_scale` renames; routed experts, MTP and vision pass through). Classifier maps the
-  per-projection scale names onto KScale/VScale (names test asserts equality with the bare names).
-  Gates: exhaustive e4m3/e2m1 tables + synthetic e2e green; converted checkpoint header-verified +
-  dequant-vs-source verify green (FP8 <=3.6%, NVFP4 <=14% of amax; verify row-chunked after the
-  whole-tensor form OOM-killed supra's 16 GB). **The mmangkad detour was not needed**: the nvidia
-  export on `/DATA/llm` carries the MTP block inline (19 tensors, packed names) — the crashed session
-  reached for mmangkad against the pre-move copy. Boot gate on turbo at HEAD: 262144 K8V8 + spec +
-  MTP drafter ready, 9979+9963 MiB/card, 24.0 s load, graph captured, coherent greedy completion,
-  211.1 tok/s shallow decode (spec 45 accepted / 18 rounds). Orphan: the converted 23.4 GB file at
-  `supra:~/keep/mm/qwen36-35b-canonical/` — operator's call to keep or delete. SIDE FINDING: turbo's
-  unsloth/Qwen3.6-35B-A3B-NVFP4 copy is the `weight_packed` unsloth dialect (e37e123 accepts its
-  naming) but its lm_head is FP8 [248320,2048] with a BF16 [248320,1] weight_scale — whether the
-  NVFP4 head path serves it is open (TODO: unsloth-arm boot).
+- `qwen35moe` **operator re-ruled the checkpoint direction: native unsloth compatibility** (agent
+  qwen35moe-mmangkad-canonical → qwen35moe-unsloth-native). The mmangkad detour + offline converter
+  (9f7ab4a) are RETIRED — operator: "I don't want you to convert anything; oblinfer must be compatible
+  with ONE specific mostly-NVFP4 checkpoint" = unsloth/Qwen3.6-35B-A3B-NVFP4 (safetensors; on
+  /DATA/llm/huggingface/hub on BOTH supra and turbo), and it must also support
+  Ornith-1.5-35B-A3B-NVFP4 (safetensors, NOT on either box yet; GGUF copies ignored per operator).
+  Why unsloth fits the ruling: lm_head is FP8 E4M3 (Q8-class, not NVFP4 — operator's quality bar),
+  experts + shared experts are NVFP4, MTP inline (packed BF16, engine-native), vision BF16, embed/
+  router/norms/GDN-BF16 — all accepted formats. GAPS to close (measured from the export's headers):
+  (1) every FP8 tensor carries PER-ROW scales `weight_scale BF16 [rows,1]` while the engine's fp8_gemv
+  family applies per-tensor F32 scalars (scalar(name, 1.0f) — unsloth today boots but computes garbage);
+  (2) lm_head is FP8 [248320,2048]+row scales while the head path is nvfp4_gemv_argmax — wiring exists
+  (fp8_gemv + dense::argmax on logits buffers, already used by the megatron graph path). TP/megatron
+  per-row semantics: scale must apply AFTER the column-split partial sum — fold into the exchange
+  post_sum, not the per-card gemv. Format probe at init: weight_scale shape [rows,1] BF16 -> row mode.
+  Superseded facts from the earlier step, still true: the /DATA/llm nvidia copy has MTP inline and
+  booted 262144 K8V8+spec+drafter on turbo at 9f7ab4a (211.1 tok/s shallow, coherent) — that boot also
+  regression-proved the classifier. The converted mmangkad orphan on supra was deleted per operator.
 
 ## Last completed
 
