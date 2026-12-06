@@ -214,4 +214,10 @@ refs:    ~/build/basalt qwen4exp pack (kernels, tests/models/qwen4exp/kernels/*_
 gpu:     local GPU0 (turbo, bus 04:00.0, 16.4 GB free per cudaMemGetInfo, CC 12.0) PER-RUN only.
          GPU1 = strata-q4-lite (owner, do not touch). supra DARK: owner llama-server on both 5070 Ti.
 aware:   qwen38/nemotron_h/qwen35moe dirty files foreign, untouched; qwen4 scaffold (53263c2) is mine.
+## agent: qwen4-pack   released 2026-12-06
+R-20261206-01 landed: `reviews/20261206_qwengine-qwen4-optimizations.md` — qwengine + QEngine map
+for the qwen4 pack (slice 4 PLE design input + post-slice backlog); design-input pointer added to
+`todo/20261205_qwen4-pack.md`. Turbo gates re-run green on sm_120 (qsa 10.99 s + gr 1.03 s, 2/2,
+/tmp/q4-ctest-turbo.log); record corrected: the lancer re-run was host-oracle only. No engine code,
+no GPU held. Cards FREE.
 ```
