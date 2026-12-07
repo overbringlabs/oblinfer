@@ -1,5 +1,5 @@
 ---
-id: L-20261207-05
+id: L-20261207-06
 date: 2026-12-07
 status: standing
 areas: [process, tooling]
@@ -8,7 +8,7 @@ rule: A local-model subagent loop must FORCE the report — cut its tools for th
   and use the served model's NATIVE tool-call format, never a text protocol.
 ---
 
-# L-20261207-05: subagent loops need a forced-report endgame
+# L-20261207-06: subagent loops need a forced-report endgame
 
 Evidence (this session, MiniCPM5-15B-A2.5B via lancer llama-swap, harness
 `/tmp/sealkv-study/harness.py`): four of six missions hit their iteration cap with **zero report**

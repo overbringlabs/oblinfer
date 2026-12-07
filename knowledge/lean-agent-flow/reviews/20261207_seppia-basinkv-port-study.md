@@ -403,4 +403,4 @@ by parent from `config.py`/`pool.py`/`oasiskv_ggml.h` first reads. **M3b** (tier
 11.3k-char report, folded as §7.5. **M5** (seal prefill/step/gqa/tree): 10.9k-char report, folded as
 §5.5. M4 (oblinfer KV map): iter-capped; the trace confirms §5's anchors (read the same files);
 parent inventory stands. Harness lessons (native tool_calls required, forced no-tools report end,
-~5 questions/mission): L-20261207-05; harness + transcripts kept at `/tmp/sealkv-study/` (ephemeral).
+~5 questions/mission): L-20261207-06; harness + transcripts kept at `/tmp/sealkv-study/` (ephemeral).
