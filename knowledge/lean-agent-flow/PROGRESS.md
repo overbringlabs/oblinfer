@@ -96,11 +96,11 @@ get here".
   at B=2/8). Only the decoder.cu hook (QWEN4_LM_JMEANS=1) remains, blocked on qwen4-mtp's release.
 - `qwen35moe` **chunk pipeline: PR-2b-5 LANDED — staged x split deadlock convicted (seq%3 shared
   slots across streams) and fixed structurally with role-based slots; staged x force 5/5 clean**
-  (agent qwen35moe-chunkpipe, P-20261207-03, L-20261208-01). Campaign rows stand: engine beats
-  llama pp BOTH topologies (+8.2% turbo / +45.4% supra). NEXT buildable: the deferred-consume
-  schedule (2b-4 proper) on provably disjoint slots — staged rounds are deadlock-free but still
-  -3.5% standalone; the schedule is what makes them win. Turbo wire floor: ~50 ms/block of
-  x4-link DMA to overlap.
+  (agent qwen35moe-chunkpipe, P-20261207-03, L-20261208-01). Campaign rows corrected to the SPEC
+  axis (R-20261207-03): engine wins spec-tg both hosts — turbo 1.26x @25k / 1.78x @81k, supra
+  1.04x / 1.37x — and pp both hosts (+8.2% turbo / +45.4% supra @105k). NEXT buildable: the
+  deferred-consume schedule (2b-4 proper) on provably disjoint slots — the remaining ~50 ms/block
+  of x4 wire on turbo, projected +8-13% pp.
 - `qwen4` **slice 5 anchor live; bug #1 (router) fixed; engine still red** (agent qwen4-slice5-engine,
   2026-12-07). Anchor engine: llama.cpp is OUT (no safetensors loader; the GGUF repos are LFS pointers
   or lossy UD-Q4_K_XL requants) - BASALT converts the RadixArk checkpoint bit-exactly for the experts
@@ -431,6 +431,17 @@ get here".
   Decode is now 20x off its memory floor (1.05 GB of weights per token over 1.79 TB/s = 0.58 ms). The remaining
   gap is launch and sync latency: ~644 launches per token and 23 host `cudaStreamSynchronize` calls to read the
   router ids. N2 (device-side dispatch + grouped expert GEMM) is the biggest lever and is not started.
+- 2026-12-08: `qwen35moe` **campaign CORRECTED to the spec axis Isaak demanded - engine wins spec-tg
+  on both hosts at every matched depth** (agent qwen35moe-chunkpipe, R-20261207-03). The original
+  tg verdict had paired engine-PLAIN vs llama-SPEC (wrong axis) and cited a 56-token stub as the
+  llama turbo row (retracted). Fresh sweeps, same prose prompts, both hosts, serve --spec vs the
+  llama-swap seat (MTP n=2): turbo engine tg 174.1/155.4 vs llama 138.3/87.4 @25k/81k (1.26x/1.78x);
+  supra 284.3/256.3 vs 272.3/186.5 (1.04x/1.37x). Engine pp @191k serve-curve: turbo 2,464, supra
+  4,938 (serve pp runs ~7% under bench - noted, verdicts use bench). Acceptance: engine ~1.8
+  tok/round prose on both hosts; llama 95-99% on its n=2 drafts - not comparable across drafters,
+  end-to-end tg only. The Nov 29 llama agentic curve (plans/20261129_llamacpp-turbo-turns.jsonl)
+  corroborates the llama turbo rows independently (tg 135@5k -> 52@253k).
+
 - 2026-12-08: `qwen35moe` **PR-2b-5 CONVICTS and fixes the staged x split deadlock: role-based slots**
   (agent qwen35moe-chunkpipe, P-20261207-03, L-20261208-01). The seq%3 rotation put the A-side embed
   round (s2_/s3_) and every third B round (s_/s1_) on the SAME slot CONCURRENTLY - shared scratch/
