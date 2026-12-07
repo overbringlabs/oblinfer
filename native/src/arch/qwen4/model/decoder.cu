@@ -49,7 +49,10 @@ float bf16f(__nv_bfloat16 v) {
 // ------------------------------------------------------------------ inline kernels
 
 // The GR stack starts as the embedding broadcast to the hc streams (modeling: embed.repeat(1,1,hc)).
-__global__ void embed_to_stack_kernel(const __nv_bfloat16* __restrict__ row, float* __restrict__ s) {
+// The token is read from device memory (PR-5c-ii) so a captured graph node does not bake the row pointer.
+__global__ void embed_to_stack_kernel(const __nv_bfloat16* __restrict__ table,
+                                      const int* __restrict__ token_dev, float* __restrict__ s) {
+  const __nv_bfloat16* row = table + std::size_t(token_dev[0]) * HIDDEN;
   for (int i = threadIdx.x; i < HIDDEN; i += blockDim.x) {
     const float v = __bfloat162float(row[i]);
 #pragma unroll
@@ -287,6 +290,7 @@ bool Decoder::init(const TextArena& arena, int max_pos, std::string* error) {
     gate_scalar_ = static_cast<float*>(alloc_at(4));
     logits_dev_ = static_cast<float*>(alloc_at(std::size_t(VOCAB) * 4));
     argmax_dev_ = static_cast<int*>(alloc_at(sizeof(int)));
+    token_dev_ = static_cast<int*>(alloc_at(sizeof(int)));
     logits_host_.resize(VOCAB);
 
     // Fused expert tables, one per span, entry [l * EXPERTS + e]; a foreign expert has stride 0 and
@@ -768,10 +772,10 @@ bool Decoder::step(int token, int pos, int* next_token, std::string* error) {
   dump_step0_ = dumping;
   dump_pos_ = pos;
   dump_tok_ = token;
+    check(cudaMemcpy(token_dev_, &token, sizeof(int), cudaMemcpyHostToDevice), "token dev");
     embed_to_stack_kernel<<<1, 256>>>(
-        static_cast<const __nv_bfloat16*>(ptr("model.language_model.embed_tokens.weight")) +
-            std::size_t(token) * HIDDEN,
-        s_);
+        static_cast<const __nv_bfloat16*>(ptr("model.language_model.embed_tokens.weight")), token_dev_, s_);
+    check(cudaGetLastError(), "embed launch");
     for (int l = 0; l < LAYERS; ++l) {
       if (l == PLE_TENSOR_LAYER && dumping) dump_bin("ple_in.bin", s_, HC_COUNT * HIDDEN * 4);
       if (l == PLE_TENSOR_LAYER) ple_stage(token);

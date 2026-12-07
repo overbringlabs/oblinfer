@@ -163,6 +163,7 @@ class Decoder {
   // head
   float* logits_dev_ = nullptr;
   int* argmax_dev_ = nullptr;  // device argmax of the logits (PR-5c-ii: graph-capturable greedy, no host scan)
+  int* token_dev_ = nullptr;   // the step's input token on device (PR-5c-ii: embed reads it, capture-safe)
   std::vector<float> logits_host_;
 
   std::vector<void*> allocs_;          // device buffers, freed in ~Decoder per their card
