@@ -269,6 +269,7 @@ bool Decoder::init(const TextArena& arena, int max_pos, std::string* error) {
     weights_dev_ = static_cast<float*>(alloc_at(ple_k::ROUTER_TOP_K * 4));
     gate_scalar_ = static_cast<float*>(alloc_at(4));
     logits_dev_ = static_cast<float*>(alloc_at(std::size_t(VOCAB) * 4));
+    argmax_dev_ = static_cast<int*>(alloc_at(sizeof(int)));
     logits_host_.resize(VOCAB);
 
     // Fused expert tables, one per span, entry [l * EXPERTS + e]; a foreign expert has stride 0 and
@@ -781,6 +782,9 @@ bool Decoder::step(int token, int pos, int* next_token, std::string* error) {
     if (dumping) dump_bin("head_in.bin", h_, HIDDEN * 4);
     check(dense::gemv_bf16(static_cast<const __nv_bfloat16*>(ptr("lm_head.weight")), h_, logits_dev_,
                            VOCAB, HIDDEN, nullptr), "lm_head");
+    // Device argmax (PR-5c-ii): the greedy index is computed on the card - lower index on ties, matching
+    // std::max_element - so the token is a 4-byte read, not a 248k host scan. This is graph-capturable.
+    check(dense::argmax(logits_dev_, VOCAB, argmax_dev_, nullptr, nullptr), "argmax");
     check(cudaMemcpy(logits_host_.data(), logits_dev_, std::size_t(VOCAB) * 4,
                      cudaMemcpyDeviceToHost), "logits read");
     if (dumping) {
@@ -796,9 +800,7 @@ bool Decoder::step(int token, int pos, int* next_token, std::string* error) {
     // The correctness path drains both cards at the step boundary; the graph/verify work replaces
     // this with the event choreography (PR-5c-ii).
     check(cudaDeviceSynchronize(), "step drain");
-    const int best =
-        int(std::max_element(logits_host_.begin(), logits_host_.end()) - logits_host_.begin());
-    *next_token = best;
+    check(cudaMemcpy(next_token, argmax_dev_, sizeof(int), cudaMemcpyDeviceToHost), "argmax read");
     check(cudaGetLastError(), "step launch tail");
     return true;
   } catch (const std::exception& e) {
