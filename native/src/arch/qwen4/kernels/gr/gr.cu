@@ -33,7 +33,9 @@ __device__ float block_sum(float v) {
   return part[0];
 }
 
-// Per-stream RMSNorm: one block per stream, gamma as stored (the converter stores (1 + w)).
+// Per-stream RMSNorm: one block per stream. The checkpoint stores hc_norm as the RAW delta w; the
+// reference applies (1 + w) in fp32 (modeling_qwen4_exp.py:1333), so the kernel adds the one — folding
+// it into bf16 at load would quantize w to 0.78% steps near 1.0.
 __global__ void gr_norm_kernel(const float* __restrict__ R, const __nv_bfloat16* __restrict__ w_norm,
                                float eps, long long n, float* __restrict__ xn) {
   const long long c = blockIdx.x;
@@ -45,7 +47,7 @@ __global__ void gr_norm_kernel(const float* __restrict__ R, const __nv_bfloat16*
   }
   const float inv = 1.0f / sqrtf(block_sum(ss) / float(n) + eps);
   for (long long i = threadIdx.x; i < n; i += kNormThreads)
-    xn[c * n + i] = r[i] * inv * __bfloat162float(w_norm[c * n + i]);
+    xn[c * n + i] = r[i] * inv * (1.0f + __bfloat162float(w_norm[c * n + i]));
 }
 
 // One warp per output row: out[o] = act(dot(x[o-row], w row)). mode 0: silu(dot/hc) (lo),

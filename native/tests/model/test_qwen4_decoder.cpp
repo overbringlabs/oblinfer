@@ -1,0 +1,199 @@
+// The eager decode step (PR-5c-i) against the real RadixArk checkpoint on two sm_120 cards: init
+// resolves every tensor the step touches (a missing name throws through init's error), then a short
+// greedy run must produce finite, non-degenerate logits and be deterministic across two identical
+// passes from reset_state. Cross-engine ids anchors (basalt, tools/qwen4/anchor_basalt.sh) are the
+// next gate
+// item; this one proves the step runs end to end: PLE host gather, GR stack, QSA chain, GDN, the EP
+// MoE hop and the final mixer. Runs only with QWEN4_SNAPSHOT set; skips loudly otherwise.
+#include "common/test_util.h"
+
+#include "arch/qwen4/model/decoder.h"
+#include "arch/qwen4/model/uploader.h"
+
+#include <cuda_runtime.h>
+
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <string>
+#include <vector>
+
+using namespace oblinfer::test;
+
+namespace q4 = oblinfer::arch::qwen4;
+
+namespace {
+
+#define CHECK(cond)                                                                 \
+  do {                                                                              \
+    if (!(cond)) {                                                                  \
+      std::fprintf(stderr, "%s:%d: check failed: %s\n", __FILE__, __LINE__, #cond); \
+      std::exit(1);                                                                 \
+    }                                                                               \
+  } while (0)
+
+bool have_two_cards() {
+  int n = 0;
+  if (cudaGetDeviceCount(&n) != cudaSuccess || n < 2) return false;
+  for (int d = 0; d < 2; ++d) {
+    cudaDeviceProp p{};
+    if (cudaGetDeviceProperties(&p, d) != cudaSuccess) return false;
+    if (p.major != 12 || p.minor != 0) return false;
+  }
+  return true;
+}
+
+}  // namespace
+
+int main() {
+  if (!have_two_cards()) {
+    std::printf("skip: two sm_120 devices required\n");
+    return 0;
+  }
+  const char* snapshot = std::getenv("QWEN4_SNAPSHOT");
+  if (!snapshot || !*snapshot) {
+    std::printf("skip: QWEN4_SNAPSHOT not set (the step gate loads the real checkpoint)\n");
+    return 0;
+  }
+  // The BF16 cache of this correctness path caps depth; 65536 keeps the whole profile comfortably
+  // inside span 0's free memory on both hosts (q8_0 caches arrive with the banded path, PR-5e).
+  constexpr int kMaxPos = 65536;
+
+  q4::TextArena arena;
+  std::string error;
+  if (!q4::upload_text_model(snapshot, /*include_mtp=*/true, /*experts_on_first=*/-1, &arena, &error)) {
+    std::fprintf(stderr, "upload failed: %s\n", error.c_str());
+    return 1;
+  }
+
+  q4::Decoder dec;
+  CHECK(dec.init(arena, kMaxPos, &error));
+
+  const bool skip_det = std::getenv("QWEN4_SKIP_DETERMINISM") != nullptr;
+
+  // The cross-engine anchor from basalt (tools/qwen4/anchor_basalt.sh). Basalt rounds the dense
+  // trunk to Q8_0 and re-rounds the PLE table, so exact 24/24 agreement is NOT the criterion -
+  // this is the test_lfm3_ids convention: the first min(8, n) ids must agree (same numerical
+  // basin), and the first divergence, if any, prints the anchor's rank and margin for triage.
+  // It runs on the single fresh Decoder, before the determinism pass creates a second one.
+  if (const char* anchor_path = std::getenv("QWEN4_ANCHOR"); anchor_path && *anchor_path) {
+    std::FILE* f = std::fopen(anchor_path, "r");
+    CHECK(f != nullptr);
+    char line[65536];
+    std::string text;
+    while (std::fgets(line, sizeof line, f)) text += line;
+    std::fclose(f);
+    auto parse_array = [&text](const char* key) {
+      std::vector<int> v;
+      const auto p = text.find(key);
+      if (p == std::string::npos) return v;
+      const auto l = text.find('[', p);
+      const auto r = text.find(']', l);
+      for (std::size_t i = l + 1; i < r && i < text.size();) {
+        while (i < r && (text[i] < '0' || text[i] > '9' && text[i] != '-')) ++i;
+        if (i >= r) break;
+        bool neg = text[i] == '-';
+        if (neg) ++i;
+        int n = 0;
+        while (i < r && text[i] >= '0' && text[i] <= '9') n = n * 10 + (text[i++] - '0');
+        v.push_back(neg ? -n : n);
+      }
+      return v;
+    };
+    const std::vector<int> prompt = parse_array("\"prompt_tokens\"");
+    const std::vector<int> expect = parse_array("\"completion_tokens\"");
+    CHECK(prompt.size() >= 2 && !expect.empty());
+    const int agree_min = std::min<int>(8, static_cast<int>(expect.size()));
+    dec.reset_state();
+    int tok = prompt[0];
+    for (std::size_t i = 1; i < prompt.size(); ++i) {
+      int next = -1;
+      if (!dec.step(tok, static_cast<int>(i - 1), &next, &error)) {
+        std::fprintf(stderr, "anchor prompt step %zu failed: %s\n", i, error.c_str());
+        return 1;
+      }
+      tok = prompt[i];
+    }
+    int first_diverge = -1;
+    for (std::size_t n = 0; n < expect.size(); ++n) {
+      int next = -1;
+      if (!dec.step(tok, static_cast<int>(prompt.size()) - 1 + static_cast<int>(n), &next, &error)) {
+        std::fprintf(stderr, "anchor gen step %zu failed: %s\n", n, error.c_str());
+        return 1;
+      }
+      if (next != expect[n] && first_diverge < 0) {
+        first_diverge = static_cast<int>(n);
+        // Triage: where does the anchor's pick sit in our logits, and by what margin.
+        const auto& lg = dec.logits();
+        const double want = lg[expect[n]];
+        double best = lg[0];
+        int rank = 0;
+        for (const float v : lg) {
+          if (v > want) ++rank;
+          best = std::max(best, static_cast<double>(v));
+        }
+        std::printf("divergence at gen[%zu]: engine %d vs anchor %d (our rank %d, top margin %.4f)\n",
+                    n, next, expect[n], rank, best - want);
+      }
+      tok = next;
+    }
+    CHECK(first_diverge < 0 || first_diverge >= agree_min);
+    std::printf("PASS ids anchor vs basalt: %d/%zu agree (threshold %d)\n",
+                first_diverge < 0 ? static_cast<int>(expect.size()) : first_diverge, expect.size(),
+                agree_min);
+  } else {
+    std::printf("note: QWEN4_ANCHOR unset - cross-engine ids anchor not exercised\n");
+  }
+
+  // Determinism: three passes over the same 24 greedy steps from reset - two on this Decoder, one
+  // on a fresh second one over the same arena - must produce bit-identical ids.
+  std::vector<int> pass_a, pass_b, pass_c;
+  for (int pass = 0; skip_det ? false : pass < 3; ++pass) {
+    std::unique_ptr<q4::Decoder> fresh;
+    if (pass == 2) {
+      fresh = std::make_unique<q4::Decoder>();
+      CHECK(fresh->init(arena, kMaxPos, &error));
+    }
+    q4::Decoder& d = fresh ? *fresh : dec;
+    d.reset_state();
+    int tok = 248044;  // eos/bos token id starts the sequence
+    std::vector<int> ids;
+    for (int pos = 0; pos < 24; ++pos) {
+      int next = -1;
+      if (!d.step(tok, pos, &next, &error)) {
+        std::fprintf(stderr, "step %d failed: %s\n", pos, error.c_str());
+        return 1;
+      }
+      CHECK(next >= 0 && next < q4::VOCAB);
+      const auto& logits = d.logits();
+      double worst = 0.0;
+      int distinct = 0;
+      float prev = logits[0];
+      for (std::size_t i = 0; i < logits.size(); ++i) {
+        CHECK(std::isfinite(logits[i]));
+        worst = std::max(worst, std::fabs(double(logits[i])));
+        if (i && logits[i] != prev) ++distinct;
+        prev = logits[i];
+      }
+      CHECK(worst < 1e6);                                    // no explosion
+      CHECK(distinct > q4::VOCAB / 4);                       // not a constant vector
+      ids.push_back(next);
+      tok = next;
+    }
+    (pass == 0 ? pass_a : pass == 1 ? pass_b : pass_c) = ids;
+    std::printf("PASS greedy pass %d: ids", pass);
+    for (const int id : ids) std::printf(" %d", id);
+    std::printf("\n");
+  }
+  if (!skip_det) {
+    CHECK(pass_a == pass_c);  // fresh decoder, same arena: must reproduce pass 0
+    std::printf("PASS fresh-decoder reproducibility\n");
+    CHECK(pass_a == pass_b);
+    std::printf("PASS determinism: three passes agree on all 24 ids\n");
+  }
+  std::printf("ALL PASS\n");
+  q4::free_text_arena(&arena);
+  return 0;
+}

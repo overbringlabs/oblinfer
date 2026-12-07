@@ -1,0 +1,805 @@
+// The Qwen4-35B-A3B eager decode step (PR-5c-i: correctness path). One token per call, legacy stream
+// on span 0, the peer card driven synchronously around the MoE hop, greedy host argmax. The kernel
+// surface is the pack's own (kernels/qsa, kernels/gr, kernels/ple) plus the shared GDN/dense kernels
+// and qwen35moe's router/fused-MoE/split-rope kernels - the expert dialect and the trunk geometry are
+// identical between the two packs, so those TUs link as-is (the nemotron pack's dflash link is the
+// precedent). See decoder.h for the flow and the gamma provenance rule (L-20261207-01).
+#include "arch/qwen4/model/decoder.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <stdexcept>
+#include <vector>
+
+#include "arch/qwen35moe/kernels/attn/rope_norm.h"
+#include "arch/qwen35moe/kernels/moe/fused_experts.h"
+#include "arch/qwen35moe/kernels/moe/moe_apply.h"
+#include "arch/qwen4/kernels/moe/router.h"
+#include "arch/qwen4/kernels/ple/ple.h"
+#include "arch/qwen4/kernels/qsa/qsa.h"
+#include "kernels/dense/dense_ops.h"
+#include "kernels/gdn/conv.h"
+#include "kernels/gdn/gates.h"
+#include "kernels/gdn/gdn.h"
+
+namespace oblinfer::arch::qwen4 {
+namespace {
+
+namespace xattn = oblinfer::arch::qwen35moe::kernels;   // rope/split, router, fused MoE, axpy
+namespace gdn = oblinfer::kernels::gdn;
+namespace dense = oblinfer::kernels::dense;
+namespace ple_k = oblinfer::arch::qwen4::kernels;
+
+constexpr const char* kLayer = "model.language_model.layers.";
+constexpr const char* kPle = "model.language_model.layers.1.ple.";
+
+void check(cudaError_t err, const char* what) {
+  if (err == cudaSuccess) return;
+  throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(err));
+}
+
+float bf16f(__nv_bfloat16 v) {
+  return __bfloat162float(v);
+}
+
+// ------------------------------------------------------------------ inline kernels
+
+// The GR stack starts as the embedding broadcast to the hc streams (modeling: embed.repeat(1,1,hc)).
+__global__ void embed_to_stack_kernel(const __nv_bfloat16* __restrict__ row, float* __restrict__ s) {
+  for (int i = threadIdx.x; i < HIDDEN; i += blockDim.x) {
+    const float v = __bfloat162float(row[i]);
+#pragma unroll
+    for (int c = 0; c < HC_COUNT; ++c) s[c * HIDDEN + i] = v;
+  }
+}
+
+__global__ void f32_to_bf16_kernel(const float* __restrict__ in, __nv_bfloat16* __restrict__ out, int n) {
+  for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x)
+    out[i] = __float2bfloat16_rn(in[i]);
+}
+
+__global__ void bf16_to_f32_kernel(const __nv_bfloat16* __restrict__ in, float* __restrict__ out, int n) {
+  for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x)
+    out[i] = __bfloat162float(in[i]);
+}
+
+// One token's K and V rows into the two BF16 cache slabs.
+__global__ void append_kv_kernel(const float* __restrict__ k, const float* __restrict__ v,
+                                 __nv_bfloat16* __restrict__ k_row,
+                                 __nv_bfloat16* __restrict__ v_row) {
+  for (int i = threadIdx.x; i < KV_DIM; i += blockDim.x) {
+    k_row[i] = __float2bfloat16_rn(k[i]);
+    v_row[i] = __float2bfloat16_rn(v[i]);
+  }
+}
+
+__global__ void append_idxk_kernel(const float* __restrict__ raw, __nv_bfloat16* __restrict__ row) {
+  for (int i = threadIdx.x; i < INDEXER_HEAD_DIM; i += blockDim.x)
+    row[i] = __float2bfloat16_rn(raw[i]);
+}
+
+__global__ void silu_mul_kernel(float* __restrict__ gate_out, const float* __restrict__ up_out, int n) {
+  for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) {
+    const float g = gate_out[i];
+    gate_out[i] = g / (1.0f + expf(-g)) * up_out[i];
+  }
+}
+
+}  // namespace
+
+namespace {
+// The fused-table layout is qwen35moe's kernel ABI (same NVFP4 expert dialect).
+using FusedLayer = xattn::FusedExpertLayer;
+}  // namespace
+
+struct Decoder::Exchange {
+  float x[HIDDEN];
+  int ids[ple_k::ROUTER_TOP_K];
+  float weights[ple_k::ROUTER_TOP_K];
+  float y[HIDDEN];
+};
+
+Decoder::Decoder() = default;
+
+Decoder::~Decoder() {
+  if (s1_) cudaStreamDestroy(s1_);
+  if (pinned_) cudaFreeHost(pinned_);
+  if (ple_staging_host_) cudaFreeHost(ple_staging_host_);
+  for (auto& [key, p] : f32_) {
+    (void)key;
+    if (p) cudaFree(p);
+  }
+  for (int d = 0; d < 2; ++d) {
+    if (fused_host_[d]) delete static_cast<std::vector<FusedLayer>*>(fused_host_[d]);
+  }
+  // alloc_dev_ pairs are (device, ptr); switch per entry so frees land on the owning card.
+  for (auto& [dev, p] : alloc_dev_) {
+    if (!p) continue;
+    cudaSetDevice(dev);
+    cudaFree(p);
+  }
+}
+
+void* Decoder::ptr(const std::string& name) const {
+  const auto it = placed_.find(name);
+  if (it == placed_.end()) throw std::runtime_error("tensor not placed: " + name);
+  const PlacedTensor& p = *it->second;
+  return static_cast<std::byte*>(arena_->spans[std::size_t(p.span)].device) + p.offset;
+}
+
+float Decoder::scalar(const std::string& name, float fallback) const {
+  const auto it = scalars_.find(name);
+  return it == scalars_.end() ? fallback : it->second;
+}
+
+const float* Decoder::f32(const std::string& name, bool plus_one) {
+  const std::string key = plus_one ? name + "#1" : name;
+  const auto hit = f32_.find(key);
+  if (hit != f32_.end()) return hit->second;
+  const auto it = placed_.find(name);
+  if (it == placed_.end()) throw std::runtime_error("tensor not placed: " + name);
+  const PlacedTensor& p = *it->second;
+  const std::size_t count = p.bytes / 2;  // bf16 source
+  std::vector<__nv_bfloat16> staging(count);
+  check(cudaSetDevice(arena_->spans[std::size_t(p.span)].cuda_device), "f32 device");
+  check(cudaMemcpy(staging.data(), ptr(name), p.bytes, cudaMemcpyDeviceToHost), "bf16 read");
+  std::vector<float> fp32(count);
+  for (std::size_t i = 0; i < count; ++i) fp32[i] = bf16f(staging[i]) + (plus_one ? 1.0f : 0.0f);
+  float* device = nullptr;
+  check(cudaMalloc(&device, count * 4), "f32 view alloc");
+  alloc_dev_.emplace_back(arena_->spans[std::size_t(p.span)].cuda_device, device);
+  check(cudaMemcpy(device, fp32.data(), count * 4, cudaMemcpyHostToDevice), "f32 write");
+  f32_[key] = device;
+  return device;
+}
+
+bool Decoder::init(const TextArena& arena, int max_pos, std::string* error) {
+  try {
+    arena_ = &arena;
+    if (arena.mode != PlacementMode::ExpertParallel) {
+      if (error) *error = "the eager decoder steps the expert-parallel arena only (PR-5c)";
+      return false;
+    }
+    max_pos_ = max_pos;
+    dev0_ = arena.spans[0].cuda_device;
+    dev1_ = arena.spans.size() > 1 ? arena.spans[1].cuda_device : dev0_;
+    experts_on_first_ = arena.experts_on_first;
+    ple_ = arena.ple.get();
+    check(cudaSetDevice(dev0_), "set device 0");
+
+    for (const PlacedTensor& p : arena.placed) {
+      const auto hit = placed_.find(p.name);
+      if (hit == placed_.end() || (hit->second->bytes == 0 && p.bytes != 0)) placed_[p.name] = &p;
+    }
+    // 4-byte F32 scale artifacts become host scalars (per-expert weight_scale_2 / input_scale).
+    for (const PlacedTensor& p : arena.placed) {
+      if (p.bytes != 4 || placed_.at(p.name) != &p) continue;
+      const std::string& n = p.name;
+      if (n.ends_with(".weight_scale_2") || n.ends_with(".input_scale")) {
+        float value = 0.0f;
+        check(cudaSetDevice(arena.spans[std::size_t(p.span)].cuda_device), "scale device");
+        check(cudaMemcpy(&value, ptr(n), 4, cudaMemcpyDeviceToHost), "scale read");
+        scalars_[n] = value;
+      }
+    }
+    check(cudaSetDevice(dev0_), "set device 0");
+
+    auto alloc_at = [this](std::size_t bytes) {
+      void* p = nullptr;
+      check(cudaMalloc(&p, std::max<std::size_t>(bytes, 1)), "alloc");
+      int dev = -1;
+      check(cudaGetDevice(&dev), "alloc device");
+      alloc_dev_.emplace_back(dev, p);
+      return p;
+    };
+
+    s_ = static_cast<float*>(alloc_at(HC_COUNT * HIDDEN * 4));
+    h_ = static_cast<float*>(alloc_at(HIDDEN * 4));
+    h2_ = static_cast<float*>(alloc_at(HIDDEN * 4));
+    y_ = static_cast<float*>(alloc_at(HIDDEN * 4));
+    inject_ = static_cast<float*>(alloc_at(HC_COUNT * 4));
+
+    // GDN
+    qkv_ = static_cast<float*>(alloc_at(LIN_CONV_DIM * 4));
+    qkv2_ = static_cast<float*>(alloc_at(LIN_CONV_DIM * 4));
+    z_ = static_cast<float*>(alloc_at(LIN_VALUE_DIM_TOT * 4));
+    a_ = static_cast<float*>(alloc_at(LIN_VALUE_HEADS * 4));
+    b_ = static_cast<float*>(alloc_at(LIN_VALUE_HEADS * 4));
+    beta_ = static_cast<float*>(alloc_at(LIN_VALUE_HEADS * 4));
+    g_ = static_cast<float*>(alloc_at(LIN_VALUE_HEADS * 4));
+    gout_ = static_cast<float*>(alloc_at(LIN_VALUE_DIM_TOT * 4));
+    gdn_state_ = static_cast<float*>(
+        alloc_at(std::size_t(NUM_LINEAR_LAYERS) * LIN_VALUE_HEADS * LIN_KEY_DIM * LIN_VALUE_DIM * 4));
+    conv_state_ = static_cast<float*>(
+        alloc_at(std::size_t(NUM_LINEAR_LAYERS) * (CONV_K - 1) * LIN_CONV_DIM * 4));
+    check(cudaMemset(gdn_state_, 0,
+                     std::size_t(NUM_LINEAR_LAYERS) * LIN_VALUE_HEADS * LIN_KEY_DIM * LIN_VALUE_DIM * 4),
+          "gdn state zero");
+    check(cudaMemset(conv_state_, 0, std::size_t(NUM_LINEAR_LAYERS) * (CONV_K - 1) * LIN_CONV_DIM * 4),
+          "gdn conv zero");
+
+    // full attention
+    qgate_ = static_cast<float*>(alloc_at(Q_PROJ_ROWS * 4));
+    q_attn_ = static_cast<float*>(alloc_at(Q_DIM * 4));
+    gate_attn_ = static_cast<float*>(alloc_at(Q_DIM * 4));
+    k_ = static_cast<float*>(alloc_at(KV_DIM * 4));
+    v_ = static_cast<float*>(alloc_at(KV_DIM * 4));
+    attn_out_ = static_cast<float*>(alloc_at(Q_DIM * 4));
+    idxqk_ = static_cast<float*>(alloc_at((INDEXER_N_HEADS * INDEXER_HEAD_DIM + INDEXER_HEAD_DIM) * 4));
+    k_cache_ = static_cast<__nv_bfloat16*>(
+        alloc_at(std::size_t(NUM_FULL_LAYERS) * max_pos * KV_DIM * 2));
+    v_cache_ = static_cast<__nv_bfloat16*>(
+        alloc_at(std::size_t(NUM_FULL_LAYERS) * max_pos * KV_DIM * 2));
+    idx_cache_ = static_cast<__nv_bfloat16*>(
+        alloc_at(std::size_t(NUM_FULL_LAYERS) * max_pos * INDEXER_HEAD_DIM * 2));
+    scores_ = static_cast<float*>(alloc_at(std::size_t(NUM_FULL_LAYERS) * (max_pos / 4) * 4));
+    sel_ = static_cast<int*>(alloc_at(std::size_t(NUM_FULL_LAYERS) * ple_k::IDX_TOPK_BLOCKS * sizeof(int)));
+    n_sel_ = static_cast<int*>(alloc_at(NUM_FULL_LAYERS * sizeof(int)));
+    check(cudaMemset(n_sel_, 0, NUM_FULL_LAYERS * sizeof(int)), "n_sel zero");
+
+    // PLE host path
+    check(cudaHostAlloc(&ple_staging_host_, PLE_EMBED_DIM, cudaHostAllocDefault), "ple staging host");
+    ple_staging_dev_ = static_cast<std::uint8_t*>(alloc_at(PLE_EMBED_DIM));
+    ple_e_ = static_cast<__nv_bfloat16*>(alloc_at(PLE_EMBED_DIM * 2));
+    ple_e32_ = static_cast<float*>(alloc_at(PLE_EMBED_DIM * 4));
+    ple_k32_ = static_cast<float*>(alloc_at(ple_k::PLE_STREAM_HIDDEN * 4));
+    ple_v32_ = static_cast<float*>(alloc_at(PLE_EMBED_DIM * 4));
+    ple_k_ = static_cast<__nv_bfloat16*>(alloc_at(ple_k::PLE_STREAM_HIDDEN * 2));
+    ple_v_ = static_cast<__nv_bfloat16*>(alloc_at(PLE_EMBED_DIM * 2));
+    ple_conv_state_ = static_cast<__nv_bfloat16*>(
+        alloc_at(std::size_t(ple_k::PLE_CONV_STATE) * ple_k::PLE_STREAM_HIDDEN * 2));
+    ple_c_record_ = static_cast<__nv_bfloat16*>(
+        alloc_at(std::size_t(ple_k::PLE_MAX_STEP_TOKENS) * ple_k::PLE_STREAM_HIDDEN * 2));
+    check(cudaMemset(ple_conv_state_, 0, std::size_t(ple_k::PLE_CONV_STATE) * ple_k::PLE_STREAM_HIDDEN * 2),
+          "ple conv zero");
+    ple_ws_bytes_ = ple_k::ple_mix_workspace_bytes(1);
+    ple_ws_ = static_cast<float*>(alloc_at(ple_ws_bytes_ + 16));
+
+    // MoE
+    moe_out_ = static_cast<float*>(alloc_at(HIDDEN * 4));
+    shared_out_ = static_cast<float*>(alloc_at(HIDDEN * 4));
+    shared_h_ = static_cast<float*>(alloc_at(SHARED_INTER * 4));
+    shared_up_ = static_cast<float*>(alloc_at(SHARED_INTER * 4));
+    router_logits_ = static_cast<float*>(alloc_at(ple_k::ROUTER_EXPERTS * 4));
+    ids_dev_ = static_cast<int*>(alloc_at(ple_k::ROUTER_TOP_K * sizeof(int)));
+    weights_dev_ = static_cast<float*>(alloc_at(ple_k::ROUTER_TOP_K * 4));
+    gate_scalar_ = static_cast<float*>(alloc_at(4));
+    logits_dev_ = static_cast<float*>(alloc_at(std::size_t(VOCAB) * 4));
+    logits_host_.resize(VOCAB);
+
+    // Fused expert tables, one per span, entry [l * EXPERTS + e]; a foreign expert has stride 0 and
+    // the kernel skips it - both cards run the same ids and each contributes its own experts.
+    for (int d = 0; d < 2; ++d) {
+      fused_host_[d] = new std::vector<FusedLayer>(std::size_t(LAYERS) * EXPERTS);
+    }
+    for (int l = 0; l < LAYERS; ++l) {
+      const LayerPlan& lp = arena.plan.layers[std::size_t(l)];
+      if (!lp.has_experts) throw std::runtime_error("layer " + std::to_string(l) + " has no expert block");
+      int off[3][4] = {};
+      for (const TensorSlot& slot : lp.experts.slots) {
+        const int proj = slot.projection == Projection::GateProj ? 0
+                         : slot.projection == Projection::UpProj ? 1 : 2;
+        const int art = slot.artifact == Artifact::Weight          ? 0
+                        : slot.artifact == Artifact::WeightScale   ? 1
+                        : slot.artifact == Artifact::WeightScale2  ? 2
+                                                                   : 3;
+        off[proj][art] = int(slot.offset);
+      }
+      const int stride = int(lp.experts.stride);
+      for (int e = 0; e < EXPERTS; ++e) {
+        const std::string ebase = kLayer + std::to_string(l) + ".mlp.experts." + std::to_string(e) + ".";
+        const int span = placed_.at(ebase + "gate_proj.weight")->span;
+        const float gate2 = scalar(ebase + "gate_proj.weight_scale_2", 1.0f);
+        const float up2 = scalar(ebase + "up_proj.weight_scale_2", 1.0f);
+        const float down2 = scalar(ebase + "down_proj.weight_scale_2", 1.0f);
+        for (int d = 0; d < 2; ++d) {
+          FusedLayer& f = (*static_cast<std::vector<FusedLayer>*>(fused_host_[d]))[std::size_t(l) *
+                                                                                   EXPERTS + e];
+          if (span != d) {
+            f.stride_bytes = 0;
+            continue;
+          }
+          f.stride_bytes = stride;
+          f.scale_stride_bytes = stride;
+          f.gate_weight_off = off[0][0];
+          f.up_weight_off = off[1][0];
+          f.down_weight_off = off[2][0];
+          f.gate_scale_off = off[0][1];
+          f.up_scale_off = off[1][1];
+          f.down_scale_off = off[2][1];
+          f.gate_scale2 = gate2;
+          f.up_scale2 = up2;
+          f.down_scale2 = down2;
+          f.w_base = static_cast<const std::uint8_t*>(ptr(ebase + "gate_proj.weight")) -
+                     std::size_t(e) * std::size_t(stride) - std::size_t(off[0][0]);
+          f.s_base = static_cast<const std::uint8_t*>(ptr(ebase + "gate_proj.weight_scale")) -
+                     std::size_t(e) * std::size_t(stride) - std::size_t(off[0][1]);
+        }
+      }
+    }
+    for (int d = 0; d < 2; ++d) {
+      auto* host = static_cast<std::vector<FusedLayer>*>(fused_host_[d]);
+      check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "table device");
+      void* dev = nullptr;
+      check(cudaMalloc(&dev, host->size() * sizeof(FusedLayer)), "table alloc");
+      alloc_dev_.emplace_back(d == 0 ? dev0_ : dev1_, dev);
+      check(cudaMemcpy(dev, host->data(), host->size() * sizeof(FusedLayer), cudaMemcpyHostToDevice),
+            "table upload");
+      fused_dev_[d] = dev;
+      const std::size_t scratch = std::size_t(ple_k::ROUTER_TOP_K) * MOE_INTER * 4;
+      for (float** s : {&fscratch_gate_[d], &fscratch_up_[d]}) {
+        void* p = nullptr;
+        check(cudaMalloc(&p, scratch), "moe scratch");
+        alloc_dev_.emplace_back(d == 0 ? dev0_ : dev1_, p);
+        *s = static_cast<float*>(p);
+      }
+      void* p = nullptr;
+      check(cudaMalloc(&p, std::size_t(ple_k::ROUTER_TOP_K) * HIDDEN * 4), "moe scratch down");
+      alloc_dev_.emplace_back(d == 0 ? dev0_ : dev1_, p);
+      fscratch_down_[d] = static_cast<float*>(p);
+    }
+
+    // peer staging + the pinned hop slots (2-deep ping-pong by layer parity)
+    check(cudaSetDevice(dev1_), "set device 1");
+    check(cudaStreamCreateWithFlags(&s1_, cudaStreamNonBlocking), "stream 1");
+    auto peer_alloc = [this](float** out, std::size_t bytes) {
+      void* p = nullptr;
+      check(cudaMalloc(&p, bytes), "peer alloc");
+      alloc_dev_.emplace_back(dev1_, p);
+      *out = static_cast<float*>(p);
+    };
+    peer_alloc(&peer_x_, HIDDEN * 4);
+    peer_alloc(&peer_h_, SHARED_INTER * 4);
+    peer_alloc(&peer_up_, SHARED_INTER * 4);
+    peer_alloc(&peer_out_, HIDDEN * 4);
+    int* pid = nullptr;
+    check(cudaMalloc(&pid, ple_k::ROUTER_TOP_K * 4), "peer ids");
+    alloc_dev_.emplace_back(dev1_, pid);
+    peer_ids_ = pid;
+    peer_alloc(&peer_weights_, ple_k::ROUTER_TOP_K * 4);
+    check(cudaSetDevice(dev0_), "set device 0");
+    check(cudaHostAlloc(reinterpret_cast<void**>(&pinned_), 2 * sizeof(Exchange), cudaHostAllocDefault),
+          "hop pinned");
+
+    // The GR workspace (xn, gated, lo for one token) - explicit, caller-owned (gr.h contract).
+    {
+      const ple_k::GrShapes shapes{HIDDEN, HC_COUNT, HC_LOWRANK};
+      void* base = alloc_at(ple_k::gr_workspace_bytes(shapes) + 16);
+      ple_k::gr_workspace_init(shapes, base, gr_ws_);
+    }
+
+    // Init hygiene: every cache-like buffer starts zeroed, so a fresh arena and a reused one read
+    // identically before the first write per position (the determinism gate's precondition).
+    check(cudaMemset(k_cache_, 0, std::size_t(NUM_FULL_LAYERS) * max_pos * KV_DIM * 2), "k zero");
+    check(cudaMemset(v_cache_, 0, std::size_t(NUM_FULL_LAYERS) * max_pos * KV_DIM * 2), "v zero");
+    check(cudaMemset(idx_cache_, 0, std::size_t(NUM_FULL_LAYERS) * max_pos * INDEXER_HEAD_DIM * 2),
+          "idx zero");
+    check(cudaMemset(scores_, 0, std::size_t(NUM_FULL_LAYERS) * (max_pos / 4) * 4), "scores zero");
+    check(cudaMemset(ple_c_record_, 0,
+                     std::size_t(ple_k::PLE_MAX_STEP_TOKENS) * ple_k::PLE_STREAM_HIDDEN * 2),
+          "c_record zero");
+    check(cudaMemset(ple_ws_, 0, ple_ws_bytes_), "ple ws zero");
+
+    check(cudaDeviceSynchronize(), "init handoff card 0");
+    if (dev1_ != dev0_) {
+      check(cudaSetDevice(dev1_), "init handoff device 1");
+      check(cudaDeviceSynchronize(), "init handoff card 1");
+      check(cudaSetDevice(dev0_), "init handoff restore");
+    }
+    std::fprintf(stderr,
+                 "[qwen4] decoder init: max_pos %d, kv caches %.2f GB + indexer %.2f GB, experts %d/%d, "
+                 "ple table %llu MiB\n",
+                 max_pos_,
+                 2.0 * double(std::size_t(NUM_FULL_LAYERS) * max_pos * KV_DIM * 2) / 1e9,
+                 double(std::size_t(NUM_FULL_LAYERS) * max_pos * INDEXER_HEAD_DIM * 2) / 1e9,
+                 experts_on_first_, EXPERTS - experts_on_first_,
+                 static_cast<unsigned long long>(ple_->table_bytes() >> 20));
+    std::fflush(stderr);
+    return true;
+  } catch (const std::exception& e) {
+    if (error) *error = e.what();
+    return false;
+  }
+}
+
+void Decoder::reset_state() {
+  check(cudaSetDevice(dev0_), "reset device");
+  check(cudaMemset(gdn_state_, 0,
+                   std::size_t(NUM_LINEAR_LAYERS) * LIN_VALUE_HEADS * LIN_KEY_DIM * LIN_VALUE_DIM * 4),
+        "gdn reset");
+  check(cudaMemset(conv_state_, 0, std::size_t(NUM_LINEAR_LAYERS) * (CONV_K - 1) * LIN_CONV_DIM * 4),
+        "gdn conv reset");
+  check(cudaMemset(ple_conv_state_, 0, std::size_t(ple_k::PLE_CONV_STATE) * ple_k::PLE_STREAM_HIDDEN * 2),
+        "ple conv reset");
+  check(cudaMemset(n_sel_, 0, NUM_FULL_LAYERS * sizeof(int)), "n_sel reset");
+  check(cudaDeviceSynchronize(), "reset drain");
+  ple_hist_ = NgramHistory::start(EOS_TOKEN_ID);
+}
+
+// ------------------------------------------------------------------ the step's stages
+
+void Decoder::gr_read(const std::string& base, bool with_inject, float* mixed, float* inject) {
+  ple_k::GrReadArgs a;
+  a.R = s_;
+  a.w_norm = static_cast<const __nv_bfloat16*>(ptr(base + ".hc_norm.weight"));
+  a.w_down = static_cast<const __nv_bfloat16*>(ptr(base + ".input_mix_weight_down.weight"));
+  a.w_up = static_cast<const __nv_bfloat16*>(ptr(base + ".input_mix_weight_up.weight"));
+  a.w_inject = with_inject ? static_cast<const __nv_bfloat16*>(ptr(base + ".block_inject_weight.weight"))
+                           : nullptr;
+  a.eps = EPS;
+  a.shapes = {HIDDEN, HC_COUNT, HC_LOWRANK};
+  a.ws = &gr_ws_;
+  a.mixed = mixed;
+  a.inject = inject;
+  check(ple_k::gr_read(a, nullptr), "gr_read");
+}
+
+void Decoder::gr_write(const float* block_out, const float* inject) {
+  ple_k::GrWriteArgs a;
+  a.R = s_;
+  a.block_out = block_out;
+  a.inject = inject;
+  a.shapes = {HIDDEN, HC_COUNT, HC_LOWRANK};
+  a.R_out = s_;
+  check(ple_k::gr_write(a, nullptr), "gr_write");
+}
+
+void Decoder::ple_stage(int token) {
+  // The host gather (PleStore mmaps; on supra this faults NVMe pages), then 2 KB to the card.
+  ple_->gather_tokens(&token, 1, ple_hist_, static_cast<std::uint8_t*>(ple_staging_host_));
+  check(cudaMemcpyAsync(ple_staging_dev_, ple_staging_host_, PLE_EMBED_DIM, cudaMemcpyHostToDevice,
+                        nullptr), "ple staging up");
+  check(ple_k::ple_dequant(ple_staging_dev_, 1, ple_->weight_scale(), ple_e_, nullptr), "ple dequant");
+  bf16_to_f32_kernel<<<1, 256>>>(ple_e_, ple_e32_, PLE_EMBED_DIM);
+  const std::string p = kPle;
+  check(dense::gemv_bf16(static_cast<const __nv_bfloat16*>(ptr(p + "key_proj.weight")), ple_e32_,
+                         ple_k32_, ple_k::PLE_STREAM_HIDDEN, PLE_EMBED_DIM, nullptr), "ple key_proj");
+  check(dense::gemv_bf16(static_cast<const __nv_bfloat16*>(ptr(p + "value_proj.weight")), ple_e32_,
+                         ple_v32_, PLE_EMBED_DIM, PLE_EMBED_DIM, nullptr), "ple value_proj");
+  f32_to_bf16_kernel<<<8, 256>>>(ple_k32_, ple_k_, ple_k::PLE_STREAM_HIDDEN);
+  f32_to_bf16_kernel<<<2, 256>>>(ple_v32_, ple_v_, PLE_EMBED_DIM);
+  const ple_k::PleMixWeights mw{
+      f32(p + "norm_key.weight", true), f32(p + "norm_query.weight", true),
+      f32(p + "norm_conv.weight", true), f32(p + "conv1d.weight", false)};
+  check(ple_k::ple_mix(s_, ple_k_, ple_v_, mw, ple_conv_state_, ple_c_record_, 1, /*commit=*/true,
+                       ple_ws_, ple_ws_bytes_, nullptr), "ple_mix");
+  ple_hist_ = ple_hist_.advanced(&token, 1);
+}
+
+void Decoder::linear_layer(int l) {
+  const std::string p = kLayer + std::to_string(l) + ".linear_attn.";
+  const int slot = LINEAR_INDEX[l];
+  check(dense::gemv_bf16(static_cast<const __nv_bfloat16*>(ptr(p + "in_proj_qkv.weight")), h_, qkv_,
+                         LIN_CONV_DIM, HIDDEN, nullptr), "gdn qkv");
+  check(dense::gemv_bf16(static_cast<const __nv_bfloat16*>(ptr(p + "in_proj_z.weight")), h_, z_,
+                         LIN_VALUE_DIM_TOT, HIDDEN, nullptr), "gdn z");
+  check(dense::gemv_bf16(static_cast<const __nv_bfloat16*>(ptr(p + "in_proj_a.weight")), h_, a_,
+                         LIN_VALUE_HEADS, HIDDEN, nullptr), "gdn a");
+  check(dense::gemv_bf16(static_cast<const __nv_bfloat16*>(ptr(p + "in_proj_b.weight")), h_, b_,
+                         LIN_VALUE_HEADS, HIDDEN, nullptr), "gdn b");
+
+  gdn::ConvStepArgs conv;
+  conv.x = qkv_;
+  conv.weight = f32(p + "conv1d.weight", false);
+  conv.history = conv_state_ + std::size_t(slot) * (CONV_K - 1) * LIN_CONV_DIM;
+  conv.y = qkv2_;
+  conv.conv_dim = LIN_CONV_DIM;
+  check(gdn::conv_silu_step(conv, nullptr), "gdn conv");
+
+  gdn::GdnGateArgs gates;
+  gates.a = a_;
+  gates.b = b_;
+  gates.dt_bias = f32(p + "dt_bias", false);
+  gates.a_log = f32(p + "A_log", false);
+  gates.beta = beta_;
+  gates.g = g_;
+  gates.heads = LIN_VALUE_HEADS;
+  check(gdn::gdn_gates(gates, nullptr), "gdn gates");
+
+  gdn::GdnStepArgs step;
+  step.q = qkv2_;
+  step.k = qkv2_ + LIN_KEY_DIM_TOT;
+  step.v = qkv2_ + 2 * LIN_KEY_DIM_TOT;
+  step.beta = beta_;
+  step.g = g_;
+  step.state = gdn_state_ + std::size_t(slot) * LIN_VALUE_HEADS * LIN_KEY_DIM * LIN_VALUE_DIM;
+  step.out = gout_;
+  step.v_heads = LIN_VALUE_HEADS;
+  check(gdn::gdn_recurrent_step(step, nullptr), "gdn step");
+  if (l == 0 && dump_step0_) dump_bin("l0_gout_pre.bin", gout_, LIN_VALUE_DIM_TOT * 4);
+
+  gdn::GatedNormArgs norm;
+  norm.x = gout_;
+  norm.z = z_;
+  norm.weight = f32(p + "norm.weight", false);  // RMSNormGated: stored as the full multiplier (~1), used plain
+  norm.v_heads = LIN_VALUE_HEADS;
+  norm.v_dim = LIN_VALUE_DIM;
+  norm.eps = EPS;
+  norm.gate_sigmoid = true;  // qwen4exp output_gate_type = "sigmoid" (not silu as in Qwen3.x)
+  check(gdn::gated_norm(norm, nullptr), "gdn norm");
+  if (l == 0 && dump_step0_) { dump_bin("l0_gout_post.bin", gout_, LIN_VALUE_DIM_TOT * 4); dump_bin("l0_z.bin", z_, LIN_VALUE_DIM_TOT * 4); }
+
+  check(dense::gemv_bf16(static_cast<const __nv_bfloat16*>(ptr(p + "out_proj.weight")), gout_, y_,
+                         HIDDEN, LIN_VALUE_DIM_TOT, nullptr), "gdn out_proj");
+}
+
+void Decoder::full_layer(int l, int pos) {
+  const std::string p = kLayer + std::to_string(l) + ".self_attn.";
+  const int slot = FULL_INDEX[l];
+  check(dense::gemv_bf16(static_cast<const __nv_bfloat16*>(ptr(p + "q_proj.weight")), h_, qgate_,
+                         Q_PROJ_ROWS, HIDDEN, nullptr), "q_proj");
+  check(dense::gemv_bf16(static_cast<const __nv_bfloat16*>(ptr(p + "k_proj.weight")), h_, k_,
+                         KV_DIM, HIDDEN, nullptr), "k_proj");
+  check(dense::gemv_bf16(static_cast<const __nv_bfloat16*>(ptr(p + "v_proj.weight")), h_, v_,
+                         KV_DIM, HIDDEN, nullptr), "v_proj");
+
+  xattn::SplitQGateArgs split;
+  split.qgate = qgate_;
+  split.q = q_attn_;
+  split.gate = gate_attn_;
+  split.heads = HEADS;
+  split.head_dim = HEAD_DIM;
+  check(xattn::split_q_gate(split, nullptr), "split q gate");
+
+  xattn::NormRopeArgs rope;
+  rope.q = q_attn_;
+  rope.k = k_;
+  rope.q_weight = f32(p + "q_norm.weight", true);
+  rope.k_weight = f32(p + "k_norm.weight", true);
+  rope.pos = pos;
+  rope.eps = EPS;
+  check(xattn::qk_norm_rope(rope, nullptr), "qk norm rope");
+
+  __nv_bfloat16* k_row = k_cache_ + std::size_t(slot) * max_pos_ * KV_DIM + std::size_t(pos) * KV_DIM;
+  __nv_bfloat16* v_row = v_cache_ + std::size_t(slot) * max_pos_ * KV_DIM + std::size_t(pos) * KV_DIM;
+  append_kv_kernel<<<1, 256>>>(k_, v_, k_row, v_row);
+
+  // The indexer: one fused projection, the query half normed + rotated, the key row cached raw.
+  check(dense::gemv_bf16(
+            static_cast<const __nv_bfloat16*>(ptr(p + "indexer.index_qk_proj.weight")), h_, idxqk_,
+            ple_k::IDX_HEADS * ple_k::IDX_DIM + ple_k::IDX_DIM, HIDDEN, nullptr), "indexer proj");
+  ple_k::QsaQNormRopeArgs qa;
+  qa.q = idxqk_;
+  qa.q_weight = static_cast<const __nv_bfloat16*>(ptr(p + "indexer.q_layernorm.weight"));
+  qa.pos = pos;
+  check(ple_k::qsa_q_norm_rope(qa, nullptr), "indexer q rope");
+  __nv_bfloat16* idx_row = idx_cache_ + std::size_t(slot) * max_pos_ * ple_k::IDX_DIM +
+                           std::size_t(pos) * ple_k::IDX_DIM;
+  append_idxk_kernel<<<1, 128>>>(idxqk_ + ple_k::IDX_HEADS * ple_k::IDX_DIM, idx_row);
+
+  float* scores = scores_ + std::size_t(slot) * (max_pos_ / ple_k::IDX_R);
+  ple_k::QsaScoreArgs sa;
+  sa.q_idx = idxqk_;
+  sa.raw_keys = idx_cache_ + std::size_t(slot) * max_pos_ * ple_k::IDX_DIM;
+  sa.k_weight = static_cast<const __nv_bfloat16*>(ptr(p + "indexer.k_layernorm.weight"));
+  sa.n_kv = pos + 1;
+  sa.scores = scores;
+  check(ple_k::qsa_score(sa, nullptr), "indexer score");
+
+  int* sel = sel_ + std::size_t(slot) * ple_k::IDX_TOPK_BLOCKS;
+  int* n_sel = n_sel_ + slot;
+  ple_k::QsaSelectArgs se;
+  se.scores = scores;
+  se.n_complete = (pos + 1) / ple_k::IDX_R;
+  se.sel_blocks = sel;
+  se.n_sel = n_sel;
+  check(ple_k::qsa_select(se, nullptr), "indexer select");
+
+  ple_k::QsaAttendArgs at;
+  at.q = q_attn_;
+  at.gate = gate_attn_;
+  at.k_cache = k_cache_ + std::size_t(slot) * max_pos_ * KV_DIM;
+  at.v_cache = v_cache_ + std::size_t(slot) * max_pos_ * KV_DIM;
+  at.sel_blocks = sel;
+  at.n_sel = n_sel;
+  at.tail_start = se.n_complete * ple_k::IDX_R;
+  at.n_kv = pos + 1;
+  at.out = attn_out_;
+  check(ple_k::qsa_attend(at, nullptr), "qsa attend");
+  if (l == 3 && dump_step0_) {
+    dump_bin("l3_q.bin", q_attn_, Q_DIM * 4);
+    dump_bin("l3_gate.bin", gate_attn_, Q_DIM * 4);
+    dump_bin("l3_attend_out.bin", attn_out_, Q_DIM * 4);
+    const __nv_bfloat16* kc = k_cache_ + std::size_t(slot) * max_pos_ * KV_DIM;
+    const __nv_bfloat16* vc = v_cache_ + std::size_t(slot) * max_pos_ * KV_DIM;
+    dump_bin("l3_kcache.bin", kc, std::size_t(pos + 1) * KV_DIM * 2);
+    dump_bin("l3_vcache.bin", vc, std::size_t(pos + 1) * KV_DIM * 2);
+    dump_bin("l3_sel.bin", sel, ple_k::IDX_TOPK_BLOCKS * 4);
+    dump_bin("l3_nsel.bin", n_sel, 4);
+  }
+
+  check(dense::gemv_bf16(static_cast<const __nv_bfloat16*>(ptr(p + "o_proj.weight")), attn_out_, y_,
+                         HIDDEN, Q_DIM, nullptr), "o_proj");
+}
+
+void Decoder::moe(int l) {
+  const std::string p = kLayer + std::to_string(l) + ".mlp.";
+  const bool dump_moe = l == 0 && dump_step0_;
+  ple_k::RouterArgs router;
+  router.weight = static_cast<const __nv_bfloat16*>(ptr(p + "gate.weight"));
+  router.x = h2_;
+  router.ids = ids_dev_;
+  router.weights = weights_dev_;
+  router.logits = router_logits_;
+  check(ple_k::route(router, nullptr), "router");
+
+  // The peer's expert pass, then this card's own. The hop bounces through pinned host memory: a
+  // cross-device cudaMemcpy is ordered against the SOURCE device's streams only, so the peer kernel
+  // on the non-blocking s1_ must be fed by copies ENQUEUED on s1_ (the qwen35moe Exchange-slot
+  // pattern; direct D2D here read stale peer buffers across layers - the PR-5c-i race).
+  const bool hop = dev1_ != dev0_ && experts_on_first_ < EXPERTS;
+  if (hop) {
+    Exchange& slot = pinned_[l & 1];
+    check(cudaMemcpy(slot.x, h2_, HIDDEN * 4, cudaMemcpyDeviceToHost), "hop x down");
+    check(cudaMemcpy(slot.ids, ids_dev_, ple_k::ROUTER_TOP_K * 4, cudaMemcpyDeviceToHost), "hop ids");
+    check(cudaMemcpy(slot.weights, weights_dev_, ple_k::ROUTER_TOP_K * 4, cudaMemcpyDeviceToHost),
+          "hop weights");
+    check(cudaSetDevice(dev1_), "hop peer device");
+    check(cudaMemcpyAsync(peer_x_, slot.x, HIDDEN * 4, cudaMemcpyHostToDevice, s1_), "hop x up");
+    check(cudaMemcpyAsync(peer_ids_, slot.ids, ple_k::ROUTER_TOP_K * 4, cudaMemcpyHostToDevice, s1_),
+          "hop ids up");
+    check(cudaMemcpyAsync(peer_weights_, slot.weights, ple_k::ROUTER_TOP_K * 4, cudaMemcpyHostToDevice,
+                          s1_), "hop weights up");
+    xattn::FusedMoeArgs a1;
+    a1.layers = static_cast<FusedLayer*>(fused_dev_[1]) + l * EXPERTS;
+    a1.x = peer_x_;
+    a1.ids = peer_ids_;
+    a1.weights = peer_weights_;
+    a1.y = peer_out_;
+    a1.scratch_gate = fscratch_gate_[1];
+    a1.scratch_up = fscratch_up_[1];
+    a1.scratch_down = fscratch_down_[1];
+    check(xattn::fused_moe_apply(a1, s1_), "fused moe peer");
+    check(cudaSetDevice(dev0_), "hop home device");
+  }
+
+  xattn::FusedMoeArgs a0;
+  a0.layers = static_cast<FusedLayer*>(fused_dev_[0]) + l * EXPERTS;
+  a0.x = h2_;
+  a0.ids = ids_dev_;
+  a0.weights = weights_dev_;
+  a0.y = moe_out_;
+  a0.scratch_gate = fscratch_gate_[0];
+  a0.scratch_up = fscratch_up_[0];
+  a0.scratch_down = fscratch_down_[0];
+  check(xattn::fused_moe_apply(a0, nullptr), "fused moe home");
+
+  if (hop) {
+    if (dump_moe) dump_bin("l0_moe_home.bin", moe_out_, HIDDEN * 4);
+    check(cudaStreamSynchronize(s1_), "hop peer sync");
+    Exchange& slot = pinned_[l & 1];
+    check(cudaSetDevice(dev1_), "hop y device");
+    check(cudaMemcpy(slot.y, peer_out_, HIDDEN * 4, cudaMemcpyDeviceToHost), "hop y down");
+    check(cudaSetDevice(dev0_), "hop merge device");
+    check(cudaMemcpyAsync(y_, slot.y, HIDDEN * 4, cudaMemcpyHostToDevice, nullptr), "hop y up");
+    check(xattn::axpy(moe_out_, y_, 1.0f, HIDDEN, nullptr), "merge expert partials");
+    if (dump_moe) dump_bin("l0_moe_merged.bin", moe_out_, HIDDEN * 4);
+  } else if (dump_moe) {
+    dump_bin("l0_moe_home.bin", moe_out_, HIDDEN * 4);
+    dump_bin("l0_moe_merged.bin", moe_out_, HIDDEN * 4);
+  }
+
+  // The shared expert: BF16 dense projections (this export ships no FP8 dense glue).
+  check(dense::gemv_bf16(static_cast<const __nv_bfloat16*>(ptr(p + "shared_expert.gate_proj.weight")),
+                         h2_, shared_h_, SHARED_INTER, HIDDEN, nullptr), "shared gate");
+  check(dense::gemv_bf16(static_cast<const __nv_bfloat16*>(ptr(p + "shared_expert.up_proj.weight")),
+                         h2_, shared_up_, SHARED_INTER, HIDDEN, nullptr), "shared up");
+  silu_mul_kernel<<<4, 256>>>(shared_h_, shared_up_, SHARED_INTER);
+  check(dense::gemv_bf16(static_cast<const __nv_bfloat16*>(ptr(p + "shared_expert.down_proj.weight")),
+                         shared_h_, shared_out_, HIDDEN, SHARED_INTER, nullptr), "shared down");
+  check(dense::gemv_bf16(
+            static_cast<const __nv_bfloat16*>(ptr(p + "shared_expert_gate.weight")), h2_, gate_scalar_,
+            1, HIDDEN, nullptr), "shared gate scalar");
+  float gs = 0.0f;
+  check(cudaMemcpy(&gs, gate_scalar_, 4, cudaMemcpyDeviceToHost), "shared gate read");
+  const float w = 1.0f / (1.0f + std::exp(-gs));
+  check(xattn::axpy(moe_out_, shared_out_, w, HIDDEN, nullptr), "shared merge");
+}
+
+void Decoder::dump_bin(const char* file, const void* buf, std::size_t bytes) {
+  const char* dir = std::getenv("QWEN4_DUMP");
+  if (!dir) return;
+  int dev = -1;
+  cudaGetDevice(&dev);
+  std::fprintf(stderr, "[dump] %s dev=%d tok=%d pos=%d buf=%p\n", file, dev, dump_tok_, dump_pos_, buf);
+  std::vector<float> host(bytes / 4);
+  check(cudaMemcpy(host.data(), buf, bytes, cudaMemcpyDeviceToHost), "dump read");
+  const std::string path = std::string(dir) + "/" + file;
+  if (FILE* fp = std::fopen(path.c_str(), "wb")) {
+    std::fwrite(host.data(), 4, host.size(), fp);
+    std::fclose(fp);
+  }
+}
+
+bool Decoder::step(int token, int pos, int* next_token, std::string* error) {
+  try {
+    if (pos < 0 || pos >= max_pos_) {
+      if (error) *error = "position out of range";
+      return false;
+    }
+    check(cudaSetDevice(dev0_), "step device");
+    // QWEN4_DUMP=<dir>: write the activations of step QWEN4_DUMP_POS (default 0) for the numpy
+    // bisection (ref_layers.py), plus the full logits of that step.
+    static const int dpos = [] {
+      const char* v = std::getenv("QWEN4_DUMP_POS");
+      return v ? std::atoi(v) : 0;
+    }();
+    const bool dumping = pos == dpos && std::getenv("QWEN4_DUMP") != nullptr;
+  dump_step0_ = dumping;
+  dump_pos_ = pos;
+  dump_tok_ = token;
+    embed_to_stack_kernel<<<1, 256>>>(
+        static_cast<const __nv_bfloat16*>(ptr("model.language_model.embed_tokens.weight")) +
+            std::size_t(token) * HIDDEN,
+        s_);
+    for (int l = 0; l < LAYERS; ++l) {
+      if (l == PLE_TENSOR_LAYER && dumping) dump_bin("ple_in.bin", s_, HC_COUNT * HIDDEN * 4);
+      if (l == PLE_TENSOR_LAYER) ple_stage(token);
+      if (l == PLE_TENSOR_LAYER && dumping) dump_bin("ple_out.bin", s_, HC_COUNT * HIDDEN * 4);
+      gr_read(kLayer + std::to_string(l) + ".attn_hyper_connection", true, h_, inject_);
+      if (l == 0 && dumping) dump_bin("l0_attn_in.bin", h_, HIDDEN * 4);
+      if (l == 3 && dumping) dump_bin("l3_attn_in.bin", h_, HIDDEN * 4);
+      if (is_full_layer(l)) full_layer(l, pos); else linear_layer(l);
+      if (l == 3 && dumping) dump_bin("l3_attn_out.bin", y_, HIDDEN * 4);
+      if (l == 0 && dumping) dump_bin("l0_attn_y.bin", y_, HIDDEN * 4);
+      gr_write(y_, inject_);
+      gr_read(kLayer + std::to_string(l) + ".mlp_hyper_connection", true, h2_, inject_);
+      moe(l);
+      if (dumping) {
+        char nm[48];
+        std::snprintf(nm, sizeof nm, "l%02d_router_ids.bin", l);
+        dump_bin(nm, ids_dev_, ple_k::ROUTER_TOP_K * 4);
+        std::snprintf(nm, sizeof nm, "l%02d_router_weights.bin", l);
+        dump_bin(nm, weights_dev_, ple_k::ROUTER_TOP_K * 4);
+      }
+      if (l == 0 && dumping) {
+        dump_bin("l0_mlp_mixed.bin", h2_, HIDDEN * 4);
+        dump_bin("l0_router_ids.bin", ids_dev_, ple_k::ROUTER_TOP_K * 4);
+        dump_bin("l0_router_weights.bin", weights_dev_, ple_k::ROUTER_TOP_K * 4);
+        dump_bin("l0_shared.bin", shared_out_, HIDDEN * 4);
+        dump_bin("l0_moe_out.bin", moe_out_, HIDDEN * 4);
+      }
+      gr_write(moe_out_, inject_);
+      if (l == 0 && dumping) {
+        dump_bin("l0_stack_after.bin", s_, HC_COUNT * HIDDEN * 4);
+      }
+      if (l == 1 && dumping) {
+        dump_bin("l1_stack_after.bin", s_, HC_COUNT * HIDDEN * 4);
+        dump_bin("l1_ple_mixed.bin", h_, HIDDEN * 4);
+      }
+    }
+    gr_read("model.language_model.hyper_connection_mixer", false, h_, nullptr);
+    if (dumping) dump_bin("head_in.bin", h_, HIDDEN * 4);
+    check(dense::gemv_bf16(static_cast<const __nv_bfloat16*>(ptr("lm_head.weight")), h_, logits_dev_,
+                           VOCAB, HIDDEN, nullptr), "lm_head");
+    check(cudaMemcpy(logits_host_.data(), logits_dev_, std::size_t(VOCAB) * 4,
+                     cudaMemcpyDeviceToHost), "logits read");
+    if (dumping) {
+      dump_bin("logits.bin", logits_dev_, std::size_t(VOCAB) * 4);
+      std::vector<int> order(VOCAB);
+      for (int i = 0; i < VOCAB; ++i) order[i] = i;
+      std::partial_sort(order.begin(), order.begin() + 8, order.end(), [&](int a, int b) {
+        return logits_host_[a] > logits_host_[b];
+      });
+      for (int k = 0; k < 8; ++k)
+        std::fprintf(stderr, "[top] %d id=%d logit=%.5f\n", k, order[k], logits_host_[order[k]]);
+    }
+    // The correctness path drains both cards at the step boundary; the graph/verify work replaces
+    // this with the event choreography (PR-5c-ii).
+    check(cudaDeviceSynchronize(), "step drain");
+    const int best =
+        int(std::max_element(logits_host_.begin(), logits_host_.end()) - logits_host_.begin());
+    *next_token = best;
+    check(cudaGetLastError(), "step launch tail");
+    return true;
+  } catch (const std::exception& e) {
+    if (error) *error = e.what();
+    return false;
+  }
+}
+
+}  // namespace oblinfer::arch::qwen4

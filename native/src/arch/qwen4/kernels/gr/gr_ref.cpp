@@ -36,7 +36,8 @@ void gr_read_oracle(const GrReadArgs& args, const GrOracleReading& reading, floa
   const long long hn = hc * n;
   std::vector<double> xn(hn), lo(lr), gate(hn);
 
-  // Per-stream (or, on the rival reading, whole-stack) RMSNorm. gamma is used exactly as stored.
+  // Per-stream (or, on the rival reading, whole-stack) RMSNorm. The stored gamma is the raw delta w;
+  // (1 + w) is applied in fp32 exactly like the reference.
   double inv;
   if (reading.per_stream_norm) {
     for (long long c = 0; c < hc; ++c) {
@@ -44,14 +45,14 @@ void gr_read_oracle(const GrReadArgs& args, const GrOracleReading& reading, floa
       for (long long i = 0; i < n; ++i) sumsq += double(args.R[c * n + i]) * double(args.R[c * n + i]);
       inv = 1.0 / std::sqrt(sumsq / double(n) + double(args.eps));
       for (long long i = 0; i < n; ++i)
-        xn[c * n + i] = double(args.R[c * n + i]) * inv * double(bf16f(args.w_norm[c * n + i]));
+        xn[c * n + i] = double(args.R[c * n + i]) * inv * (1.0 + double(bf16f(args.w_norm[c * n + i])));
     }
   } else {
     double sumsq = 0.0;
     for (long long i = 0; i < hn; ++i) sumsq += double(args.R[i]) * double(args.R[i]);
     inv = 1.0 / std::sqrt(sumsq / double(hn) + double(args.eps));
     for (long long i = 0; i < hn; ++i)
-      xn[i] = double(args.R[i]) * inv * double(bf16f(args.w_norm[i]));
+      xn[i] = double(args.R[i]) * inv * (1.0 + double(bf16f(args.w_norm[i])));
   }
   if (reading.bf16_activations)
     for (long long i = 0; i < hn; ++i) xn[i] = double(round_bf16(float(xn[i])));

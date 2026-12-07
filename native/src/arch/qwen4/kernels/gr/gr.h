@@ -11,7 +11,8 @@
 // kernels are shape-agnostic, the test pins the real geometry as one case).
 //
 //   gr_read  (build_hc_mix, one token):
-//     xn[c]   = per-stream RMSNorm of R[c] (gamma stored as (1 + w) by the converter, used as stored)
+//     xn[c]   = per-stream RMSNorm of R[c] (gamma stored as the RAW delta w; (1 + w) applied in fp32,
+//               matching modeling_qwen4_exp.py:1333 - the checkpoint is the ground truth here)
 //     lo[k]   = silu((xn . w_down[k]) / hc)          - the /hc is INSIDE the silu
 //     gate[i] = sigmoid(lo . w_up[i])                - silu on lo, sigmoid on the gate, not swapped
 //     mixed   = mean over streams of xn[c] * gate[c]  - mean, not sum (a factor of hc apart)
@@ -66,7 +67,7 @@ void gr_workspace_init(const GrShapes& s, void* base, GrWorkspace& out);
 // exactly as stored. w_inject is (hc, hc*n_embd), or null for the final mixer (inject then untouched).
 struct GrReadArgs {
   const float* R = nullptr;                     // [hc*n_embd] fp32
-  const __nv_bfloat16* w_norm = nullptr;        // [hc*n_embd] gamma, stored as (1 + w)
+  const __nv_bfloat16* w_norm = nullptr;        // [hc*n_embd] gamma, the raw delta w; kernel applies 1+w
   const __nv_bfloat16* w_down = nullptr;        // [hc_lr, hc*n_embd]
   const __nv_bfloat16* w_up = nullptr;          // [hc*n_embd, hc_lr]
   const __nv_bfloat16* w_inject = nullptr;      // [hc, hc*n_embd] or null

@@ -260,3 +260,13 @@ if(TARGET qwen4_gr)
   oblinfer_add_test(NAME kernels_qwen4_gr SOURCES test_qwen4_gr.cpp
                   LIBS qwen4_gr CUDA::cudart ORACLE TIMEOUT 300)
 endif()
+
+# Qwen4-35B-A3B PLE host path: FP8 dequant bit-identical against the host reference (device rows,
+# host-mapped rows, subnormal/edge codes), the fused device-side hash + gather bit-identical against
+# ngram_row_ids + dequant (host and device history paths, the eos-clamped h2 included), the gated
+# mixer against the FP64 oracle with the rival bf16-activation switch, and the conv-state fold
+# semantics. The CUDA half skips off sm_120.
+if(TARGET qwen4_ple)
+  oblinfer_add_test(NAME kernels_qwen4_ple SOURCES test_qwen4_ple.cpp
+                  LIBS qwen4_ple qwen4_ple_store CUDA::cudart ORACLE TIMEOUT 300)
+endif()

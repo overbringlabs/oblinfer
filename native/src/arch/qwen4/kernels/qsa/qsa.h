@@ -12,8 +12,9 @@
 //
 // The decode chain of one QSA layer, per token (the prefill indexer is sub-slice 2b and lands with it):
 //
-//   qsa_q_norm_rope  indexer query: per-head RMSNorm over 128 (weight bf16), then partial rotary on the
-//                    leading 64 dims (theta 1e7) at the token's position.
+//   qsa_q_norm_rope  indexer query: per-head RMSNorm over 128 (weight bf16 stores the raw delta w;
+//                    (1 + w) applied in fp32 like the reference), then partial rotary on the leading
+//                    64 dims (theta 1e7) at the token's position.
 //   qsa_score        one warp per complete block b (cells 4b..4b+3): pool the four raw indexer keys
 //                    (fp32 mean, rounded to bf16 like the model's .float().mean().to(bf16)), k_layernorm
 //                    (fp32, rounded to bf16), rotary at the block's FIRST member position 4b (rounded to

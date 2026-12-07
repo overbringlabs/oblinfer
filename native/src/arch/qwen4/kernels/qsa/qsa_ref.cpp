@@ -37,7 +37,7 @@ void qsa_q_norm_rope_cpu(QsaQNormRopeArgs args) {
     for (int d = 0; d < IDX_DIM; ++d) sumsq += double(x[d]) * double(x[d]);
     const double inv = 1.0 / std::sqrt(sumsq / double(IDX_DIM) + double(EPS));
     for (int d = 0; d < IDX_DIM; ++d)
-      x[d] = round_bf16(float(double(x[d]) * inv * double(bf16f(args.q_weight[d]))));
+      x[d] = round_bf16(float(double(x[d]) * inv * (1.0 + double(bf16f(args.q_weight[d])))));
     for (int i = 0; i < IDX_ROT / 2; ++i) {
       const double angle = double(args.pos) * std::pow(double(ROPE_THETA), -2.0 * double(i) / double(IDX_ROT));
       const double c = std::cos(angle), s = std::sin(angle);
@@ -64,7 +64,7 @@ void qsa_score_cpu(QsaScoreArgs args) {
     for (int d = 0; d < IDX_DIM; ++d) sumsq += p[d] * p[d];
     const double inv = 1.0 / std::sqrt(sumsq / double(IDX_DIM) + double(EPS));
     for (int d = 0; d < IDX_DIM; ++d)
-      p[d] = double(round_bf16(float((p[d] * inv) * double(bf16f(args.k_weight[d])))));
+      p[d] = double(round_bf16(float((p[d] * inv) * (1.0 + double(bf16f(args.k_weight[d]))))));
     // Rotary at the block's first member position -> bf16.
     const int pos_blk = b * IDX_R;
     for (int i = 0; i < IDX_ROT / 2; ++i) {

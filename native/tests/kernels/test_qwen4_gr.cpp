@@ -82,7 +82,7 @@ struct Fixture {
 };
 
 // Fan-in-scaled random weights so the gate stays in its responsive range (unit-variance weights would
-// saturate sigmoid to 0/1 and hide structural errors); gamma around 1 like a trained (1 + w).
+// saturate sigmoid to 0/1 and hide structural errors); gamma stored as raw w around 0, like the export.
 Fixture make_fixture(unsigned seed, long long n_embd, long long hc, long long hc_lr) {
   Fixture f;
   f.s = {n_embd, hc, hc_lr};
@@ -96,7 +96,7 @@ Fixture make_fixture(unsigned seed, long long n_embd, long long hc, long long hc
   f.w_inject.resize(size_t(hc) * size_t(hn));
   for (auto& v : f.R) v = float(rng.normal());
   for (auto& v : f.block_out) v = float(rng.normal());
-  for (auto& v : f.w_norm) v = float_to_bf16(float(1.0 + 0.1 * rng.normal()));
+  for (auto& v : f.w_norm) v = float_to_bf16(float(0.1 * rng.normal()));  // raw w; kernel adds the one
   for (auto& v : f.w_down) v = float_to_bf16(float(rng.normal() / std::sqrt(double(hn))));
   for (auto& v : f.w_up) v = float_to_bf16(float(rng.normal() / std::sqrt(double(hc_lr))));
   for (auto& v : f.w_inject) v = float_to_bf16(float(rng.normal() / std::sqrt(double(hn))));
@@ -347,7 +347,7 @@ int main() {
     f.s = s;
     f.R.assign(size_t(hn), 1.0f);
     f.block_out.assign(size_t(8), 0.0f);
-    f.w_norm.assign(size_t(hn), float_to_bf16(1.0f));  // gamma stored verbatim (converter stores 1+w, w=0)
+    f.w_norm.assign(size_t(hn), float_to_bf16(0.0f));  // w=0: gamma is exactly one (1 + w), xn = rmsnorm
     f.w_down.assign(size_t(2) * size_t(hn), float_to_bf16(0.0f));
     for (int k = 0; k < 2; ++k) f.w_down[size_t(k) * size_t(hn) + k] = float_to_bf16(8.0f);
     f.w_up.assign(size_t(hn) * 2, float_to_bf16(0.0f));

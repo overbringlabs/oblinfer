@@ -45,7 +45,7 @@ __global__ __launch_bounds__(IDX_DIM) void qsa_q_norm_rope_kernel(QsaQNormRopeAr
     inv = rsqrtf(total / float(IDX_DIM) + EPS);
   }
   __syncthreads();
-  x[d] = round_bf16(v * inv * bf16f(args.q_weight[d]));
+  x[d] = round_bf16(v * inv * (1.0f + bf16f(args.q_weight[d])));
   __syncthreads();
   if (d < IDX_ROT / 2) {
     const float x0 = x[d], x1 = x[d + IDX_ROT / 2];
@@ -85,7 +85,7 @@ __global__ __launch_bounds__(256) void qsa_score_kernel(QsaScoreArgs args) {
   const float inv = rsqrtf(sumsq / float(IDX_DIM) + EPS);
   float n[4];
 #pragma unroll
-  for (int j = 0; j < 4; ++j) n[j] = round_bf16((p[j] * inv) * bf16f(args.k_weight[d0 + j]));
+  for (int j = 0; j < 4; ++j) n[j] = round_bf16((p[j] * inv) * (1.0f + bf16f(args.k_weight[d0 + j])));
 
   // Partial rotary at the block's first member position. The 16 lanes owning dims 0..63 rotate; the
   // partner is eight lanes away (pair i lives at dims i and i + IDX_ROT/2). The shuffle runs on every

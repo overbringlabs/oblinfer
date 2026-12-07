@@ -1,0 +1,111 @@
+---
+id: P-20261207-01
+date: 2026-12-07
+status: active
+areas: [qwen4, serving, gpu]
+question: How does T-20261205-01 slice 5 land — the arch/qwen4 model layer + gates serving the RadixArk
+  NVFP4 checkpoint at 262144 on both 2×16 GB topologies?
+---
+
+# qwen4 slice 5: model layer + gates, PR by PR
+
+Isaak 2026-12-07: "go ahead with slice 5 — the checkpoint is on both supra and turbo. You have to make
+sure that it works with both machine's topologies" + "do not reinvent the wheel — qwengine and QEngine
+already have work we can re-use" + DFlash2 checkpoints on both hosts (T-20261206-01 unblocked, still
+post-slice).
+
+## Method (what "reuse" means concretely)
+
+- The model layer derives from `arch/qwen35moe/model/` (placement 606, uploader 855, generator 854,
+  collective 923, mtp 1573, decoder 10506 lines). Copy-adapt per pack convention; the deltas are the
+  qwen4 architecture itself (GR, QSA, PLE, packed-BF16 MTP experts, no per-layer norms).
+- R-20261206-01 is the external map (grep-verified). Scout subagents on this task hallucinated their
+  file maps (fabricated namespaces/line numbers) — external facts come from the review + direct reads
+  of /tmp/qwengine, nothing from the scout transcripts.
+- Checkpoint facts verified live on turbo 2026-12-07 (11 files, 46.86 GB, config == model_data.h):
+  - Dense glue ALL BF16 (no FP8 dense): q_proj [8192,2048] (gate = second 4096 rows), k/v [512,2048],
+    o_proj [2048,4096], q/k_norm [256]; indexer `self_attn.indexer.{index_qk_proj [640,2048],
+    q_layernorm [128], k_layernorm [128]}` on the 10 full layers + mtp.layers.0.
+  - GDN exactly the qwen35moe naming: `linear_attn.{in_proj_qkv,in_proj_a,in_proj_b,in_proj_z,conv1d,
+    A_log,dt_bias,norm,out_proj}`.
+  - GR per layer ×2 sides: `{attn,mlp}_hyper_connection.{input_mix_weight_up [8192,256],
+    input_mix_weight_down [256,8192], block_inject_weight [4,8192], hc_norm [8192]}` — all layers +
+    MTP; final combine = `model.language_model.hyper_connection_mixer` (+ `mtp.hyper_connection_mixer`);
+    NO input/post_attention norms, NO final norm (classifier already rejects them).
+  - Routed experts: per-expert NVFP4 U8 packed + F8_E4M3 block scales + scale_2/input_scale F32
+    scalars — same dialect as qwen35moe's NVIDIA export. Shared expert + router BF16.
+  - PLE under layers.1: `ple.{key_proj [8192,2048], value_proj [2048,2048], norm_{key,query,conv}
+    [8192], conv1d [8192,1,4], ple_embedding.{layer_multipliers I64[3], ngram_heads_vocab_sizes
+    I64[16], ngram_heads_offsets I64[16], weight_scale F32, shard_0..127 F8_E4M3 [1250028,128]}}`.
+    V is SHARED across the 4 streams (reference `modeling_qwen4_exp.py:1194` + qwengine agree);
+    norm_* carry the (1+w) fold at load time.
+  - MTP: fc_embedding/fc_hidden [2048,2048], pre_fc_norm_embedding [2048], pre_fc_norm_hidden [8192],
+    packed BF16 experts `mtp.layers.0.mlp.experts.{gate_up_proj [256,1024,2048], down_proj
+    [256,2048,512]}`, full-attn layer + indexer, GR mixers.
+  - embed_tokens/lm_head BF16 [248320,2048]; vision 333 tensors (catch-all, not loaded for text).
+
+## Topology matrix (what must work on both hosts)
+
+| | supra | turbo |
+|---|---|---|
+| cards | 2× 5070 Ti 16 GB (896 GB/s each) | 2× 5060 Ti 16 GB (448 GB/s each) |
+| link | Gen5 x8/x8 symmetric | Gen4 x8 + x4 asymmetric |
+| RAM | 16 GB DDR5 → PLE stays NVMe-mmap, prewarm gated OFF (MemAvailable < table+8 GiB), gather faults pages | 64 GB DDR4 → PLE host-resident, prewarm ON |
+| EP split | bandwidth-symmetric ideal 128/128; the fit clamp binds -> 70/186 (span 0 holds model+dense) | same mechanism -> 71/185; PR-5e tunes the profile toward balance |
+| gate | 7/7 green 2026-12-07 incl. real-checkpoint upload: 18.9 s NVMe, PLE mmap fault-in on 12 GiB RAM, prewarm gated off — cards idle per operator's both-topology instruction | 7/7 green 2026-12-07 incl. real-checkpoint upload: 9.5 s warm |
+
+## PRs
+
+- **PR-5a placement** (host, today): `model/placement.{h,cpp}` copy-adapted from qwen35moe —
+  single dialect (no Dialect field); `Role::Ple` tensors are HOST, excluded from the arena, validated
+  (128 shards, equal [rows,128], meta dtypes) and reported (`ple_rows`, `ple_bytes`) for the loader +
+  capacity; GR/indexer/MTP slots ride the dense-area rules; EP + TP modes + `plan_expert_split` kept.
+  Gate `model_qwen4_placement`: synthetic inventory from the live name patterns above — arena
+  arithmetic, PLE exclusion + refusals, split clamp symmetric/asymmetric, include_mtp drop.
+- **PR-5b loader/uploader** LANDED 2026-12-07: `model/{capacity,collective,uploader}.{h,cpp,cu}` —
+  qwen35moe's loading layer ported (EP default, PLE host tensors skipped by the plan and opened as a
+  PleStore after upload, the arena keeping the SafetensorsModel alive for the store's mmaps; the
+  uploader's `placed` table is the typed registry — no separate model_data.cpp). Gate
+  `model_qwen4_upload` (the pack todo's `load` gate, named after qwen35moe's upload-gate precedent):
+  ring checks without checkpoint + real-checkpoint load with byte-comparisons, green on turbo.
+  Findings: the fit clamp binds — span 0 holds model+dense areas (~7.3 GB), experts get 6.1 GiB ->
+  71/185, not the bandwidth halves; PR-5e tunes (K8V4, cache band ratio toward span 1, embed/head
+  placement). `ExchangeRing::post_sum` doubles per lockstep round (both cards publish their
+  accumulator) — the gate asserts 2^6(a+b) after 7 rounds. Load: 123,802 placed tensors, 25.49 GB
+  arenas, 9.5 s warm.
+- **PR-5c-i decoder (eager step)** LANDED 2026-12-07: `model/decoder.{h,cu}` + `model_qwen4_decoder`
+  (determinism: 3 passes bit-identical on supra; hop race found + fixed via pinned bounce,
+  L-20261207-02). BF16 contiguous caches cap depth at the gate's 65536; q8_0 cache + banded path
+  come with PR-5e. `tools/qwen4/anchor_llama.sh` + QWEN4_ANCHOR mode ready; anchor banking needs
+  turbo's cards.
+- **PR-5c-ii decoder (speed)**: verify width (step_batch), chunked prefill, decode graph, event
+  choreography replacing the step drain, q8_0/q4_0 KV bands for the QSA caches.
+- **Anchor engine decision (2026-12-07)**: llama.cpp is OUT as the qwen4 anchor source - it has no
+  safetensors loader (GGUF only), and the GGUF repos on the hosts are LFS pointers / UD-Q4_K_XL
+  lossy requants, not the RadixArk codes. BASALT is the anchor: `convert.py --checkpoint` keeps the
+  NVFP4 expert codes and scales bit for bit (dense -> Q8_0, PLE -> q8_0 re-rounding), `generate
+  --tokens-file --temperature 0 --spec 0` prints `T <id>` per token, and its 16 GB-card mode needs
+  ~17.5 GiB page-locked RAM (turbo only; supra's 16 GB total cannot host the expert tier). The gate
+  therefore uses the lfm3 first-divergence convention (>= 8 ids agreement + rank/margin triage),
+  not 24/24 exactness. Harness: tools/qwen4/anchor_basalt.sh.
+- **PR-5d MTP/spec**: mtp.cu copy-adapt (packed BF16 experts, QSA layer, its own GR pair +
+  pre_fc_norms); `model_qwen4_spec_depth` gate. Input formula RESOLVED 2026-12-07 (vLLM
+  qwen4_exp/mtp.py via qwengine kernels/mtp/mtp.h): X_pre_mixer = the trunk stack after layer 39's
+  mlp write; h = fc_hidden @ (per-T*4-row rms over the flattened [4x2048] stack with
+  pre_fc_norm_hidden (1+w), then bf16); e = fc_embedding @ rmsnorm(embed(tok_{t+1}),
+  pre_fc_norm_embedding); X_mtp[t][s] = fp32(bf16(h[t][s] + e[t])); the MTP layer then runs its own
+  attn_gr -> QSA -> mlp_gr -> packed-BF16-MoE chain, its final hyper_connection_mixer (read-only)
+  -> lm_head rows (draft vocab: all 248320 until a draft-vocab section is banked). Norm width is
+  8192 for qwen4 (their 10240 is the 2560-wide Flash-Next).
+- **PR-5e acceptance**: `prefill_quality` PPL/KL + top-1 agreement band (88-92 % vs BF16 per
+  R-20261206-01 §3.9); serve 262144 K8V8/K4V4 on turbo, then supra (operator go), PLE never in VRAM,
+  tok/s at 250k vs the ≥100-120 bar.
+
+Deltas that block reuse (decoder.cu specifics): attention call sites (QSA kernels vs
+decode_attn/prefill_flash — the QSA kernels exist but the paged-KV cache plumbing + indexer cache are
+new), residual flow (norms → GR build/combine around every sublayer), embedding stage (+PLE
+injection at layer 2), and the MTP layer runs QSA too. GDN kernels, MoE router/top-8 + expert GEMV
+planes, KV bands, capacity ladder, collective, decode graph: reuse as-is (namespaced copy).
+
+Amend this file while implementing; each PR lands code + gate + ledger entry, committed on turbo
+(the qwen4 series lives there, 9 ahead of origin).

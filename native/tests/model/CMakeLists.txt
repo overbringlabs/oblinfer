@@ -6,6 +6,41 @@ oblinfer_add_test(NAME model_nemotron_h_spec_round SOURCES test_nemotron_h_spec_
 oblinfer_add_test(NAME model_qwen35moe_names SOURCES test_qwen35moe_names.cpp LIBS qwen35moe_names TIMEOUT 120)
 # RadixArk Qwen4 NVFP4: one exporter; typed keys cover GR, the QSA indexer, PLE shards and packed MTP experts (host only)
 oblinfer_add_test(NAME model_qwen4_names SOURCES test_qwen4_names.cpp LIBS qwen4_names TIMEOUT 120)
+# the PLE row store against a synthetic two-file checkpoint: parse, cross-file gather against an
+# independent transformers-formula hash, read_shard, prewarm, and the loader's refusals (host only)
+oblinfer_add_test(NAME model_qwen4_ple_store SOURCES test_qwen4_ple_store.cpp
+                  LIBS qwen4_ple_store TIMEOUT 120)
+# the placement planner against a synthetic live-shape inventory: EP arena arithmetic, the host PLE block
+# validated + excluded, packed MTP experts, refusals, the expert-split halves, the TP layouts (host only)
+oblinfer_add_test(NAME model_qwen4_placement SOURCES test_qwen4_placement.cpp
+                  LIBS qwen4_placement qwen4_names TIMEOUT 120)
+# the two-card collective on this pack's shapes (no checkpoint) + the real RadixArk load through the
+# uploader with byte-comparisons against the files and the host PLE proof (QWEN4_SNAPSHOT; skip-loud else)
+if(TARGET qwen4_uploader)
+  oblinfer_add_test(NAME model_qwen4_upload SOURCES test_qwen4_upload.cpp
+                    LIBS qwen4_uploader qwen4_collective qwen4_ple_store qwen4_placement qwen4_names
+                         qwen4_capacity oblinfer_core CUDA::cudart GPU MODEL TIMEOUT 2400)
+endif()
+# the eager decode step against the real checkpoint: init resolution, 24-token greedy run, finite
+# non-degenerate logits, determinism across two passes (QWEN4_SNAPSHOT + two sm_120 cards; skip else)
+if(TARGET qwen4_decoder)
+  oblinfer_add_test(NAME model_qwen4_decoder SOURCES test_qwen4_decoder.cpp
+                    LIBS qwen4_decoder qwen4_moe qwen4_ple_store qwen4_qsa qwen4_gr qwen4_ple qwen4_uploader
+                         qwen4_placement qwen4_names qwen4_capacity qwen4_collective
+                         qwen35moe_attn qwen35moe_moe oblinfer_kernels_gdn
+                         oblinfer_kernels_dense_ops oblinfer_kernels_quant oblinfer_core
+                         CUDA::cudart GPU MODEL TIMEOUT 3600)
+endif()
+# the MTP drafter at depth: prefill + self-fed draft chain scored against the trunk's greedy continuation
+# (QWEN4_SNAPSHOT + two sm_120 cards; skip else)
+if(TARGET qwen4_mtp)
+  oblinfer_add_test(NAME model_qwen4_spec_depth SOURCES test_qwen4_spec_depth.cpp
+                    LIBS qwen4_mtp qwen4_decoder qwen4_moe qwen4_ple_store qwen4_qsa qwen4_gr qwen4_ple
+                         qwen4_uploader qwen4_placement qwen4_names qwen4_capacity qwen4_collective
+                         qwen35moe_attn qwen35moe_moe qwen35moe_mtp_kernels oblinfer_kernels_gdn
+                         oblinfer_kernels_dense_ops oblinfer_kernels_quant oblinfer_core
+                         CUDA::cudart GPU MODEL TIMEOUT 3600)
+endif()
 # dense slots and packed expert blocks from both export dialects (host only)
 oblinfer_add_test(NAME model_qwen35moe_placement SOURCES test_qwen35moe_placement.cpp
                 LIBS qwen35moe_placement qwen35moe_names TIMEOUT 120)
