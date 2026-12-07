@@ -11,8 +11,10 @@ landed:  PR-2a staged bf16 rounds default-OFF + PR-0 skew probe (commit bca4d4c)
          the deep-prefill deadlock (~1/26) and rows flips (~2/26) traced to ONE shared arrived counter
          across publish+release in the fused poked rounds; split arrived_pub/arrived_rel (qwen38's
          shipped form). Gate bitwise-identical, 20/20 hunt clean, ctest battery in flight.
-next:    re-probe the ~50 ms round wait post-fix (one CHUNK_PROF+SPIN run); then the PR-2b funding
-         call stands unchanged (ceiling +17% pp; A-window caps 8-13%).
+next:    PR-2b funding call is Isaak's (map P-20261207-03 has the full evidence: ceiling +17% pp,
+         A-window caps 8-13%, protocol prerequisite now actually correct). Optional S-step first:
+         sub-stage marks to name the cause of card0's ~0.6 ms/layer work excess (rebalance would
+         stack on top of the schedule).
 gpu-window: none held after the ctest battery. turbo ob-mm tree = this checkout's files, built.
 aware:   qwen4 collective.h carries the SAME vulnerable counter form — note filed in the map for
          qwen4-slice5-engine/qwen4-mtp; their files, not mine. qwen4-mtp LIVE on qwen4 tg.

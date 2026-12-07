@@ -58,10 +58,12 @@ Consequences for PR-2b:
 ## PR-0b VERDICT: the hunt found a PROTOCOL BUG, not placement — fixed (split arrived counters)
 
 Per-card stage event marks (`[tp-chunk] ms/blocks c0/c1`) show the stage WALLS are EQUAL
-(mixer 283.5/284.2, moe 127.2/127.1, glue 1.5/1.5) - there is no stage-level placement asymmetry.
-The spin is produced inside the round protocol itself. Deep-prefill runs deadlocked ~1/26 with a
-distinct signature (card0 idle, card1 spinning in wait_peer, host spinning in the final sync);
-the rows-gate near-tie flips (~2/26) are the same race's silent-corruption variant.
+(mixer 283.5/284.2, moe 127.2/127.1, glue 1.5/1.5) - but that is a SYNC ARTIFACT: the closing
+round rendezvouses the interval ends, so equal walls are structurally forced and carry no
+information about the work split. The spin decomposition stands: card0's mixer WORK is ~0.6 ms
+and its moe work ~0.6 ms longer per layer than card1's. Deep-prefill runs additionally deadlocked
+~1/26 with a distinct signature (card0 idle, card1 spinning in wait_peer, host spinning in the
+final sync); the rows-gate near-tie flips (~2/26) are the same race's silent-corruption variant.
 
 Root cause: the fused poked rounds count the publish and release phases into ONE shared `arrived`
 counter. With inter-card start skew, a fast block's release increment can steal the publish branch's
@@ -77,6 +79,13 @@ Protocol-only: gate margins bitwise-identical (2.7e-07/5.3e-02/7.9e-02), 20/20 h
 Open: whether the ~50 ms/block wait survives the fix unchanged (re-probe below), and whether the
 0.6 ms/round start skew is block-scheduled rather than stage-placed. PR-2b's design question is
 untouched; its prerequisite (a correct ring) is now actually correct.
+
+RE-PROBE POST-FIX (measured): the wait profile is UNCHANGED (mixer-y 1.9/25.5, moe-out 1.9/23.8
+vs pre-fix 1.9/25.9/2.0/23.8) - the protocol bug was real but was NOT the skew's source. The
+~50 ms/block one-sided wait stands; PR-2b's ceiling (+17% pp, A-window caps 8-13%) holds. The
+cause of card0's ~0.6 ms/layer longer WORK in both stages is still open: stage-level marks are
+blind to it (the round syncs the ends); localizing it needs SUB-STAGE marks inside the mixer
+(GDN: conv / recurrence / gated-norm / o_proj; attn: qkv / flash / o_proj) on both streams.
 
 NOTE for qwen4-slice5-engine: qwen4/model/collective.h was ported from the VULNERABLE qwen35moe
 form (shared `s.arrived`, :189/:214) - same latent deadlock; split the counters before slice-5

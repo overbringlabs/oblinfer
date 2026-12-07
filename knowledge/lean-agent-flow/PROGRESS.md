@@ -20,13 +20,15 @@ get here".
   capture is refused → child-graph splice; a batched GR/QSA/PLE/MoE kernel surface), for a focused session.
   NOTE: the reconciled qwen4 trunk status (GREEN + PR-5d MTP) lives on branch `qwen4-on-lancer`; main's
   PROGRESS/TODO still show the pre-reconciliation slice-5 entry until main fast-forwards onto that branch.
-- `qwen35moe` **chunk pipeline: PR-0b CLOSED by a ring protocol fix, not by rebalancing** (agent
+- `qwen35moe` **chunk pipeline: PR-0b CLOSED by a ring protocol fix; the skew survives, unfixed** (agent
   qwen35moe-chunkpipe, P-20261207-03). The fused poked rounds shared ONE arrived counter for publish
   and release; with inter-card skew the release branch can steal the publish firing - fill never
   posted: ~1/26 deep runs deadlocked (card0 idle, card1 spinning), ~2/26 rows flips (slot
   overwritten before read). Split into arrived_pub/arrived_rel (qwen38's form, the copy had drifted);
-  gate bitwise-identical, 20/20 hunt clean. Open: re-probe the ~50 ms wait post-fix, then the PR-2b
-  funding call stands (ceiling +17% pp, A-window caps it at 8-13%).
+  gate bitwise-identical, 20/20 hunt clean. Post-fix re-probe: the ~50 ms wait UNCHANGED - the equal
+  stage walls were a sync artifact (rounds rendezvous the ends); card0's WORK is genuinely ~0.6 ms
+  longer per layer in both stages, cause open (needs sub-stage marks). PR-2b funding call stands
+  (ceiling +17% pp, A-window caps it at 8-13%).
 - `qwen4` **slice 5 anchor live; bug #1 (router) fixed; engine still red** (agent qwen4-slice5-engine,
   2026-12-07). Anchor engine: llama.cpp is OUT (no safetensors loader; the GGUF repos are LFS pointers
   or lossy UD-Q4_K_XL requants) - BASALT converts the RadixArk checkpoint bit-exactly for the experts
@@ -269,12 +271,15 @@ get here".
   Decode is now 20x off its memory floor (1.05 GB of weights per token over 1.79 TB/s = 0.58 ms). The remaining
   gap is launch and sync latency: ~644 launches per token and 23 host `cudaStreamSynchronize` calls to read the
   router ids. N2 (device-side dispatch + grouped expert GEMM) is the biggest lever and is not started.
-- 2026-12-07: `qwen35moe` **PR-0b closes with a RING PROTOCOL BUG fixed, not a rebalance — the deep-run
-  deadlock and the rows-gate flips were one race** (agent qwen35moe-chunkpipe, P-20261207-03). Per-card
-  stage marks showed the walls EQUAL (mixer 283.5/284.2, moe 127.2/127.1) — no placement asymmetry; the
-  spin probe's "card0 lags 0.6 ms/round" was block-level, not stage-level. Hunting the ~1/26 deep-prefill
-  deadlock (signature: card0 stream empty at 180 MHz, card1 spinning in wait_peer at 33 W/2850 MHz, host
-  spinning in the final sync) with a 15x-run gcore+flags harness found it: the fused poked rounds count
+- 2026-12-07: `qwen35moe` **PR-0b closes with a RING PROTOCOL BUG fixed — the deep-run
+  deadlock and the rows-gate flips were one race; the skew itself survives, unfixed** (agent
+  qwen35moe-chunkpipe, P-20261207-03). Per-card stage marks showed EQUAL walls — read as "no
+  placement asymmetry", then CORRECTED: the closing round rendezvouses the interval ends, so equal
+  walls are a sync artifact and blind to the work split; the spin decomposition (card0's WORK ~0.6
+  ms/layer longer in both stages) stands and the post-fix re-probe confirms the ~50 ms wait is
+  unchanged. Hunting the ~1/26 deep-prefill deadlock (signature: card0 stream empty at 180 MHz, card1
+  spinning in wait_peer at 33 W/2850 MHz, host spinning in the final sync) with a 15x-run gcore+flags
+  harness found the real bug: the fused poked rounds count
   publish and release into ONE shared `arrived` counter, so a fast block's release increment can steal the
   publish branch's `done == gridDim.x` firing — the fill is never posted. At a phase end: permanent
   deadlock (the lost count equals what the peer reads as `have`); mid-stream: the slot is overwritten
@@ -284,8 +289,9 @@ get here".
   first cache-block gate PASS, 20/20 hunt runs clean vs 2 hangs + 1 flip pre-fix. NOTE filed in the map for
   qwen4-slice5-engine: qwen4/model/collective.h carries the vulnerable shared-counter form. Method notes:
   cuda-gdb attach saw "No CUDA contexts" (driver-spin attach blind) — host-pinned FLAGS + gcore was the
-  working forensic channel; the QWEN35MOE_TP_FLAGS env print costs zero timing. PR-2b's design question
-  stands; its prerequisite (a correct ring) is now actually correct. Re-probe of the wait post-fix pending.
+  working forensic channel; the QWEN35MOE_TP_FLAGS env print costs zero timing. Lesson candidate: an
+  interval that ENDS at a rendezvous cannot attribute work asymmetry from its wall length — mark the
+  sub-stages or subtract the measured wait. PR-2b's funding call stands (ceiling +17% pp, caps 8-13%).
 
 - 2026-12-07: `qwen35moe` **PR-2a lands default-OFF (measured negative standalone) and the PR-0 skew
   probe answers: the round wait is ~50 ms/block and 90% ONE-SIDED** (agent qwen35moe-chunkpipe,
