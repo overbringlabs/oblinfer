@@ -132,20 +132,21 @@ mirror pattern of unequal PCIe paths. Cause, measured: `nvidia-smi pcie.link.wid
 critical path is card0's pack, and card1's SM sits idle behind it. Reproduced identical on an
 idle machine and with a foreign llama-swap seat loading (pack 27.77/27.91).
 
-Consequences for PR-2b:
-1. The prize is REAL but the rebalance/schedule framing shifts: no schedule change makes card0's
-   4 MB leave over a x4 link faster. The schedule's job is to overlap card0's slow wire with the
-   NEXT stage's compute on BOTH cards (the staged copy-engine path), not to chase a phantom skew.
-2. A physical fix may capture much of the 50 ms for free: GPU0's slot trains x4 (reseat, BIOS
-   bifurcation, or move the card to the x8 slot - the x16-capable cards say width.max 16). Role
-   swapping spans is USELESS: both cards write equal 4 MB fills and read equal 4 MB back, so the
-   slow link is the critical path whichever way the roles go. Operator question for the hardware;
-   verify with the same probe.
+Consequences for PR-2b (RE-MOTIVATED by D-20261207-03 - this is a PRODUCT FEATURE, not a
+workaround: consumer AM4 boards essentially never bifurcate x8/x8, so the turbo class IS the
+mainstream dual-GPU topology; supra's symmetric Gen5 x8/x8 is the other required class):
+1. The schedule's job is to overlap card0's slow wire with the NEXT stage's compute on BOTH cards
+   (the staged copy-engine path). On the asymmetric class it captures the ~50 ms; on the symmetric
+   class the wait is already small and the schedule must not REGRESS it - both hosts gate.
+2. There is no physical fix to wait for: identical cards per box, swapping is moot, the topology
+   is the machine (Isaak, 2026-12-07).
 3. Wire budget per round-pair: writes 4 MB over x4 (~8 GB/s) = 0.5 ms; the measured 0.70 includes
    the write-through + fence + flag RTT. Reads of the peer fill: card1 reads card0's fill over
    ITS x8 link from host RAM - fast; card0 reads card1's fill over x4 - slow (21.4 vs 38.2-25.5).
    Staging the READS through the copy engine with larger, async transfers is where the staged
    path (PR-2a, kept compiled) finally pays.
+4. VERIFY FIRST: the same phase probe on supra (symmetric expectation: pack ~equal, wait small).
+   If supra shows asymmetry, the x8/x8 bifurcation claim on that board gets re-checked.
 
 ## The constraint that shapes the design
 
