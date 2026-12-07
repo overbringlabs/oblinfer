@@ -9409,6 +9409,11 @@ void Decoder::ensure_tp_batch() {
     tp_moe_ev_.resize(std::size_t(kTpMoeStages + 1) * LAYERS);
     tp_moe_stage_.resize(tp_moe_ev_.size());
     for (cudaEvent_t& ev : tp_moe_ev_) check(cudaEventCreate(&ev), "tp moe prof event");
+    // PR-0b: card 1's marks, created under its own context.
+    tp_moe_ev1_.resize(tp_moe_ev_.size());
+    check(cudaSetDevice(dev1_), "tp moe prof event device");
+    for (cudaEvent_t& ev : tp_moe_ev1_) check(cudaEventCreate(&ev), "tp moe prof event 1");
+    check(cudaSetDevice(dev0_), "tp moe prof event device restore");
   }
   tp_batch_ready_ = true;
 }
@@ -9483,6 +9488,11 @@ void Decoder::tp_moe_prof_mark(int stage) {
   if (tp_moe_marks_ >= static_cast<int>(tp_moe_ev_.size())) return;
   check(cudaSetDevice(dev0_), "tp moe prof device");
   check(cudaEventRecord(tp_moe_ev_[std::size_t(tp_moe_marks_)], s_), "tp moe prof record");
+  if (!tp_moe_ev1_.empty()) {
+    check(cudaSetDevice(dev1_), "tp moe prof record device 1");
+    check(cudaEventRecord(tp_moe_ev1_[std::size_t(tp_moe_marks_)], s1_), "tp moe prof record 1");
+    check(cudaSetDevice(dev0_), "tp moe prof record restore");
+  }
   tp_moe_stage_[std::size_t(tp_moe_marks_++)] = stage;
 }
 
@@ -9539,7 +9549,24 @@ void Decoder::chunk_prof_flush() {
     if (from > 2) continue;  // the batch path's stage codes never reach here; a mixed ring is not ours
     acc[from] += double(ms);  // 0 -> mixer, 1 -> moe, 2 -> glue (the interval ending at the next 0)
   }
-  std::fprintf(stderr, "[tp-chunk] ms/blocks: mixer=%.2f moe=%.2f glue=%.2f\n", acc[0], acc[1], acc[2]);
+  // PR-0b: card 1's wall for the same intervals. The stage where acc[card0] > acc[card1] by ~0.6 ms/layer
+  // is where the skew the spin probe measured (card1 waits ~50 ms/block) is produced.
+  double acc1[3] = {0.0, 0.0, 0.0};
+  if (!tp_moe_ev1_.empty()) {
+    check(cudaSetDevice(dev1_), "chunk prof device 1");
+    check(cudaEventSynchronize(tp_moe_ev1_[std::size_t(tp_moe_marks_ - 1)]), "chunk prof sync 1");
+    for (int j = 1; j < tp_moe_marks_; ++j) {
+      float ms = 0.0f;
+      check(cudaEventElapsedTime(&ms, tp_moe_ev1_[std::size_t(j - 1)], tp_moe_ev1_[std::size_t(j)]),
+            "chunk prof elapsed 1");
+      const int from = tp_moe_stage_[std::size_t(j - 1)];
+      if (from > 2) continue;
+      acc1[from] += double(ms);
+    }
+    check(cudaSetDevice(dev0_), "chunk prof device restore");
+  }
+  std::fprintf(stderr, "[tp-chunk] ms/blocks c0/c1: mixer=%.2f/%.2f moe=%.2f/%.2f glue=%.2f/%.2f\n",
+               acc[0], acc1[0], acc[1], acc1[1], acc[2], acc1[2]);
   // QWEN35MOE_TP_SPIN=1 (PR-2b PR-0): the peer-wait cycles the poked bf16 rounds accumulated per card, in
   // ms. The bf16 form is chunk-only (decode rounds are f32), so bucket 0 is exactly the round-wait share of
   // the 103.6 ms the NOCOLL probe attributed to rounds: wait -> overlapable by a two-stream schedule,

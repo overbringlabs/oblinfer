@@ -156,7 +156,11 @@ class TwoCardSum {
 
 // The two counters of one direction and slot, and the two slot views, as a kernel sees them. `own`, `peer`,
 // `posted`, `taken` and the two `peer_*` pointers are device views of mapped host memory and are valid on both
-// cards; `arrived` is device memory on the current card.
+// cards; `arrived_pub`/`arrived_rel` are device memory on the current card, and are SEPARATE counters:
+// a fused kernel publishes and releases in one launch, and if a fast block's release increment lands
+// before a slow block's publish increment, a shared counter lets the release branch steal the publish's
+// `done == gridDim.x` firing - the fill is never posted and both cards spin (measured: ~1/26 deep-prefill
+// runs deadlocked with exactly this flag state). Two counters make each phase count only its own blocks.
 struct ExchangeSlot {
   float* own = nullptr;                     // this card's block of its direction's ring
   const float* peer = nullptr;              // the peer's block of its direction's ring
@@ -164,7 +168,8 @@ struct ExchangeSlot {
   volatile unsigned int* taken = nullptr;   // fills read on this card's direction (written by the peer)
   volatile unsigned int* peer_posted = nullptr;  // fills published on the peer's direction
   volatile unsigned int* peer_taken = nullptr;   // fills this card has read of the peer's direction
-  unsigned int* arrived = nullptr;               // per-launch block counter for this slot on this card
+  unsigned int* arrived_pub = nullptr;             // per-launch block counter, publish phase
+  unsigned int* arrived_rel = nullptr;             // per-launch block counter, release phase
 };
 
 #if defined(__CUDACC__)
@@ -186,9 +191,9 @@ __device__ __forceinline__ void exchange_publish(const ExchangeSlot& s) {
   __threadfence_system();
   __syncthreads();
   if (threadIdx.x == 0) {
-    const unsigned int done = atomicAdd(s.arrived, 1u) + 1u;
+    const unsigned int done = atomicAdd(s.arrived_pub, 1u) + 1u;
     if (done == gridDim.x) {
-      *s.arrived = 0u;
+      *s.arrived_pub = 0u;
       __threadfence_system();
       *s.posted = *s.posted + 1u;
     }
@@ -211,9 +216,9 @@ __device__ __forceinline__ void exchange_release_peer(const ExchangeSlot& s) {
   __threadfence_system();
   __syncthreads();
   if (threadIdx.x == 0) {
-    const unsigned int done = atomicAdd(s.arrived, 1u) + 1u;
+    const unsigned int done = atomicAdd(s.arrived_rel, 1u) + 1u;
     if (done == gridDim.x) {
-      *s.arrived = 0u;
+      *s.arrived_rel = 0u;
       __threadfence_system();
       *s.peer_taken = *s.peer_posted;
     }

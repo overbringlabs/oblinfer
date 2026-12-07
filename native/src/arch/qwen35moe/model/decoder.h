@@ -1200,6 +1200,7 @@ class Decoder {
   // nullptr unless the env is set.
   unsigned long long* spin_probe_[2] = {nullptr, nullptr};
   std::vector<cudaEvent_t> tp_moe_ev_;
+  std::vector<cudaEvent_t> tp_moe_ev1_;  // PR-0b: the same marks on card 1's stream, for per-card stage walls
   std::vector<int> tp_moe_stage_;
   static constexpr int kTpMoeStages = 10;
   double tp_moe_acc_[kTpMoeStages] = {};

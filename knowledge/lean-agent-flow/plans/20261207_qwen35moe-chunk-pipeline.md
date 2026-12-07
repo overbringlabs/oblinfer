@@ -1,7 +1,8 @@
 ---
 id: P-20261207-03
 date: 2026-12-07
-status: partial — PR-2a landed default-OFF (measured negative standalone); PR-0 measured; PR-2b re-scoped
+status: partial — PR-2a landed default-OFF (measured negative standalone); PR-0 measured; PR-0b found
+  and FIXED a ring protocol bug (shared arrived counter); PR-2b re-scoped, re-probe pending
 areas: [qwen35moe, serving, gpu]
 question: How to recover the 103.6 ms of rounds per 1024-row chunk block (31.5% of wall) given that
   the GDN/conv state carry and the KV window make chunk blocks strictly sequential?
@@ -53,6 +54,33 @@ Consequences for PR-2b:
    replicated, embedding vocab-split, head split), or card0's stream absorbing an extra glue pass.
    If it is static placement, rebalancing wins the same 50 ms at S cost; if it is data-dependent
    expert load (fp8 layers' grouped QMMA), only the schedule can hide it.
+
+## PR-0b VERDICT: the hunt found a PROTOCOL BUG, not placement — fixed (split arrived counters)
+
+Per-card stage event marks (`[tp-chunk] ms/blocks c0/c1`) show the stage WALLS are EQUAL
+(mixer 283.5/284.2, moe 127.2/127.1, glue 1.5/1.5) - there is no stage-level placement asymmetry.
+The spin is produced inside the round protocol itself. Deep-prefill runs deadlocked ~1/26 with a
+distinct signature (card0 idle, card1 spinning in wait_peer, host spinning in the final sync);
+the rows-gate near-tie flips (~2/26) are the same race's silent-corruption variant.
+
+Root cause: the fused poked rounds count the publish and release phases into ONE shared `arrived`
+counter. With inter-card start skew, a fast block's release increment can steal the publish branch's
+`done == gridDim.x` firing - the fill is never posted. At a phase end the lagging card finishes its
+stream and goes idle while the peer spins forever on the lost count; mid-stream the slot is
+overwritten before it is read (corruption, not hang). qwen38's collective already carries the fix
+(arrived_pub/arrived_rel, collective.cu:67/91) - qwen35moe's copy never received it.
+
+Fix: ExchangeSlot gains arrived_pub/arrived_rel; publish and release count their own blocks.
+Protocol-only: gate margins bitwise-identical (2.7e-07/5.3e-02/7.9e-02), 20/20 hunt runs clean
+(0 hangs, 0 flips) vs 2 hangs + 1 flip in ~26 pre-fix.
+
+Open: whether the ~50 ms/block wait survives the fix unchanged (re-probe below), and whether the
+0.6 ms/round start skew is block-scheduled rather than stage-placed. PR-2b's design question is
+untouched; its prerequisite (a correct ring) is now actually correct.
+
+NOTE for qwen4-slice5-engine: qwen4/model/collective.h was ported from the VULNERABLE qwen35moe
+form (shared `s.arrived`, :189/:214) - same latent deadlock; split the counters before slice-5
+GPU gates.
 
 ## The constraint that shapes the design
 
