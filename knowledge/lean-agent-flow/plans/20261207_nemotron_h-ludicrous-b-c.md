@@ -85,6 +85,9 @@ in-tree round costs, which the topology ruling must use instead of intuition:
 | supra, pipelined rounds at depth (qwen35moe: 0.36-0.43 ms wire per token over ~160 rounds) | **~2.5 us** each |
 | turbo, pack on the x4 side vs x8 | **2.1x slower** (0.70 vs 0.33 ms per 4 MB) |
 | turbo, consequence at depth (qwen35moe one-sided wait) | **~50 ms/block** |
+| **B0 measured, supra staged 32 KB round (idle / busy neighbour)** | **10.9 / 9.8 us** p50 (p99 14.0 / 15.9) |
+| **B0 measured, turbo staged 32 KB round (idle / busy neighbour)** | **20.7 / 20.3 us** p50 (p99 33.2 / 33.7) |
+| B0 measured, round cost vs payload | 6.9/6.4/10.9/12.6 us at 4/16/32/64 KB (supra); flat against a busy neighbour |
 
 Budget check against the two floors:
 
@@ -95,12 +98,15 @@ Budget check against the two floors:
 | TP=2 on all 52 layers | 104 | 0.26-0.86 ms | 0.52-1.7 ms |
 | floor to beat | — | 0.81 ms | 1.61 ms |
 
-Ruling this plan commits to (B0 measures it, the numbers above decide it):
-1. **On supra, EP is the depth lever**: it fits inside the floor and halves the weight term. TP does
-   not fit for decode; it is allowed only for prefill, where the per-token budget is seconds.
-2. **On turbo, span split stays and TP/EP are off** until B0 measures a 32 KB round <= 10 us; the
-   x4 side is 2:1 asymmetric and the measured wait says the model is optimistic. This is the
-   operator's standing rule, not a preference.
+Ruling (B0 has now measured it, `tools/nemotron_h/reports/20261207_fabric_probe.md`):
+1. **EP does not fit the decode path on either host.** The 32 KB staged round prices at 10.9 us on
+   supra (p99 14.0) and 20.7 us on turbo (p99 33.2); 23 MoE exchanges per token therefore cost
+   +251 us against a 0.81 ms supra floor (+31%) and +466 us against turbo's 1.61 ms (+29%). The
+   10 us gate is missed on both. **Span split stays the serving profile.**
+2. **EP and TP stay available as prefill-only placements**, where the per-token budget is
+   milliseconds and the exchange can pipeline behind chunks. Re-opening EP for decode requires
+   pricing a zero-copy ring round on the same host (the ring measured 5.4 us at 8 KB on lancer,
+   ~2-3x under this staged arm) and showing 23 rounds leave the floor intact.
 3. Topology is chosen by a probe of the actual link (`pcie.link.width` + a staged 32 KB round), never
    by hostname, and every arm is a **placement flag over one kernel set** (C2), never a second copy
    of the kernels.
@@ -127,7 +133,7 @@ byte-comparable ids at 1024.
 
 ## 3. Order, and why
 
-    T0a/T0b (bars on supra and turbo) + B0 (fabric probe -> topology ruling)
+    T0a/T0b (bars on supra and turbo) + B0 (fabric probe -> topology ruling) .... B0 LANDED
      |-- G0 chunked==step gate .................................... CLOSED 2026-12-07 (d5f14fa)
      |-- B1 split-K decode ........................ LANDED 2026-12-07 (a9455ff)
      |-- B2 tiled prefill (FFMA) -> B3 (MMA) ...... depth pp on one card's math
@@ -258,11 +264,11 @@ Status table — rewrite the row when a task's state changes; the body below car
 | task | state | evidence |
 |---|---|---|
 | T0a/T0b | open | no 258048 row on either host yet |
-| B0 | open | probe not written |
+| B0 | **LANDED** 2026-12-07 | 32 KB round 10.9 us supra / 20.7 turbo; EP off the decode path, span split stays (`reports/20261207_fabric_probe.md`) |
 | G0 | **CLOSED** `d5f14fa` | not a defect: kernel seed 1.6e-6, x10/attention-layer amplification; gate is now relrms+top-8+argmax |
 | B1 | **LANDED** `a9455ff` | 1024 82.2->96.3, 8192 39.2->88.0, 32768 14.0->67.6 tok/s; split==fused <= 3.6e-7 |
 | B2, B3, B6 | open | G0 closed, so B3 may use the chunked==step gate |
-| B7 | open | gated on B0 + C2 |
+| B7 | **CLOSED by B0** | 23 rounds x 10.9 us = +31% on the floor; EP is prefill-only |
 | C1, C2, C3, B4, B5, C4 | open | — |
 
 Each task ends in a commit with its gate output in the message. Times are agent-hours on supra with
@@ -674,12 +680,12 @@ task in the plan.**
 
 | wave | tasks | lands | unblocks |
 |---|---|---|---|
-| 0 | T0a, T0b, B0 | eight bars + the topology ruling | every claim, both hosts |
+| 0 | T0a, T0b, B0 (**landed**) | eight bars + the topology ruling (EP off decode, span split) | every claim, both hosts |
 | 1 | B1 (**landed** `a9455ff`), G0 (**closed** `d5f14fa`) | depth tg 32k 14.0 -> 67.6 tok/s; chunked gate now distribution-based | the decode bar and B2/B3's gate |
 | 2 | B2, B3, B6 | depth pp on two cards -> far past | the pp bar |
 | 3 | C1, C2, C3 | shallow pp/tg, MoE 62% -> digestible | C4, B4, B7 |
 | 4 | B4, B5, C4 | launch gap gone, spec flips positive | the spec bar |
-| 5 | B7 | supra decode floor (1.17 -> 0.81 ms), if B0 allows | the supra-only edge over llama |
+| 5 | ~~B7~~ | **cancelled by B0**: 23 x 10.9 us = +251 us on a 0.81 ms floor | nothing; EP stays prefill-only |
 
 Waves 0-2 are the answer to "far surpass llama at depth", on both hosts. Waves 3-4 stop the shallow
 regression and flip spec positive. Wave 5 is the only item that beats llama's topology rather than
