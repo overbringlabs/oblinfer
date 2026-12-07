@@ -14,10 +14,10 @@ landed:  S1 DONE + verified - seal area, codebook (paper-derived, 127/std-2.0007
          reference codec with the deterministic fixed-point contract; kernels_seal PASS via ctest
          (b4 24/24, b3 24/24, b2 23/24 fixed points - T-20261207-13); eff-bits 3.72/2.70/1.82,
          block rel-rms 4.7%; oblinfer links; sm_120a compiles here.
-next:    S2 device pack/seal_step (warp Viterbi) - compile-verified here, RUN needs a supra window
-         (per-run flock /tmp/supra-gpu.lock, seats outrank; card0 measured ~236 MiB used earlier).
-         S3 (attn/state integration) claims after.
-gpu-window: none held.
+next:    S2 build on supra (ob-seal mirror, per-run /tmp/supra-gpu.lock): symbol-step BACKWARD warp
+         DP per plan S2-design notes (64 states, ~6 KB smem history); local tree stays S1-clean.
+         S3 (attn/state integration) claims after S2's bit-identity gate.
+gpu-window: none held; S2 needs short supra windows for the ctest only (no model load).
 ```
 
 ```

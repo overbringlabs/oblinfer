@@ -39,3 +39,17 @@ only) steps further; circle back.
   (oscillation filed T-20261207-13, does not affect seal4); eff-bits 3.72/2.70/1.82; block rel-rms
   4.7%. encode_row returns a NEGATIVE cost to signal non-convergence - the device-vs-reference
   diff (S2) reads it. A latent self-assignment UB in the test's ratio math died in the same pass.
+- 2026-12-07 S2 design pass (first skeleton attempt reverted - it was placeholder CUDA and got
+  deleted before it could reach the tree; the findings it forced are what matters):
+  * A BIT-level DP (state = last L-1 bits, 1024 states) is WRONG for a warp: the owner-lane mapping
+    degenerates (32 destinations onto 2 lanes) and parent/traceback needs ~66 KB of smem per row.
+  * The paper's Eq. (13) gives the right shape: window w_d is a function of THREE consecutive
+    symbols -> a SYMBOL-step BACKWARD DP with state = the next L-b bits: 64 states (b=4), 16
+    branches, search history 128x64x6bit = ~6 KB shared per row - warp-friendly, matches the
+    paper's "codebook in registers, search history in shared memory" statement.
+  * Determinism contract: host DP costs are DOUBLE today; the device will do fp32 costs. S2 must
+    either pack the reference costs as fp32 (seal_ref, ORACLE flags) or gate bit-identity per
+    boundary-tie tolerance. Decide during the first supra compile-run, do not guess.
+  * Dev loop: no sm_120 here (workstation is sm_89, cubin won't run) - S2 iterate happens on supra
+    via an ob-seal mirror tree, per-run /tmp/supra-gpu.lock; card0 measured ~236 MiB used today,
+    the gate is small (no model load) so windows between other agents' runs are usable.
