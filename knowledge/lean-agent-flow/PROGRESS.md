@@ -22,16 +22,20 @@ get here".
   prefill; then C1/C2/C3 -> B4/B5/C4. Spec stays **-12%** until verify is batched (N8 blocked on N2).
   AWAITING: the numeric "far surpass" bar + funding call; Q1 (reuse qwen38's NVFP4 prefill GEMM or
   build from inkling's) gates only C1/C2.
-- `qwen4` **PR-5c-ii started: MoE-hop choreography +3.2% tg, tg bench** (agent qwen4-mtp, 2026-12-07).
-  Shared-expert projections now run BEFORE joining `s1_` so they overlap the peer's routed pass; the fold
-  order (moe_out_ = home, then +peer, then +w*shared) is preserved so the output is bit-identical (greedy
-  seq-hash unchanged). Measured on turbo @65536: 49.4 → 51.0 tok/s (`QWEN4_TG` bench added to
-  model_qwen4_decoder). The eager path is **launch-bound** (~20 ms/token for a 46 GB model = launch
-  overhead, not compute), so the real PR-5c-ii win is the **decode graph** (collapse the few-hundred
-  launches/step) and **chunked prefill** (batched forward) — both large and risky (cross-device graph
-  capture is refused → child-graph splice; a batched GR/QSA/PLE/MoE kernel surface), for a focused session.
-  NOTE: the reconciled qwen4 trunk status (GREEN + PR-5d MTP) lives on branch `qwen4-on-lancer`; main's
-  PROGRESS/TODO still show the pre-reconciliation slice-5 entry until main fast-forwards onto that branch.
+- `qwen4` **PR-5c-ii speed: +20.4% tg so far, all bit-identical; capture (Phase B) needs a numerics call**
+  (agent qwen4-mtp, 2026-12-07). Three verified increments on turbo @65536 (`QWEN4_TG` bench, FNV-1a seq-hash
+  over the greedy sequence, baseline `edca0a09…` unchanged by every step): (1) MoE-hop choreography - shared-
+  expert projections before the `s1_` join, fold order preserved, 49.4→51.0; (2) device argmax - greedy index
+  from a device kernel, no 248k host scan, 51.0→56.0; (3) event-driven hop - the hop memcpys are async and
+  ordered by per-slot `ev_x_/ev_y_` (peer waits `ev_x_`, home waits `ev_y_`, slot reuse gated by the
+  within-layer `ev_y_` wait), no host stalls, 56.0→59.5, race-free across 10×150-step runs. Cumulative
+  49.4→59.5 tok/s. The eager path is **launch-bound** (~17 ms/token for a 46 GB model = launch overhead), so
+  the real win is the capture (Phase B: enqueue_graph + child-graph splice for the cross-device hop + position
+  patching - qwen4's QSA kernels take the args struct by value, so pos/n_kv/tail_start are patchable). But the
+  capture needs the shared-gate sigmoid on DEVICE (the host `std::exp` scalar read is a capture blocker) - a
+  ~1-ULP numerics change vs the validated eager path, so the graph can't be hash-identical to eager; it needs
+  HF re-validation (arguably closer to HF, which uses the device sigmoid). That's a decision, not a mechanical
+  step. Reconciled trunk status lives on branch `qwen4-on-lancer`; main is the squash + these increments.
 - `qwen35moe` **chunk pipeline: PR-0b/0c CLOSED — ring bug fixed, work proven balanced; PR-2b is
   the decision** (agent qwen35moe-chunkpipe, P-20261207-03). Ring: shared arrived counter split
   (f9b1eb8), deadlock+flip class gone (20/20 hunt clean), qwen4 copy fixed too (b0a5412,

@@ -107,6 +107,14 @@ Decoder::Decoder() = default;
 
 Decoder::~Decoder() {
   if (s1_) cudaStreamDestroy(s1_);
+  // Hop events: destroy each in the device context it was created in (ev_x_ on span 0, ev_y_ on span 1).
+  cudaSetDevice(dev0_);
+  for (int i = 0; i < 2; ++i) if (ev_x_[i]) cudaEventDestroy(ev_x_[i]);
+  if (dev1_ != dev0_) {
+    cudaSetDevice(dev1_);
+    for (int i = 0; i < 2; ++i) if (ev_y_[i]) cudaEventDestroy(ev_y_[i]);
+    cudaSetDevice(dev0_);
+  }
   if (pinned_) cudaFreeHost(pinned_);
   if (ple_staging_host_) cudaFreeHost(ple_staging_host_);
   for (auto& [key, p] : f32_) {
@@ -362,7 +370,14 @@ bool Decoder::init(const TextArena& arena, int max_pos, std::string* error) {
     alloc_dev_.emplace_back(dev1_, pid);
     peer_ids_ = pid;
     peer_alloc(&peer_weights_, ple_k::ROUTER_TOP_K * 4);
+    // The peer-side hop event is created in the dev1_ context (recorded on s1_); the home-side event in the
+    // dev0_ context (recorded on the step stream). Cross-device waits between them are legal; DisableTiming
+    // because they are pure ordering edges.
+    for (int i = 0; i < 2; ++i)
+      check(cudaEventCreateWithFlags(&ev_y_[i], cudaEventDisableTiming), "ev_y create");
     check(cudaSetDevice(dev0_), "set device 0");
+    for (int i = 0; i < 2; ++i)
+      check(cudaEventCreateWithFlags(&ev_x_[i], cudaEventDisableTiming), "ev_x create");
     check(cudaHostAlloc(reinterpret_cast<void**>(&pinned_), 2 * sizeof(Exchange), cudaHostAllocDefault),
           "hop pinned");
 
@@ -633,13 +648,20 @@ void Decoder::moe(int l) {
   // on the non-blocking s1_ must be fed by copies ENQUEUED on s1_ (the qwen35moe Exchange-slot
   // pattern; direct D2D here read stale peer buffers across layers - the PR-5c-i race).
   const bool hop = dev1_ != dev0_ && experts_on_first_ < EXPERTS;
+  // PR-5c-ii event choreography: the hop memcpys are async and ordered by per-slot events, so the host never
+  // stalls on a cudaMemcpy/cudaStreamSynchronize - it enqueues the whole layer and the two cards pipeline.
+  // Ordering (the PR-5c-i race rule): the peer's H2D of slot.x waits ev_x_ (home D2H done); the home's H2D of
+  // slot.y waits ev_y_ (peer D2H done). Every copy is enqueued on the stream that reads its source device.
+  Exchange& slot = pinned_[l & 1];
   if (hop) {
-    Exchange& slot = pinned_[l & 1];
-    check(cudaMemcpy(slot.x, h2_, HIDDEN * 4, cudaMemcpyDeviceToHost), "hop x down");
-    check(cudaMemcpy(slot.ids, ids_dev_, ple_k::ROUTER_TOP_K * 4, cudaMemcpyDeviceToHost), "hop ids");
-    check(cudaMemcpy(slot.weights, weights_dev_, ple_k::ROUTER_TOP_K * 4, cudaMemcpyDeviceToHost),
+    check(cudaMemcpyAsync(slot.x, h2_, HIDDEN * 4, cudaMemcpyDeviceToHost, nullptr), "hop x down");
+    check(cudaMemcpyAsync(slot.ids, ids_dev_, ple_k::ROUTER_TOP_K * 4, cudaMemcpyDeviceToHost, nullptr),
+          "hop ids");
+    check(cudaMemcpyAsync(slot.weights, weights_dev_, ple_k::ROUTER_TOP_K * 4, cudaMemcpyDeviceToHost, nullptr),
           "hop weights");
+    check(cudaEventRecord(ev_x_[l & 1], nullptr), "hop record x");
     check(cudaSetDevice(dev1_), "hop peer device");
+    check(cudaStreamWaitEvent(s1_, ev_x_[l & 1], 0), "hop peer wait x");
     check(cudaMemcpyAsync(peer_x_, slot.x, HIDDEN * 4, cudaMemcpyHostToDevice, s1_), "hop x up");
     check(cudaMemcpyAsync(peer_ids_, slot.ids, ple_k::ROUTER_TOP_K * 4, cudaMemcpyHostToDevice, s1_),
           "hop ids up");
@@ -655,6 +677,8 @@ void Decoder::moe(int l) {
     a1.scratch_up = fscratch_up_[1];
     a1.scratch_down = fscratch_down_[1];
     check(xattn::fused_moe_apply(a1, s1_), "fused moe peer");
+    check(cudaMemcpyAsync(slot.y, peer_out_, HIDDEN * 4, cudaMemcpyDeviceToHost, s1_), "hop y down");
+    check(cudaEventRecord(ev_y_[l & 1], s1_), "hop record y");
     check(cudaSetDevice(dev0_), "hop home device");
   }
 
@@ -690,11 +714,8 @@ void Decoder::moe(int l) {
 
   if (hop) {
     if (dump_moe) dump_bin("l0_moe_home.bin", moe_out_, HIDDEN * 4);
-    check(cudaStreamSynchronize(s1_), "hop peer sync");
-    Exchange& slot = pinned_[l & 1];
-    check(cudaSetDevice(dev1_), "hop y device");
-    check(cudaMemcpy(slot.y, peer_out_, HIDDEN * 4, cudaMemcpyDeviceToHost), "hop y down");
-    check(cudaSetDevice(dev0_), "hop merge device");
+    // Device-side wait on the peer result (ev_y_ recorded on s1_): the home stream blocks, the host does not.
+    check(cudaStreamWaitEvent(nullptr, ev_y_[l & 1], 0), "hop home wait y");
     check(cudaMemcpyAsync(y_, slot.y, HIDDEN * 4, cudaMemcpyHostToDevice, nullptr), "hop y up");
     check(xattn::axpy(moe_out_, y_, 1.0f, HIDDEN, nullptr), "merge expert partials");
     if (dump_moe) dump_bin("l0_moe_merged.bin", moe_out_, HIDDEN * 4);

@@ -150,6 +150,12 @@ class Decoder {
   struct Exchange;
   Exchange* pinned_ = nullptr;
   cudaStream_t s1_ = nullptr;
+  // PR-5c-ii hop choreography: per-slot events replace the synchronous hop memcpys. ev_x_[i] marks the home
+  // D2H of (h2_/ids/weights) into pinned slot i done (the peer waits it before its H2D); ev_y_[i] marks the
+  // peer D2H of its expert result into slot i done (the home waits it before the merge). Indexed by l&1, the
+  // same parity as the pinned slots, so a slot is never reused before its peer read has been waited on.
+  cudaEvent_t ev_x_[2] = {nullptr, nullptr};
+  cudaEvent_t ev_y_[2] = {nullptr, nullptr};
   float* peer_x_ = nullptr, *peer_h_ = nullptr, *peer_up_ = nullptr, *peer_out_ = nullptr;
   int* peer_ids_ = nullptr;
   float* peer_weights_ = nullptr;
