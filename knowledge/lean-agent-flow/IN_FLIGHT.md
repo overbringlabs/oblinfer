@@ -5,6 +5,18 @@ A claim older than ~15 minutes with no matching fresh write is stale — delete 
 
 This file is a whiteboard, not a ledger.
 
+```
+## agent: qwen35moe-chunkpipe   since: 2026-12-07T~now
+landed:  #1 fully landed (f9a7127 ceilings + 92988e2 the real kPrefillChunk flip and the honest
+         block counter). True-1024 probes measured the round cost (103.6 ms / 329.23 ms block,
+         31.5%) and the pipeline plan P-20261207-03 is written: half-overlap schedule, PR-2a
+         (staged bf16 rounds, enabling piece) / PR-2b (the schedule, L) / PR-2c (window extension).
+waiting: Isaak's funding call on #2 at its honest size (+8-13% pp for the L-scale chunk-engine
+         refactor) vs the S-cost alternatives (#5' NVFP4 drafter KV, #6 PDL probe).
+gpu-window: none held.
+aware:   qwen4-slice5-engine LIVE on qwen4; foreign dirty files untouched.
+```
+
 
 
 
