@@ -24,45 +24,65 @@ __global__ void store_kernel(const float* kn, const float* vn, void* kc, void* v
   }
 }
 
-__global__ void decode_kernel(const float* q, const void* kc, const void* vc, float ks, float vs, float* out,
-                              int heads, int kv_heads, int dim, std::int64_t count, bool fp8) {
+constexpr int kDecodeWarps = 4;
+constexpr int kDecodeThreads = kDecodeWarps * 32;
+
+// One block per head, one warp per position stripe. A lane owns head_dim/32 contiguous dims, so the q.k dot is a
+// warp shuffle and there is no block barrier in the position loop; the four warps merge their online-softmax
+// partials once at the end. The previous version ran the whole loop from 128 threads with a __syncthreads per
+// position plus seven for the reduction - 8k barriers per head per layer, 957 us at 1k context.
+__global__ __launch_bounds__(kDecodeThreads) void decode_kernel(const float* q, const void* kc, const void* vc,
+                                                               float ks, float vs, float* out, int heads,
+                                                               int kv_heads, int dim, std::int64_t count,
+                                                               bool fp8) {
   const int h = blockIdx.x;
   const int kvh = h / (heads / kv_heads);
-  const int tid = threadIdx.x;
-  __shared__ float red[128], alpha_s, exp_s, m_s, l_s;
-  const float* qr = q + size_t(h) * dim;
-  float acc = 0.0f;
-  if (tid == 0) { m_s = -1e30f; l_s = 0.0f; }
-  __syncthreads();
-  for (std::int64_t p = 0; p < count; ++p) {
-    const std::size_t base = size_t(p) * kv_heads * dim + size_t(kvh) * dim + tid;
-    float kd;
-    if (fp8) kd = decode_fp8(static_cast<const std::uint8_t*>(kc)[base]) * ks;
-    else kd = static_cast<const float*>(kc)[base];
-    red[tid] = qr[tid] * kd * rsqrtf(float(dim));
-    __syncthreads();
-    for (int off = 64; off > 0; off >>= 1) {
-      if (tid < off) red[tid] += red[tid + off];
-      __syncthreads();
+  const int lane = threadIdx.x & 31;
+  const int warp = threadIdx.x >> 5;
+  const int per = dim / 32;
+  __shared__ float sm[kDecodeWarps], sl[kDecodeWarps], sacc[kDecodeWarps][32][4];
+  const float* qr = q + size_t(h) * dim + lane * per;
+  const std::size_t lane_off = std::size_t(kvh) * dim + lane * per;
+  float m = -1e30f, l = 0.0f;
+  float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  for (std::int64_t p = warp; p < count; p += kDecodeWarps) {
+    const std::size_t base = std::size_t(p) * kv_heads * dim + lane_off;
+    float dot = 0.0f;
+    for (int i = 0; i < per; ++i) {
+      const float kd = fp8 ? decode_fp8(static_cast<const std::uint8_t*>(kc)[base + i]) * ks
+                           : static_cast<const float*>(kc)[base + i];
+      dot += qr[i] * kd;
     }
-    if (tid == 0) {
-      const float nm = fmaxf(m_s, red[0]);
-      const float alpha = expf(m_s - nm);
-      const float e = expf(red[0] - nm);
-      alpha_s = alpha;
-      exp_s = e;
-      m_s = nm;
-      l_s = l_s * alpha + e;
+    for (int off = 16; off > 0; off >>= 1) dot += __shfl_down_sync(0xffffffffu, dot, off);
+    dot = __shfl_sync(0xffffffffu, dot, 0) * rsqrtf(float(dim));
+    const float nm = fmaxf(m, dot);
+    const float alpha = expf(m - nm);
+    const float e = expf(dot - nm);
+    l = l * alpha + e;
+    for (int i = 0; i < per; ++i) {
+      const float vd = fp8 ? decode_fp8(static_cast<const std::uint8_t*>(vc)[base + i]) * vs
+                           : static_cast<const float*>(vc)[base + i];
+      acc[i] = acc[i] * alpha + e * vd;
     }
-    __syncthreads();
-    float vd;
-    if (fp8) vd = decode_fp8(static_cast<const std::uint8_t*>(vc)[base]) * vs;
-    else vd = static_cast<const float*>(vc)[base];
-    acc = acc * alpha_s + exp_s * vd;
+    m = nm;
   }
-  if (tid == 0) red[0] = l_s;
+  if (lane == 0) {
+    sm[warp] = m;
+    sl[warp] = l;
+  }
+  for (int i = 0; i < per; ++i) sacc[warp][lane][i] = acc[i];
   __syncthreads();
-  out[size_t(h) * dim + tid] = acc / red[0];
+  if (warp != 0) return;
+  float top = -1e30f;
+  for (int w = 0; w < kDecodeWarps; ++w) top = fmaxf(top, sm[w]);
+  float denom = 0.0f;
+  float merged[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  for (int w = 0; w < kDecodeWarps; ++w) {
+    const float c = expf(sm[w] - top);
+    denom += c * sl[w];
+    for (int i = 0; i < per; ++i) merged[i] += c * sacc[w][lane][i];
+  }
+  for (int i = 0; i < per; ++i) out[size_t(h) * dim + lane * per + i] = merged[i] / denom;
 }
 
 std::int64_t rows_of(const AttnArgs& a) {
@@ -82,7 +102,7 @@ bool decode_attn(const AttnArgs& args, cudaStream_t stream) {
   store_kernel<<<(args.kv_heads * args.head_dim + 255) / 256, 256, 0, stream>>>(
       args.k_new, args.v_new, args.k_cache, args.v_cache, args.k_scale, args.v_scale, args.kv_heads, args.head_dim,
       slot, args.kv_fp8);
-  decode_kernel<<<args.heads, 128, 0, stream>>>(args.q, args.k_cache, args.v_cache, args.k_scale, args.v_scale,
+  decode_kernel<<<args.heads, kDecodeThreads, 0, stream>>>(args.q, args.k_cache, args.v_cache, args.k_scale, args.v_scale,
                                                 args.out, args.heads, args.kv_heads, args.head_dim,
                                                 args.pos_count, args.kv_fp8);
   return true;
