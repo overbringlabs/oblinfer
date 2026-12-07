@@ -230,18 +230,22 @@ get here".
 
 ## Last completed
 
-- 2026-12-07: `qwen35moe` **lever #1 landed — chunk 1024, +8-12% pp at depth on both hosts; the
-  campaign now reads 1.11x llama's plain pp @258k** (agent qwen35moe-chunk1024, f9a7127,
-  R-20261207-02 §3). Three ceilings (PREFILL_MAX_M/N, kPrefillRows 512->1024) + the GDN WY
-  state-carry split (launches of GDN_CHUNK_MAX rows, stream-ordered — the scan-pin A/B boundary
-  safety holds because 512 % 8 == 0). The serving default (3072, clamped to kPrefillRows) flips
-  with the ceiling. Measured one-binary A/B: supra 7,779 / 6,310 / 4,479 pp @32k/105k/258k
-  (+11.7/+10.0/+8.0%), turbo +7.9/+7.4/+6.7%; capacity boots at 262144+spec both hosts (tg 218.7 /
-  338.2, coherent); flip class unchanged (one near-tie per arm, the 1024 one at 10x the margin);
-  rows gate PASS. Config line's rows/card for megatron was wrong (printed chunk/2 — the chunk is
-  column-parallel); fixed. Next: lever #2 chunk pipelining — re-measure the wait with [tp-chunk]
-  on the 1024 binary first (the 50 ms figure was pre-bump; post-bump it is ~15-20 ms and the
-  double-buffer VRAM does not fit 262144 — the design must share scratch where the carry allows).
+- 2026-12-07: `qwen35moe` **lever #1 landed — chunk 1024, +7-12% pp at depth on both hosts; the
+  campaign now reads 1.11x llama's plain pp @258k** (agent qwen35moe-chunk1024, f9a7127 + the
+  kPrefillChunk flip, R-20261207-02 §3). Three ceilings (PREFILL_MAX_M/N, kPrefillRows 512->1024) +
+  the GDN WY state-carry split (launches of GDN_CHUNK_MAX rows, stream-ordered) + the runtime
+  default kPrefillChunk 512->1024 so the envless bench agrees with the serve path (generator.cpp
+  clamps 3072 to kPrefillRows and exports the env — serve ran 1024 from f9a7127). Measured
+  one-binary A/B: supra 7,779 / 6,310 / 4,479 pp @32k/105k/258k (+11.7/+10.0/+8.0%), turbo
+  +7.8/+7.3/+6.7%; capacity boots at 262144+spec both hosts (tg 218.7 / 338.2, coherent); flip
+  class unchanged (one near-tie per arm, the 1024 one at 10x the margin); rows gate PASS. Two
+  label traps documented in the map §3: the bench's block counter divided by the compile-time
+  constant while the driver reads the env (it printed "206 blocks" for 1024-row runs — a hasty
+  reading retracted the real A/B for a minute; the pp figures are depth/total-time and never
+  came from the counter), and the config line's rows/card for megatron (printed chunk/2; the
+  chunk is column-parallel). Both fixed. Lesson (L-20261204-06 r6, third edge): a wrong label
+  on a right measurement is still a wrong measurement downstream — fix the label before
+  believing or retracting the number.
 
 - 2026-12-07: `qwen35moe` **PR-1' landed — grouped QMMA tile learns the FP8 e4m3+row-scale dialect,
   +55% pp @105k on turbo, parity gate green for the first time** (agent qwen35moe-fp8tiles, 06d9167,

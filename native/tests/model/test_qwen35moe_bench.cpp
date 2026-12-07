@@ -118,7 +118,11 @@ Run run_prompt(qwen::Decoder& decoder, const std::vector<int>& prompt, bool chun
   if (chunked) {
     if (!qwen::prefill_last(decoder, prompt.data(), depth, 0, &r.prefill_logits, error)) return r;
     next = argmax_host(r.prefill_logits);
-    r.blocks = (depth + qwen::kPrefillChunk - 1) / qwen::kPrefillChunk;
+    // The runtime chunk, not the compile-time default: the driver reads QWEN35MOE_PREFILL_CHUNK itself
+    // (model/prefill.cpp), and a counter that divides by the wrong constant mislabels every block row.
+    const char* chunk_env = std::getenv("QWEN35MOE_PREFILL_CHUNK");
+    const int chunk = chunk_env ? std::max(1, std::atoi(chunk_env)) : qwen::kPrefillChunk;
+    r.blocks = (depth + chunk - 1) / chunk;
   } else {
     int step_next = 0;
     for (int i = 0; i < depth; ++i) {

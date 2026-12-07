@@ -28,9 +28,11 @@ class Decoder;
 class MtpDrafter;
 
 // Prompt rows one pass over the weights covers. QWEN35MOE_PREFILL_CHUNK overrides it, clamped to
-// [BATCH_MAX, Decoder::kPrefillRows]. 256 is where the grouped expert block pays: 128 x top-8 pairs
-// already reach every expert of a layer, so a wider chunk buys the dense side nothing and costs latency.
-inline constexpr int kPrefillChunk = 512;
+// [BATCH_MAX, Decoder::kPrefillRows]. 1024 (lever #1, R-20261207-02 §3): the grouped expert block reaches
+// every expert by 256 rows, so the wider chunk buys MoE nothing — what it buys is the halved KV re-read and
+// halved round count per token at depth, measured on the chunk-vs-token A/B below (not yet banked: the
+// 512-vs-1024 A/B rows of f9a7127's message were a mislabeled arm and are WITHDRAWN pending re-measure).
+inline constexpr int kPrefillChunk = 1024;
 
 // Ingests ids[0..n-1] at pos..pos+n-1. `logit_rows` are prompt row indices (0-based inside `ids`) whose logits
 // are wanted; `logits` receives them in the order given, VOCAB floats each, and is resized for that. An empty

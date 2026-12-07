@@ -49,16 +49,26 @@ reorder the carry).
 Cost: L (decoder.cu's chunk engine). Gate: parity + ids + pp x3 both hosts. Re-measure the wait with
 the [tp-chunk] marks on the 1024 binary before writing code — the 50 ms figure was pre-#1.
 
-## 3. Chunk width 1024 (the ceiling bump) — **LANDED 2026-12-07 (f9a7127), +8-12% pp measured both hosts**
+## 3. Chunk width 1024 (the ceiling bump) — **LANDED (f9a7127 + the kPrefillChunk flip), +7-8% pp measured both hosts**
 
 > Measured (one binary, QWEN35MOE_PREFILL_CHUNK 512 vs 1024, GEN=256, tile default): turbo
-> +7.9/+7.4/+6.7% @32k/105k/258k; supra +11.7/+10.0/+8.0% -> **7,779 / 6,310 / 4,479**, i.e.
+> +7.8/+7.3/+6.7% @32k/105k/258k; supra +11.7/+10.0/+8.0% -> **7,779 / 6,310 / 4,479**, i.e.
 > **1.11x llama's plain pp at 258k** (the campaign started at 0.73x). Capacity boots at 262144
 > with spec on both hosts (tg 218.7 turbo / 338.2 supra, coherent). The remtest "M=1024 invalid
 > argument" was purely the launcher validation; the real work was the GDN WY state-carry split
 > (launches of GDN_CHUNK_MAX rows, stream-ordered) and the flip-class check (unchanged — one
-> near-tie per arm, 1024's at 10x the margin). Serving default: the 3072 option clamps to
-> kPrefillRows, so the ceiling bump IS the default flip.
+> near-tie per arm, 1024's at 10x the margin).
+>
+> Two label traps, both caught the same day, neither touching the numbers: (1) the bench's
+> `in %d blocks` counter divided by the compile-time kPrefillChunk while the driver reads
+> QWEN35MOE_PREFILL_CHUNK at runtime — so the 1024 column printed "206 blocks" (the 512 count).
+> That mislabel caused a same-day retraction of the A/B; the retraction was itself wrong and is
+> reverted here — the re-run reproduced the original numbers to within 0.1% (3,546.5/2,896.8/
+> 2,082.6 vs 3,543.2/2,894.1/2,081.9), and the pp figures are depth/total-time, never the
+> counter. The counter now reads the runtime chunk. (2) the SERVING default: generator.cpp clamps
+> options.prefill_chunk (3072) to kPrefillRows and exports QWEN35MOE_PREFILL_CHUNK, so serve ran
+> 1024 from f9a7127 onward; the bench's envless default was the stale kPrefillChunk=512, now
+> flipped to 1024 in prefill.h so all three paths (serve, bench default, bench env) agree.
 
 ## 4. NVFP4 main KV — PROHIBITED (owner ruling 2026-12-07)
 
