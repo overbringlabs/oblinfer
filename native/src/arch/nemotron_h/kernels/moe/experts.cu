@@ -57,10 +57,15 @@ void moe_step(const MoeStepArgs& args, cudaStream_t stream) {
   const int hidden = args.hidden;
   const int I = args.cfg.intermediate;
   const int S = args.cfg.shared_intermediate;
-  float *up = nullptr, *act = nullptr, *down = nullptr;
-  cudaMallocAsync(&up, size_t(S > I ? S : I) * sizeof(float), stream);
-  cudaMallocAsync(&act, size_t(S > I ? S : I) * sizeof(float), stream);
-  cudaMallocAsync(&down, size_t(hidden) * sizeof(float), stream);
+  float* up = args.scratch_up;
+  float* act = args.scratch_act;
+  float* down = args.scratch_down;
+  const bool owned = up == nullptr;
+  if (owned) {
+    cudaMallocAsync(&up, size_t(S > I ? S : I) * sizeof(float), stream);
+    cudaMallocAsync(&act, size_t(S > I ? S : I) * sizeof(float), stream);
+    cudaMallocAsync(&down, size_t(hidden) * sizeof(float), stream);
+  }
   cudaMemsetAsync(args.out, 0, size_t(args.tokens) * hidden * sizeof(float), stream);
 
   const auto nibble = [](const std::uint8_t* base, std::size_t bytes) { return base + bytes; };
@@ -91,9 +96,11 @@ void moe_step(const MoeStepArgs& args, cudaStream_t stream) {
     gemv(args.shared_down, hidden, S, act, down, stream);
     axpy(out, down, 1.0f, hidden, stream);
   }
-  cudaFreeAsync(up, stream);
-  cudaFreeAsync(act, stream);
-  cudaFreeAsync(down, stream);
+  if (owned) {
+    cudaFreeAsync(up, stream);
+    cudaFreeAsync(act, stream);
+    cudaFreeAsync(down, stream);
+  }
 }
 
 }  // namespace oblinfer::arch::nemotron_h::kernels

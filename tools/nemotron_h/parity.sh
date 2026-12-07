@@ -109,14 +109,15 @@ if [[ $ENGINE == llama ]]; then
   need_file "$LLAMA_SERVER"
   if [[ $MODEL == bolt ]]; then
     need_file "$BOLT_GGUF"
-    ARGS=(-m "$BOLT_GGUF" -ngl 99 -sm layer -c "$CONTEXT" --host "$HOST" --port "$PORT")
+    ARGS=(-m "$BOLT_GGUF" -ngl 99 -sm layer -fit off -c "$CONTEXT" --host "$HOST" --port "$PORT")
     [[ $SPEC == 0 ]] || { echo "parity.sh: no Bolt draft GGUF is downloaded" >&2; exit 1; }
   else
     need_file "$LIGHT_GGUF"
-    ARGS=(-m "$LIGHT_GGUF" -ngl 99 -sm layer -c "$CONTEXT" --host "$HOST" --port "$PORT")
+    ARGS=(-m "$LIGHT_GGUF" -ngl 99 -sm layer -fit off -c "$CONTEXT" --host "$HOST" --port "$PORT")
     if [[ $SPEC == 1 ]]; then
       need_file "$LIGHT_DRAFT_GGUF"
-      ARGS+=(-md "$LIGHT_DRAFT_GGUF")
+      # block 6 = the drafter's own n_extract, the same value the operator's live Nemotron-H recipe uses.
+      ARGS+=(-md "$LIGHT_DRAFT_GGUF" --spec-draft-ngl 999 --spec-draft-n-max 6)
     fi
   fi
   echo "parity.sh: $LABEL -> $LLAMA_SERVER ${ARGS[*]}" | tee "$LOG"

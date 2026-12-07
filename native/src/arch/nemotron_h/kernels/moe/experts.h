@@ -31,6 +31,11 @@ struct MoeStepArgs {
   int hidden = 0;
   MoeBlockConfig cfg{};
   void* out = nullptr;  // F32 [tokens, hidden]
+  // Caller scratch, so the hot path does not allocate per layer. `up`/`act` are [tokens, max(I, S)] and `down`
+  // is [tokens, hidden]; a null entry allocates and frees around the call.
+  float* scratch_up = nullptr;
+  float* scratch_act = nullptr;
+  float* scratch_down = nullptr;
 };
 
 void moe_step(const MoeStepArgs& args, cudaStream_t stream);

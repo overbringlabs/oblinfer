@@ -79,6 +79,7 @@ NemotronDecoder::NemotronDecoder(WeightBlock&& block, const ResolvedConfig& cfg,
   for (const MoeBlockConfig& m : cfg_.moe) {
     max_topk_ = std::max(max_topk_, m.top_k);
     max_experts_ = std::max(max_experts_, m.experts);
+    max_moe_inter_ = std::max(max_moe_inter_, std::max(m.intermediate, m.shared_intermediate));
   }
 
   dev_[0] = block_.spans.size() > 0 ? block_.spans[0].cuda_device : 0;
@@ -331,6 +332,9 @@ void NemotronDecoder::build_buffers() {
     a.ids = static_cast<int*>(alloc(span, static_cast<std::size_t>(max_topk_) * sizeof(int)));
     a.weights = static_cast<float*>(alloc(span, static_cast<std::size_t>(max_topk_) * sizeof(float)));
     a.route_scores = static_cast<float*>(alloc(span, static_cast<std::size_t>(max_experts_) * sizeof(float)));
+    a.moe_up = static_cast<float*>(alloc(span, static_cast<std::size_t>(max_moe_inter_) * sizeof(float)));
+    a.moe_act = static_cast<float*>(alloc(span, static_cast<std::size_t>(max_moe_inter_) * sizeof(float)));
+    a.moe_down = static_cast<float*>(alloc(span, static_cast<std::size_t>(hidden_) * sizeof(float)));
   }
   acts_[0].logits = static_cast<float*>(alloc(0, static_cast<std::size_t>(VOCAB) * sizeof(float)));
 
@@ -452,6 +456,9 @@ void NemotronDecoder::step(int32_t token, int64_t pos, std::vector<float>* logit
         args.hidden = hidden_;
         args.cfg = layer.moe;
         args.out = a.out;
+        args.scratch_up = a.moe_up;
+        args.scratch_act = a.moe_act;
+        args.scratch_down = a.moe_down;
         kernels::moe_step(args, stream_[span]);
         break;
       }
@@ -667,6 +674,9 @@ void NemotronDecoder::prefill_chunk(const int32_t* ids, int64_t pos0, int n, cud
         args.hidden = hidden_;
         args.cfg = layer.moe;
         args.out = b[span].out;
+        args.scratch_up = acts_[span].moe_up;
+        args.scratch_act = acts_[span].moe_act;
+        args.scratch_down = acts_[span].moe_down;
         kernels::moe_step(args, stream_[span]);
         break;
       }

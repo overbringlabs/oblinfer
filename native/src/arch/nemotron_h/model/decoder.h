@@ -107,6 +107,9 @@ class NemotronDecoder {
     int* ids = nullptr;
     float* weights = nullptr;
     float* route_scores = nullptr;  // [1, experts] router scratch
+    float* moe_up = nullptr;        // [max(intermediate, shared_intermediate)] MoE step scratch
+    float* moe_act = nullptr;       // same
+    float* moe_down = nullptr;      // [hidden]
     float* logits = nullptr;
   };
 
@@ -131,6 +134,7 @@ class NemotronDecoder {
   int heads_ = 0;
   int max_topk_ = 1;
   int max_experts_ = 0;
+  int max_moe_inter_ = 0;
   int aux_layer_[12] = {};
   bool aux_final_[12] = {};
 
