@@ -28,6 +28,9 @@ writing: native/src/kernels/quant/gemv.{h,cu} (increment 1 DONE 0a58940), native
          native/src/arch/qwen4/model/decoder.cu (dense_gemv for the NON-lm_head sites only), quality harness.
          knowledge/lean-agent-flow/{IN_FLIGHT,PROGRESS}.md + plans/20261207_qwen4-slice5-engine.md
 landed:  increment 1 - quant::quantize_bf16_to_fp8_rows + kernel quality proof (relrms 2.65%, KL 1.4e-11).
+         increment 3 - quant::quantize_bf16_to_mxfp6_rows + mxfp6_gemv + e2m3 codec (exact OCP, block-32 UE8M0,
+         mirrors PR-5f table); kernel test relrms 2.84%, KL 4.4e-05, device==cpu (3.4e-05). Synthetic MXFP6 ~=
+         FP8 error; block-32 advantage is model-level (C1 zero-loss on HE/GSM8K). GDN/QSA tier.
 coord:   qwen4fast-study (agent 3859771) owns PR-5f = jmeans-MXFP6 exact-argmax lm_head (new dir kernels/head/ +
          test_qwen4_lmhead.cpp). C1 table: FP8/NVFP4 lm_head UNSAFE (-1.22% HE) -> that's why the head is MXFP6
          exact-argmax (PR-5f), NOT my plain FP8. So I DO NOT touch the three lm_head sites (:573/:590/:1324) -

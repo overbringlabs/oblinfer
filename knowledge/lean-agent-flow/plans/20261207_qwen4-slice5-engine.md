@@ -156,6 +156,15 @@ post-slice).
    ~20 sites + porting model_qwen38_prefill_quality to qwen4 for the real PPL/KL/top1/top5 gate. No dense-fp8
    qwen4 checkpoint exists yet. This is a distinct multi-increment slice; increment 1 is its foundation.
    AWAITING ISAAC on the approach (offline conversion vs in-place) before the placement/uploader surgery.
+ - **MXFP6 tool (increment 3) landed (2026-12-07): `quant::quantize_bf16_to_mxfp6_rows` + `quant::mxfp6_gemv`
+   + `e2m3_to_float`/`float_to_e2m3`.** Exact OCP e2m3 (sign:1/exp:2 bias1/mant:3, +-7.5) mirroring the PR-5f
+   lm_head table, block-32 UE8M0 shared scale (2^(code-127)), codes one-per-byte (2x over BF16; true 6-bit
+   packing follow-on). Kernel test (kernels_quant_gemv mxfp6_quality_case) at 32768x2048 vs the exact BF16 dot:
+   relrms 2.84%, KL 4.4e-05, device-vs-CPU max_abs 3.4e-05 (float rounding only) - the GEMV is correct.
+   Honest: on synthetic Gaussian MXFP6 relrms ~= FP8's 2.65% (e2m3 and e4m3 both have 3 mantissa bits; the
+   block-32 scale only beats per-row FP8 on real weights with local magnitude spread - a model-level effect,
+   which is why C1 measured it zero-loss on HE/GSM8K, not on a random dot). This is the GDN/QSA tier; the next
+   increment is upload-time wiring + the full PPL/KL/top-1 gate that shows the block-32 advantage.
 - **Anchor engine decision (2026-12-07)**: llama.cpp is OUT as the qwen4 anchor source - it has no
   safetensors loader (GGUF only), and the GGUF repos on the hosts are LFS pointers / UD-Q4_K_XL
   lossy requants, not the RadixArk codes. BASALT is the anchor: `convert.py --checkpoint` keeps the

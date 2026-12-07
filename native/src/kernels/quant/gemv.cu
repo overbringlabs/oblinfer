@@ -313,6 +313,121 @@ cudaError_t quantize_bf16_to_fp8_rows(const __nv_bfloat16* w, std::uint8_t* code
   return cudaGetLastError();
 }
 
+// ---- MXFP6 (OCP e2m3 + block-32 UE8M0) --------------------------------------------------------
+// The e2m3 codec is the exact OCP MXFP6 format (sign:1, exp:2 bias 1, mant:3, range +-7.5), matching the
+// PR-5f lm_head table so both tiers decode identically. Device copies live in the anonymous namespace.
+namespace {
+__device__ __forceinline__ std::uint8_t f32_to_e2m3(float x) {
+  const std::uint8_t sgn = (x < 0.0f) ? 0x20u : 0x00u;
+  const float a = fabsf(x);
+  int mag;
+  if (a >= 7.5f)      mag = 31;
+  else if (a >= 4.0f) mag = min(31, 24 + __float2int_rn((a - 4.0f) * 2.0f));
+  else if (a >= 2.0f) mag = 16 + __float2int_rn((a - 2.0f) * 4.0f);
+  else if (a >= 1.0f) mag = 8 + __float2int_rn((a - 1.0f) * 8.0f);
+  else                mag = __float2int_rn(a * 8.0f);
+  return static_cast<std::uint8_t>(sgn | (mag & 0x1F));
+}
+__device__ __forceinline__ float e2m3_to_f32(std::uint8_t q6) {
+  const int mag = q6 & 0x1F;
+  const int e = mag >> 3;
+  const int m = mag & 7;
+  const float v = (e == 0) ? (m * 0.125f) : ((8 + m) * (0.0625f * float(1 << e)));
+  return (q6 & 0x20u) ? -v : v;
+}
+// UE8M0 code -> 2^(code-127) as a float (code 0 -> 0, which only ever multiplies all-zero blocks).
+__device__ __forceinline__ float ue8m0_to_f32(std::uint8_t code) {
+  return code ? __int_as_float(std::uint32_t(code) << 23) : 0.0f;
+}
+
+__global__ __launch_bounds__(kThreads) void mxfp6_gemv_kernel(Mxfp6GemvArgs args) {
+  const int row = blockIdx.x * kRowsPerBlock + (threadIdx.x >> 5);
+  if (row >= args.rows) return;
+  const int lane = threadIdx.x & 31;
+  const std::uint8_t* wrow = args.w + std::size_t(row) * args.cols;
+  const std::uint8_t* srow = args.scales + std::size_t(row) * (args.cols >> 5);
+  float acc = 0.0f;
+  for (int c = lane; c < args.cols; c += 32) {
+    acc += e2m3_to_f32(wrow[c]) * ue8m0_to_f32(srow[c >> 5]) * args.x[c];
+  }
+  acc = warp_sum(acc);
+  if (lane == 0) args.y[row] = acc;
+}
+
+// One warp per row, walking its block-32s: a lane owns one element of the current block, the block amax is a
+// warp reduce, the exponent e = ceil(log2(amax/7.5)) so the block maps into +-7.5, and each element is encoded
+// as v / 2^e. cols is a multiple of 32 (asserted by the host wrapper).
+__global__ __launch_bounds__(kThreads) void quantize_bf16_to_mxfp6_rows_kernel(
+    const __nv_bfloat16* w, std::uint8_t* codes, std::uint8_t* scales, int rows, int cols) {
+  const int row = blockIdx.x * kRowsPerBlock + (threadIdx.x >> 5);
+  if (row >= rows) return;
+  const int lane = threadIdx.x & 31;
+  const __nv_bfloat16* wrow = w + std::size_t(row) * cols;
+  std::uint8_t* crow = codes + std::size_t(row) * cols;
+  std::uint8_t* srow = scales + std::size_t(row) * (cols >> 5);
+  for (int b = 0; b < (cols >> 5); ++b) {
+    const int c = (b << 5) + lane;
+    const float v = __bfloat162float(wrow[c]);
+    float amax = fabsf(v);
+    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+    int e = (amax > 0.0f) ? (int)ceilf(log2f(amax / 7.5f)) : 0;
+    if (e < -126) e = -126;
+    if (e > 126) e = 126;
+    const float inv = __int_as_float(std::uint32_t(127 - e) << 23);  // 2^-e
+    crow[c] = f32_to_e2m3(v * inv);
+    if (lane == 0) srow[b] = static_cast<std::uint8_t>(e + 127);
+  }
+}
+}  // namespace
+
+float e2m3_to_float(std::uint8_t q6) {
+  const int mag = q6 & 0x1F;
+  const int e = mag >> 3;
+  const int m = mag & 7;
+  const float v = (e == 0) ? (m * 0.125f) : ((8 + m) * (0.0625f * float(1 << e)));
+  return (q6 & 0x20u) ? -v : v;
+}
+std::uint8_t float_to_e2m3(float x) {
+  const std::uint8_t sgn = (x < 0.0f) ? 0x20u : 0x00u;
+  const float a = fabsf(x);
+  int mag;
+  if (a >= 7.5f)      mag = 31;
+  else if (a >= 4.0f) mag = std::min(31, 24 + (int)std::lrintf((a - 4.0f) * 2.0f));
+  else if (a >= 2.0f) mag = 16 + (int)std::lrintf((a - 2.0f) * 4.0f);
+  else if (a >= 1.0f) mag = 8 + (int)std::lrintf((a - 1.0f) * 8.0f);
+  else                mag = (int)std::lrintf(a * 8.0f);
+  return static_cast<std::uint8_t>(sgn | (mag & 0x1F));
+}
+
+cudaError_t mxfp6_gemv(const Mxfp6GemvArgs& args, cudaStream_t stream) {
+  if (!args.w || !args.scales || !args.x || !args.y || args.rows <= 0 || args.cols <= 0 || args.cols % 32) {
+    return cudaErrorInvalidValue;
+  }
+  mxfp6_gemv_kernel<<<(args.rows + kRowsPerBlock - 1) / kRowsPerBlock, kThreads, 0, stream>>>(args);
+  return cudaGetLastError();
+}
+
+void mxfp6_gemv_cpu(const Mxfp6GemvArgs& args) {
+  for (int r = 0; r < args.rows; ++r) {
+    double acc = 0.0;
+    const std::uint8_t* w = args.w + std::size_t(r) * args.cols;
+    const std::uint8_t* s = args.scales + std::size_t(r) * (args.cols / 32);
+    for (int c = 0; c < args.cols; ++c) {
+      const double sc = s[c / 32] ? std::ldexp(1.0, int(s[c / 32]) - 127) : 0.0;
+      acc += double(e2m3_to_float(w[c])) * sc * double(args.x[c]);
+    }
+    args.y[r] = float(acc);
+  }
+}
+
+cudaError_t quantize_bf16_to_mxfp6_rows(const __nv_bfloat16* w, std::uint8_t* codes, std::uint8_t* scales,
+                                        int rows, int cols, cudaStream_t stream) {
+  if (!w || !codes || !scales || rows <= 0 || cols <= 0 || cols % 32) return cudaErrorInvalidValue;
+  quantize_bf16_to_mxfp6_rows_kernel<<<(rows + kRowsPerBlock - 1) / kRowsPerBlock, kThreads, 0, stream>>>(
+      w, codes, scales, rows, cols);
+  return cudaGetLastError();
+}
+
 cudaError_t nvfp4_gemv(const Nvfp4GemvArgs& args, cudaStream_t stream) {
   if (!args.w || !args.scales || !args.x || !args.y || args.rows <= 0 || args.cols <= 0 || args.cols % 16) {
     return cudaErrorInvalidValue;

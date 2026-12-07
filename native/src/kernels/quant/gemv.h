@@ -92,4 +92,31 @@ float e2m1_to_float(std::uint8_t code);
 cudaError_t quantize_bf16_to_fp8_rows(const __nv_bfloat16* w, std::uint8_t* codes, __nv_bfloat16* row_scales,
                                       int rows, int cols, cudaStream_t stream);
 
+// ---- MXFP6 (OCP e2m3 + block-32 UE8M0 shared scale) ---------------------------------------------
+// The C1-measured zero-loss tier for the GDN / QSA projections: e2m3 (sign:1, exp:2 bias 1, mant:3, range
+// +-7.5) with a power-of-two UE8M0 scale per 32-element block. Finer than the per-row FP8 scale, which is
+// why it holds accuracy on planes where per-row FP8 loses a little. Codes are stored one-per-byte (low 6
+// bits) for now - a 2x weight-read cut over BF16; true 6-bit packing (2.67x) is a follow-up.
+struct Mxfp6GemvArgs {
+  const std::uint8_t* w = nullptr;       // [rows, cols], e2m3 in the low 6 bits
+  const std::uint8_t* scales = nullptr;  // [rows, cols / 32], UE8M0: value = 2^(code - 127)
+  const float* x = nullptr;              // [cols]
+  float* y = nullptr;                    // [rows]
+  int rows = 0;
+  int cols = 0;  // must be a multiple of 32
+};
+
+// y[r] = sum_c e2m3(W[r,c]) * 2^(scale[r,c/32]-127) * x[c].
+cudaError_t mxfp6_gemv(const Mxfp6GemvArgs& args, cudaStream_t stream);
+void mxfp6_gemv_cpu(const Mxfp6GemvArgs& args);
+
+// BF16 [rows, cols] -> e2m3 codes + block-32 UE8M0 scales. Per block: amax -> exponent e = ceil(log2(amax/7.5))
+// (0 for an all-zero block), scale = 2^e, each element encoded to e2m3 as x / 2^e (round-to-nearest). cols % 32.
+cudaError_t quantize_bf16_to_mxfp6_rows(const __nv_bfloat16* w, std::uint8_t* codes, std::uint8_t* scales,
+                                        int rows, int cols, cudaStream_t stream);
+
+// Scalar e2m3 codec, the exact OCP MXFP6 format (shared with the PR-5f lm_head table).
+float e2m3_to_float(std::uint8_t code);
+std::uint8_t float_to_e2m3(float x);
+
 }  // namespace oblinfer::kernels::quant
