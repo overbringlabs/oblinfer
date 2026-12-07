@@ -102,6 +102,10 @@ bool decode_attn(const AttnArgs& args, cudaStream_t stream) {
   store_kernel<<<(args.kv_heads * args.head_dim + 255) / 256, 256, 0, stream>>>(
       args.k_new, args.v_new, args.k_cache, args.v_cache, args.k_scale, args.v_scale, args.kv_heads, args.head_dim,
       slot, args.kv_fp8);
+  if (args.splits > 1 && args.partial != nullptr) {
+    if (!decode_attn_split(args, args.partial, args.splits, stream)) return false;
+    return decode_attn_combine(args, args.partial, args.splits, stream);
+  }
   decode_kernel<<<args.heads, kDecodeThreads, 0, stream>>>(args.q, args.k_cache, args.v_cache, args.k_scale, args.v_scale,
                                                 args.out, args.heads, args.kv_heads, args.head_dim,
                                                 args.pos_count, args.kv_fp8);

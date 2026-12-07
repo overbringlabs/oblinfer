@@ -69,14 +69,15 @@ T* dev(const std::vector<T>& v) {
 
 
 std::vector<double> oracle(const std::vector<std::uint8_t>& kc, const std::vector<std::uint8_t>& vc,
-                           std::int64_t begin, std::int64_t count, const std::vector<float>& q) {
-  std::vector<double> out(size_t(H) * D, 0.0);
-  for (int h = 0; h < H; ++h) {
-    const int kvh = h / (H / KVH);
+                           std::int64_t begin, std::int64_t count, const std::vector<float>& q,
+                           int heads = H, int kv_heads = KVH) {
+  std::vector<double> out(size_t(heads) * D, 0.0);
+  for (int h = 0; h < heads; ++h) {
+    const int kvh = h / (heads / kv_heads);
     double m = -1e30, l = 0.0;
     std::vector<double> acc(D, 0.0);
     for (std::int64_t p = 0; p < count; ++p) {
-      const std::size_t base = size_t(begin + p) * KVH * D + size_t(kvh) * D;
+      const std::size_t base = size_t(begin + p) * kv_heads * D + size_t(kvh) * D;
       double score = 0.0;
       for (int d = 0; d < D; ++d)
         score += q[size_t(h) * D + d] * decode_fp8(kc[base + d]) / std::sqrt(double(D));
@@ -149,8 +150,77 @@ void decode_case(std::int64_t begin, std::int64_t position, std::int64_t max_pos
   cudaFree(qd); cudaFree(knd); cudaFree(vnd); cudaFree(kcd); cudaFree(vcd); cudaFree(out);
 }
 
-void limit_case() {
-  std::vector<float> q(size_t(H) * D, 0.0f), kn(size_t(KVH) * D, 0.0f), vn(size_t(KVH) * D, 0.0f);
+// Split-K decode: the same cache/q construction as decode_case, `splits` position ranges plus one combine,
+// against the same FP64 oracle. Rows straddle every split boundary class, and splits that do not divide the
+// count leave empty partials (m = -1e30, l = 0) that the combine must send to zero, not NaN.
+void split_case(std::int64_t rows, int splits, int heads, int kv_heads, const std::string& what) {
+  Rng r;
+  std::vector<float> q(size_t(heads) * D), kn(size_t(kv_heads) * D), vn(size_t(kv_heads) * D);
+  for (auto& v : q) v = r.normal();
+  for (auto& v : kn) v = r.normal() * 0.5f;
+  for (auto& v : vn) v = r.normal() * 0.5f;
+  for (auto& v : kn) v = float(decode_fp8(nearest_code(v)));
+  for (auto& v : vn) v = float(decode_fp8(nearest_code(v)));
+  std::vector<std::uint8_t> kc(size_t(rows) * kv_heads * D), vc(size_t(rows) * kv_heads * D);
+  for (auto& b : kc) b = fp8();
+  for (auto& b : vc) b = fp8();
+  for (int h = 0; h < kv_heads; ++h)
+    for (int d = 0; d < D; ++d) {
+      kc[size_t(rows - 1) * kv_heads * D + size_t(h) * D + d] = nearest_code(kn[size_t(h) * D + d]);
+      vc[size_t(rows - 1) * kv_heads * D + size_t(h) * D + d] = nearest_code(vn[size_t(h) * D + d]);
+    }
+
+  float* qd = dev(q);
+  float* knd = dev(kn);
+  float* vnd = dev(vn);
+  std::uint8_t* kcd = dev(kc);
+  std::uint8_t* vcd = dev(vc);
+  float* out = nullptr;
+  cudaMalloc(&out, q.size() * sizeof(float));
+  float* single = nullptr;
+  cudaMalloc(&single, q.size() * sizeof(float));
+  DecodeSplitState* partial = nullptr;
+  cudaMalloc(&partial, size_t(heads) * size_t(splits) * sizeof(DecodeSplitState));
+  AttnArgs a;
+  a.q = qd;
+  a.k_new = knd;
+  a.v_new = vnd;
+  a.k_cache = kcd;
+  a.v_cache = vcd;
+  a.out = single;
+  a.position = rows - 1;
+  a.pos_begin = 0;
+  a.pos_count = rows;
+  a.cache_rows = rows;
+  a.max_pos = rows;
+  a.heads = heads;
+  a.kv_heads = kv_heads;
+  a.head_dim = D;
+  a.kv_fp8 = true;
+  expect(decode_attn(a, nullptr), what + " single accepted");
+  a.out = out;
+  a.partial = partial;
+  a.splits = splits;
+  expect(decode_attn(a, nullptr), what + " accepted");
+  std::vector<float> got(q.size()), one(q.size());
+  cudaMemcpy(got.data(), out, got.size() * sizeof(float), cudaMemcpyDeviceToHost);
+  cudaMemcpy(one.data(), single, one.size() * sizeof(float), cudaMemcpyDeviceToHost);
+  compare(got, oracle(kc, vc, 0, rows, q, heads, kv_heads), what);
+  // The split path re-associates the same fp32 sums (16 partials instead of one running total), so it must equal
+  // the fused kernel to fp32 reassociation error - a tighter and more meaningful bar than the FP64 oracle's.
+  if (splits > 1) {
+    double sq = 0.0, maxd = 0.0;
+    for (float v : one) sq += double(v) * double(v);
+    for (std::size_t i = 0; i < one.size(); ++i) maxd = std::max(maxd, std::fabs(double(got[i]) - one[i]));
+    const double rel = maxd / std::sqrt(sq / one.size());
+    expect(rel <= 1e-4, what + " vs fused rel=" + std::to_string(rel));
+    std::printf("  %s: vs fused rel=%.2e\n", what.c_str(), rel);
+  }
+  cudaFree(qd); cudaFree(knd); cudaFree(vnd); cudaFree(kcd); cudaFree(vcd); cudaFree(out); cudaFree(single);
+  cudaFree(partial);
+}
+
+void limit_case() {  std::vector<float> q(size_t(H) * D, 0.0f), kn(size_t(KVH) * D, 0.0f), vn(size_t(KVH) * D, 0.0f);
   float* qd = dev(q); float* knd = dev(kn); float* vnd = dev(vn);
   std::uint8_t *kc = nullptr, *vc = nullptr;
   cudaMalloc(&kc, 2 * KVH * D);
@@ -237,6 +307,19 @@ int main() {
   }
   decode_case(0, 95, 1048576, "decode at 96 cached positions");
   decode_case(1048000, 1048575, 1048576, "decode at Lightning ceiling slot");
+  for (std::int64_t rows : {std::int64_t{1}, std::int64_t{2}, std::int64_t{3}, std::int64_t{63}, std::int64_t{64},
+                            std::int64_t{65}, std::int64_t{127}, std::int64_t{1000}, std::int64_t{4096}}) {
+    for (int splits : {1, 3, 7, 16}) {
+      split_case(rows, splits, H, KVH,
+                 "split rows=" + std::to_string(rows) + " splits=" + std::to_string(splits));
+    }
+  }
+  split_case(1000, 8, NH_ATTN_HEADS, NH_KV_HEADS, "split rows=1000 splits=8 at 32 heads / 2 kv heads");
+  for (std::int64_t rows : {std::int64_t{3}, std::int64_t{8193}}) {
+    split_case(rows, decode_attn_auto_splits(rows), H, KVH,
+               "auto splits rows=" + std::to_string(rows) + " -> " +
+                   std::to_string(decode_attn_auto_splits(rows)));
+  }
   prefill_case();
   limit_case();
   std::printf("%s nemotron_h attn\n", ok ? "PASS" : "FAIL");

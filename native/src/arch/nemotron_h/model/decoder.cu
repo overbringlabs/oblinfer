@@ -335,6 +335,8 @@ void NemotronDecoder::build_buffers() {
     a.moe_up = static_cast<float*>(alloc(span, static_cast<std::size_t>(max_moe_inter_) * sizeof(float)));
     a.moe_act = static_cast<float*>(alloc(span, static_cast<std::size_t>(max_moe_inter_) * sizeof(float)));
     a.moe_down = static_cast<float*>(alloc(span, static_cast<std::size_t>(hidden_) * sizeof(float)));
+    a.attn_split = static_cast<kernels::DecodeSplitState*>(
+        alloc(span, static_cast<std::size_t>(heads_) * kernels::kAttnMaxSplits * sizeof(kernels::DecodeSplitState)));
   }
   acts_[0].logits = static_cast<float*>(alloc(0, static_cast<std::size_t>(VOCAB) * sizeof(float)));
 
@@ -485,6 +487,14 @@ void NemotronDecoder::step(int32_t token, int64_t pos, std::vector<float>* logit
         attn.heads = heads_;
         attn.kv_heads = KV_HEADS;
         attn.head_dim = HEAD_DIM;
+        // Split-K: the depth slope is the serial position loop, so past ~8k cached positions the same body runs
+        // in `splits` blocks and one combine. NEMOTRON_H_ATTN_SPLITS forces a count for the bench sweep.
+        attn.partial = a.attn_split;
+        attn.splits = kernels::decode_attn_auto_splits(pos + 1);
+        if (const char* forced = std::getenv("NEMOTRON_H_ATTN_SPLITS")) {
+          const int n = std::atoi(forced);
+          if (n > 0) attn.splits = n < kernels::kAttnMaxSplits ? n : kernels::kAttnMaxSplits;
+        }
         if (!kernels::decode_attn(attn, stream_[span]))
           throw std::runtime_error("nemotron_h decode: attention cache band overrun at " + std::to_string(pos));
         // TEMP diagnostic: the post-attention buffer (before o_proj) for the NumPy reference.

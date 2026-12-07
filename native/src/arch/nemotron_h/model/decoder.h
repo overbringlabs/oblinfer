@@ -111,6 +111,7 @@ class NemotronDecoder {
     float* moe_act = nullptr;       // same
     float* moe_down = nullptr;      // [hidden]
     float* logits = nullptr;
+    kernels::DecodeSplitState* attn_split = nullptr;  // [heads, kAttnMaxSplits] split-K decode scratch
   };
 
   WeightBlock block_;
