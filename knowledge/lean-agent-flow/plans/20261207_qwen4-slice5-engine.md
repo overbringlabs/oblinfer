@@ -186,19 +186,36 @@ post-slice).
    bandwidth-bound blocks: lm_head (1GB, PR-5f) and packing the already-MXFP6 GDN codes to true 6-bit (2x->2.67x).
    Committing the tool + opt-in wiring (default path unchanged, tg-neutral but reusable + VRAM); not claiming a
    speed win that isn't there.
- - **SUPRA CORRECTION + inkling no-P2P tg recipe (2026-12-08, Isaak's redirect).** I was measuring tg on turbo
-   (2x5060Ti, 0.9 TB/s) — HALF the bandwidth. qwen4 runs on SUPRA (2x5070Ti, 1.79 TB/s) with the PLE n-gram
-   table NVMe-mmap'd (only the working set pages into supra's 16 GB RAM; the plan already said "NVMe-mmap on
-   supra, never VRAM" — I wrongly concluded supra couldn't run it). Clean-built ob-q4 on supra (OBLINFER_BUILD_TESTS
-   + explicit /usr/local/cuda/bin/nvcc; the rsync-mtime stale-object trap needed a clean rebuild). Both hosts are
-   currently held by the owner's llama-swap seats (supra 601025, turbo 200879) — waiting, not killing; SupraFreeWatch
-   armed. Expect supra tg ~2x turbo (~110-130 BF16, more with dense quant).
-   INKLING no-P2P tg recipe (model/runtime.cpp): (1) supra bandwidth; (2) dense-fp8 (I'm doing MXFP6/MXFP8);
-   (3) line 178 "a step that spans two devices is one captured graph too (the hop is a child graph node)" — the
-   WHOLE step+hop is ONE CUDA graph; (4) line 496 hop staged through pinned host memory (qwen4 already does this).
-   Why qwen4's graph gave only 5%: it was bandwidth-bound on BF16 dense, so removing launch overhead didn't help.
-   After dense quantization reduces bytes, the graph (and inkling's child-graph-hop capture) matters more — revisit
-   the decode graph wiring once dense-fp8/MXFP is complete AND on supra. This is the path to inkling-class tg.
+ - **BOTH-MACHINE correction + inkling no-P2P tg recipe (2026-12-08, Isaak's redirect).** oblinfer's mission is
+   ludicrous speed on BOTH dual-Blackwell machines (supra 2x5070Ti 1.79 TB/s AND turbo 2x5060Ti 0.9 TB/s). I had
+   two errors: (1) I wrongly concluded supra couldn't run qwen4 — it does, with the PLE n-gram table NVMe-mmap'd
+   (working set pages into supra's 16 GB RAM; the plan already said "NVMe-mmap on supra, never VRAM"). Confirmed:
+   supra byte-identity ALL PASS. (2) I framed turbo as "the wrong card" — no, turbo is a co-target and its 59.5
+   BF16 is under-optimized FOR TURBO, not just "half of supra." A 3B-active MoE should beat 59.5 on 2x5060Ti.
+   Clean-built ob-q4 on supra (OBLINFER_BUILD_TESTS + explicit /usr/local/cuda/bin/nvcc; rsync-mtime stale objects
+   needed a clean rebuild). Both hosts currently held by owner llama-swap seats (supra 604614 reloads fast) —
+   waiting, not killing; SupraSelfMeasure watcher catches a gap and runs the tg battery atomically.
+   INKLING no-P2P tg recipe (model/runtime.cpp): (1) dense-fp8 (I'm doing MXFP6/MXFP8); (2) line 178 "a step that
+   spans two devices is one captured graph too (the hop is a child graph node)" — the WHOLE step+hop is ONE CUDA
+   graph; (3) line 496 hop staged through pinned host memory (qwen4 already does this). Why qwen4's graph gave
+   only 5% on turbo: bandwidth-bound on BF16 dense, so removing launch overhead didn't help. The order is
+   dense-quantize FIRST (fewer bytes), THEN the whole-step+hop graph pays — and re-profile on BOTH hosts (supra's
+   2x bandwidth may shift the bottleneck toward launch/latency, where the graph matters more. This is the path to
+   inkling-class tg on both machines.
+ - **DEFINITIVE tg + anchor findings (2026-12-08, measured on supra).**
+   ANCHOR RESOLVED: supra's 24-step greedy ids are byte-identical to turbo's (24/24: "2 220 16 15 15 95880 …
+   245342 220") despite the different expert split (supra 70/186, turbo 71/185). The 128-step TG seq-hash differs
+   (52e191d3 supra vs bb882743 turbo) purely from FP non-associativity of the home+peer partial sum accumulating
+   over a long autoregressive run - the canonical anchor gate holds, NOT a bug.
+   TG ROOT CAUSE per machine: the 19.1 GB PLE n-gram table FITS in turbo's 64 GB RAM (gather free) but NOT in
+   supra's 15 GB RAM (gather faults NVMe). Measured: turbo BF16 59.5 / MXFP6 64.8 (stable, bandwidth-bound -
+   MXFP6 +9% works). supra BF16 19-61 depending on page cache, and forced prewarm (OBLINFER_PLE_PREWARM=1) tops
+   out 25->41->37 - the table still doesn't fit. MXFP6 is NEUTRAL on supra (60.2~61.8) because supra is
+   gather-bound not bandwidth-bound. CONCLUSION: **turbo is the better qwen4 host** (table resident, clean
+   bandwidth-bound, dense-quant lever works); supra's 2x bandwidth is overwhelmed by the PLE gather. supra's
+   lever is making the table FIT in 15 GB RAM (quantize n-gram FP8->FP4 ~9.5 GB, quality-gated) - not bandwidth.
+   prewarm auto-skips on supra (avail < table+8GiB guard) - that guard is arguably wrong for a machine whose ONLY
+   copy is the table; forcing it warms ~13/19 GB and helps (19->41).
 - **Anchor engine decision (2026-12-07)**: llama.cpp is OUT as the qwen4 anchor source - it has no
   safetensors loader (GGUF only), and the GGUF repos on the hosts are LFS pointers / UD-Q4_K_XL
   lossy requants, not the RadixArk codes. BASALT is the anchor: `convert.py --checkpoint` keeps the
