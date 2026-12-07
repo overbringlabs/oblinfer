@@ -5,7 +5,9 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <string>
 
 namespace oblinfer::arch::qwen35moe {
 namespace {
@@ -314,11 +316,72 @@ __global__ __launch_bounds__(kRingThreads) void exchange_sum_kernel(ExchangeSlot
   exchange_release_peer(slot);
 }
 
+// ---- staged bf16 rounds (P-20261207-03 PR-2a) -------------------------------------------------------------
+//
+// The poked form above moves the payload with SM instructions: __stwt writes and __ldcv remote reads issued
+// from the compute stream's blocks. At chunk widths that is ~90% spin + SM-side wire emulation against a
+// ~11 ms DMA floor (336 MB bf16 per block at PCIe5 x8), so the staged form moves the same bf16 bytes through
+// the copy engine instead: pack (device float -> device bf16), D2H memcpy, publish+wait aux, H2D memcpy,
+// staged add (local cached reads). Bitwise-identical by construction: the pack rounds with the same
+// __floats2bfloat162_rn at the same point, and every output element is acc + one peer value, so the add
+// order cannot differ. The device scratch and the host slot are shared with the f32 staged path as raw
+// bytes (a round is one form or the other, and the taken/acquire protocol serializes slot reuse); n bf16
+// is at most half the slot's f32 bytes.
+
+// partial -> bf16 into this card's device scratch (uint4 = 8 values a lane-step, matching the poked pack).
+__global__ __launch_bounds__(kRingThreads) void pack_bf16_kernel(const float* __restrict__ partial,
+                                                                  __nv_bfloat16* __restrict__ dst, int n) {
+  const int stride8 = gridDim.x * blockDim.x * 8;
+  const int vec8 = n & ~7;
+  for (int i = (blockIdx.x * blockDim.x + threadIdx.x) * 8; i < vec8; i += stride8) {
+    const float4 a = *reinterpret_cast<const float4*>(partial + i);
+    const float4 b = *reinterpret_cast<const float4*>(partial + i + 4);
+    const __nv_bfloat162 h0 = __floats2bfloat162_rn(a.x, a.y);
+    const __nv_bfloat162 h1 = __floats2bfloat162_rn(a.z, a.w);
+    const __nv_bfloat162 h2 = __floats2bfloat162_rn(b.x, b.y);
+    const __nv_bfloat162 h3 = __floats2bfloat162_rn(b.z, b.w);
+    *reinterpret_cast<uint4*>(dst + i) = make_uint4(*reinterpret_cast<const unsigned int*>(&h0),
+                                                    *reinterpret_cast<const unsigned int*>(&h1),
+                                                    *reinterpret_cast<const unsigned int*>(&h2),
+                                                    *reinterpret_cast<const unsigned int*>(&h3));
+  }
+  for (int i = vec8 + blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x)
+    dst[i] = __float2bfloat16(partial[i]);
+}
+
+// The consumer's half: the peer's bf16 block is already in this card's scratch (cached local reads), add it
+// into acc and release the slot. Same per-element arithmetic as the poked form's tail.
+__global__ __launch_bounds__(kRingThreads) void sum_staged_bf16_kernel(ExchangeSlot slot,
+                                                                       const __nv_bfloat16* __restrict__ staged,
+                                                                       float* __restrict__ acc, int n) {
+  const int stride8 = gridDim.x * blockDim.x * 8;
+  const int vec8 = n & ~7;
+  for (int i = (blockIdx.x * blockDim.x + threadIdx.x) * 8; i < vec8; i += stride8) {
+    const uint4 pkt = *reinterpret_cast<const uint4*>(staged + i);
+    const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&pkt.x));
+    const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&pkt.y));
+    const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&pkt.z));
+    const float2 f3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&pkt.w));
+    const float4 a = *reinterpret_cast<const float4*>(acc + i);
+    const float4 b = *reinterpret_cast<const float4*>(acc + i + 4);
+    *reinterpret_cast<float4*>(acc + i) = make_float4(a.x + f0.x, a.y + f0.y, a.z + f1.x, a.w + f1.y);
+    *reinterpret_cast<float4*>(acc + i + 4) = make_float4(b.x + f2.x, b.y + f2.y, b.z + f3.x, b.w + f3.y);
+  }
+  for (int i = vec8 + blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x)
+    acc[i] += __bfloat162float(staged[i]);
+  exchange_release_peer(slot);
+}
+
 // Half-width bf16 wire allreduce: packs 8 floats -> uint4 (16 B of bf16) write-through to mapped host memory,
 // waits for peer, loads uint4 cache-bypassing, unpacks to fp32 and accumulates into `acc`.
+// `spin` (nullable, PR-2b PR-0): block 0 thread 0 times the peer wait in SM cycles into spin[bucket] and
+// counts rounds in spin[8]; the bucket (0..7) is the round type + stage parity the caller tagged, so the
+// 103.6 ms the NOCOLL probe attributed to "rounds" splits into wire (kernel time outside the wait) AND,
+// per round type, into which rounds' skew a two-stream schedule can actually overlap with useful work.
 __global__ __launch_bounds__(kRingThreads) void exchange_sum_bf16_kernel(ExchangeSlot slot,
                                                                          const float* __restrict__ partial,
-                                                                         float* __restrict__ acc, int n) {
+                                                                         float* __restrict__ acc, int n,
+                                                                         unsigned long long* spin, int bucket) {
   exchange_acquire(slot);
   auto* const own_bf = reinterpret_cast<__nv_bfloat16*>(slot.own);
   const auto* const peer_bf = reinterpret_cast<const __nv_bfloat16*>(slot.peer);
@@ -342,7 +405,19 @@ __global__ __launch_bounds__(kRingThreads) void exchange_sum_bf16_kernel(Exchang
     __stwt(reinterpret_cast<unsigned short*>(own_bf + i), bits);
   }
   exchange_publish(slot);
+  const bool probe = spin && threadIdx.x == 0 && blockIdx.x == 0;
+  // %globaltimer, not clock64(): wall nanoseconds at a fixed rate. SM cycles at the reported ClockRate are
+  // the idle clock (measured: 75 MHz reported against ~2.5 GHz boost) and drift per card, making the
+  // cycles->ms conversion garbage exactly where the comparison matters.
+  unsigned long long t0 = 0ull;
+  if (probe) asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t0));
   exchange_wait_peer(slot);
+  if (probe) {
+    unsigned long long t1 = 0ull;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t1));
+    atomicAdd(spin + bucket, t1 - t0);  // nanoseconds
+    atomicAdd(spin + 8, 1ull);
+  }
   for (int i = (blockIdx.x * blockDim.x + threadIdx.x) * 8; i < vec8; i += stride8) {
     const uint4 pkt = __ldcv(reinterpret_cast<const uint4*>(peer_bf + i));
     const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&pkt.x));
@@ -817,7 +892,42 @@ cudaError_t ExchangeRing::post_sum_bf16(int card, int slot, const float* partial
   cudaError_t status = check_target(card, slot);
   if (status != cudaSuccess) return status;
   if (n < 1 || n > cols_) return cudaErrorInvalidValue;
-  exchange_sum_bf16_kernel<<<ring_blocks(n), kRingThreads, 0, stream>>>(view(card, slot), partial, acc, n);
+  if (staged_round(n)) {
+    // The staged form (PR-2a): pack into the device scratch, DMA out, publish+wait as one aux, DMA the
+    // peer's block in, add locally. MEASURED NEGATIVE standalone at every depth (-2 to -4% pp: the poked
+    // kernel already overlaps the two cards' wire and spin, and the staged sequence serializes them into
+    // six stream-ordered ops), so the default is the poked form and QWEN35MOE_TP_BF16_STAGED=1 opts INTO
+    // staging — it stays compiled as PR-2b's prerequisite (a schedule that moves the wire off the compute
+    // streams needs exactly these halves) and as the A/B column.
+    static const bool staged_on = [] {
+      const char* v = std::getenv("QWEN35MOE_TP_BF16_STAGED");
+      return v && std::string(v) != "0";
+    }();
+    if (staged_on) {
+      const ExchangeSlot view0 = view(card, slot);
+      acquire_kernel<<<1, kAuxThreads, 0, stream>>>(view0);
+      if ((status = cudaGetLastError()) != cudaSuccess) return status;
+      pack_bf16_kernel<<<ring_blocks(n), kRingThreads, 0, stream>>>(
+          partial, reinterpret_cast<__nv_bfloat16*>(scratch_[card][slot]), n);
+      if ((status = cudaGetLastError()) != cudaSuccess) return status;
+      auto* const own_bytes = reinterpret_cast<unsigned char*>(slot_host_[card]) + slot_offset(slot) * sizeof(float);
+      auto* const peer_bytes =
+          reinterpret_cast<unsigned char*>(slot_host_[1 - card]) + slot_offset(slot) * sizeof(float);
+      status = cudaMemcpyAsync(own_bytes, scratch_[card][slot], std::size_t(n) * sizeof(__nv_bfloat16),
+                               cudaMemcpyDeviceToHost, stream);
+      if (status != cudaSuccess) return status;
+      publish_wait_kernel<<<1, kAuxThreads, 0, stream>>>(view0);
+      if ((status = cudaGetLastError()) != cudaSuccess) return status;
+      status = cudaMemcpyAsync(scratch_[card][slot], peer_bytes, std::size_t(n) * sizeof(__nv_bfloat16),
+                               cudaMemcpyHostToDevice, stream);
+      if (status != cudaSuccess) return status;
+      sum_staged_bf16_kernel<<<ring_blocks(n), kRingThreads, 0, stream>>>(
+          view0, reinterpret_cast<const __nv_bfloat16*>(scratch_[card][slot]), acc, n);
+      return cudaGetLastError();
+    }
+  }
+  exchange_sum_bf16_kernel<<<ring_blocks(n), kRingThreads, 0, stream>>>(view(card, slot), partial, acc, n,
+                                                                        spin_probe_[card], tl_spin_bucket_);
   return cudaGetLastError();
 }
 

@@ -10,6 +10,11 @@ bullets move into the journal; the head answers "where are we", not "how did we
 get here".
 
 ## In flight
+- `qwen35moe` **chunk pipeline: PR-2a landed default-OFF, PR-0 measured the skew** (agent
+  qwen35moe-chunkpipe, P-20261207-03). Next step is PR-0b, cheap before PR-2b: card0's stream lags
+  card1's ~0.6 ms per stage-close, every layer — find the cause (per-card stage events; placement
+  asymmetry candidates: router replicate, vocab-split embed, head split). If static: rebalance wins
+  the ~50 ms/block wait at S cost; if data-dependent: PR-2b's schedule hides it (ceiling +17% pp).
 - `qwen4` **slice 5 anchor live; bug #1 (router) fixed; engine still red** (agent qwen4-slice5-engine,
   2026-12-07). Anchor engine: llama.cpp is OUT (no safetensors loader; the GGUF repos are LFS pointers
   or lossy UD-Q4_K_XL requants) - BASALT converts the RadixArk checkpoint bit-exactly for the experts
@@ -252,6 +257,22 @@ get here".
   Decode is now 20x off its memory floor (1.05 GB of weights per token over 1.79 TB/s = 0.58 ms). The remaining
   gap is launch and sync latency: ~644 launches per token and 23 host `cudaStreamSynchronize` calls to read the
   router ids. N2 (device-side dispatch + grouped expert GEMM) is the biggest lever and is not started.
+- 2026-12-07: `qwen35moe` **PR-2a lands default-OFF (measured negative standalone) and the PR-0 skew
+  probe answers: the round wait is ~50 ms/block and 90% ONE-SIDED** (agent qwen35moe-chunkpipe,
+  P-20261207-03). The staged bf16 round (pack->D2H->publish aux->wait->H2D->add on the copy engine)
+  is bitwise-clean but **-2% @105k / -4% @258k** vs the poked form — the poked kernel already overlaps
+  wire and spin optimally; serializing it into six stream-ordered ops loses exactly that. Kept compiled
+  as PR-2b's prerequisite + the A/B column; `QWEN35MOE_TP_BF16_STAGED=1` opts in, default poked. The
+  probe (`QWEN35MOE_TP_SPIN=1`, %globaltimer wait per round bucketed by type): card1 spins 25.9 ms at
+  mixer-y + 23.8 ms at moe-out per 1024-row block against card0's 1.9+2.0 — a constant ~0.6 ms/round
+  lag of card0's stream, not round-specific imbalance; the MoE-internal gather rounds wait zero.
+  PR-2b's prize ceiling is that ~50 ms (+17% pp if fully hidden; the A-window caps the realizable
+  8-13%). NEW FIRST, cheaper (PR-0b): find what makes card0's half-layer work ~1.2 ms longer — static
+  placement asymmetry is rebalanceable at S cost; data-dependent expert load needs the schedule.
+  Two probe bugs found the honest way: `if (spin_probe_)` on an ARRAY is always true (null-pointer
+  D2H -> sticky invalid-argument chain), and the reset memset ran under card1's context after the D2H
+  loop left it there — both fixed, control arm RC=0, probe arm RC=0.
+
 - 2026-12-07: `qwen35moe` **lever #1 landed — chunk 1024, +7-12% pp at depth on both hosts; the
   campaign now reads 1.11x llama's plain pp @258k** (agent qwen35moe-chunk1024, f9a7127 + the
   kPrefillChunk flip, R-20261207-02 §3). Three ceilings (PREFILL_MAX_M/N, kPrefillRows 512->1024) +

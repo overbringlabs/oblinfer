@@ -5996,12 +5996,12 @@ void Decoder::tp_chunk_linear_layer(int l, int n) {
     chunk_gemm(d, view(t.in_qkv, d), ca_[d].h, HIDDEN, ca_[d].qkv, LIN_CONV_DIM, 0, n);
   }
   float* qkv[2] = {ca_[0].qkv, ca_[1].qkv};
-  tp_batch_round(qkv, n * LIN_CONV_DIM);
+  tp_batch_round(qkv, n * LIN_CONV_DIM, 1);
   for (int d = 0; d < 2; ++d) {
     chunk_gemm(d, view(t.in_z, d), ca_[d].h, HIDDEN, ca_[d].z, LIN_VALUE_DIM_TOT, 0, n);
   }
   float* z[2] = {ca_[0].z, ca_[1].z};
-  tp_batch_round(z, n * LIN_VALUE_DIM_TOT);
+  tp_batch_round(z, n * LIN_VALUE_DIM_TOT, 1);
 
   for (int d = 0; d < 2; ++d) {
     check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "tp chunk device");
@@ -6128,17 +6128,17 @@ void Decoder::tp_chunk_full_layer(int l, int pos, int n) {
     chunk_gemm(d, view(t.q_proj, d), ca_[d].h, HIDDEN, ca_[d].qgate, Q_PROJ_ROWS, 0, n);
   }
   float* qgate[2] = {ca_[0].qgate, ca_[1].qgate};
-  tp_batch_round(qgate, n * Q_PROJ_ROWS);
+  tp_batch_round(qgate, n * Q_PROJ_ROWS, 2);
   for (int d = 0; d < 2; ++d) {
     chunk_gemm(d, view(t.k_proj, d), ca_[d].h, HIDDEN, ca_[d].k, KV_DIM, 0, n);
   }
   float* knew[2] = {ca_[0].k, ca_[1].k};
-  tp_batch_round(knew, n * KV_DIM);
+  tp_batch_round(knew, n * KV_DIM, 2);
   for (int d = 0; d < 2; ++d) {
     chunk_gemm(d, view(t.v_proj, d), ca_[d].h, HIDDEN, ca_[d].v, KV_DIM, 0, n);
   }
   float* vnew[2] = {ca_[0].v, ca_[1].v};
-  tp_batch_round(vnew, n * KV_DIM);
+  tp_batch_round(vnew, n * KV_DIM, 2);
 
   if (tp_head_split_) {
     const int per_card = HEADS / 2;
@@ -6395,7 +6395,7 @@ void Decoder::tp_chunk_moe(int l, int n) {
       check(attn::axpy(a.moe, a.shared, 1.0f, n * HIDDEN, st), "meg chunk moe+shared fuse");
     }
     float* moe[2] = {ca_[0].moe, ca_[1].moe};
-    tp_batch_round(moe, n * HIDDEN);
+    tp_batch_round(moe, n * HIDDEN, 3);
     return;
   }
   const TpLayer& t = tp_layers_[l];
@@ -6466,7 +6466,7 @@ void Decoder::tp_chunk_moe(int l, int n) {
     tp_expert_gather(n, 2 * TOP_K, kChunkMoeWidth, MOE_INTER, up_begin, up_count, 2 * TOP_K * MOE_INTER,
                      2 * SHARED_INTER, own, stage);
   } else {
-    tp_batch_round(stage, n * kChunkMoeWidth);
+    tp_batch_round(stage, n * kChunkMoeWidth, 4);
   }
 
   // Group B: the SiLU products, the routed experts' down per span, the shared expert's down; one round.
@@ -6513,7 +6513,7 @@ void Decoder::tp_chunk_moe(int l, int n) {
     const int down_count[2] = {t.experts[0].down_row_count, t.experts[1].down_row_count};
     tp_expert_gather(n, 1, 2 * HIDDEN, HIDDEN, down_begin, down_count, HIDDEN, HIDDEN, own, mid);
   } else {
-    tp_batch_round(mid, n * 2 * HIDDEN);
+    tp_batch_round(mid, n * 2 * HIDDEN, 5);
   }
 
   for (int d = 0; d < 2; ++d) {
@@ -7987,6 +7987,16 @@ void Decoder::tp_exchange_init() {
   if (!tp_ring_.init(dev0_, dev1_, cols, 1, &why)) {
     throw std::runtime_error("tp exchange ring (" + std::to_string(cols) + " floats): " + why);
   }
+  // QWEN35MOE_TP_SPIN=1 (PR-2b PR-0): the round-wait histogram, armed on both cards' rings.
+  if (std::getenv("QWEN35MOE_TP_SPIN")) {
+    for (int d = 0; d < 2; ++d) {
+      check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "spin probe alloc device");
+      spin_probe_[d] = static_cast<unsigned long long*>(alloc(9 * sizeof(unsigned long long)));
+      check(cudaMemset(spin_probe_[d], 0, 9 * sizeof(unsigned long long)), "spin probe zero");
+      tp_ring_.set_spin_probe(d, spin_probe_[d]);
+    }
+    check(cudaSetDevice(dev0_), "spin probe alloc restore");
+  }
   for (int d = 0; d < 2; ++d) {
     check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "exchange device");
     // A span's own output rows before a gather: half a round's payload, the widest such block the step makes.
@@ -7999,6 +8009,12 @@ void Decoder::tp_exchange_free() {
   int current = -1;
   const bool have_current = cudaGetDevice(&current) == cudaSuccess;
   tp_ring_.release();
+  for (int d = 0; d < 2; ++d) {
+    if (!spin_probe_[d]) continue;
+    cudaSetDevice(d == 0 ? dev0_ : dev1_);
+    cudaFree(spin_probe_[d]);
+    spin_probe_[d] = nullptr;
+  }
   for (int d = 0; d < 2; ++d) {
     if (!tp_own_[d]) continue;
     cudaSetDevice(d == 0 ? dev0_ : dev1_);
@@ -9524,16 +9540,43 @@ void Decoder::chunk_prof_flush() {
     acc[from] += double(ms);  // 0 -> mixer, 1 -> moe, 2 -> glue (the interval ending at the next 0)
   }
   std::fprintf(stderr, "[tp-chunk] ms/blocks: mixer=%.2f moe=%.2f glue=%.2f\n", acc[0], acc[1], acc[2]);
+  // QWEN35MOE_TP_SPIN=1 (PR-2b PR-0): the peer-wait cycles the poked bf16 rounds accumulated per card, in
+  // ms. The bf16 form is chunk-only (decode rounds are f32), so bucket 0 is exactly the round-wait share of
+  // the 103.6 ms the NOCOLL probe attributed to rounds: wait -> overlapable by a two-stream schedule,
+  // (round total - wait) -> wire + kernel, not winnable by scheduling.
+  if (spin_probe_[0]) {
+    unsigned long long h[2][9];
+    for (int d = 0; d < 2; ++d) {
+      check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "spin probe device");
+      check(cudaMemcpy(h[d], spin_probe_[d], sizeof(h[d]), cudaMemcpyDeviceToHost), "spin probe read");
+    }
+    // %globaltimer nanoseconds: fixed-rate wall time, no clock attribute involved.
+    static const char* const kRound[6] = {"mixer-y", "gdn-in", "attn-qkv", "moe-out", "shared", "gate/up"};
+    std::fprintf(stderr, "[tp-spin] wait ms (card0/card1):");
+    for (int b = 0; b < 6; ++b) {
+      std::fprintf(stderr, " %s=%.1f/%.1f", kRound[b], double(h[0][b]) / 1e6, double(h[1][b]) / 1e6);
+    }
+    std::fprintf(stderr, " | rounds=%llu\n", h[0][8]);
+    for (int d = 0; d < 2; ++d) {
+      // The D2H loop above leaves the current device on card 1; a memset of card 0's probe must run under
+      // card 0's context or it fails with invalid argument (measured: it poisoned every later check).
+      check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "spin probe reset device");
+      check(cudaMemsetAsync(spin_probe_[d], 0, 9 * sizeof(unsigned long long), d == 0 ? s_ : s1_),
+            "spin probe reset");
+    }
+    check(cudaSetDevice(dev0_), "spin probe restore");
+  }
   std::fflush(stderr);
   tp_moe_marks_ = 0;
 }
 
-void Decoder::tp_batch_round(float* const block[2], int floats) {
+void Decoder::tp_batch_round(float* const block[2], int floats, int bucket) {
   if (tp_nocoll_ || floats <= 0) return;
   if (floats > tp_ring_.cols()) {
     throw std::runtime_error("tp batch round: " + std::to_string(floats) + " floats over the ring's " +
                              std::to_string(tp_ring_.cols()));
   }
+  ExchangeRing::set_spin_bucket(bucket);  // only read when the QWEN35MOE_TP_SPIN probe is armed
   const bool bf16 = tp_megatron_ && tp_bf16_wire_ && floats >= 32 * HIDDEN;
   for (int d = 0; d < 2; ++d) {
     check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "tp batch round device");
@@ -9592,8 +9635,8 @@ void Decoder::tp_batch_linear_layer(int l, int n) {
   if (fused) {
     tp_batch_round(fused_block, n * (LIN_CONV_DIM + LIN_VALUE_DIM_TOT));
   } else {
-    tp_batch_round(qkv, n * LIN_CONV_DIM);
-    tp_batch_round(z, n * LIN_VALUE_DIM_TOT);
+    tp_batch_round(qkv, n * LIN_CONV_DIM, 1);
+    tp_batch_round(z, n * LIN_VALUE_DIM_TOT, 1);
   }
 
   int slot = 0;
@@ -9715,9 +9758,9 @@ void Decoder::tp_batch_full_layer(int l, int pos, int n) {
   if (fused) {
     tp_batch_round(fused_block, n * (Q_PROJ_ROWS + 2 * KV_DIM));
   } else {
-    tp_batch_round(qgate, n * Q_PROJ_ROWS);
-    tp_batch_round(knew, n * KV_DIM);
-    tp_batch_round(vnew, n * KV_DIM);
+    tp_batch_round(qgate, n * Q_PROJ_ROWS, 2);
+    tp_batch_round(knew, n * KV_DIM, 2);
+    tp_batch_round(vnew, n * KV_DIM, 2);
   }
 
   // Each card holds the whole summed q/k/v block, so the rope, the mixer and the gate are local passes. The
@@ -10002,7 +10045,7 @@ void Decoder::tp_batch_moe(int l, int n) {
   if (tp_experts_output_) {
     tp_expert_gather(n, 1, 2 * HIDDEN, HIDDEN, down_begin, down_count, HIDDEN, HIDDEN, own_dn, mid);
   } else {
-    tp_batch_round(mid, n * 2 * HIDDEN);
+    tp_batch_round(mid, n * 2 * HIDDEN, 5);
   }
   tp_moe_prof_mark(8);
 
@@ -10359,7 +10402,7 @@ void Decoder::meg_batch_moe(int l, int n) {
     meg_batch_moe_add_shared_kernel<<<n, 256, 0, st>>>(t.shared_gate_w[d], a.h2, a.shared, a.moe);
     check(cudaGetLastError(), "meg batch shared add");
   }
-  tp_batch_round(moe, n * HIDDEN);
+  tp_batch_round(moe, n * HIDDEN, 3);
 }
 
 void Decoder::meg_batch_trunk(const int* ids, int n, int pos) {

@@ -1,7 +1,7 @@
 ---
 id: P-20261207-03
 date: 2026-12-07
-status: proposed
+status: partial — PR-2a landed default-OFF (measured negative standalone); PR-0 measured; PR-2b re-scoped
 areas: [qwen35moe, serving, gpu]
 question: How to recover the 103.6 ms of rounds per 1024-row chunk block (31.5% of wall) given that
   the GDN/conv state carry and the KV window make chunk blocks strictly sequential?
@@ -15,6 +15,44 @@ question: How to recover the 103.6 ms of rounds per 1024-row chunk block (31.5% 
 rounds cost 103.6 ms (31.5%). The rounds are bf16 zero-copy: pack+publish+wait+add in one kernel,
 per card, on the card's own stream. The wire bytes are real work; what is wasted is the SM sitting
 in the spin while the link carries.
+
+## PR-2a VERDICT: measured NEGATIVE standalone, kept as infrastructure (default OFF)
+
+The staged form (pack kernel -> D2H memcpyAsync -> publish aux; wait aux -> H2D -> staged add)
+was built, gated bitwise-clean, and A/B'd at depth: **-2% @105k / -4% @258k** vs the poked form.
+Mechanism: the poked kernel already overlaps the two cards' wire and spin optimally — its pack
+runs while the peer's wire is in flight; the staged form serializes pack->D2H->publish->wait->H2D->add
+into six stream-ordered ops on the COMPUTE stream, losing exactly that overlap. It stays compiled
+as PR-2b's prerequisite (a schedule that moves the wire off the compute streams needs these halves)
+and as the A/B column; `QWEN35MOE_TP_BF16_STAGED=1` opts in, default is poked.
+
+## PR-0 skew probe: the 55 ms is ONE-SIDED and lives in the stage-closing rounds
+
+`QWEN35MOE_TP_SPIN=1` (+ CHUNK_PROF) times the `exchange_wait_peer` of every poked bf16 round
+(%globaltimer ns, block 0 thread 0, atomicAdd into a per-card histogram bucketed by round type;
+the bf16 form is chunk-only, so this is exactly the round-wait share). @105k, per 1024-row block:
+
+| round type          | card0 wait | card1 wait |
+|---------------------|-----------:|-----------:|
+| mixer-y (40 rounds) | 1.9 ms     | **25.9 ms** |
+| moe-out (40)        | 2.0 ms     | **23.8 ms** |
+| gdn-in/attn-qkv/shared/gate-up | 0.0 | 0.0 |
+
+Of the 103.6 ms round cost, ~50 ms is peer wait and it is 90% one-sided: card1 spins ~0.6 ms per
+stage-closing round waiting for card0's post, every layer, both stages. The skew is NOT round-type
+specific — it is a constant per-half-layer lag: card0's stream is ~0.6 ms behind card1's through
+the whole block. The MoE-internal rounds (gather path under the output-axis expert layout) show
+zero wait, so the lag accumulates in the stage-open work and is paid at the stage close.
+
+Consequences for PR-2b:
+1. The prize ceiling is the ~50 ms wait, not the 103.6 ms round total — pp@105k 3,407 -> ~4,000
+   (+17%) if ALL of it hides, matching the plan's 8-13% band (the A-window caps the realizable part).
+2. A two-stream schedule hides card1's idle behind A(k+1) — the schedule design stands.
+3. But the one-sidedness says a cheaper fix may exist first: find what makes card0's half-layer
+   work ~1.2 ms longer than card1's (PR-0b). Candidates: stage-open placement asymmetry (router
+   replicated, embedding vocab-split, head split), or card0's stream absorbing an extra glue pass.
+   If it is static placement, rebalancing wins the same 50 ms at S cost; if it is data-dependent
+   expert load (fp8 layers' grouped QMMA), only the schedule can hide it.
 
 ## The constraint that shapes the design
 

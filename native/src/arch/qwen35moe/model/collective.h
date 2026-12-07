@@ -348,7 +348,20 @@ class ExchangeRing {
     if (path_ == Path::ZeroCopy) return false;
     return floats >= staged_floats_;
   }
+
   std::size_t slot_offset(int slot) const noexcept { return std::size_t(slot) * std::size_t(cols_); }
+
+ public:
+  // PR-2b PR-0 skew probe: a device histogram [spin cycles x 8 buckets, rounds] per card, written by the
+  // poked bf16 kernel's block 0. nullptr (the default) costs one predicate per round. The bucket is set
+  // thread-local by the chunk engine (round type x linear/full stage) and read at the round call.
+  void set_spin_probe(int card, unsigned long long* probe) noexcept { spin_probe_[card] = probe; }
+  const unsigned long long* spin_probe(int card) const noexcept { return spin_probe_[card]; }
+  static void set_spin_bucket(int b) noexcept { tl_spin_bucket_ = b; }
+
+ private:
+  unsigned long long* spin_probe_[2] = {nullptr, nullptr};
+  inline static thread_local int tl_spin_bucket_ = 0;
 
   int device_[2] = {-1, -1};
   int cols_ = 0;

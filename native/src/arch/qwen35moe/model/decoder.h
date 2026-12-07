@@ -446,7 +446,7 @@ class Decoder {
   void tp_batch_gemv(int card, const TpMatmul& m, const float* x, int x_stride, float* y, int y_stride, int n);
   // One ring round over a span's n-row block: both cards' partials are summed in place, so both end with the
   // whole group. `floats` is the payload of one round, n rows of the fused group.
-  void tp_batch_round(float* const block[2], int floats);
+  void tp_batch_round(float* const block[2], int floats, int bucket = 0);
   // The same handshake as a one-way copy of card 0's block to card 1 (a whole cache on card 0).
   void tp_batch_broadcast(float* const block[2], int floats);
 
@@ -1195,6 +1195,10 @@ class Decoder {
   // printed once per step_batch. `mark(i)` closes stage i; the interval from the previous mark is that stage's.
   // Measurement only.
   bool tp_moe_prof_ = false;
+  // QWEN35MOE_TP_SPIN=1 (PR-2b PR-0): per-card device histograms [8 bucket ns, rounds] the poked bf16
+  // chunk rounds accumulate (%globaltimer wall nanoseconds); printed and reset by chunk_prof_flush.
+  // nullptr unless the env is set.
+  unsigned long long* spin_probe_[2] = {nullptr, nullptr};
   std::vector<cudaEvent_t> tp_moe_ev_;
   std::vector<int> tp_moe_stage_;
   static constexpr int kTpMoeStages = 10;

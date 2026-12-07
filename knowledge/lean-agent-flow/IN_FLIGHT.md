@@ -7,13 +7,14 @@ This file is a whiteboard, not a ledger.
 
 ```
 ## agent: qwen35moe-chunkpipe   since: 2026-12-07T~now
-landed:  #1 fully landed (f9a7127 ceilings + 92988e2 the real kPrefillChunk flip and the honest
-         block counter). True-1024 probes measured the round cost (103.6 ms / 329.23 ms block,
-         31.5%) and the pipeline plan P-20261207-03 is written: half-overlap schedule, PR-2a
-         (staged bf16 rounds, enabling piece) / PR-2b (the schedule, L) / PR-2c (window extension).
-waiting: Isaak's funding call on #2 at its honest size (+8-13% pp for the L-scale chunk-engine
-         refactor) vs the S-cost alternatives (#5' NVFP4 drafter KV, #6 PDL probe).
-gpu-window: none held.
+landed:  PR-2a staged bf16 rounds — bitwise-clean, measured -2%/-4% standalone, DEFAULT OFF, kept as
+         PR-2b prerequisite (this commit). PR-0 skew probe (QWEN35MOE_TP_SPIN) — the ~50 ms/block
+         round wait is 90% one-sided (card1), ~0.6 ms per stage-close round, every layer (this commit).
+         Map P-20261207-03 carries both verdicts + the PR-2b re-scope.
+next:    PR-0b — WHY card0's stream lags ~1.2 ms per half-layer: per-card stage event marks, then
+         placement-asymmetry suspects (router replicate, vocab-split embed, head split, glue passes).
+         Static -> rebalance (S); data-dependent -> PR-2b schedule (L, ceiling +17% pp).
+gpu-window: none held. turbo ob-mm tree = this checkout's files, built, both arms RC=0.
 aware:   qwen4-slice5-engine LIVE on qwen4; foreign dirty files untouched.
 ```
 
