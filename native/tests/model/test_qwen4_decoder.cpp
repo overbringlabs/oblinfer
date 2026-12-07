@@ -72,6 +72,18 @@ int main() {
   q4::Decoder dec;
   CHECK(dec.init(arena, kMaxPos, &error));
 
+  // PR-5c-ii capture de-risk: populate s_ with a few steps, then capture+replay the head region and check
+  // the replayed argmax matches eager. Answers "are qwen4 kernels graph-capturable at all" cheaply.
+  if (std::getenv("QWEN4_GRAPH")) {
+    int tok = 760;
+    for (int i = 0; i < 3; ++i) { int nx = -1; CHECK(dec.step(tok, i, &nx, &error)); tok = nx; }
+    std::string gerr;
+    const bool ok = dec.graph_probe(2, &gerr);
+    std::printf("graph_probe %s%s\n", ok ? "PASS" : "FAIL", ok ? "" : (": " + gerr).c_str());
+    q4::free_text_arena(&arena);
+    return ok ? 0 : 1;
+  }
+
   // tg bench (PR-5c-ii): time N eager decode steps on a fresh sequence. Warm up 16 steps first so the
   // pos-0 PLE host-gather page faults and the CUDA context are outside the measurement. QWEN4_TG=<n>.
   if (const char* tg = std::getenv("QWEN4_TG")) {

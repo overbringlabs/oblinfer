@@ -53,6 +53,12 @@ class Decoder {
   // Clears the recurrence, conv and PLE state for a fresh sequence (caches are overwritten by pos).
   void reset_state();
 
+  // PR-5c-ii de-risk: capture the head region (final mixer gr_read -> lm_head gemv -> device argmax) into a
+  // CUDA graph on a named stream, replay it, and check the replayed argmax equals the eager one. No position
+  // and no cross-device hop, so it isolates the question "are qwen4's kernels graph-capturable at all" from
+  // the harder splice/patch problems. Returns false with the reason if capture/instantiate/replay fails.
+  bool graph_probe(int pos, std::string* error);
+
   // The last step's logits (host, VOCAB).
   const std::vector<float>& logits() const { return logits_host_; }
   int max_pos() const { return max_pos_; }

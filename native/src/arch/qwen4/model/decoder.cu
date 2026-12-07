@@ -449,6 +449,73 @@ void Decoder::reset_state() {
   ple_hist_ = NgramHistory::start(EOS_TOKEN_ID);
 }
 
+bool Decoder::graph_probe(int pos, std::string* error) {
+  (void)pos;  // the head region carries no position; kept for signature symmetry with the future capture.
+  try {
+    check(cudaSetDevice(dev0_), "probe device");
+    // s_ is the final stack from the caller's preceding step. Eager head -> reference argmax.
+    gr_read("model.language_model.hyper_connection_mixer", false, h_, nullptr);
+    check(dense::gemv_bf16(static_cast<const __nv_bfloat16*>(ptr("lm_head.weight")), h_, logits_dev_,
+                           VOCAB, HIDDEN, nullptr), "probe head");
+    check(dense::argmax(logits_dev_, VOCAB, argmax_dev_, nullptr, nullptr), "probe argmax");
+    int eager = -1;
+    check(cudaMemcpy(&eager, argmax_dev_, sizeof(int), cudaMemcpyDeviceToHost), "probe eager read");
+
+    // Capture the identical head region on a named non-blocking stream (the legacy stream cannot capture).
+    cudaStream_t cs = nullptr;
+    check(cudaStreamCreateWithFlags(&cs, cudaStreamNonBlocking), "probe stream");
+    const cudaError_t berr = cudaStreamBeginCapture(cs, cudaStreamCaptureModeThreadLocal);
+    if (berr != cudaSuccess) {
+      cudaStreamDestroy(cs);
+      if (error) *error = std::string("begin capture: ") + cudaGetErrorString(berr);
+      return false;
+    }
+    st_ = cs;
+    gr_read("model.language_model.hyper_connection_mixer", false, h_, nullptr);
+    check(dense::gemv_bf16(static_cast<const __nv_bfloat16*>(ptr("lm_head.weight")), h_, logits_dev_,
+                           VOCAB, HIDDEN, st_), "probe cap head");
+    check(dense::argmax(logits_dev_, VOCAB, argmax_dev_, nullptr, st_), "probe cap argmax");
+    st_ = nullptr;
+    cudaGraph_t graph = nullptr;
+    const cudaError_t enderr = cudaStreamEndCapture(cs, &graph);
+    if (enderr != cudaSuccess || !graph) {
+      cudaStreamDestroy(cs);
+      if (error) *error = std::string("end capture: ") + cudaGetErrorString(enderr);
+      return false;
+    }
+    cudaGraphExec_t exec = nullptr;
+    const cudaError_t ierr = cudaGraphInstantiate(&exec, graph, 0);
+    if (ierr != cudaSuccess) {
+      cudaGraphDestroy(graph); cudaStreamDestroy(cs);
+      if (error) *error = std::string("instantiate: ") + cudaGetErrorString(ierr);
+      return false;
+    }
+    int zero = -1;
+    check(cudaMemcpy(argmax_dev_, &zero, sizeof(int), cudaMemcpyHostToDevice), "probe reset argmax");
+    const cudaError_t lerr = cudaGraphLaunch(exec, cs);
+    if (lerr != cudaSuccess) {
+      cudaGraphExecDestroy(exec); cudaGraphDestroy(graph); cudaStreamDestroy(cs);
+      if (error) *error = std::string("launch: ") + cudaGetErrorString(lerr);
+      return false;
+    }
+    check(cudaStreamSynchronize(cs), "probe sync");
+    int replay = -1;
+    check(cudaMemcpy(&replay, argmax_dev_, sizeof(int), cudaMemcpyDeviceToHost), "probe replay read");
+
+    cudaGraphExecDestroy(exec); cudaGraphDestroy(graph); cudaStreamDestroy(cs);
+    std::fprintf(stderr, "[qwen4] graph_probe: eager argmax %d, replay argmax %d\n", eager, replay);
+    if (replay != eager) {
+      if (error) *error = "replayed argmax differs from eager";
+      return false;
+    }
+    return true;
+  } catch (const std::exception& e) {
+    st_ = nullptr;
+    if (error) *error = e.what();
+    return false;
+  }
+}
+
 // ------------------------------------------------------------------ the step's stages
 
 void Decoder::gr_read(const std::string& base, bool with_inject, float* mixed, float* inject) {
