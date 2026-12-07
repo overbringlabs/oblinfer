@@ -1440,10 +1440,16 @@ bool MtpDrafter::fill_cache(const int* tokens, const float* hidden, int n, int p
   }
 }
 
+bool MtpDrafter::wait_for_event(cudaEvent_t ev) {
+  if (!stream_) return false;
+  if (cudaSetDevice(device_) != cudaSuccess) return false;
+  return cudaStreamWaitEvent(stream_, ev, 0) == cudaSuccess;
+}
+
 bool MtpDrafter::fill_cache_batch(const int* tokens, const float* hidden, int n, int pos, std::string* error,
                                   const std::int32_t* pos_t, const std::int32_t* pos_h, const std::int32_t* pos_w,
                                   std::span<const vision::qwen3vl::VisionChunkSlice> vision_slices,
-                                  const float* embed_rows, int embed_row) {
+                                  const float* embed_rows, int embed_row, bool sync_tail) {
   if (!weights_ || !stream_) {
     *error = "not initialised";
     return false;
@@ -1562,7 +1568,7 @@ bool MtpDrafter::fill_cache_batch(const int* tokens, const float* hidden, int n,
           fill_.k, fill_.v, k_cache_, v_cache_, pos + t0, max_pos_);
       check(cudaGetLastError(), "fill kv store");
     }
-    check(cudaStreamSynchronize(s), "cache fill batch");
+    if (sync_tail) check(cudaStreamSynchronize(s), "cache fill batch");
     return true;
   } catch (const std::exception& e) {
     *error = e.what();

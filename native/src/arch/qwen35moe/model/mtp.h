@@ -193,7 +193,15 @@ class MtpDrafter {
                         const std::int32_t* pos_t = nullptr, const std::int32_t* pos_h = nullptr,
                         const std::int32_t* pos_w = nullptr,
                         std::span<const vision::qwen3vl::VisionChunkSlice> vision_slices = {},
-                        const float* embed_rows = nullptr, int embed_row = 0);
+                        const float* embed_rows = nullptr, int embed_row = 0, bool sync_tail = true);
+  // PR-2b-2-ii (overlap): the drafter's fill runs on this module's stream, which is NOT ordered against the
+  // trunk's. The chunked-prefill feed therefore waits the trunk block's done-event here before filling, and
+  // the driver records the feed witness on the same stream afterwards. fill_cache_batch's own tail sync stays
+  // (the feed is host-synchronous by design); what this removes is the per-block cudaDeviceSynchronize, which
+  // otherwise blocks the SECONDARY stream's next A stage from ever being enqueued in time.
+  bool wait_for_event(cudaEvent_t ev);
+  // The module's stream, for the feed's previous-row copy and its witness record (PR-2b-2-ii).
+  cudaStream_t feed_stream() const { return stream_; }
 
   // The logits row the last draft's argmax came from, on the device [VOCAB].
   const float* logits() const { return logits_; }

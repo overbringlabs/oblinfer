@@ -145,6 +145,19 @@ class Decoder {
   const float* residual_dev() const { return x_; }
   const float* batch_residual_dev(int t) const;
   const float* chunk_residual_dev(int t) const;
+  // PR-2b-2-ii (overlap): the drafter feed's cross-stream contract. The feed reads the last chunk
+  // block's residual rows, so it waits cev_b_[0][last set] (B done) instead of device-syncing, and
+  // records cev_feed_[last set] when its copy is enqueued - A(k+2) waits that, not cev_b, because
+  // the feed reads set k%2 AFTER B(k). chunk_feed_active() is false when the last block ran the
+  // sequential path (partial/vision), where the driver's device sync still applies.
+  bool chunk_overlap_active() const { return chunk_overlap_; }
+  bool chunk_feed_active() const { return chunk_feed_armed_; }
+  int chunk_last_set() const { return chunk_last_set_; }  // the set the last block used
+  // The event the drafter feed must wait (B of the last block, card 0) and the witness the feed records
+  // on its own stream when its copies are enqueued; A(k+2) waits that, not cev_b, because the feed reads
+  // set k%2 AFTER B(k).
+  cudaEvent_t chunk_b_done_event() const { return cev_b_[0][chunk_last_set_]; }
+  void chunk_record_feed(cudaStream_t feed_stream);
   // Row `t` of the last chunk's embedding rows on card 0 (the vocab-split table's local half, already
   // reduced across the pair), which is what the drafter's fill needs for the same position.
   const float* chunk_embed_dev(int t) const;
@@ -557,9 +570,14 @@ class Decoder {
   void chunk_gdn_steps(int l, int n, float* state, const float* q, const float* k, const float* v,
                        const float* beta, const float* g, float* out, cudaStream_t st);
   void tp_chunk_trunk(const int* ids, int n, int pos);
-  void tp_chunk_linear_layer(int l, int n);
-  void tp_chunk_full_layer(int l, int pos, int n);
-  void tp_chunk_moe(int l, int n);
+  // PR-2b-2-ii: the trunk split. A = {ids H2D, embedding, embed round, vision inject} - the only work with NO
+  // dependency on the previous block - runs on s2_/s3_; B = the 40 layers + final norm on s_/s1_ (stream order
+  // IS the gdn/conv/KV carry). set alternates the act buffers; the sequential path always uses 0.
+  void tp_chunk_A(const int* ids, int n, int set);
+  void tp_chunk_B(int n, int pos, int set);
+  void tp_chunk_linear_layer(int l, int n, int set = 0);
+  void tp_chunk_full_layer(int l, int pos, int n, int set = 0);
+  void tp_chunk_moe(int l, int n, int set = 0);
 
   // ---- the balanced expert-parallel chunk: both cards on one layer ----------------------------------------
   //
@@ -1022,7 +1040,10 @@ class Decoder {
   cudaEvent_t cev_b_[2][2] = {{nullptr, nullptr}, {nullptr, nullptr}};  // [card][set] B done on s/s1
   cudaEvent_t cev_feed_[2] = {nullptr, nullptr};                        // [set] drafter feed done
   int chunk_parity_ = 0;
+  int chunk_last_set_ = 0;  // the set the most recent trunk call used (the head and the feed read from it)
+  bool chunk_feed_armed_ = false;  // the last block ran the overlapped path (feed events valid)
   ChunkActs& chunk_acts(int d, int set) { return set ? ca2_[d] : ca_[d]; }
+  const ChunkActs& chunk_acts(int d, int set) const { return set ? ca2_[d] : ca_[d]; }
   ChunkMoeCard cm_[2];
   float* chunk_pinned_ = nullptr;  // [2 slots]: x, ids, weights, y of one chunk layer
   bool dense_mirror_ = false;      // span 1 holds every layer's dense slots (uploader.h)

@@ -3575,16 +3575,22 @@ const float* Decoder::batch_embed_dev(int t) const {
 }
 
 const float* Decoder::chunk_residual_dev(int t) const {
-  const float* base = ca_[chunk_set(0)].x;
+  const float* base = tp_ ? chunk_acts(0, chunk_last_set_).x : ca_[chunk_set(0)].x;
   if (!base || t < 0 || t >= kPrefillRows) return nullptr;
   return base + std::size_t(t) * HIDDEN;
 }
 
 const float* Decoder::chunk_embed_dev(int t) const {
   if (!embed_split_) return nullptr;
-  const float* base = ca_[chunk_set(0)].x;
+  const float* base = tp_ ? chunk_acts(0, chunk_last_set_).x : ca_[chunk_set(0)].x;
   if (!base || t < 0 || t >= kPrefillRows) return nullptr;
   return base + std::size_t(t) * HIDDEN;
+}
+
+void Decoder::chunk_record_feed(cudaStream_t feed_stream) {
+  if (!chunk_feed_armed_) return;
+  check(cudaSetDevice(dev0_), "feed record device");
+  check(cudaEventRecord(cev_feed_[chunk_last_set_], feed_stream), "feed record");
 }
 
 void Decoder::ensure_linear_record() {
@@ -4750,25 +4756,31 @@ void Decoder::ensure_chunk() {
     // 256 MB slack keeps the f16 KV scratch and the plan's own reserve out of the comparison.
     const char* ov_env = std::getenv("QWEN35MOE_CHUNK_OVERLAP");
     const bool want_ov = tp_ && tp_megatron_ && !(ov_env && std::string(ov_env) == "0");
-    if (want_ov && !chunk_overlap_) {
+    if (want_ov && !cev_b_[d][0]) {  // per-card guard: chunk_overlap_ flips true already at d=0
       std::size_t free_b = 0, total_b = 0;
       if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess &&
           free_b > first_set_bytes + (256ull << 20)) {
         fill_acts(ca2_[d]);
+        // Events are device-scoped: create card d's under card d's context - the loop's last setdevice
+        // leaves it on card 0, and recording a card-0-created event on s1_ fails with
+        // invalid resource handle (measured at the first overlap gate).
+        check(cudaEventCreateWithFlags(&cev_a_[d][0], cudaEventDisableTiming), "overlap event a");
+        check(cudaEventCreateWithFlags(&cev_a_[d][1], cudaEventDisableTiming), "overlap event a1");
+        check(cudaEventCreateWithFlags(&cev_b_[d][0], cudaEventDisableTiming), "overlap event b");
+        check(cudaEventCreateWithFlags(&cev_b_[d][1], cudaEventDisableTiming), "overlap event b1");
         if (d == 0) {
           check(cudaStreamCreateWithFlags(&s2_, cudaStreamNonBlocking), "overlap stream 2");
+          check(cudaEventCreateWithFlags(&cev_feed_[0], cudaEventDisableTiming), "overlap event feed");
+          check(cudaEventCreateWithFlags(&cev_feed_[1], cudaEventDisableTiming), "overlap event feed1");
         } else {
           check(cudaStreamCreateWithFlags(&s3_, cudaStreamNonBlocking), "overlap stream 3");
         }
-        for (int s = 0; s < 2; ++s) {
-          check(cudaEventCreateWithFlags(&cev_a_[d][s], cudaEventDisableTiming), "overlap event a");
-          check(cudaEventCreateWithFlags(&cev_b_[d][s], cudaEventDisableTiming), "overlap event b");
+        if (d == 1 && cev_b_[0][0]) {
+          chunk_overlap_ = true;  // both cards armed - one set of events with no peer is not an overlap
+          std::fprintf(stderr, "[qwen35moe] chunk overlap: armed, second act set %zu MiB/card (headroom %zu MiB)\n",
+                       first_set_bytes >> 20, (free_b >> 20) - (first_set_bytes >> 20));
+          std::fflush(stderr);
         }
-        check(cudaEventCreateWithFlags(&cev_feed_[d], cudaEventDisableTiming), "overlap event feed");
-        chunk_overlap_ = true;
-        std::fprintf(stderr, "[qwen35moe] chunk overlap: armed, second act set %zu MiB/card (headroom %zu MiB)\n",
-                     first_set_bytes >> 20, (free_b >> 20) - (first_set_bytes >> 20));
-        std::fflush(stderr);
       } else if (d == 0) {
         std::fprintf(stderr, "[qwen35moe] chunk overlap: off (set %.0f MiB, headroom insufficient)\n",
                      double(first_set_bytes) / (1024.0 * 1024.0));
@@ -4970,6 +4982,17 @@ void Decoder::ensure_chunk() {
       std::fprintf(stderr, " +mma-v2 REQUESTED, scratch NOT allocated -> v1 fallback");
     std::fprintf(stderr, " gdn=%s\n", gdn_form);
     std::fflush(stderr);
+  }
+  // The first overlapped block's waits must pass: record the done-events on their (empty) streams.
+  if (chunk_overlap_) {
+    for (int s = 0; s < 2; ++s) {
+      check(cudaSetDevice(dev0_), "overlap init 0");
+      check(cudaEventRecord(cev_b_[0][s], s_), "overlap init b0");
+      check(cudaEventRecord(cev_feed_[s], s_), "overlap init feed");
+      check(cudaSetDevice(dev1_), "overlap init 1");
+      check(cudaEventRecord(cev_b_[1][s], s1_), "overlap init b1");
+    }
+    check(cudaSetDevice(dev0_), "overlap init restore");
   }
   chunk_ready_ = true;
 }
@@ -5941,7 +5964,14 @@ void Decoder::megatron_ensure_experts() {
   check(cudaSetDevice(current), "meg experts restore");
 }
 
-void Decoder::tp_chunk_linear_layer(int l, int n) {
+void Decoder::tp_chunk_linear_layer(int l, int n, int set) {
+  // PR-2b-2-ii: a per-call view over the active act set; the body's `ca_[d]` reads resolve through it, so the
+  // megatron and non-megatron branches need no per-site threading (set is 0 outside the overlap path anyway).
+  struct ActsView {
+    ChunkActs* s[2];
+    ChunkActs& operator[](int d) const { return *s[d]; }
+  } ca_{ { &chunk_acts(0, set), &chunk_acts(1, set) } };
+  (void)ca_;
   const TpLayer& t = tp_layers_[l];
   const auto view = [](const TpMatmul& m, int d, bool local_x = false) {
     ChunkDense c;
@@ -6085,7 +6115,12 @@ void Decoder::tp_chunk_linear_layer(int l, int n) {
   tp_batch_round(y, n * HIDDEN);
 }
 
-void Decoder::tp_chunk_full_layer(int l, int pos, int n) {
+void Decoder::tp_chunk_full_layer(int l, int pos, int n, int set) {
+  // PR-2b-2-ii: the same act-set view as tp_chunk_linear_layer.
+  struct ActsView {
+    ChunkActs* s[2];
+    ChunkActs& operator[](int d) const { return *s[d]; }
+  } ca_{ { &chunk_acts(0, set), &chunk_acts(1, set) } };
   const TpLayer& t = tp_layers_[l];
   const KvBands& bands = kv_bands_[l / FULL_ATTENTION_INTERVAL];
   if (tp_megatron_) {
@@ -6309,7 +6344,12 @@ void Decoder::tp_chunk_full_layer(int l, int pos, int n) {
   tp_batch_round(y, n * HIDDEN);
 }
 
-void Decoder::tp_chunk_moe(int l, int n) {
+void Decoder::tp_chunk_moe(int l, int n, int set) {
+  // PR-2b-2-ii: the same act-set view as tp_chunk_linear_layer.
+  struct ActsView {
+    ChunkActs* s[2];
+    ChunkActs& operator[](int d) const { return *s[d]; }
+  } ca_{ { &chunk_acts(0, set), &chunk_acts(1, set) } };
   if (tp_megatron_) {
     const TpLayer& t = tp_layers_[l];
     const auto view = [](const TpMatmul& m, int d, bool local_x = false) {
@@ -6578,74 +6618,80 @@ void Decoder::tp_chunk_moe(int l, int n) {
   }
 }
 
-void Decoder::tp_chunk_trunk(const int* ids, int n, int pos) {
-  const bool skip_attn = std::getenv("QWEN35MOE_SKIP_ATTN") != nullptr;
-  const bool skip_moe = std::getenv("QWEN35MOE_SKIP_MOE") != nullptr;
-  const std::size_t rows = std::size_t(n) * HIDDEN * 4;
-
+void Decoder::tp_chunk_A(const int* ids, int n, int set) {
   for (int d = 0; d < 2; ++d) {
-    check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "tp chunk device");
-    const cudaStream_t st = d == 0 ? s_ : s1_;
-    check(cudaMemcpyAsync(ca_[d].dev_ids, ids, std::size_t(n) * 4, cudaMemcpyHostToDevice, st), "tp chunk ids");
+    check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "tp chunk A device");
+    const cudaStream_t st = d == 0 ? (set ? s2_ : s_) : (set ? s3_ : s1_);
+    ChunkActs& a = chunk_acts(d, set);
+    check(cudaMemcpyAsync(a.dev_ids, ids, std::size_t(n) * 4, cudaMemcpyHostToDevice, st), "tp chunk ids");
     if (embed_split_) {
       chunk_embedding_vocab_kernel<<<dim3((HIDDEN + kChunkThreads - 1) / kChunkThreads, n), kChunkThreads, 0, st>>>(
-          tp_embed_[d], ca_[d].dev_ids, ca_[d].x, HIDDEN, embed_lo_[d], embed_hi_[d]);
+          tp_embed_[d], a.dev_ids, a.x, HIDDEN, embed_lo_[d], embed_hi_[d]);
     } else {
       chunk_embedding_kernel<<<dim3((HIDDEN + kChunkThreads - 1) / kChunkThreads, n), kChunkThreads, 0, st>>>(
-          tp_embed_[d], ca_[d].dev_ids, ca_[d].x, HIDDEN);
+          tp_embed_[d], a.dev_ids, a.x, HIDDEN);
     }
     check(cudaGetLastError(), "tp chunk embedding");
   }
   if (embed_split_) {
     const int eslot = tp_round_seq_++ % tp_ring_.slots();
-    for (int d = 0; d < 2; ++d) tp_embed_round(d, ca_[d].x, n, eslot, d == 0 ? s_ : s1_);
+    for (int d = 0; d < 2; ++d)
+      tp_embed_round(d, chunk_acts(d, set).x, n, eslot, d == 0 ? (set ? s2_ : s_) : (set ? s3_ : s1_));
   }
-  chunk_inject_vision();  // no-op on text chunks
+  chunk_inject_vision();  // no-op on text chunks (the overlap path admits only text blocks)
+}
+
+void Decoder::tp_chunk_B(int n, int pos, int set) {
+  const bool skip_attn = std::getenv("QWEN35MOE_SKIP_ATTN") != nullptr;
+  const bool skip_moe = std::getenv("QWEN35MOE_SKIP_MOE") != nullptr;
+  const std::size_t rows = std::size_t(n) * HIDDEN * 4;
 
   for (int l = 0; l < LAYERS; ++l) {
     const TpLayer& t = tp_layers_[l];
     tp_moe_prof_mark(0);  // chunk stage: opens the layer (PR-0 attribution; the flush names the intervals)
     for (int d = 0; d < 2; ++d) {
       check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "tp chunk device");
-      chunk_rms_norm_kernel<<<n, kChunkThreads, 0, d == 0 ? s_ : s1_>>>(ca_[d].x, t.input_norm[d], ca_[d].h,
-                                                                       HIDDEN, EPS);
+      chunk_rms_norm_kernel<<<n, kChunkThreads, 0, d == 0 ? s_ : s1_>>>(chunk_acts(d, set).x, t.input_norm[d],
+                                                                        chunk_acts(d, set).h, HIDDEN, EPS);
       check(cudaGetLastError(), "tp chunk input norm");
     }
     if (is_full_layer(l) && skip_attn) {
       for (int d = 0; d < 2; ++d) {
         check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "tp chunk device");
-        check(cudaMemsetAsync(ca_[d].y, 0, rows, d == 0 ? s_ : s1_), "tp chunk skip attn");
+        check(cudaMemsetAsync(chunk_acts(d, set).y, 0, rows, d == 0 ? s_ : s1_), "tp chunk skip attn");
       }
     } else if (is_full_layer(l)) {
-      tp_chunk_full_layer(l, pos, n);
+      tp_chunk_full_layer(l, pos, n, set);
     } else {
-      tp_chunk_linear_layer(l, n);
+      tp_chunk_linear_layer(l, n, set);
     }
     tp_moe_prof_mark(1);  // chunk stage: mixer done
     for (int d = 0; d < 2; ++d) {
       check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "tp chunk device");
       const cudaStream_t st = d == 0 ? s_ : s1_;
-      check(attn::axpy(ca_[d].x, ca_[d].y, 1.0f, n * HIDDEN, st), "tp chunk residual");
-      chunk_rms_norm_kernel<<<n, kChunkThreads, 0, st>>>(ca_[d].x, t.post_norm[d], ca_[d].h2, HIDDEN, EPS);
+      ChunkActs& a = chunk_acts(d, set);
+      check(attn::axpy(a.x, a.y, 1.0f, n * HIDDEN, st), "tp chunk residual");
+      chunk_rms_norm_kernel<<<n, kChunkThreads, 0, st>>>(a.x, t.post_norm[d], a.h2, HIDDEN, EPS);
       check(cudaGetLastError(), "tp chunk post norm");
     }
     if (!skip_moe) {
-      tp_chunk_moe(l, n);
+      tp_chunk_moe(l, n, set);
     } else {
       for (int d = 0; d < 2; ++d) {
         check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "tp chunk device");
         const cudaStream_t st = d == 0 ? s_ : s1_;
-        check(cudaMemsetAsync(ca_[d].moe, 0, rows, st), "tp chunk skip moe");
-        check(cudaMemsetAsync(ca_[d].shared, 0, rows, st), "tp chunk skip shared");
+        check(cudaMemsetAsync(chunk_acts(d, set).moe, 0, rows, st), "tp chunk skip moe");
+        check(cudaMemsetAsync(chunk_acts(d, set).shared, 0, rows, st), "tp chunk skip shared");
       }
     }
     tp_moe_prof_mark(2);  // chunk stage: moe done; the interval to the next opening mark is the glue
     for (int d = 0; d < 2; ++d) {
       check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "tp chunk device");
       const cudaStream_t st = d == 0 ? s_ : s1_;
-      check(attn::axpy(ca_[d].x, ca_[d].moe, 1.0f, n * HIDDEN, st), "tp chunk moe residual");
+      ChunkActs& a = chunk_acts(d, set);
+      check(attn::axpy(a.x, a.moe, 1.0f, n * HIDDEN, st), "tp chunk moe residual");
       if (!tp_megatron_) {
-        check(attn::axpy(ca_[d].x, ca_[d].shared, 1.0f, n * HIDDEN, st), "tp chunk shared residual");
+        check(attn::axpy(a.x, a.shared, 1.0f, n * HIDDEN, st), "tp chunk shared residual");
       }
     }
   }
@@ -6653,8 +6699,8 @@ void Decoder::tp_chunk_trunk(const int* ids, int n, int pos) {
   if (tp_megatron_) {
     for (int d = 0; d < 2; ++d) {
       check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "meg chunk final norm");
-      chunk_rms_norm_kernel<<<n, kChunkThreads, 0, d == 0 ? s_ : s1_>>>(ca_[d].x, tp_final_norm_[d], ca_[d].h, HIDDEN,
-                                                                       EPS);
+      ChunkActs& a = chunk_acts(d, set);
+      chunk_rms_norm_kernel<<<n, kChunkThreads, 0, d == 0 ? s_ : s1_>>>(a.x, tp_final_norm_[d], a.h, HIDDEN, EPS);
       check(cudaGetLastError(), "meg chunk final norm");
     }
     check(cudaSetDevice(dev0_), "meg chunk final norm restore");
@@ -6664,6 +6710,47 @@ void Decoder::tp_chunk_trunk(const int* ids, int n, int pos) {
     check(cudaGetLastError(), "tp chunk final norm");
   }
   chunk_prof_flush();  // PR-0 attribution: one [tp-chunk] line per chunk block when CHUNK_PROF is set
+}
+
+void Decoder::tp_chunk_trunk(const int* ids, int n, int pos) {
+  // The overlap admits full text blocks only: partial blocks end prefill (the host syncs for the head anyway),
+  // vision blocks keep set 0's pos_* buffers, and the skip-attn/skip-moe diagnostic arms run sequential.
+  const bool overlap = chunk_overlap_ && !chunk_mrope_ && n == kPrefillRows &&
+                       !std::getenv("QWEN35MOE_SKIP_ATTN") && !std::getenv("QWEN35MOE_SKIP_MOE");
+  if (!overlap) {
+    chunk_feed_armed_ = false;
+    chunk_last_set_ = 0;
+    tp_chunk_A(ids, n, 0);
+    tp_chunk_B(n, pos, 0);
+    return;
+  }
+  const int set = chunk_parity_++ & 1;
+  chunk_last_set_ = set;
+  chunk_feed_armed_ = true;
+  // A(k) may not touch set until B(k-2) drained it and the drafter feed finished reading its residuals.
+  for (int d = 0; d < 2; ++d) {
+    check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "overlap wait device");
+    const cudaStream_t as = d == 0 ? s2_ : s3_;
+    check(cudaStreamWaitEvent(as, cev_b_[d][set], 0), "overlap wait B");
+    check(cudaStreamWaitEvent(as, cev_feed_[set], 0), "overlap wait feed");
+  }
+  tp_chunk_A(ids, n, set);
+  for (int d = 0; d < 2; ++d) {  // A done witness for B(k)
+    check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "overlap record device");
+    check(cudaEventRecord(cev_a_[d][set], d == 0 ? s2_ : s3_), "overlap record a");
+  }
+  check(cudaSetDevice(dev0_), "overlap record restore");
+  for (int d = 0; d < 2; ++d) {  // B(k) joins its own A
+    check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "overlap join device");
+    check(cudaStreamWaitEvent(d == 0 ? s_ : s1_, cev_a_[d][set], 0), "overlap wait A");
+  }
+  check(cudaSetDevice(dev0_), "overlap join restore");
+  tp_chunk_B(n, pos, set);
+  for (int d = 0; d < 2; ++d) {  // B(k) done witness: the carry AND the set's readers are drained
+    check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "overlap done device");
+    check(cudaEventRecord(cev_b_[d][set], d == 0 ? s_ : s1_), "overlap record b");
+  }
+  check(cudaSetDevice(dev0_), "overlap done restore");
 }
 
 void Decoder::chunk_head_rows(const float* x, const int* rows, int count, float* logits) {
@@ -6901,8 +6988,8 @@ bool Decoder::step_chunk_ingest(const int* ids, int n, int pos, const int* head_
     }
     chunk_trunk(use_ids, n, pos);
     if (head_count == 0) return true;
-    // The final norm wrote the trunk's tail into the last layer's owner card's set.
-    chunk_head_rows(ca_[chunk_set(0)].h, head_rows, head_count, logits);
+    // The final norm wrote the trunk's tail into the last block's set (0 outside the overlap path).
+    chunk_head_rows(tp_ ? chunk_acts(0, chunk_last_set_).h : ca_[chunk_set(0)].h, head_rows, head_count, logits);
     return true;
   } catch (const std::exception& e) {
     if (error) *error = e.what();

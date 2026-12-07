@@ -50,20 +50,21 @@ bool fill_drafter_chunk(MtpDrafter& drafter, const int* ids, int start, int rows
                         const float* residuals, std::string* error, const std::int32_t* pos_t,
                         const std::int32_t* pos_h, const std::int32_t* pos_w,
                         std::span<const vision::qwen3vl::VisionChunkSlice> slices,
-                        const float* chunk_embed) {
+                        const float* chunk_embed, bool sync_tail = true) {
   const float* first = prev ? prev : residuals;
   // Row windows: the seed row is ids[start]; the batch is ids[start+1 .. start+rows), so the vision arrays
   // and slices shift by one between the two calls (empty slices and null arrays on a text run do nothing).
   if (!drafter.fill_cache_batch(ids + start, first, 1, pos + start, error, pos_t ? pos_t + start : nullptr,
                                 pos_h ? pos_h + start : nullptr, pos_w ? pos_w + start : nullptr,
-                                slice_window(slices, start, start + 1), chunk_embed, start)) {
+                                slice_window(slices, start, start + 1), chunk_embed, start, sync_tail)) {
     return false;
   }
   if (rows > 1 && !drafter.fill_cache_batch(ids + start + 1, residuals, rows - 1, pos + start + 1, error,
                                             pos_t ? pos_t + start + 1 : nullptr,
                                             pos_h ? pos_h + start + 1 : nullptr,
                                             pos_w ? pos_w + start + 1 : nullptr,
-                                            slice_window(slices, start + 1, start + rows), chunk_embed, start + 1)) {
+                                            slice_window(slices, start + 1, start + rows), chunk_embed, start + 1,
+                                            sync_tail)) {
     return false;
   }
   return true;
@@ -179,16 +180,29 @@ bool prefill(Decoder& decoder, const int* ids, int n, int pos, const std::vector
                     std::size_t(VOCAB) * sizeof(float));
       }
       if (drafter) {
-        // The chunk's residuals live on the decoder's stream and the fill runs on the drafter's; one device-wide
-        // sync is the boundary, and it is also what keeps the next chunk from overwriting them mid-fill.
-        if (cudaDeviceSynchronize() != cudaSuccess) throw std::runtime_error("prefill: drafter feed sync");
+        // The chunk's residuals live on the decoder's stream and the fill runs on the drafter's. Overlapped
+        // prefill (PR-2b-2-ii) replaces the device-wide sync with the block's done-event on the drafter's
+        // stream, and the previous-row copy rides that stream so its enqueue is the feed witness the next
+        // block's A stage waits. Without overlap the old contract stands: sync, copy, fill.
+        const bool ov = decoder.chunk_feed_active();
+        if (ov) {
+          if (!drafter->wait_for_event(decoder.chunk_b_done_event()))
+            throw std::runtime_error("prefill: drafter feed wait failed");
+        } else if (cudaDeviceSynchronize() != cudaSuccess) {
+          throw std::runtime_error("prefill: drafter feed sync");
+        }
         const float* residuals = decoder.chunk_residual_dev(0);
         if (!residuals) throw std::runtime_error("prefill: the chunk left no residual rows");
         if (!fill_drafter_chunk(*drafter, ids, start, rows, pos, first, residuals, error, pos_t, pos_h, pos_w,
-                                vision_slices, decoder.chunk_embed_dev(start)))
+                                vision_slices, decoder.chunk_embed_dev(start), !ov))
           return false;
-        if (cudaMemcpy(prev, residuals + std::size_t(rows - 1) * HIDDEN, std::size_t(HIDDEN) * sizeof(float),
-                       cudaMemcpyDeviceToDevice) != cudaSuccess) {
+        if (ov) {
+          if (cudaMemcpyAsync(prev, residuals + std::size_t(rows - 1) * HIDDEN, std::size_t(HIDDEN) * sizeof(float),
+                              cudaMemcpyDeviceToDevice, drafter->feed_stream()) != cudaSuccess)
+            throw std::runtime_error("prefill: drafter feed previous-row async copy");
+          decoder.chunk_record_feed(drafter->feed_stream());
+        } else if (cudaMemcpy(prev, residuals + std::size_t(rows - 1) * HIDDEN, std::size_t(HIDDEN) * sizeof(float),
+                              cudaMemcpyDeviceToDevice) != cudaSuccess) {
           throw std::runtime_error("prefill: drafter feed previous-row copy");
         }
         first = prev;
