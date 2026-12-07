@@ -48,13 +48,6 @@ aware:   qwen4-mtp ACTIVE on turbo cards (PR-5c-ii landed 3a6db6e +20.4% tg); qw
          holds qwen4/model/decoder.cu.
 ```
 
-
-
-
-
-
-
-
 ```
 ## agent: qwen38-ctx-step01   since: 2026-12-05T19:0xZ (resumed after interruption)
 writing: native/src/arch/qwen38/model/{placement.cpp,decoder.cu|.h,chunk.cu,mtp.cu,uploader.cpp,decode_graph.cu|.h}
@@ -82,40 +75,6 @@ aware:   vision-impl's embed-FP8 (QWEN38_EMBED_FP8=1) is preserved: the uploader
 ```
 
 ```
-## agent: qwen35moe-ctx-fit   since: 2026-12-04T~06:0xZ
-DONE. Cards RELEASED. Landed: QWEN35MOE_PLAN_ACCOUNT=1 per-class placement accounting + the K8V4 rung in
-the tp-megatron preflight (uploader.cpp), R-20261204-02 §0e/§0f/§0g, T-20261204-09, PROGRESS + TODO rows.
-ANSWERED "why not 262144 on turbo": not physics. File text payload 22.514 GB, we PLACE 25.264 GB
-(12059 MiB/card). Excess 2.749 GB decomposes with NO residual:
-  - MTP drafter experts, BF16, REPLICATED on both cards: 1.611 GB = 806 MiB/card
-    (mtp.layers.0.mlp.experts.gate_up_proj (256,1024,2048) 1.074 GB + down_proj (256,2048,512) 0.537 GB;
-     the trunk's same-shaped experts are NVFP4 and split correctly)
-  - embedding, BF16, REPLICATED: 1.017 GB = 508 MiB/card (lm_head, same shape, is NVFP4 and vocab-split
-    at ratio 1.000 - the asymmetry is unexplained and is the cheap win)
-  - norms + routers + 61,440 per-expert F32 scalars: 0.116 GB
-Turbo's binding card (GPU0, desktop) has ~12726 MiB usable and needs 13291 even at K4V4 -> HARD FAIL at
-262144 on every rung today. Remove both replications (-1314 MiB/card) and Q8V8 FITS at 12617 of 12726.
-K8V4 rung verified by forcing the failure with QWEN35MOE_RESERVE_MIB: all four bands hit predicted
-boundaries (Q8V8 <=1754, K8V4 1755-2074 seen at 1800/1900, K4V4 2075-2394 seen at 2100, fail >2394 seen at
-2500/3200); need = 12059 + 512 + cache + reserve against the reported 15685 MiB free reconciles exactly.
-Zero-reserve supra still reports trunk K=q8_0 V=q8_0, so the working path is unchanged.
-nsys (§0e): 96.5% GPU-busy, NO launch gap left. Fusion is EXHAUSTED - all remaining small elementwise
-kernels total 0.141 ms = 3.6%. Real levers: meg_shared_gate_up 109 GB/s from 65 blocks (+4.2%),
-router_select 0.089 ms for a top-8-of-256 (+2.2%), gdn_step_16 305 GB/s from 64x32 threads (+5.4%, SHARED
-code). Dense projections are at 698 GB/s = 78% of spec: do not touch. Graphs are worth 15.7%.
-ALSO FOUND (not fixed): read_bytes in the placement log is not a file total (SplitAxis::Input branch only,
-uploader.cpp:336) - it read 6.40 GB against 25.26 placed and misled me; kCapacityWorkspaceBytes reserves
-512 MiB/card vs ~324 actually used; the EP ladder only halves so a 5% overshoot costs 50% of context;
-upload_tensor_parallel has NO context ladder at all, it degrades KV then hard-fails.
-trees:   supra:/home/tisaak/work/ob-headroom = my tree, current + built. ob-base = pristine HEAD.
-         ob-lay remains STALE. 5 of turbo's 6 build dirs holding model_qwen35moe_bench are configured
-         ARCH_PACK=inkling -> orphan binaries, same trap; only build-q35srv is qwen35moe and it has no bench.
-aware:   foreign dirty, untouched and unstaged: inkling/kernels/prefill/prefill.h,
-         nemotron_h/model/{decoder.cu,feature_window.h}, qwen35moe/model/generator.cpp.
-gpu-window: none held.
-```
-
-```
 ## agent: Pr3HopFp8   since: 2026-12-04T~09:2xZ
 writing: native/src/arch/inkling/model/spec.cpp   (OBLINFER_LOOKUP=2 adaptive + conf promotion; :229-249
          lookup block, the round-trace line, the mode parse)
@@ -133,39 +92,6 @@ next:    edit -> build native/build-inkling -> ctest spec_* + model_ep_spec arms
 ```
 
 ```
-## agent: qwen35moe-fusion   released 2026-12-04 ~05:0xZ
-DONE. Wave 1 landed, measured, bitwise-clean. Cards RELEASED.
-result:  @32k 242.81 -> 245.61 tok/s (+1.15%), @258k 165.97 -> 167.30 (+0.80%), spread <=0.3%, GEN=512 x3.
-         ids anchor IDENTICAL (1879 314 3377 13 271 71093 3237 198), model_qwen35moe_decoder ALL PASS +
-         PASS determinism. gemv_group ALL PASS (140), rope_gated ALL PASS (101), rope_norm ALL PASS.
-         60 of 624 launches/card/token removed. Additive only: no existing launcher or signature changed.
-files:   kernels/batch/batch_gemv.{cu,h}, kernels/attn/rope_norm.{cu,h}, model/decoder.{cu,h}
-         (meg_enqueue_card wiring + the rope_delta fix in meg_graph_run/meg_batch_graph_run),
-         tests/kernels/{test_qwen35moe_gemv_group,test_qwen35moe_rope_gated}.cpp + CMakeLists,
-         knowledge/lean-agent-flow/{reviews/20261204_qwen35moe-pp-tg-headroom.md §0d, PROGRESS, TODO,
-         IN_FLIGHT, todo/20261204_qwen35moe-batch-attn-mma-oracle-red.md,
-         lessons_learned/20261204_ablate-before-extrapolating.md}
-honest:  +1.1% not the +7-9% projected. Per-node dispatch is 0.9 us, not 1.5-2 us, so total dispatch is
-         ~0.56 ms of the 2.25 ms bucket -> further fusion ceiling is ~+1.7%. Recommend nsys on the decode
-         graph before ranking anything else there. Three of my derived numbers were falsified by measurement
-         this session (L-20261204-06).
-found:   (a) FIXED rope_delta dropped on every megatron graph replay (landed 8850f5a; text-only unaffected,
-         multimodal under tp-megatron would take the raw KV slot as its rope angle).
-         (b) FILED NOT FIXED: kernels_qwen35moe_batch is RED AT HEAD - 211 FAIL, all batch_attention n=2..8
-         vs FP64, 0 FAIL with QWEN35MOE_BATCH_ATTN_FFMA=1; green on 2026-12-02 so it landed with 43583af.
-         Identical with and without my fusion. T-20261204-08 (renumbered off -07: collision with
-         gdn-split-eager-step-bitwise-gate, which was referenced from a landed PROGRESS entry first).
-         (c) latent: qk_norm_rope_cpu ignores args.q_heads/kv_heads (loops the NORM_* constants) - would
-         overrun on the per-card 8/1 shape. Left alone, pre-existing.
-trees:   supra:/home/tisaak/work/ob-headroom = my working tree (full native/ mirror, clean build).
-         supra:/home/tisaak/work/ob-base = pristine git-archive HEAD, for attribution. Both reusable.
-         ob-lay is STALE (inkling-configured cache, orphan qwen35moe bench) - do not measure from it.
-aware:   foreign dirty files in the checkout I did NOT touch or stage: inkling/kernels/prefill/prefill.h,
-         nemotron_h/model/decoder.cu, nemotron_h/model/feature_window.h (untracked).
-gpu-window: none held.
-```
-
-```
 ## agent: InklingLudicrous3   since: 2026-12-04T~now
 writing: knowledge/lean-agent-flow/reviews/20261204_inkling-ludicrous3-pp-tg-map.md (new, read-only investigation)
          this claim block
@@ -174,40 +100,6 @@ aware:   vision-impl holds a LIVE claim covering native/src/arch/inkling/** (mod
          I touch nothing there. qwen35moe-headroom-docs took R-20261204-02, qwen38-headroom-docs R-20261204-01;
          this is R-20261204-03. qwen35moe/** dirty = foreign, untouched.
 gpu-window: none.
-```
-
-```
-## agent: qwen35moe-headroom-docs   released 2026-12-04 ~03:3xZ
-DONE, read-only investigation + two measured sweeps. No engine code touched. Cards RELEASED.
-Landed: reviews/20261204_qwen35moe-pp-tg-headroom.md (R-20261204-02, §0/§0b/§0c are the measured truth,
-§1-§9 are the static pass with §2 marked FALSIFIED and kept as the audit trail);
-decisions/20261204_qwen35moe-prefill-quant-default-on.md (D-20261204-02, Isaak ruled record-and-tolerance);
-todo/20261204_qwen35moe-prefill-quant-honesty.md (T-20261204-06); lessons_learned/20261204_ablate-
-before-extrapolating.md (L-20261204-06); index rows in DECISIONS/TODO/LESSONS_LEARNED.
-MEASURED (supra, clean `git archive HEAD` tree at /home/tisaak/work/ob-headroom, ARCH_PACK=qwen35moe,
-FAKE_DEPTH harness, logs ~/keep/headroom-attn-mma/ + ~/keep/headroom-attrib/):
-  - KILLED my own headline lever: trunk MMA decode attention is -4.6% @258k, not +17-22%. MMA@64 == FFMA@64
-    to 0.04%. Attention is at 657 GB/s = 73% of DRAM peak, so no math-path change can move it.
-  - KILLED raising the column count (48 -> -13.4%); shipped 35 is optimal. Same failure as qwen38's
-    L-20261204-05, found independently the same day.
-  - KILLED Q4_0 trunk KV as a speed lever (+1.1% for half the bytes; 327 GB/s, nibble-unpack ALU-bound).
-  - KILLED wire-round reduction (80 rounds = 0.36-0.43 ms = 5 us/round, not the 22.3 us qwen38 standalone).
-  - REAL budget @258k (6.33 ms): attention 2.37 / dense+GDN+dispatch 2.52 / MoE 1.08 / wire 0.36.
-    @32k (4.39 ms): dense+GDN+dispatch 2.25 (51%) / MoE 1.17 / attn 0.54 / wire 0.43.
-  - Survivors ranked: (1) fuse the dense/GDN/dispatch chain - biggest, depth-flat, NO numerics cost;
-    (2) NVFP4 KV via inkling's existing hw cvt.rn.f16x2.e2m1x2 - the only lever that cuts attention bytes
-    without adding ALU, needs a quality gate; (3) MoE decode GEMV at ~308 GB/s.
-  - C3 RESOLVED: no post-default-flip tg regression. Clean HEAD = 165.20 @258k / 242.06 @32k, within 2-3%
-    of wave 3's 168.7 / 249.1. The 140.53 / 192.14 family is a different harness.
-  - NOISE FLOOR +/-5% on single GEN=128 FAKE_DEPTH runs (base @32k measured 4.13 and 4.39).
-ALSO FOUND (not mine to fix): ob-lay/native/build's cache says ARCH_PACK=inkling while a
-model_qwen35moe_bench sits in its tests/model/ - an ORPHAN binary, and 16 min older than its own
-decoder.cu. Do not measure from it (L-20261203-03). ob-lay also carries a dead `movmatrix_trans` in
-attn_mma.cuh that is in no git tree; defined, never called, harmless.
-aware:   vision-impl still holds native/src/arch/qwen35moe/** - I never edited it, and both survivors that
-         touch code (fusion, NVFP4 KV) must coordinate with it. qwen38-headroom-docs was renumbering
-         2026-12-04 lesson ids live while I worked; I re-checked and my citations are collision-free.
-gpu-window: none held.
 ```
 
 ```
@@ -239,26 +131,6 @@ aware:   qwen38-ctx-step01 claims the same q38 files in ITS OWN tree /home/tisaa
 ```
 
 ```
-## agent: qwen35moe-chunk512-remtest   released 2026-12-03 ~18:30Z
-DONE. Audit item (B) = REAL GAIN. Layer mode: chunk 512 vs 256 -> pp +6.4% @258048 / +16% @32768 (f16),
-+7.4% / +19% (fp8); 512+fp8 = 3264 tok/s @258048 (+10.2% over today's 2962 control). Decode unchanged
-(103/173). ids "PASS identical" vs token arm @4096/16384 (512 f16 & fp8). Chunk 1024 NOT reachable:
-prefill GEMM "invalid argument" at M=1024 (kernel cap, not VRAM). Ceiling bump kPrefillRows 256->1024 was
-MEASUREMENT-ONLY, REVERTED (workspace + supra, bench rebuilt at 256); no engine commit — a ship needs the
-owner to raise the ceiling to 512 + flip default chunk (serving-profile + capacity decision). Logs:
-supra ~/keep/chunk512/ (timing+parity, RESULTS.md). GPU released, tree clean.
-```
-
-```
-## agent: qwen35moe-p5a   released 2026-12-03 ~16:3xZ
-P5a DONE, shipped default-OFF (ffebebc alignment, this commit e4m3 path + flag + rows). QMMA e4m3 is 2.00x the
-f16 opcode rate on sm_120a; dense GEMM 1.5-1.9x; pp +7.1% @32768 / +3.9% @258048, decode unchanged, oracle
-143/143 green, e4m3 arm 1.5-2.7e-2 (own bound 5e-2). NOT default: it breaks the lossless chunk-vs-token ids at
-4096 (one flip, near-tie) — ruling in todo/20261202 item 3. NOTE for the attn agent: the placement cure moved
-every expert-parallel dense plane to a 16-byte base (numerics identical, addresses shifted) in ob-lay's build.
-```
-
-```
 ## agent: qwen38-gdn-split   since: 2026-12-03T07:1xZ (updated 08:4xZ — reviews IN, rulings asked)
 landed:  P-20261203-01 portfolio + 3 deepseek-flash adversarial reviews (tg/pp/inkling+fleet), all
          load-bearing rows parent-verified in code (incl. llama.cpp INKLING2 support + the 2x hop
@@ -286,17 +158,6 @@ aware:   use workspace-relative paths this session (an absolute-path alias broke
 ```
 
 ```
-## agent: qwen35moe-defectclose   released 2026-12-03 ~04:5xZ
-DEFECT B FIXED: the lazy FP32 weight views were filled by a synchronous cudaMemcpy on the legacy stream, which
-orders nothing against the layer split's private non-blocking streams — a process's first ingest could read
-zeros. stream_write() + per-card handoff syncs (decoder.cu), QWEN35MOE_F32PROOF 8 RACE -> 0, 110 fast-repro
-processes clean, 12-run DEPTHS=258048 soak clean, gates green with ids unchanged. Lesson L-20261203-02.
-DEFECT A stays as committed (92e4cf9) awaiting the operator's a/b ruling — no spec numerics or gates touched.
-Files of mine are committed; nothing left dirty in native/src/arch/qwen35moe/** or native/tests/model/**.
-supra: /home/tisaak/work/ob-lay/native rebuilt from my files (md5-equal, all targets build), GPU released.
-```
-
-```
 ## agent: lfm3-beat-llama   since: 2026-12-03T~now
 writing: native/src/arch/lfm3/kernels/quant/q8_gemv.cu
          native/src/arch/lfm3/kernels/quant/q8_gemv.h
@@ -312,14 +173,6 @@ aware:   qwen35moe holds decoder.cu/h + test_qwen35moe_bench.cpp — foreign. nc
          permission-blocked on this host (ERR_NVGPUCTRPERM) — no counter profiles available.
 gpu-window: turbo GPU0 (official, desktop) + GPU1 (clean, ~10% faster), per-run, two cards in parallel
 ```
-
-```
-## agent: qwen35moe-chunk4   released 2026-12-01 ~14:4xZ
-plan step 4 DONE and committed (28ec6e5 code, 90d8f23 ledgers; unpushed). chunk_trunk runs in
-QWEN35MOE_SPLIT_MODE=layer: gates 1-5 PASS on supra, step 5 (spec/MTP layer-mode) now READY with
-todo/20261201 items 2, 3 and 5 open. Nothing of mine left dirty in native/src/arch/qwen35moe/**.
-```
-
 
 ```
 ## Coordination note — GPU lock discipline (from the qwen35moe session)
@@ -380,47 +233,6 @@ aware:   qwen38-parity + nemotron blocks foreign and untouched; native/src/arch/
 ```
 
 ```
-## agent: inkling-ep-verify   released 2026-12-02
-GPU gate done. Switch FAIL (instantiate SIGSEGV, L-20261202-03); reverted to readback.
-Depth 316.3 tok/s @250k held. Cards FREE. Isolated tree /home/tisaak/work/ob-ink-ep left in place.
-```
-
-```
-## agent: inkling-perf-scout   released 2026-12-03
-three read-only scouts done. Review R-20261203-01. GPU dark. No engine edits.
-```
-
-```
-## agent: inkling-perf-nsys   released 2026-12-03
-T-20261203-01 done. Hop return ON the critical path. CS=16 dead. Cards FREE.
-```
-
-```
-## agent: inkling-hop-parts   released 2026-12-03
-hop-return sub-batch default 8. 250k 2572→2722 pp. Cards FREE.
-```
-
-```
-## agent: inkling-pp-adversary   released 2026-12-03
-R-20261203-02 landed. 1 KILL, 3 KILL, 2 REWORK. No GPU, no engine edits.
-```
-
-```
-## agent: inkling-decode-accept   released 2026-12-03
-R-20261203-03 + L-20261203-04. Acceptance is text (not depth); spec not bitwise-plain; decode at
-the memory wall. Lookup drafter landed env-gated, default off. Cards FREE.
-```
-
-```
-## agent: qwen4-pack   released 2026-12-06
-R-20261206-01 landed: `reviews/20261206_qwengine-qwen4-optimizations.md` — qwengine + QEngine map
-for the qwen4 pack (slice 4 PLE design input + post-slice backlog); design-input pointer added to
-`todo/20261205_qwen4-pack.md`. Turbo gates re-run green on sm_120 (qsa 10.99 s + gr 1.03 s, 2/2,
-/tmp/q4-ctest-turbo.log); record corrected: the lancer re-run was host-oracle only. No engine code,
-no GPU held. Cards FREE.
-```
-
-```
 ## agent: qwen4-slice5-engine   since: 2026-12-07T~now (updated after anchor bring-up)
 done:    PR-5a (bbf0585) + PR-5b (0ec75de) + gamma fixes (8b7424c, 9a48b5c) + PR-5c-i eager step
          (a73f148) + anchor harness + router fix (b99d49e, c2f02bd). Determinism green on BOTH
@@ -437,5 +249,4 @@ aware:   sticky gr_read invalid-argument after a second Decoder init/destroy - l
          c2f02bd message, root-cause alongside the bisection. Foreign untracked native/kernels/,
          native/model/, native/README.md appeared in the turbo tree - NOT mine, left alone.
 ```
-
 

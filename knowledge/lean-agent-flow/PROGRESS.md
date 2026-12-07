@@ -272,6 +272,26 @@ get here".
 
 ## Last completed
 
+- 2026-12-07: **Seppia + BasinKV port study filed (R-20261207-04) — SealKV is the P0 port, BasinKV's
+  tier becomes the park store, BUSL means we reimplement from the paper.** Research session per
+  Isaak: cloned `~/github/seppia` + `~/github/basinkv`, explored both plus oblinfer with a
+  MiniCPM5-15B-A2.5B subagent on lancer llama-swap (6 serial missions, native tool_calls, forced
+  report endgame — L-20261207-05). Verdicts: (1) **SealKV trellis-coded KV** — 3.3-13x KV byte cut
+  (per-pack table in §4): inkling 262k->**1M fits the 2x16 GB pair** with 1M decode ~today's 250k
+  rate; qwen4 span-0 fit clamp 5.9->1.4 GiB; nemotron_h depth slope 1.91->~0.6 us/pos; lfm3 fp32
+  caches 13x. seppia's Inkling decode kernel is structurally OURS plus the seal regions — merge, not
+  rewrite; ~4k LOC wave-1 (codec W1 -> inkling W2 -> park W3, plan §9). License: seppia is BUSL-1.1
+  -> design-map only, reimplementation from arXiv 2612.02036 (CC-BY) + published constants.
+  (2) **BasinKV (Apache-2.0)** — per-step sparse residency is a NO for B=1 on our 13/6 GB/s links
+  (§7 analysis; reopen triggers in the row); what IS portable: OKVP1/OKVS1 block-chained park/prefix
+  formats + WHT-INT4 codec + draft-ring/lookahead scheduling ideas, and their 18.8k-ln zero-dep
+  C++/CUDA pool core as reference (it already carries an Inkling-2 rel-bias hook). (3) Other seppia
+  wins ranked: elastic CUDA-VMM kv-grow (200-400 LOC, answers qwen35moe's no-TP-ladder finding),
+  per-expert GPU LRU MoE cache (PROBE first: supra 16 GB host can't hold qwen4 experts; x4 miss
+  cost), XGrammar structured outputs (library is Apache — vendor), PLE embed-host + prefill-overlap,
+  vram_balloon tool. AWAITING OWNER: fund seal wave-1 (T-20261207-08); re-scope the qwen35moe
+  "never 4-bit" ruling to scalar formats — the paper's K4V4 beats FP8 itself (T-20261207-09).
+  Doc: `reviews/20261207_seppia-basinkv-port-study.md`; rows T-20261207-08..12.
 - 2026-12-07: `nemotron_h` **two nsys-driven engine fixes land — pp 1.63x and tg 1.48x over the first honest
   baseline, with the trunk numerics untouched.** `nsys` on a real 1000+32 row said the two largest costs were
   not GEMMs: `route_kernel` was 39.2% of GPU time at 168 us a launch, once per token per MoE layer, because it
