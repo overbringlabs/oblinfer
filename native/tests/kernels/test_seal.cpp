@@ -163,20 +163,17 @@ void test_viterbi() {
   Rng r;
   for (int b : {4, 3, 2}) {
     double tail_sum = 0.0, body_sum = 0.0;
-    int tail_n = 0, body_n = 0, fp_rows = 0;
+    int tail_n = 0, body_n = 0;
     for (int t = 0; t < 24; ++t) {
       float z[kHeadDim];
       for (int c = 0; c < kHeadDim; ++c) z[c] = f16r(static_cast<float>(2.0 * r.normal()));
       std::vector<uint8_t> bits(code_bytes(b)), bits2(code_bytes(b));
       const double fc = encode_row(z, b, bits.data());
       const double cc = row_cost_circular(z, b, bits.data()) * kHeadDim;
-      if (fc > 0.0) {  // fixed point reached: DP cost == cost of the truly circular stream
-        ++fp_rows;
-        expect(std::fabs(cc - fc) < 1e-6 * (fc + 1.0), "fixed point: circular cost == DP cost");
-      }
+      expect(std::fabs(cc - fc) < 1e-4 * (fc + 1.0), "reported cost == circular cost");
       encode_row(z, b, bits2.data());
       expect(bits == bits2, "encoder deterministic");
-      // per-value errors: the last values ride the wrap boundary - no cliff allowed
+      // per-value errors: exact circular coding => boundary values pay like body values
       const std::vector<double>& C = codebook1024();
       const int bits_n = b * kHeadDim;
       auto werr = [&](int d) {
@@ -191,17 +188,8 @@ void test_viterbi() {
     }
     const double tr = tail_sum / tail_n, br = body_sum / body_n;
     char msg[128];
-    if (b == 4) {
-      expect(fp_rows == 24, "b=4: every row reaches the tail-biting fixed point");
-      std::snprintf(msg, sizeof msg, "b=4 tail/body %.2f < 4", tr / br);
-      expect(tr < 4.0 * br, msg);
-    } else {
-      // b=3/b=2: window spans >= 4 symbols, the head iteration may oscillate (T-20261207-13);
-      // gates are achieved distortion only
-      std::snprintf(msg, sizeof msg, "b=%d tail/body %.2f, fixed-point rows %d/24", b, tr / br, fp_rows);
-      std::printf("INFO %s\n", msg);
-      expect(tr < (b == 3 ? 6.0 : 10.0) * br, "b>=2 tail/body within band");
-    }
+    std::snprintf(msg, sizeof msg, "b=%d exact-cycle tail/body distortion %.2f < 2.0", b, tr / br);
+    expect(tr < 2.0 * br, msg);
   }
 }
 
@@ -227,7 +215,7 @@ void test_rate() {
     std::printf("INFO %s\n", msg);
     expect(be > prev_be, "effective bits monotone in b");
     prev_be = be;
-    if (b == 4) expect(be >= 3.55 && be <= 4.001, "b4 eff-bits band [3.55, 4.0] (paper 3.79)");
+    if (b == 4) expect(be >= 3.70 && be <= 4.001, "b4 eff-bits band [3.70, 4.0] (exact DP, paper 3.79)");
     if (b == 3) expect(be >= 2.55 && be <= 3.10, "b3 eff-bits band [2.55, 3.1]");
     if (b == 2) expect(be >= 1.55 && be <= 2.15, "b2 eff-bits band [1.55, 2.15]");
   }

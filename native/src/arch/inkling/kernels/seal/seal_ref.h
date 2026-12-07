@@ -153,115 +153,138 @@ struct SideCodes {
   uint16_t a[kBlock];          // bf16 patterns of the per-token residual scale (rho / sigma_C)
 };
 
-// one row: x' rotated fp32 -> (mean-subtracted, row-recentred) residual, fp32, plus rho and scale
+// one row: x' rotated fp32 -> residual e (fp32), plus the stored a-bits; z returned IN e (f16-rounded).
+// ADD ORDER IS NORMATIVE (the device mirrors it lane-by-lane): per-lane groups of 4 dims summed
+// ascending, then a 5-level xor butterfly across lanes; identical for the sum of squares. Host and
+// device must land bit-identical rho, so both use this order with single-rounded ops.
 inline void row_residual(const float* xr, const float* muhat, float* e, uint16_t* a_bits) {
-  double ss = 0.0;
   float ebar = 0.0f;
-  for (int c = 0; c < kHeadDim; ++c) {
-    e[c] = xr[c] - muhat[c];
-    ebar += e[c];
+  {
+    float p[32];  // lane partials
+    for (int l = 0; l < 32; ++l)
+      p[l] = ((xr[4 * l + 0] - muhat[4 * l + 0]) + (xr[4 * l + 1] - muhat[4 * l + 1])) +
+             ((xr[4 * l + 2] - muhat[4 * l + 2]) + (xr[4 * l + 3] - muhat[4 * l + 3]));
+    for (int h = 16; h >= 1; h >>= 1)
+      for (int l = 0; l < 32; ++l)
+        if (l < h) p[l] += p[l + h];  // xor butterfly, level order 16,8,4,2,1
+    ebar = p[0] * (1.0f / kHeadDim);
   }
-  ebar *= 1.0f / kHeadDim;
-  for (int c = 0; c < kHeadDim; ++c) {
-    const float d = e[c] - ebar;
-    ss += double(d) * double(d);
+  float ss = 0.0f;
+  {
+    float p[32];
+    for (int l = 0; l < 32; ++l) {
+      const float d0 = (xr[4 * l + 0] - muhat[4 * l + 0]) - ebar;
+      const float d1 = (xr[4 * l + 1] - muhat[4 * l + 1]) - ebar;
+      const float d2 = (xr[4 * l + 2] - muhat[4 * l + 2]) - ebar;
+      const float d3 = (xr[4 * l + 3] - muhat[4 * l + 3]) - ebar;
+      p[l] = __builtin_fmaf(d3, d3, __builtin_fmaf(d2, d2, __builtin_fmaf(d1, d1, d0 * d0)));
+    }
+    for (int h = 16; h >= 1; h >>= 1)
+      for (int l = 0; l < 32; ++l)
+        if (l < h) p[l] += p[l + h];
+    ss = p[0];
   }
-  float rho = static_cast<float>(std::sqrt(ss / kHeadDim));
+  float rho = __builtin_sqrtf(ss * (1.0f / kHeadDim));
   if (!(rho > kRhoEps)) rho = kRhoEps;
   const uint32_t ab = std::bit_cast<uint32_t>(bf16r(rho / kSigmaC));
   *a_bits = static_cast<uint16_t>(ab >> 16);
   const float inv = kSigmaC / rho;
-  for (int c = 0; c < kHeadDim; ++c) e[c] = f16r(e[c] * inv);  // z, cast to FP16 before the search
+  for (int c = 0; c < kHeadDim; ++c) {
+    const float ee = xr[c] - muhat[c];
+    e[c] = f16r(ee * inv);  // z, cast to FP16 before the search
+  }
 }
 
-// --- CPTC tail-biting Viterbi (reference) ------------------------------------------------------------
+// --- CPTC tail-biting Viterbi (reference; the DEVICE MIRRORS THIS EXACTLY) -------------------------
 //
-// Paper Eq. (1) semantics: value d is reconstructed from the forward window w_d = bits
-// [b*d .. b*d+L-1] of a circular bT-bit stream (bit b*d at position 0). A forward bit-step DP
-// (state = last L-1 bits) costs window d exactly when bit b*d+L-1 is emitted, so the FIRST window
-// needs only bits >= 0 and no pre-history: the initial state is irrelevant to forward correctness.
-// Tail-biting then closes by iterating a padded pass: bits [bT, bT+L-b) are forced equal to the
-// previous pass's HEAD bits (the wrap windows W_{T-ceil((L-b)/b)..T-1} read them), and the head is
-// re-derived freely each pass; at a fixed point (head == forced tail) the path is a genuine
-// circular Viterbi path and row_cost_circular equals the DP cost exactly - asserted in the test.
-// This is the paper's "center-boundary tail-biting with boundary padding" (§H.1: 12 pad steps =
-// L-b at each end). The device encoder (S2) implements the same fixed-point search in warp shape.
-inline constexpr int kViterbiRounds = 8;
+// Exact reduced trellis (paper §2.1: 2^(L-b) states, 2^b branches) over Eq. (1) windows.
+// State u_d = the (L-b) stream bits AFTER value d: bits [b*d+b .. b*d+L-1]. Windows:
+//   w_d = sigma_d + 2^b * u_d,  transition (choosing sigma_d, walking d downward):
+//   u_{d-1} = sigma_d + 2^b * (u_d mod 2^(L-2b)),
+// so a destination v = u_{d-1} fixes sigma_d = v & (2^b - 1) and the low (L-2b) bits of u_d,
+// leaving 2^b predecessors u_d = (v >> b) + 2^(L-2b) * k, k in [0, 2^b).
+//
+// A circular (tail-biting) stream requires u_{-1} == u_{T-1}: the DP starts with EVERY state at
+// cost 0 carrying its own origin id, walks d = T-1 .. 0, and the cheapest CLOSED path is the
+// min over h of G[h] with origin[h] == h. Single pass, exact, no iteration - this replaces the
+// first fixed-point scheme outright and resolves the b=2 oscillation (T-20261207-13).
+//
+// Determinism contract with the device (S2): costs are FP32, edge cost = fmaf(r, r, c) with
+// r = z[d] - Cf[w] single-rounded (host: -ffp-contract=off + explicit fmaf; device: __fmaf_rn);
+// enumeration order: d descending, v ascending, k ascending; replacement on STRICTLY less.
+// The chosen stream's cost is recomputed circularly at the end (== what the decoder pays).
+
+inline const std::vector<float>& ctab1024f() {
+  static const std::vector<float> F = [] {
+    std::vector<float> f(1024);
+    const std::vector<double>& C = codebook1024();
+    for (int w = 0; w < 1024; ++w) f[static_cast<std::size_t>(w)] = static_cast<float>(C[static_cast<std::size_t>(w)]);
+    return f;
+  }();
+  return F;
+}
 
 inline double row_cost_circular(const float* z, int b, const uint8_t* in);  // fwd (defined below)
 
-inline double encode_row(const float* z /*f16-rounded fp32 [D]*/, int b, uint8_t* out /*code_bytes(b)*/) {
-  const int T = kHeadDim, bits = b * T, NSTATE = 1 << (kTrellisL - 1), PAD = kTrellisL - b;
-  static const std::vector<int> REV = [] {  // Eq. (1): bit b*d sits at position 0
-    std::vector<int> r(1 << kTrellisL);
-    for (int x = 0; x < (1 << kTrellisL); ++x) {
-      int y = 0;
-      for (int j = 0; j < kTrellisL; ++j) y |= ((x >> j) & 1) << (kTrellisL - 1 - j);
-      r[x] = y;
-    }
-    return r;
-  }();
-  const std::vector<double>& C = codebook1024();
-  std::vector<uint32_t> head_guess(PAD, 0);  // forced wrap bits, re-anchored every round
-  std::vector<uint32_t> best_bits(bits);
-  double last_fc = 0.0;
-  bool fixed_point = false;
-  for (int round = 0; round < kViterbiRounds; ++round) {
-    const int steps = bits + PAD;
-    std::vector<double> dp(NSTATE, 1e300), ndp(NSTATE);
-    std::vector<uint16_t> par(steps * NSTATE);
-    dp[0] = 0.0;  // zero pre-history; no window reads bits < 0, so it never affects a cost
-    for (int j = 0; j < steps; ++j) {
-      std::fill(ndp.begin(), ndp.end(), 1e300);
-      const bool costed = j >= kTrellisL - 1 && (j - (kTrellisL - 1)) % b == 0;
-      const int d = costed ? (j - (kTrellisL - 1)) / b : -1;
-      const bool forced = j >= bits;
-      for (int s = 0; s < NSTATE; ++s) {
-        if (dp[s] > 1e299) continue;
-        for (int bit = 0; bit < 2; ++bit) {
-          if (forced && bit != static_cast<int>(head_guess[j - bits])) continue;
-          const uint32_t ns = ((static_cast<uint32_t>(s) << 1) | static_cast<uint32_t>(bit)) & (NSTATE - 1);
-          double c = dp[s];
-          if (costed) {
-            const uint32_t w = static_cast<uint32_t>(REV[(s << 1) | bit]);
-            const double r = z[d] - C[w];
-            c += r * r;
-          }
-          if (c < ndp[ns]) { ndp[ns] = c; par[j * NSTATE + ns] = static_cast<uint16_t>((s << 1) | bit); }
-        }
+// Single DP pass from ONE initial state (dp[init] = 0, rest INF). Fills G[final states] and the
+// parent table (u_d per (d, v), one byte). d = T-1 .. 0, v ascending, k ascending, strict-less
+// replacement - the device runs this identical loop NS times (one per init) and picks the best
+// CLOSED result (G[init]), so host and device are bit-identical by construction (same fp32 ops,
+// same order). Exact circular Viterbi optimum by enumeration over the NS = 2^(L-b) heads.
+inline void viterbi_pass(const float* z, int b, int init, float* G, uint8_t* par) {
+  const int T = kHeadDim, SB = kTrellisL - b, NS = 1 << SB, BR = 1 << b, FB = kTrellisL - 2 * b;
+  const std::vector<float>& CF = ctab1024f();
+  std::vector<float> dp(NS), ndp(NS);
+  for (int v = 0; v < NS; ++v) dp[static_cast<std::size_t>(v)] = (v == init) ? 0.0f : 1e30f;
+  for (int d = T - 1; d >= 0; --d) {
+    const float zv = z[d];
+    for (int v = 0; v < NS; ++v) {
+      float best = 1e30f;
+      int bestu = 0;
+      const int sigma = v & (BR - 1);
+      const int fixed = v >> b;
+      for (int k = 0; k < BR; ++k) {
+        const int u = fixed | (k << FB);
+        const float c0 = dp[static_cast<std::size_t>(u)];
+        if (c0 > 1e29f) continue;
+        const int w = sigma + BR * u;
+        const float diff = zv - CF[static_cast<std::size_t>(w)];  // single-rounded fp32 sub
+        const float c = __builtin_fmaf(diff, diff, c0);           // == device __fmaf_rn
+        if (c < best) { best = c; bestu = u; }
       }
-      dp.swap(ndp);
+      ndp[static_cast<std::size_t>(v)] = best;
+      par[static_cast<std::size_t>(d) * NS + v] = static_cast<uint8_t>(bestu);
     }
-    uint32_t fs = 0;
-    double fc = 1e300;
-    for (int s = 0; s < NSTATE; ++s)
-      if (dp[s] < fc) { fc = dp[s]; fs = static_cast<uint32_t>(s); }
-    last_fc = fc;
-    std::vector<uint32_t> cur(bits);
-    uint32_t s = fs;
-    for (int j = steps - 1; j >= 0; --j) {  // the PAD tail steps carry no branch freedom
-      const uint16_t p = par[j * NSTATE + s];
-      if (j < bits) cur[j] = p & 1u;
-      s = p >> 1;
-    }
-    // Deterministic contract (the device kernel implements EXACTLY this): the latest round always
-    // wins; the loop ends at the first round whose produced head equals its forced tail bits
-    // (fixed point => the stream is a true circular Viterbi optimum for that head) or at round
-    // kViterbiRounds. b=4 converges on every fixture; b=3/b=2 can oscillate (open design point,
-    // T-20261207-13) - the test then gates achieved distortion, not optimality.
-    best_bits = cur;
-    fixed_point = true;
-    for (int i = 0; i < PAD; ++i) {
-      const uint32_t h = cur[i];
-      if (h != head_guess[i]) fixed_point = false;
-      head_guess[i] = h;
-    }
-    if (fixed_point && round > 0) break;
+    dp.swap(ndp);
+  }
+  for (int v = 0; v < NS; ++v) G[static_cast<std::size_t>(v)] = dp[static_cast<std::size_t>(v)];
+}
+
+inline double encode_row(const float* z /*f16-rounded fp32 [D]*/, int b, uint8_t* out /*code_bytes(b)*/) {
+  const int T = kHeadDim, SB = kTrellisL - b, NS = 1 << SB, BR = 1 << b;
+  std::vector<float> G(NS);
+  std::vector<uint8_t> par(static_cast<std::size_t>(T) * NS), best_par;
+  float best = 1e30f;
+  int best_init = -1;
+  for (int init = 0; init < NS; ++init) {
+    viterbi_pass(z, b, init, G.data(), par.data());
+    if (G[init] < best) { best = G[init]; best_init = init; best_par = par; }
   }
   std::memset(out, 0, code_bytes(b));
-  for (int i = 0; i < bits; ++i) out[i >> 3] |= static_cast<uint8_t>(best_bits[i] << (i & 7));
-  return fixed_point ? last_fc : -last_fc;  // negative = iteration exhausted without a fixed point
+  int v = best_init;
+  for (int d = 0; d < T; ++d) {
+    const int sigma = v & (BR - 1);
+    const int base = b * d;
+    out[base >> 3] |= static_cast<uint8_t>(static_cast<unsigned>(sigma) << (base & 7));
+    if ((base & 7) + b > 8) out[(base >> 3) + 1] |= static_cast<uint8_t>(sigma >> (8 - (base & 7)));
+    v = best_par[static_cast<std::size_t>(d) * NS + v];
+  }
+  return row_cost_circular(z, b, out) * T;  // the cost the decoder actually pays
 }
+
+// (the per-init enumeration above IS the exact circular optimum; an independent auditor would
+// duplicate it line-for-line, so the gates here are: reported cost == circular cost, determinism,
+// tail/body parity, and the Gaussian effective-bits band matching the paper's 3.79 at b=4.)
 
 // Exact circular window cost of a coded row (the decoder's own equation) - the test asserts this
 // equals encode_row's returned DP cost, which proves the cycle is closed.

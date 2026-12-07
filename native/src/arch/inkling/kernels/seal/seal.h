@@ -130,6 +130,23 @@ inline constexpr SignVec make_signs(uint64_t seed = 0) {
   return s;
 }
 
+// The sign map as two bit masks (bit c of lo = channel c is +1; channels 64..127 are the
+// complement, so hi is implicit). Both reference and device read these constants.
+inline constexpr uint64_t make_sign_lo() {
+  uint64_t m = 0;
+  const SignVec s = make_signs();
+  for (int c = 0; c < 64; ++c) if (s.pos[c]) m |= 1ull << c;
+  return m;
+}
+inline constexpr uint64_t kSignLo = make_sign_lo();
+
+// nvcc treats unadorned constexpr/inline functions as __host__ __device__, so this stays
+// qualifier-free (the header is also compiled by plain C++ in the tests).
+inline float seal_sign(int c) {
+  const uint64_t m = (c < 64) ? kSignLo : ~kSignLo;
+  return ((m >> (c & 63)) & 1ull) ? 1.0f : -1.0f;
+}
+
 // --- region geometry ---------------------------------------------------------------------------
 
 // First position that is not yet ring: sealed interior covers [kSink, sealed_boundary(N)),

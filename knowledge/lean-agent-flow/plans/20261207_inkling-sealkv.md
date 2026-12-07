@@ -58,3 +58,46 @@ only) steps further; circle back.
     via the ob-seal mirror tree, per-run flock /tmp/supra-gpu.lock; measured: the lock CAN be held
     23+ min by other agents' windows (one queue timeout at -w 1400), so gate runs go in the lock
     as a single short `-c` command with a long `-w`, never poll.
+
+## S2-spec (settled 2026-12-07; the device kernel is a transcription, not a design)
+
+Reference = contract. The host `encode_row` (seal_ref.h, this commit) is now the EXACT per-init
+enumeration over the reduced symbol trellis, and `row_residual` was rewritten to normative
+lane/butterfly add orders the warp reproduces 1:1. Host gates re-greened: eff-bits b4 3.7946
+(paper 3.79 - the enumeration closes every cycle), b3 2.758, b2 1.865, tail/body < 2 all b,
+block rel-rms 4.32%. This also resolves T-20261207-13 for the reference (no iteration, no
+oscillation, any b).
+
+Device kernel (supra iteration):
+- Grid `(nblk, heads, 2 sides)`, 8 warps/block = 16 rows (2 per warp); block = one (block, head,
+  side). `seal_step` = same kernel, STEP variant: grid `(1, heads, 2)`, early-exit unless
+  `(((*pos_dev) - kDelta - kSink) % kBlock) == 0 && (*pos_dev) - kDelta - kSink >= kBlock`,
+  sealing `bi = (pos - kDelta - kSink)/kBlock - 1` — one block per 16 steps, fixed launch shape,
+  device-pos only (graph-safe).
+- smem/block: 4 KB shared C1024-fp32 table (filled from `kCptcTab64_dev` doubles, sign rule per
+  seal_ref::codebook1024), then 8 x warp arena: dp/ndp 2xNS f32 + par u8[T*NS] (NS=64,T=128 = 8 KB)
+  + z 128xf32 + 16 word-u32 = ~9.2 KB -> total ~78 KB dynamic, `__launch_bounds__(256, 1)`;
+  occupancy 1 block/SM is fine (pack/step are latency-light, once per 16 tokens).
+- Per-row: read ring uint2 (4 bf16 dims 4l..4l+3) -> mu tree ((r0+r1+r2+r3 per quarter, quarters
+  pair-summed, *0.0625, all __fadd_rn) -> warp amax (order-free) -> m bf16(__fdiv_rn(am,7)),
+  rintf ties-even u, muhat __fmul_rn; aux: side==0 nibbles rec[0..64), side==1 rec[64..128),
+  m at rec[128 + 2*side], byte j = u[2j] | u[2j+1]<<4, lane l writes rec[side*64 + 2l], [2l+1].
+- encode: for init 0..NS-1: full DP (dp[init]=0 rest 1e30; d=127..0; v = lane+32*i ascending;
+  k=0..BR-1 ascending; u = (v>>BB) | (k<<FB); w = sigma + BR*u; diff __fadd_rn(z,-Cf[w]);
+  c __fmaf_rn; strict <; syncwarp between steps) -> closed G[init]; remember best_init (strict <,
+  ascending = smallest-on-tie, matching host); ONE re-run from best_init storing par; traceback
+  on lane 0 chaining v -> par[d*NS+v], sigma = v&15 into LE u32 words, lane l stores words.
+  z per row: d0..d3 = __fadd_rn(xr, -muhat); ebar = butterfly(sum4seq); ss = fma chain d0..d3
+  then butterfly (EXACT seal_ref order); rho sqrtf(__fmul_rn(s,1/128)) floor; a bf16(__fdiv_rn
+  (rho,2)); zrow[i] = r_f16(__fmul_rn(e_i, __fdiv_rn(2,rho))); scale u16 a at obase+kBlock*CR+2t.
+- Ops discipline: explicit __fadd_rn/__fmul_rn/__fmaf_rn everywhere (never trust -use_fast_math
+  or FMA contraction); compile this file with the pack's default flags and BIT-ASSERT vs host.
+- Cost model: per row ~ (NS+1) passes x 128 steps x ~34 lane-instr = ~283k warp-instr; prefill
+  262k = 4.2 M rows -> ~2 s extra (+4 % TTFT - within the paper's 1.24-1.27x envelope); decode
+  seal_step ~ 8 us/step avg (16 rows/16 steps) = <0.2 % tg - not a rate risk. b=2 later: NS=256
+  passes = x4 -> +8 % prefill, revisit if the seal2 rung is funded.
+- Tests to extend (test_seal.cpp device half, sm_120 only): synthetic ring [256][heads][128] bf16
+  (host-rotated via seal_ref::rotate_row + bf16 round, model-like mu/sigma/spike rows) ->
+  seal_pack_blocks -> memcmp k/v code arrays + aux records vs reference seal_side per (blk,side,
+  head); re-pack after overwrite = bit-identical (idempotence); seal_step fires only on the
+  boundary step and writes exactly the pack bytes for that bi; determinism across two launches.

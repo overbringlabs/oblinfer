@@ -57,9 +57,9 @@ landed:  S1 DONE + verified - seal area, codebook (paper-derived, 127/std-2.0007
          (b4 24/24, b3 24/24, b2 23/24 fixed points - T-20261207-13); eff-bits 3.72/2.70/1.82,
          block rel-rms 4.7%; oblinfer links; FULL GATE PASS ON SUPRA sm_120a (device halves ran:
          codebook constant == host, geometry mirror == header; mirror tree ~/work/ob-seal/native).
-next:    S2 build on supra (same mirror, per-run flock; a held window cost one 1400 s queue timeout
-         - queue long, never poll): symbol-step BACKWARD warp DP per plan S2-design notes.
-         S3 (attn/state integration) claims after S2's bit-identity gate.
+next:    S2 IMPLEMENTATION (supra ob-seal mirror, long-wait flock): transcribe the plan's S2-spec
+         verbatim - exact per-init enumeration, explicit rounded-intrinsics everywhere, bit-assert
+         vs host; then S3 claims after.
 gpu-window: none held; S2 needs short supra windows for the ctest only (no model load).
 ```
 
