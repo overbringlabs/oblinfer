@@ -114,6 +114,7 @@ class Tokenizer {
   // qwen3/cl100k family (Qwen3.8 checkpoints): contractions are their OWN leading pieces, words are a
   // single [\p{L}\p{M}]+ run (no case split), the symbol tail class is [\r\n]* without '/'.
   bool split_contraction_split_ = false;  // qwen3/cl100k family (see tokenizer.cpp piece_end)
+  bool split_marks_in_word_ = true;       // false: \p{L}+ words, marks to the symbol class (unsloth variant)
   bool normalizer_nfc_ = false;  // normalizer NFC: applied per ordinary segment (see tokenizer.cpp)
 };
 

@@ -32,6 +32,12 @@ constexpr std::string_view kNemotronSplitPattern =
 constexpr std::string_view kQwen3SplitPattern =
     "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}|"
     " ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
+// The same cl100k-lineage pipeline without the \p{M} membership: words are a bare \p{L}+ run and the symbol
+// class keeps combining marks (unsloth/Qwen3.6-35B-A3B-NVFP4's tokenizer.json; the nvidia export carries the
+// [\p{L}\p{M}] form above).
+constexpr std::string_view kQwen3NoMarksSplitPattern =
+    "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|"
+    "\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
 
 struct SplitStyle {
   bool contractions;
@@ -39,6 +45,8 @@ struct SplitStyle {
   // qwen3/cl100k: contractions are their OWN leading pieces; the same branch also selects the
   // no-case-split word class [\p{L}\p{M}]+ and the '/'-free, M-excluding symbol alternative.
   bool contraction_split = false;
+  // false (unsloth's variant): words are \p{L}+ alone and combining marks fall to the symbol class.
+  bool marks_in_word = true;
 };
 
 void require(bool ok, const char* what) {
@@ -71,6 +79,8 @@ SplitStyle validate_pipeline(const Json& root, const Json& model, bool* normaliz
     style = {false, 1};
   } else if (regex == kQwen3SplitPattern) {
     style = {false, 1, /*contraction_split=*/true};
+  } else if (regex == kQwen3NoMarksSplitPattern) {
+    style = {false, 1, /*contraction_split=*/true, /*marks_in_word=*/false};
   } else {
     require(regex == kSplitPattern, "pre_tokenizer.Split");
   }
@@ -158,6 +168,7 @@ bool c_blank(std::uint16_t m) { return (m & kBlank) != 0; }                     
 bool c_symbol(std::uint16_t m) { return !(m & (kSpace | kLetter | kN)); }                // [^\s\p{L}\p{N}]
 bool c_symbol_nom(std::uint16_t m) { return !(m & (kSpace | kLetter | kN | kM)); }       // [^\s\p{L}\p{M}\p{N}]
 bool c_letter(std::uint16_t m) { return (m & (kLu | kLl | kLt | kLm | kLo | kM)) != 0; } // [\p{L}\p{M}]
+bool c_letter_strict(std::uint16_t m) { return (m & kLetter) != 0; }                     // \p{L}
 bool c_crlf_slash(std::uint16_t m) { return (m & (kCrLf | kSlash)) != 0; }               // [\r\n/]
 bool c_crlf(std::uint16_t m) { return (m & kCrLf) != 0; }                                // [\r\n]
 bool c_space(std::uint16_t m) { return (m & kSpace) != 0; }                              // \s
@@ -221,13 +232,18 @@ std::size_t piece_end(const Text& t, std::size_t pos, SplitStyle style) {
   // a symbol class that also excludes \p{M} with a '/'-free [\r\n]* tail.
   static constexpr Element kQ1[] = {{c_prefix, 0, 1}, {c_letter, 1, kMany}};
   static constexpr Element kQ4[] = {{c_blank, 0, 1}, {c_symbol_nom, 1, kMany}, {c_crlf, 0, kMany}};
+  // The no-\p{M} variant: \p{L}+ words, and the symbol class keeps marks (c_symbol excludes only \s\p{L}\p{N}).
+  static constexpr Element kQ1L[] = {{c_prefix, 0, 1}, {c_letter_strict, 1, kMany}};
+  static constexpr Element kQ4S[] = {{c_blank, 0, 1}, {c_symbol, 1, kMany}, {c_crlf, 0, kMany}};
   if (style.contraction_split) {  // cl100k: (?i:'s|'t|'re|'ve|'m|'ll|'d) is the FIRST, standalone alternative
     const std::size_t ce = contraction(t, pos);
     if (ce > pos) return ce;
     std::size_t end = pos;
-    if (match_elements(t, kQ1, pos, false, end)) return end;
+    const std::span<const Element> word = style.marks_in_word ? std::span(kQ1) : std::span(kQ1L);
+    const std::span<const Element> symbol = style.marks_in_word ? std::span(kQ4) : std::span(kQ4S);
+    if (match_elements(t, word, pos, false, end)) return end;
     if (match_elements(t, a3, pos, false, end)) return end;
-    if (match_elements(t, kQ4, pos, false, end)) return end;
+    if (match_elements(t, symbol, pos, false, end)) return end;
     if (match_elements(t, kA5, pos, false, end)) return end;
     if (match_elements(t, kA6, pos, true, end)) return end;
     if (match_elements(t, kA6, pos, false, end)) return end;
@@ -314,6 +330,7 @@ Tokenizer Tokenizer::from_json(std::string_view tokenizer_json) {
   tok.split_contractions_ = style.contractions;
   tok.split_digit_run_ = style.digit_run;
   tok.split_contraction_split_ = style.contraction_split;
+  tok.split_marks_in_word_ = style.marks_in_word;
   tok.normalizer_nfc_ = normalizer_nfc;
   const Json& vocab = model.at("vocab");
   std::unordered_map<std::string, std::int32_t> by_symbol;  // byte-level token string -> id (load only)
@@ -485,7 +502,7 @@ void Tokenizer::encode_ordinary(std::string_view text, std::vector<int32_t>& ids
     text = nbuf;
   }
   const Text t{cps, cls};
-  const SplitStyle style{split_contractions_, split_digit_run_, split_contraction_split_};
+  const SplitStyle style{split_contractions_, split_digit_run_, split_contraction_split_, split_marks_in_word_};
   for (std::size_t pos = 0; pos < cps.size();) {
     const std::size_t end = piece_end(t, pos, style);
     const std::size_t b = spans[pos].offset;
