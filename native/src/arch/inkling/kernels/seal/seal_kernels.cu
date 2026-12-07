@@ -1,8 +1,16 @@
-// Device side of the seal area: the codebook constant and the init/verify launcher. The codec
-// kernels (pack block, seal step, LUT fill) land with S2 of P-20261207-05; this file already
-// compiles to sm_120a so the area exists for the battery and the table is proven device-visible.
+// Device side of the seal area: the codebook constant, the geometry mirror, and the S2 codec
+// kernels (seal_pack_blocks / seal_step) - P-20261207-05 S2-spec.
+//
+// BIT-IDENTITY CONTRACT: every loop here transcribes seal_ref.h statement-for-statement -
+// explicit single-rounded intrinsics (__fadd_rn/__fmul_rn/__fmaf_rn/__fdiv_rn, __float2half_rn,
+// __float2bfloat16_rn, rintf), d descending, v ascending, k ascending, strict-less replacement,
+// init ascending. The host compiles the reference under -ffp-contract=off so its plain
+// expressions carry the same single-rounded semantics. test_seal memcmps the outputs on sm_120.
 #include "kernels/seal/seal.h"
 #include "kernels/seal/seal_kernels.h"
+
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
 
 namespace oblinfer::arch::inkling::kernels::seal {
 
@@ -25,6 +33,254 @@ __global__ void device_consts_kernel() {
   g_consts_dev.a1 = kCptcA1;
 }
 
+__device__ __forceinline__ float f32_bf16(uint16_t h) {
+  return __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(&h));
+}
+__device__ __forceinline__ uint16_t bf16_f32(float x) {
+  return __bfloat16_as_ushort(__float2bfloat16_rn(x));
+}
+
+// shared-memory carve (per block): [Cf 1024 floats][8 x warp arena]
+// per warp arena (BB): [dpA NS | dpB NS][par T*NS bytes][zrow 128 floats][words 16 u32]
+__device__ __forceinline__ float* smem_base() {
+  extern __shared__ char smem[];
+  return reinterpret_cast<float*>(smem);
+}
+constexpr int kCfFloats = 1024;
+template <int BB>
+constexpr int ns() { return 1 << (kTrellisL - BB); }
+template <int BB>
+constexpr int warp_arena_floats() {
+  // dp 2*NS + par T*NS/4 + z 128 + words 16
+  return 2 * ns<BB>() + kHeadDim * ns<BB>() / 4 + kHeadDim + 16;
+}
+template <int BB>
+constexpr int smem_bytes() {
+  return kCfFloats * 4 + 8 * (warp_arena_floats<BB>() * 4);
+}
+
+__device__ void fill_ctab(unsigned tid, unsigned nthr) {
+  float* Cf = smem_base();
+  for (int w = static_cast<int>(tid); w < kCfFloats; w += static_cast<int>(nthr)) {
+    const int h = cptc_h(static_cast<uint32_t>(w));
+    const double v = kCptcTab64_dev[h < 64 ? h : 126 - h];
+    Cf[w] = static_cast<float>(h < 64 ? v : -v);
+  }
+}
+
+// ---- warp-local exact tail-biting encoder (seal_ref::encode_row transcribed) ----------------------
+template <int BB>
+__device__ void encode_row_warp(const float* zr, uint8_t* code_out, float* arena, unsigned lane) {
+  constexpr int T = kHeadDim;
+  constexpr int NS = ns<BB>();
+  constexpr int BR = 1 << BB;
+  constexpr int FB = kTrellisL - 2 * BB;
+  constexpr int DESTS = NS / 32;
+  constexpr int WORDS = (BB * T) / 32;
+
+  float* dpA = arena;
+  float* dpB = arena + NS;
+  uint8_t* par = reinterpret_cast<uint8_t*>(arena + 2 * NS);
+  float* zrow = reinterpret_cast<float*>(par + T * NS);
+  uint32_t* words = reinterpret_cast<uint32_t*>(zrow + T);
+  (void)zrow;  // the caller fills zrow before invoking; encode reads zr == zrow
+  const float* Cf = smem_base();
+
+  float best_closed = 1e30f;
+  int best_init = 0;
+  for (int init = 0; init < NS; ++init) {
+#pragma unroll
+    for (int i = 0; i < DESTS; ++i)
+      dpA[lane + 32 * i] = (static_cast<int>(lane) + 32 * i == init) ? 0.0f : 1e30f;
+    float* src = dpA;
+    float* dst = dpB;
+    for (int d = T - 1; d >= 0; --d) {
+      const float zv = zr[d];
+#pragma unroll
+      for (int i = 0; i < DESTS; ++i) {
+        const int v = static_cast<int>(lane) + 32 * i;
+        const int sigma = v & (BR - 1);
+        const int fixed = v >> BB;
+        float best = 1e30f;
+        int bestu = 0;
+#pragma unroll
+        for (int k = 0; k < BR; ++k) {
+          const int u = fixed | (k << FB);
+          const float c0 = src[u];
+          if (c0 > 1e29f) continue;
+          const int w = sigma + BR * u;
+          const float diff = __fadd_rn(zv, -Cf[w]);
+          const float c = __fmaf_rn(diff, diff, c0);
+          if (c < best) { best = c; bestu = u; }
+        }
+        dst[v] = best;
+      }
+      __syncwarp();
+      float* t = src; src = dst; dst = t;
+    }
+    if (src[init] < best_closed) { best_closed = src[init]; best_init = init; }
+  }
+
+  // winning pass with parents (same loop, same tie rules; == the host's best_par state)
+  {
+    const int init = best_init;
+#pragma unroll
+    for (int i = 0; i < DESTS; ++i)
+      dpA[lane + 32 * i] = (static_cast<int>(lane) + 32 * i == init) ? 0.0f : 1e30f;
+    float* src = dpA;
+    float* dst = dpB;
+    for (int d = T - 1; d >= 0; --d) {
+      const float zv = zr[d];
+#pragma unroll
+      for (int i = 0; i < DESTS; ++i) {
+        const int v = static_cast<int>(lane) + 32 * i;
+        const int sigma = v & (BR - 1);
+        const int fixed = v >> BB;
+        float best = 1e30f;
+        int bestu = 0;
+#pragma unroll
+        for (int k = 0; k < BR; ++k) {
+          const int u = fixed | (k << FB);
+          const float c0 = src[u];
+          if (c0 > 1e29f) continue;
+          const int w = sigma + BR * u;
+          const float diff = __fadd_rn(zv, -Cf[w]);
+          const float c = __fmaf_rn(diff, diff, c0);
+          if (c < best) { best = c; bestu = u; }
+        }
+        dst[v] = best;
+        par[d * NS + v] = static_cast<uint8_t>(bestu);
+      }
+      __syncwarp();
+      float* t = src; src = dst; dst = t;
+    }
+  }
+
+  for (int wi = static_cast<int>(lane); wi < WORDS; wi += 32) words[wi] = 0u;
+  __syncwarp();
+  if (lane == 0) {
+    int v = best_init;
+    for (int d = 0; d < T; ++d) {
+      const int sigma = v & (BR - 1);
+      const int bitpos = BB * d;
+      words[bitpos >> 5] |= static_cast<uint32_t>(sigma) << (bitpos & 31);
+      v = par[d * NS + v];
+    }
+  }
+  __syncwarp();
+  for (int wi = static_cast<int>(lane); wi < WORDS; wi += 32) {
+    const uint32_t x = words[wi];
+    code_out[4 * wi + 0] = static_cast<uint8_t>(x);
+    code_out[4 * wi + 1] = static_cast<uint8_t>(x >> 8);
+    code_out[4 * wi + 2] = static_cast<uint8_t>(x >> 16);
+    code_out[4 * wi + 3] = static_cast<uint8_t>(x >> 24);
+  }
+  __syncwarp();
+}
+
+// ---- the pack/step kernel --------------------------------------------------------------------------
+
+template <int BB, bool STEP_MODE>
+__global__ void __launch_bounds__(256, 1) seal_pack_kernel(const __grid_constant__ SealPackArgs a) {
+  // grid (nblk, heads, 2 sides); 8 warps; each warp codes rows 2*warp and 2*warp+1 of the block
+  const int g = static_cast<int>(blockIdx.y);
+  const int side = static_cast<int>(blockIdx.z);
+  const int warp = static_cast<int>(threadIdx.x) >> 5;
+  const unsigned lane = threadIdx.x & 31u;
+
+  int bi = static_cast<int>(blockIdx.x) + a.blk_first;
+  if (STEP_MODE) {
+    const int64_t t_end = *a.pos_dev - kDelta;  // device frontier: fixed grid, graph-replay stable
+    if (t_end - kSink < 2 * kBlock || ((t_end - kSink) % kBlock) != 0) return;
+    bi = static_cast<int>((t_end - kSink) / kBlock) - 1;  // the block that just completed
+  }
+
+  fill_ctab(threadIdx.x, blockDim.x);
+  __syncthreads();
+
+  const uint16_t* ring = side == 0 ? a.ring_k : a.ring_v;
+  const int64_t row_base = static_cast<int64_t>(bi) * kBlock;  // ring slot of block row t: (row_base+t)&255
+
+  // ---- block mean + aux record (seal_ref::block_mean / quantize_mean) ----
+  float q0[4], q1[4], q2[4], q3[4];
+  float* qq[4] = {q0, q1, q2, q3};
+  for (int grp = 0; grp < 4; ++grp) {
+    for (int e = 0; e < 4; ++e) {
+      auto load = [&](int t, int ee) {
+        const int slot = static_cast<int>((row_base + t) & (kRing - 1));
+        const uint16_t* p = ring + (static_cast<int64_t>(slot) * a.heads + g) * kHeadDim +
+                            4 * static_cast<int>(lane) + ee;
+        return f32_bf16(*p);
+      };
+      qq[grp][e] = __fadd_rn(__fadd_rn(load(4 * grp + 0, e), load(4 * grp + 1, e)),
+                             __fadd_rn(load(4 * grp + 2, e), load(4 * grp + 3, e)));
+    }
+  }
+  float mu[4], muhat[4];
+  for (int e = 0; e < 4; ++e)
+    mu[e] = __fmul_rn(__fadd_rn(__fadd_rn(q0[e], q1[e]), __fadd_rn(q2[e], q3[e])), 0.0625f);
+
+  float am = 0.0f;
+  for (int e = 0; e < 4; ++e) am = fmaxf(am, fabsf(mu[e]));
+  for (int h = 16; h >= 1; h >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, h));
+  const uint16_t m_bits = bf16_f32(__fdiv_rn(am, kMeanQuant));
+  const float m_f = f32_bf16(m_bits);
+  const float den = m_f > kMeanEps ? m_f : kMeanEps;
+  uint8_t u[4];
+  for (int e = 0; e < 4; ++e) {
+    const int ui0 = static_cast<int>(rintf(__fdiv_rn(mu[e], den))) + 8;
+    int ui = ui0 < 0 ? 0 : (ui0 > 15 ? 15 : ui0);
+    if (m_bits == 0) ui = 8;
+    u[e] = static_cast<uint8_t>(ui);
+    muhat[e] = __fmul_rn(m_f, static_cast<float>(ui - 8));
+  }
+  {
+    uint8_t* rec = a.aux + (static_cast<int64_t>(bi) * a.heads + g) * kAuxBytes;
+    uint8_t* nib = rec + (side == 0 ? 0 : 64) + 2 * static_cast<int>(lane);
+    nib[0] = static_cast<uint8_t>(u[0] | (u[1] << 4));
+    nib[1] = static_cast<uint8_t>(u[2] | (u[3] << 4));
+    if (lane == 0) reinterpret_cast<uint16_t*>(rec + 128)[side] = m_bits;
+  }
+
+  // ---- per-row residual + encode (normative add orders, seal_ref::row_residual) ----
+  uint8_t* obase = (side == 0 ? a.k_blk : a.v_blk) +
+                   (static_cast<int64_t>(bi) * a.heads + g) * spec(BB, BB).k_bytes;
+  constexpr int CR = kHeadDim * BB / 8;
+  float* my = smem_base() + kCfFloats + warp * warp_arena_floats<BB>();
+  float* zrow = my + 2 * ns<BB>() + kHeadDim * ns<BB>() / 4;
+  for (int rr = 0; rr < 2; ++rr) {
+    const int t = warp * 2 + rr;
+    const int slot = static_cast<int>((row_base + t) & (kRing - 1));
+    const uint16_t* rp = ring + (static_cast<int64_t>(slot) * a.heads + g) * kHeadDim;
+    const uint2 raw = *reinterpret_cast<const uint2*>(rp + 4 * lane);
+    const float d0 = __fadd_rn(f32_bf16(static_cast<uint16_t>(raw.x & 0xFFFFu)), -muhat[0]);
+    const float d1 = __fadd_rn(f32_bf16(static_cast<uint16_t>(raw.x >> 16)), -muhat[1]);
+    const float d2 = __fadd_rn(f32_bf16(static_cast<uint16_t>(raw.y & 0xFFFFu)), -muhat[2]);
+    const float d3 = __fadd_rn(f32_bf16(static_cast<uint16_t>(raw.y >> 16)), -muhat[3]);
+
+    float p = __fadd_rn(__fadd_rn(d0, d1), __fadd_rn(d2, d3));  // pairwise, as seal_ref
+    for (int h = 16; h >= 1; h >>= 1) p = __fadd_rn(p, __shfl_xor_sync(0xffffffffu, p, h));
+    const float ebar = __fmul_rn(p, 0.0078125f);
+
+    const float c0 = __fadd_rn(d0, -ebar), c1 = __fadd_rn(d1, -ebar);
+    const float c2 = __fadd_rn(d2, -ebar), c3 = __fadd_rn(d3, -ebar);
+    float s = __fmaf_rn(c3, c3, __fmaf_rn(c2, c2, __fmaf_rn(c1, c1, __fmul_rn(c0, c0))));
+    for (int h = 16; h >= 1; h >>= 1) s = __fadd_rn(s, __shfl_xor_sync(0xffffffffu, s, h));
+    float rho = __fsqrt_rn(__fmul_rn(s, 0.0078125f));  // explicit IEEE sqrt (flag-proof)
+    if (!(rho > kRhoEps)) rho = kRhoEps;
+    const uint16_t a_bits = bf16_f32(__fdiv_rn(rho, kSigmaC));
+    const float inv = __fdiv_rn(kSigmaC, rho);
+    zrow[4 * static_cast<int>(lane) + 0] = __half2float(__float2half_rn(__fmul_rn(d0, inv)));
+    zrow[4 * static_cast<int>(lane) + 1] = __half2float(__float2half_rn(__fmul_rn(d1, inv)));
+    zrow[4 * static_cast<int>(lane) + 2] = __half2float(__float2half_rn(__fmul_rn(d2, inv)));
+    zrow[4 * static_cast<int>(lane) + 3] = __half2float(__float2half_rn(__fmul_rn(d3, inv)));
+    __syncwarp();
+    encode_row_warp<BB>(zrow, obase + t * CR, my, lane);
+    if (lane == 0) reinterpret_cast<uint16_t*>(obase + kBlock * CR)[t] = a_bits;
+    __syncwarp();
+  }
+}
+
 }  // namespace
 
 void upload_codebook(cudaStream_t stream) {
@@ -41,6 +297,25 @@ void fill_device_consts(SealDeviceConsts* host_out, cudaStream_t stream) {
   device_consts_kernel<<<1, 1, 0, stream>>>();
   (void)cudaStreamSynchronize(stream);
   cudaMemcpyFromSymbol(host_out, g_consts_dev, sizeof *host_out);
+}
+
+void seal_pack_blocks(cudaStream_t stream, const SealPackArgs& a) {
+  static bool attr_set = false;
+  if (!attr_set) {
+    cudaFuncSetAttribute(seal_pack_kernel<4, false>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                         smem_bytes<4>());
+    cudaFuncSetAttribute(seal_pack_kernel<4, true>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                         smem_bytes<4>());
+    attr_set = true;
+  }
+  const dim3 grid(static_cast<unsigned>(a.nblk), static_cast<unsigned>(a.heads), 2);
+  seal_pack_kernel<4, false><<<grid, 256, smem_bytes<4>(), stream>>>(a);
+}
+
+void seal_step(cudaStream_t stream, const SealPackArgs& a) {
+  // fixed launch: one block per (head, side); STEP_MODE derives the block index from device pos
+  const dim3 grid(1, static_cast<unsigned>(a.heads), 2);
+  seal_pack_kernel<4, true><<<grid, 256, smem_bytes<4>(), stream>>>(a);
 }
 
 }  // namespace oblinfer::arch::inkling::kernels::seal

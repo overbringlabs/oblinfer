@@ -184,8 +184,8 @@ inline void row_residual(const float* xr, const float* muhat, float* e, uint16_t
         if (l < h) p[l] += p[l + h];
     ss = p[0];
   }
-  float rho = __builtin_sqrtf(ss * (1.0f / kHeadDim));
-  if (!(rho > kRhoEps)) rho = kRhoEps;
+  const float rho_raw = __builtin_sqrtf(ss * (1.0f / kHeadDim));  // IEEE sqrt, matches __fsqrt_rn
+  float rho = rho_raw > kRhoEps ? rho_raw : kRhoEps;
   const uint32_t ab = std::bit_cast<uint32_t>(bf16r(rho / kSigmaC));
   *a_bits = static_cast<uint16_t>(ab >> 16);
   const float inv = kSigmaC / rho;

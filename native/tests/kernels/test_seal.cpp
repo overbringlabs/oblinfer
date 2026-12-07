@@ -289,6 +289,174 @@ void test_block() {
   expect(std::memcmp(codes2.a, codes.a, sizeof codes.a) == 0, "re-seal identical scales");
 }
 
+// host: bf16 pattern bits -> value (the ring's storage truth)
+inline float half_decode_bits(uint16_t h) {
+  const uint32_t u = static_cast<uint32_t>(h) << 16;
+  float f;
+  std::memcpy(&f, &u, 4);
+  return f;
+}
+
+void test_device_pack(int dev_index) {
+  cudaDeviceProp p{};
+  if (cudaGetDeviceProperties(&p, dev_index) != cudaSuccess || p.major != 12) {
+    std::printf("INFO device is sm_%d%d, not sm_120: pack bit-identity gate skipped\n", p.major, p.minor);
+    return;
+  }
+  const int heads = 4, nblk = 2, bb = 4;
+  const Spec sp = spec(bb, bb);
+  Rng r;
+
+  // synthetic rotated ring: model-like offsets + per-channel sigma + one spike channel per head
+  std::vector<uint16_t> ring_k(static_cast<std::size_t>(kRing) * heads * kHeadDim, 0);
+  std::vector<uint16_t> ring_v(ring_k.size(), 0);
+  for (int h = 0; h < heads; ++h) {
+    float mu_c[kHeadDim], sig_c[kHeadDim];
+    for (int c = 0; c < kHeadDim; ++c) {
+      mu_c[c] = static_cast<float>(1.8 * r.normal());
+      sig_c[c] = static_cast<float>(0.25 + 0.75 * std::fabs(r.normal()));
+    }
+    sig_c[77] *= 8.0f;
+    for (int t = 0; t < kSink + nblk * kBlock; ++t) {  // sink rows never read by pack; fill anyway
+      for (int side = 0; side < 2; ++side) {
+        float raw[kHeadDim], rot[kHeadDim];
+        for (int c = 0; c < kHeadDim; ++c)
+          raw[c] = bf16r(mu_c[c] + sig_c[c] * static_cast<float>(r.normal()) * (side ? 1.3f : 1.0f));
+        rotate_row(raw, rot);
+        if (t < kSink) continue;
+        const int slot = (t - kSink) & (kRing - 1);
+        uint16_t* dst = (side == 0 ? ring_k.data() : ring_v.data()) +
+                        (static_cast<std::size_t>(slot) * heads + h) * kHeadDim;
+        for (int c = 0; c < kHeadDim; ++c)
+          dst[c] = static_cast<uint16_t>(std::bit_cast<uint32_t>(bf16r(rot[c])) >> 16);
+      }
+    }
+  }
+
+  // host expectation via the reference codec on the same bf16 ring values
+  std::vector<uint8_t> exp_k(static_cast<std::size_t>(nblk) * heads * sp.k_bytes, 0);
+  std::vector<uint8_t> exp_v(exp_k.size(), 0), exp_aux(static_cast<std::size_t>(nblk) * heads * kAuxBytes, 0);
+  for (int bi = 0; bi < nblk; ++bi)
+    for (int h = 0; h < heads; ++h)
+      for (int side = 0; side < 2; ++side) {
+        const std::vector<uint16_t>& ring = side == 0 ? ring_k : ring_v;
+        std::vector<float> rows_store[kBlock];
+        const float* rp[kBlock];
+        for (int t = 0; t < kBlock; ++t) {
+          const int slot = (bi * kBlock + t) & (kRing - 1);
+          const uint16_t* src = ring.data() + (static_cast<std::size_t>(slot) * heads + h) * kHeadDim;
+          rows_store[t].resize(kHeadDim);
+          for (int c = 0; c < kHeadDim; ++c) rows_store[t][c] = half_decode_bits(src[c]);
+          rp[t] = rows_store[t].data();
+        }
+        SideCodes codes;
+        MeanRecord rec;
+        seal_side(rp, bb, &codes, &rec, nullptr);
+        uint8_t* ob = (side == 0 ? exp_k.data() : exp_v.data()) +
+                      (static_cast<std::size_t>(bi) * heads + h) * sp.k_bytes;
+        std::memcpy(ob, codes.codes.data(), kBlock * code_bytes(bb));
+        for (int t = 0; t < kBlock; ++t)
+          std::memcpy(ob + kBlock * code_bytes(bb) + 2 * t, &codes.a[t], 2);
+        uint8_t* aux = exp_aux.data() + (static_cast<std::size_t>(bi) * heads + h) * kAuxBytes;
+        for (int c = 0; c < kHeadDim / 2; ++c)
+          aux[(side == 0 ? 0 : 64) + c] =
+              static_cast<uint8_t>(rec.u[2 * c] | (rec.u[2 * c + 1] << 4));
+        const uint16_t mb = static_cast<uint16_t>(std::bit_cast<uint32_t>(rec.m) >> 16);
+        std::memcpy(aux + 128 + 2 * side, &mb, 2);
+      }
+
+  // device run
+  uint16_t *drk = nullptr, *drv = nullptr;
+  uint8_t *dk = nullptr, *dv = nullptr, *da = nullptr;
+  int64_t* dpos = nullptr;
+  cudaMalloc(&drk, ring_k.size() * 2);
+  cudaMalloc(&drv, ring_v.size() * 2);
+  cudaMalloc(&dk, exp_k.size());
+  cudaMalloc(&dv, exp_v.size());
+  cudaMalloc(&da, exp_aux.size());
+  cudaMalloc(&dpos, 8);
+  cudaMemcpy(drk, ring_k.data(), ring_k.size() * 2, cudaMemcpyHostToDevice);
+  cudaMemcpy(drv, ring_v.data(), ring_v.size() * 2, cudaMemcpyHostToDevice);
+  cudaMemset(dk, 0, exp_k.size());
+  cudaMemset(dv, 0, exp_v.size());
+  cudaMemset(da, 0, exp_aux.size());
+
+  upload_codebook(0);
+  SealPackArgs a{};
+  a.ring_k = drk;
+  a.ring_v = drv;
+  a.k_blk = dk;
+  a.v_blk = dv;
+  a.aux = da;
+  a.heads = heads;
+  a.blk_first = 0;
+  a.nblk = nblk;
+  seal_pack_blocks(0, a);
+  const cudaError_t le = cudaGetLastError();
+  const cudaError_t se = cudaDeviceSynchronize();
+  expect(le == cudaSuccess && se == cudaSuccess, "seal_pack_blocks launches clean");
+
+  std::vector<uint8_t> got_k(exp_k.size()), got_v(exp_v.size()), got_aux(exp_aux.size());
+  cudaMemcpy(got_k.data(), dk, got_k.size(), cudaMemcpyDeviceToHost);
+  cudaMemcpy(got_v.data(), dv, got_v.size(), cudaMemcpyDeviceToHost);
+  cudaMemcpy(got_aux.data(), da, got_aux.size(), cudaMemcpyDeviceToHost);
+  int bad = 0;
+  for (std::size_t i = 0; i < got_k.size(); ++i) bad += got_k[i] != exp_k[i];
+  for (std::size_t i = 0; i < got_v.size(); ++i) bad += got_v[i] != exp_v[i];
+  for (std::size_t i = 0; i < got_aux.size(); ++i) bad += got_aux[i] != exp_aux[i];
+  char msg[128];
+  std::snprintf(msg, sizeof msg, "device pack bit-identical to reference (bad bytes = %d of %zu)",
+                bad, got_k.size() * 2 + got_aux.size());
+  expect(bad == 0, msg);
+  if (bad != 0) {
+    // first divergence, for diagnosis
+    for (std::size_t i = 0; i < got_k.size(); ++i)
+      if (got_k[i] != exp_k[i]) { std::printf("   K diff @%zu got %02x want %02x\n", i, got_k[i], exp_k[i]); break; }
+  }
+
+  // idempotence: second pack over zeroed output -> identical
+  cudaMemset(dk, 0, exp_k.size());
+  cudaMemset(dv, 0, exp_v.size());
+  cudaMemset(da, 0, exp_aux.size());
+  seal_pack_blocks(0, a);
+  cudaDeviceSynchronize();
+  std::vector<uint8_t> again(got_k.size());
+  cudaMemcpy(again.data(), dk, again.size(), cudaMemcpyDeviceToHost);
+  expect(again == got_k, "device pack idempotent");
+
+  // seal_step: no boundary -> silence; boundary -> the same bytes for that block
+  const int64_t pos_miss = kSink + 1 * kBlock + kDelta + 7;  // mid-block: no crossing
+  cudaMemcpy(dpos, &pos_miss, 8, cudaMemcpyHostToDevice);
+  cudaMemset(dk, 0xAB, exp_k.size());
+  a.pos_dev = dpos;
+  seal_step(0, a);
+  cudaDeviceSynchronize();
+  cudaMemcpy(got_k.data(), dk, got_k.size(), cudaMemcpyDeviceToHost);
+  bool silent = true;
+  for (std::size_t i = 0; i < exp_k.size(); ++i) silent = silent && got_k[i] == 0xAB;
+  expect(silent, "seal_step silent off the 16-token boundary");
+
+  const int64_t pos_hit = kSink + 2 * kBlock + kDelta;  // t_end crosses block 1's end
+  cudaMemcpy(dpos, &pos_hit, 8, cudaMemcpyHostToDevice);
+  cudaMemset(dk, 0, exp_k.size());
+  cudaMemset(dv, 0, exp_v.size());
+  cudaMemset(da, 0, exp_aux.size());
+  a.nblk = 1;  // grid.x=1: STEP derives bi = (t_end - kSink)/16 - 1 = 1 from device pos
+  seal_step(0, a);
+  cudaDeviceSynchronize();
+  cudaMemcpy(got_k.data(), dk, got_k.size(), cudaMemcpyDeviceToHost);
+  cudaMemcpy(got_aux.data(), da, got_aux.size(), cudaMemcpyDeviceToHost);
+  int sbad = 0;
+  const std::size_t blk1 = static_cast<std::size_t>(1) * heads * sp.k_bytes;
+  for (std::size_t i = blk1; i < blk1 * 2 && i < got_k.size(); ++i) sbad += got_k[i] != exp_k[i];
+  const std::size_t aux1 = static_cast<std::size_t>(1) * heads * kAuxBytes;
+  for (std::size_t i = aux1; i < aux1 * 2 && i < got_aux.size(); ++i) sbad += got_aux[i] != exp_aux[i];
+  std::snprintf(msg, sizeof msg, "seal_step boundary fires, matches pack (diffs = %d)", sbad);
+  expect(sbad == 0, msg);
+
+  cudaFree(drk); cudaFree(drv); cudaFree(dk); cudaFree(dv); cudaFree(da); cudaFree(dpos);
+}
+
 void test_device_mirror() {
   int dev = -1;
   if (cudaGetDevice(&dev) != cudaSuccess) {
@@ -297,7 +465,7 @@ void test_device_mirror() {
   }
   cudaDeviceProp p{};
   if (cudaGetDeviceProperties(&p, dev) != cudaSuccess || p.major != 12) {
-    std::printf("INFO device is sm_%d%d, not sm_120: constant-memory gate skipped\n", p.major, p.minor);
+    std::printf("INFO device is sm_%d%d, not sm_120: constant-memory and pack gates skipped\n", p.major, p.minor);
     return;
   }
   upload_codebook(0);
@@ -312,6 +480,7 @@ void test_device_mirror() {
              c.delta == kDelta && c.head_dim == kHeadDim && c.aux_bytes == kAuxBytes &&
              c.sigma_c == kSigmaC && c.a0 == kCptcA0 && c.a1 == kCptcA1,
          "device geometry mirror == header");
+  test_device_pack(dev);
 }
 
 }  // namespace
