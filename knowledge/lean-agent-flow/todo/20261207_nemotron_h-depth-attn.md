@@ -30,6 +30,14 @@ Three things are not free to assume:
 3. **Sequencing.** B1 is independent and is the single biggest number on the board; B2/B3 need each
    other's tiling only. If only one wave is funded, fund this one — it is the only wave that changes
    the depth verdict.
+4. **The bar is two hosts, with different fabrics.** supra is 2x 5070 Ti on PCIe 5.0 x8/x8
+   (1.79 TB/s pair aggregate); turbo is 2x 5060 Ti on Gen4 **x4 + x8** (0.90 TB/s aggregate, GPU0
+   behind the X570 chipset, C-20261207-01). Floors are 0.81 ms/token on supra, 1.61 on turbo, so a
+   supra row is never a turbo bar. llama.cpp has only `-sm layer` (span cut, one card computing at a
+   time); the only structural edge we can take is EP on the 23 MoE layers (supra, priced by B0) and
+   chunk pipelining on both. **On turbo, TP/EP stay off** until a 32 KB round measures `<= 10 us`.
+   This adds **B0 (fabric probe, decides the topology)**, **B6 (chunk pipelining)** and **B7 (EP arm)**
+   to the plan.
 
 ## Evidence in one line each
 

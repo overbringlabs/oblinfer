@@ -22,6 +22,12 @@ the lever map ranked MoE GEMM work (N2) as the biggest number on the board. Both
 true statements about **1024 context**. They are not true statements about depth, and depth is the
 serving profile (`runtime-manifest.json`: 262144). This document measures depth and re-ranks.
 
+**Host scope:** every number here is **supra** (2x RTX 5070 Ti, 70 SM, PCIe 5.0 x8/x8, 1.79 TB/s
+pair aggregate). **turbo** is a different machine — 2x RTX 5060 Ti, 60 SM, 0.90 TB/s aggregate, and
+Gen4 **x4 + x8** with GPU0 behind the X570 chipset (C-20261207-01) — so its floors are twice as high
+in time and its affordable topology is narrower. Bars and topology are per host in P-20261207-04
+§1b-§1c; no supra row is a turbo bar.
+
 ## 1. The 1024-context table hides a cliff [M]
 
 Two decode points on the current tree at 8192 max-ctx, 24 generated, bench:
@@ -185,7 +191,9 @@ per-row logits, which is the grouped-MoE work of C plus a per-row head. **N8 sta
 | 3 | MoE/mamba batched projections + grouped expert GEMM (N2) | the pp lever for every prompt under ~40k rows (§3b), and 46% of decode kernel time; it cannot help at 250k depth |
 | 4 | device-side dispatch + CUDA graphs | ~5 ms of a 12.1 ms token at 1k is launch/host gap |
 | 5 | batched spec verify | needs 3; then spec flips from -12% to a llama-like 1.5x |
+| 6 | both-cards-busy prefill (B6) and EP at decode (B7) | not kernels at all — topology. A span cut runs one card per layer, so pp is capped at 50% of the pair and depth tg at 1.17 ms instead of 0.81; llama cannot leave the span cut, which is the one place we can. Priced per host by B0, and turbo's x4 says no. |
 
 The two items the map called "not to port" stay not-to-port (qwen38's A-resident tile residency,
 inkling's hop-byte compaction). Retargeting *attention* and *MoE prefill* kernels is a different
-thing and is what this ranking is built on.
+thing and is what this ranking is built on. Ranks 1-5 are supra numbers; the host scope note in §0
+applies to every row.

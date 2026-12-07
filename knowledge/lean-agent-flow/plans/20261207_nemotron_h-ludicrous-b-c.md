@@ -1,10 +1,12 @@
 ---
 id: P-20261207-04
 date: 2026-12-07
-status: open — awaiting the operator's funding call and the two open questions in §7
-areas: [nemotron_h, serving, gpu, attention, moe, spec]
-question: How do we get pp AND tg at 258048 past llama.cpp instead of behind it, given that the
-  depth wall is attention and the shallow wall is launch/host overhead rather than bandwidth?
+status: open — awaiting the operator's funding call and the two open questions in §7; amended
+  2026-12-07 with both hosts (supra x8/x8, turbo x4+x8) and the topology ruling
+areas: [nemotron_h, serving, gpu, attention, moe, spec, hardware]
+question: How do we get pp AND tg at 258048 past llama.cpp on BOTH hosts instead of behind it,
+  given that the depth wall is attention, the shallow wall is launch overhead, and the two boxes
+  have different fabrics and therefore different affordable topologies?
 ---
 
 # Ludicrous at depth: B and C
@@ -14,6 +16,11 @@ question: How do we get pp AND tg at 258048 past llama.cpp instead of behind it,
 The two scopes named on 2026-12-07, "B" and "C" of the depth conversation, ordered by the ranking in
 **R-20261207-03 §7**. A (the tiled attention) is not separable from B in practice — it is B1-B3 here —
 so this plan also carries it.
+
+**Scope note (amended 2026-12-07):** the bar is *both hosts*. supra is 2x 5070 Ti on PCIe 5.0 x8/x8;
+turbo is 2x 5060 Ti on Gen4 **x4 + x8**, so the two boxes have different floors and a different
+affordable topology (§1b/§1c). Everything is measured per host, and the topology ruling (B0) is what
+makes the EP arm legitimate on one and forbidden on the other.
 
 Ground: **R-20261207-03** (`reviews/20261207_nemotron_h-depth-anatomy.md`). Every number below that
 is marked [M] is measured there; [D] is derived and the derivation is shown. This plan supersedes the
@@ -33,16 +40,85 @@ calls in `moe_step` to read routed ids, and one 993 KB logits D2H plus a full sy
 At 1024 ctx that is ~5 ms of a 12.1 ms token with only ~7 ms of kernel time, against a weight floor
 of 0.59 ms [M/D]. It is a launch-latency problem, not a bandwidth problem.
 
+## 1b. Two hosts, two different machines [M]
+
+Every bar in this plan is **per host**, because the hosts are not the same class of box:
+
+| | **supra** (`192.168.88.14`) | **turbo** (`turbo.local`) |
+|---|---|---|
+| GPUs | 2x RTX 5070 Ti, 70 SM, 16 GB, 896 GB/s each | 2x RTX 5060 Ti, 60 SM, 16 GB, 448 GB/s each |
+| pair aggregate | **1.79 TB/s** | **0.90 TB/s** |
+| link | PCIe 5.0 **x8 + x8**, ~32 GB/s each direction, no P2P | Gen4 **x4** (GPU0, behind the X570 chipset) + Gen4 **x8** (GPU1), ~8 / 16 GB/s, no P2P (C-20261207-01) |
+| host RAM | 16 GB | 62 GB |
+
+Depth floors from the same arithmetic (weights 1.05 GB + fp8 KV 396 MB at 258048):
+
+| host | weights | KV | floor | ceiling |
+|---|---|---|---|---|
+| supra | 0.59 ms | 0.22 ms | **0.81 ms** | ~1230 tok/s |
+| turbo | 1.17 ms | 0.44 ms | **1.61 ms** | ~620 tok/s |
+
+So "far surpass llama.cpp" is a ratio measured on the same host, and the absolute number behind
+that ratio is 2x lower on turbo. A supra row never stands in for a turbo row.
+
+## 1c. What llama.cpp cannot do, and what the x4 slot forbids [M/D]
+
+llama.cpp has exactly one multi-GPU mode for this: `-sm layer`, a contiguous two-span cut. That is
+what we do today (`placement.cpp`: one `cut`, hidden row hops once per token). It means **one card
+computes at a time** and each token pays the full 1.05 GB weight stream at *one* card's bandwidth.
+No tensor split (needs a per-layer all-reduce), no expert split (needs device-side dispatch), no
+chunk pipelining across cards. That is the structure behind its 48 tok/s at depth.
+
+Our edge, if a round can be afforded:
+- **EP (23 MoE layers) or TP (all 52)**: both cards stream weights in the same wall-clock interval,
+  so the depth decode floor halves (supra 1.17 -> 0.81 ms including KV).
+- **Chunk pipelining (prefill)**: span A runs chunk `k` while span B runs `k-1`, so both cards'
+  tensor cores are busy on one long prompt. Without it a 258048 prefill uses one card per layer,
+  i.e. 50% of the pair, which is a hard ceiling on pp no kernel tuning can pass.
+
+The price is a round per layer **on the critical path**, with no batch to hide it at decode. Measured
+in-tree round costs, which the topology ruling must use instead of intuition:
+
+| case | cost |
+|---|---|
+| supra, serialized host-staged hop (inkling, no P2P) | **27.1 us** per hop |
+| supra, pipelined rounds at depth (qwen35moe: 0.36-0.43 ms wire per token over ~160 rounds) | **~2.5 us** each |
+| turbo, pack on the x4 side vs x8 | **2.1x slower** (0.70 vs 0.33 ms per 4 MB) |
+| turbo, consequence at depth (qwen35moe one-sided wait) | **~50 ms/block** |
+
+Budget check against the two floors:
+
+| design | rounds/token | supra cost | turbo cost |
+|---|---|---|---|
+| span split (today, llama's only mode) | 1 | 0.03 ms | 0.03 ms |
+| EP on the 23 MoE layers | 23 | 0.06-0.19 ms | 0.12-0.38 ms |
+| TP=2 on all 52 layers | 104 | 0.26-0.86 ms | 0.52-1.7 ms |
+| floor to beat | — | 0.81 ms | 1.61 ms |
+
+Ruling this plan commits to (B0 measures it, the numbers above decide it):
+1. **On supra, EP is the depth lever**: it fits inside the floor and halves the weight term. TP does
+   not fit for decode; it is allowed only for prefill, where the per-token budget is seconds.
+2. **On turbo, span split stays and TP/EP are off** until B0 measures a 32 KB round <= 10 us; the
+   x4 side is 2:1 asymmetric and the measured wait says the model is optimistic. This is the
+   operator's standing rule, not a preference.
+3. Topology is chosen by a probe of the actual link (`pcie.link.width` + a staged 32 KB round), never
+   by hostname, and every arm is a **placement flag over one kernel set** (C2), never a second copy
+   of the kernels.
+4. No design may put more than ~24 serialized rounds on the decode critical path.
+
 ## 2. Bars
 
-Measured by T0 before anything is built; until then these are derived and must not be claimed.
+Measured by T0a/T0b before anything is built; until then these are derived and must not be claimed.
+Both hosts run the same ratio targets, and each row is compared to llama.cpp **on that host**.
 
-| row | llama.cpp @258048 | target | what must be true |
-|---|---|---|---|
-| tg spec0 | ~48 [M @524288] | **>= 2.0x llama, and >= 6x today** | split-K decode (B1) + grouped expert GEMV (C2) |
-| tg spec1 | ~? (T0) | **>= 2.0x llama** | batched verify (C4), which needs C2 |
-| pp | ~1900 [M @524288] | **>= 1.5x llama** | MMA prefill attention (B3) + batched projections (C1/C2) |
-| no regression | — | shallow 1024 tg and pp both up | device dispatch (C3) + graphs (B4) |
+| row | supra target | turbo target | what must be true | ceiling check |
+|---|---|---|---|---|
+| tg spec0 @258048 | >= 2.0x llama-supra (~48), >= 6x today (~2) | >= 2.0x llama-turbo (T0b) | split-K decode (B1) + EP or grouped GEMV (C2/B7) | supra 1230, turbo 620 tok/s |
+| tg spec1 @258048 | >= 2.0x llama-supra, and >= 1.3x our spec0 | same, vs turbo | batched verify (C4), which needs C2 | as above |
+| pp @258048 | >= 1.5x llama-supra (~1900) | >= 1.5x llama-turbo (T0b) | MMA attention (B3) + batched projections (C1/C2) + both cards busy (B6 or B7-TP) | 3-8k tok/s [D] |
+| no regression | 1024 pp and tg both up | same | C3 + B4 | — |
+| host parity | either host's default topology must not be slower than span split **on that host** | — | B7 ruling | — |
+
 
 Gates that must stay green at every task, without exception: `kernels_nemotron_h_{attn,moe,mamba}`,
 `model_nemotron_h_spec_round`, `model_nemotron_h_prefill` (chunked == step logits), the fp32
@@ -51,15 +127,21 @@ byte-comparable ids at 1024.
 
 ## 3. Order, and why
 
-    T0 (bar)
+    T0a/T0b (bars on supra and turbo) + B0 (fabric probe -> topology ruling)
      |-- B1 split-K decode ........................ independent, fixes the worst number
-     |-- B2 tiled prefill (FFMA) -> B3 (MMA) ...... depth pp
-     |-- C1 batched mamba/MoE projections -> C2 grouped expert GEMM
+     |-- B2 tiled prefill (FFMA) -> B3 (MMA) ...... depth pp on one card's math
+     |-- B6 chunk pipelining ...................... depth pp on both cards (no TP)
+     |-- C1 batched mamba/MoE projections -> C2 grouped expert GEMM (EP-aware layout)
      |                                        \\-> C4 batched verify (N8)
+     |                                        \\-> B7 EP arm (supra only, by B0)
      \\-- C3 device dispatch -> B4 CUDA graphs
                               \\-> B5 device argmax (independent, do it opportunistically)
 
 Dependencies that are real, and are the reason this is not five parallel lanes:
+- **B7 needs B0 + C2.** EP is a placement flag over the grouped kernels, gated on a measured round
+  cost, and it is the only route to the supra depth-decode floor (both cards streaming at once).
+- **B6 needs B2.** Pipelining a bad kernel just runs two bad kernels concurrently; B2/B3 first, then
+  overlap the spans.
 - **C4 needs C2.** Batched verify needs a chunked forward that emits per-row logits, which is C2's
   grouped MoE plus a per-row head. `spec_round.h` is serial *by contract* (early rejection), so no
   amount of host cleverness replaces it.
@@ -68,6 +150,16 @@ Dependencies that are real, and are the reason this is not five parallel lanes:
   already have.
 - **B3 needs B2.** Same tiling, different inner loop; B2 is the numerics anchor that lets B3 be
   judged on tolerance instead of on a rewrite.
+
+## 3b. What each host ends up with
+
+| | supra (x8/x8) | turbo (x4 + x8) |
+|---|---|---|
+| decode topology | EP on the 23 MoE layers (B7) if B0 allows; else span split | **span split**, 1 hop/token |
+| prefill topology | chunk pipelining (B6), TP=2 arm under B7 | chunk pipelining, no TP |
+| KV | fp8, 3 attention layers per span | same |
+| expected tg @258048 | 100-300 tok/s vs llama 48 | T0b ratio, likely lower absolute |
+| expected pp @258048 | both cards busy: 3-8k tok/s | same, ~2x lower |
 
 ## 4. Files
 
@@ -81,7 +173,10 @@ Dependencies that are real, and are the reason this is not five parallel lanes:
 | `kernels/moe/grouped.cu/.h` (new) | NVFP4 grouped expert GEMM over `[rows, expert-sorted]` and its decode sibling |
 | `kernels/mamba/mamba.cu` (modify) | batched projections for a chunk; the scan stays serial |
 | `kernels/quant/gemv.cu/.h` (modify) | `nvfp4_gemv_argmax` gets a per-row-logits sibling for C4 |
-| `model/decoder.cu/.h` (modify) | device ids (C3), graph capture (B4), argmax-only step (B5) |
+| `model/decoder.cu/.h` (modify) | device ids (C3), graph capture (B4), argmax-only step (B5), per-layer EP partial return (B7) |
+| `model/placement.cpp` (modify) | the `cut` becomes a topology: span cut only, or EP expert ranges for the 23 MoE layers + a span cut for mamba/attention |
+| `kernels/moe/grouped.cu/.h` | `expert_begin/expert_end` per span, so EP is a flag over one kernel set |
+| `tools/nemotron_h/fabric_probe.cu/.sh` (new) | staged-round latency and bytes per host at 4/16/32/64 KB, both directions, plus `pcie.link.*` under load; prints the topology ruling B0 consumes |
 | `model/prefill.cu` (modify) | emit per-row logits when asked (C4) |
 | `model/spec_round.h` (modify) | batched verify entry point beside the serial one |
 | `tests/kernels/test_nemotron_h_attn.cpp` (modify) | split-K and tiled-prefill oracles |
@@ -92,6 +187,13 @@ Dependencies that are real, and are the reason this is not five parallel lanes:
 ## 5. Global constraints (from AGENTS.md and the checkpoint record)
 
 - Two GPUs, no P2P, 16 GB each. No single-GPU load, no CPU expert offload, no P2P assumption.
+- **Hosts differ and the plan is per host:** supra 2x 5070 Ti (70 SM, 896 GB/s) PCIe **5.0 x8/x8**,
+  16 GB host RAM; turbo 2x 5060 Ti (60 SM, 448 GB/s) PCIe **4.0 x4 (GPU0) + x8 (GPU1)**, 62 GB host
+  RAM, GPU0 behind the X570 chipset (C-20261207-01). A row measured on one host is not a bar on the
+  other.
+- **No TP/EP on turbo** without a B0 measurement of the 32 KB round; the x4 side is 2:1 asymmetric
+  and qwen35moe's one-sided wait there measured ~50 ms/block.
+- One kernel set, topology as a placement flag. A second copy of the GEMMs for EP is out of scope.
 - Keep native NVFP4 experts and MXFP8/FP8 dense weights. No re-quantisation of the checkpoint.
 - `sm_120a` only. Position arithmetic is `int64_t` end to end.
 - Never stage foreign paths. `git add` by explicit path only.
@@ -117,6 +219,12 @@ task that owns the code.
    catching it in the grouped path.
 5. **The graph capture swallowing a host-side buffer that changes per token**, giving a replay that
    reads the previous token's ids. `model_nemotron_h_prefill` and the ids anchor are the guard.
+6. **A topology arm engaging on the wrong host**, or a pipeline where chunk `k+1`'s KV write races
+   chunk `k`'s read. Both are silent: the first is a 2:1 asymmetric link making a symmetric design
+   slow, the second is a one-token difference at a chunk boundary. The probe guard (B7 Step 3) and
+   the pipelined ids anchor (B6 Step 1) are the tests, and they must exist before either flag is on.
+7. **A per-layer round quietly becoming the default** because it won 5% on one host at one depth.
+   Round cost is a measured constant; the ruling in §1c is the record, and §10 forbids the default.
 
 ## 7. Two open questions (block the tasks named, nothing else)
 
@@ -149,20 +257,47 @@ the checkout already synced; they exclude waiting for a GPU window.
 
 ---
 
-### T0 — Measure the bar at 258048
+### T0 — Measure the bars on both hosts
 
 **Files:** `tools/nemotron_h/parity.sh` (no change expected), `tools/nemotron_h/reports/*.json`,
-`knowledge/lean-agent-flow/plans/20261207_nemotron_h-depth-bars.md` (new, the four rows).
+`knowledge/lean-agent-flow/plans/20261207_nemotron_h-depth-bars.md` (new, the eight rows), plus a
+nemotron build tree on turbo (`/home/tisaak/work/ob-nh`, synced from this checkout).
 
-- [ ] Run the four rows with `tools/nemotron_h/parity.sh`: `llama light 258048 0`, `llama light 258048 1`,
-      `oblinfer light 258048 0`, `oblinfer light 258048 1`.
-      Expect the oblinfer spec0 decode row to land near 2 tok/s; a value above 10 invalidates §2 of
-      R-20261207-03 and must be investigated before any task starts.
-- [ ] Record the four rows plus peak VRAM in `plans/20261207_nemotron_h-depth-bars.md`; link it from
-      P-20261207-04 §2 and from `PROGRESS.md`.
+- [ ] **T0a (supra)** — run the four rows with `tools/nemotron_h/parity.sh`: `llama light 258048 0`,
+      `llama light 258048 1`, `oblinfer light 258048 0`, `oblinfer light 258048 1`. Expect the
+      oblinfer spec0 decode row near 2 tok/s; above 10 invalidates R-20261207-03 §1 and must be
+      investigated before any task starts.
+- [ ] **T0b (turbo)** — stand up the same tree there (`cmake -DOBLINFER_ARCH_PACK=nemotron_h`, the
+      same targets), then the same four rows. Record turbo's `nvidia-smi --query-gpu=name,pcie.link.gen.max,pcie.link.width.max`
+      and the trained `pcie.link.gen.current` **under load** (idle reports Gen1 x4 today). If the
+      engine cannot load the checkpoint on 2x16 GB there, record the exact failure — that is a
+      finding for this plan, not a reason to skip the host.
+- [ ] Record the eight rows plus peak VRAM per host in `plans/20261207_nemotron_h-depth-bars.md`;
+      link it from P-20261207-04 §2 and from `PROGRESS.md`.
 - [ ] Commit.
 
-**Gate:** four printed rows; `prompt_comparable: false` noted for the oblinfer rows.
+**Gate:** eight printed rows, per host, `prompt_comparable: false` noted for the oblinfer rows.
+
+---
+
+### B0 — Fabric probe and the topology ruling
+
+**Files:** create `tools/nemotron_h/fabric_probe.cu/.sh`; modify nothing else; fill the §1c table.
+
+**Why:** §1c's ruling (EP on supra, span split on turbo) is derived from three in-tree numbers, not
+measured on these two boxes for this model. One afternoon of measurement decides it, and it is the
+input to B6/B7. Zero model code changes.
+
+- [ ] **Step 1:** probe a staged round `A -> pinned host -> B` at 4/16/32/64 KB, 1000 iterations,
+      reporting p50/p99 latency and GB/s per direction, on **both** hosts, idle and under a concurrent
+      weight-stream load (the load is what the real step has).
+- [ ] **Step 2:** read `pcie.link.gen.current` / `width.current` under load; record them beside the
+      numbers (turbo's idle reading is Gen1 and is not the trained state).
+- [ ] **Step 3:** write the measured table into §1c and decide: supra EP on/off; turbo EP only if the
+      32 KB round is `<= 10 us`; TP only for prefill on supra.
+- [ ] **Step 4:** commit the probe tool and the table.
+
+**Gate:** both hosts print numbers; no topology claim without them.
 
 ---
 
@@ -255,7 +390,62 @@ with 4 dims/lane; drop to tile 64 if occupancy collapses (the qwen packs measure
       tolerance), ids anchor at 1024 unchanged, ref_layer l=5 unchanged. Commit.
 
 **Expected:** FFMA 3.9 TFMA/s -> MMA ~50 TFLOP/s effective, so the 1.5 PFLOP of 258048 attention
-goes 192 s -> ~15-30 s [D]. This is the task that makes pp "far surpass".
+goes 192 s -> ~15-30 s [D]. This is the task that makes pp "far surpass". **But B3 only fixes half
+of the prefill ceiling:** with a span cut, one card computes a layer while the other idles, so a
+single 258048 prompt runs at 50% of the pair no matter how good the kernel is. B6 is the other half.
+
+---
+
+### B6 — Chunk pipelining across the two spans (prefill)
+
+**Files:** modify `model/prefill.cu`, `model/decoder.cu/.h`, `tests/model/test_nemotron_h_prefill.cpp`.
+
+**Why:** llama.cpp cannot overlap its two spans; we can, because the chunk boundary is a hidden row
+and the KV writes of chunk `k+1` are at positions that chunk `k` does not touch. This is the only way
+pp uses both cards on one long prompt, and unlike TP it needs no per-layer round (one hop per chunk
+instead of one per layer).
+
+- [ ] **Step 1:** assert equivalence first: with `NEMOTRON_H_PIPE=1` a 4096-id prefill must produce
+      **the same ids and the same logits** as the serial chunked path today, on the real checkpoint
+      (`test_nemotron_h_prefill`, 3 seeds).
+- [ ] **Step 2:** implement: span A starts chunk `k+1` as soon as span B has consumed the hidden row
+      of chunk `k`; double-buffer the row, disjoint KV slot ranges by construction, mamba state stays
+      on the span that owns the layer.
+- [ ] **Step 3:** bench 8192 and 258048 on supra and on turbo; report pp and the stage timer. Expect
+      up to ~2x the single-span rate on supra, and a smaller gain on turbo where the x4 side caps the
+      slower span (that ratio is the measurement, not a target).
+- [ ] **Step 4:** gate as §2. Commit.
+
+**Risk:** a pipeline bug shows up as a token differing at a chunk boundary and nowhere else; the ids
+anchor in Step 1 is the guard, so it must pass before the schedule changes.
+
+---
+
+### B7 — EP on the 23 MoE layers (supra arm; turbo refuses)
+
+**Files:** modify `model/placement.cpp`, `kernels/moe/grouped.cu/.h` (from C2), `model/decoder.cu`,
+`tests/kernels/test_nemotron_h_moe.cpp`, `tests/model/test_nemotron_h_prefill.cpp`.
+
+**Why:** a span cut streams the weights of one span at a time: the depth decode floor is 1.17 ms +
+KV on supra. Splitting the experts 64/64 and returning one partial sum per MoE layer lets **both**
+cards stream at once, which is 0.81 ms. It is the only structural advantage over llama.cpp at depth,
+and it is exactly what B0's round measurement prices.
+
+- [ ] **Step 1:** kernel oracle: expert ranges 0-63 / 64-127 over the grouped path, same output as the
+      unsplit grouped kernel to `rel <= 1e-5` (partial-sum order changes, so not bitwise).
+- [ ] **Step 2:** implement `OBLINFER_NH_TOPO=ep`: experts partitioned, mamba/attention keep the span
+      cut, one partial-sum round per MoE layer issued **before** the shared-expert GEMM so the peer's
+      pack overlaps our compute.
+- [ ] **Step 3:** probe guard: on a host whose probe reports a x4 link, the flag must refuse to engage
+      and log the reason (`topology: ep refused, x4 link`). No silent fallback.
+- [ ] **Step 4:** bench supra 1024 and 258048: accept only if `>= 1.2x` span split at 258048 **and**
+      no loss at 1024; otherwise record the negative result and leave span split as the default.
+- [ ] **Step 5:** gate: `kernels_nemotron_h_{moe,attn,mamba}`, `model_nemotron_h_{spec_round,prefill}`
+      under both topology flags. Commit.
+
+**Expected:** supra depth decode 0.81 ms floor -> 100-300 tok/s (vs 48 llama) if B1 landed; the EP
+gain on top of B1 is the 1.17 -> 0.81 ms term. **Turbo:** not attempted; the C-20261207-01 asymmetry
+plus qwen35moe's ~50 ms/block wait make the model's optimism unjustified until B0 says otherwise.
 
 ---
 
@@ -296,7 +486,9 @@ re-read 16.8 MB of weights per row; batching amortises the weight read over `row
 - Produces:
   ```cpp
   // Prefill: one launch for all rows' experts. `slot_offsets[e]` is the row range expert e owns,
-  // produced on device by the router. Weights are expert-major (uploader permutation).
+  // produced on device by the router. Weights are expert-major (uploader permutation), and
+  // `expert_begin/expert_end` bound the range this span owns so EP (B7) is a placement flag, not a
+  // second kernel. `partial_out` receives the span's contribution when the range is not the full set.
   bool moe_grouped_prefill(const MoeGroupedArgs& args, cudaStream_t stream);
   // Decode: one launch for a token's top_k experts plus the shared expert.
   bool moe_grouped_step(const MoeStepArgs& args, cudaStream_t stream);
@@ -403,14 +595,16 @@ task in the plan.**
 
 | wave | tasks | lands | unblocks |
 |---|---|---|---|
-| 1 | T0, B1 | depth tg 2 -> 150+, bars measured | every claim |
-| 2 | B2, B3 | depth pp parity -> far past | the pp bar |
-| 3 | C1, C2, C3 | shallow pp/tg, MoE 62% -> digestible | C4, B4 |
+| 0 | T0a, T0b, B0 | eight bars + the topology ruling | every claim, both hosts |
+| 1 | B1 | depth tg 2 -> 150+ | the decode bar |
+| 2 | B2, B3, B6 | depth pp on two cards -> far past | the pp bar |
+| 3 | C1, C2, C3 | shallow pp/tg, MoE 62% -> digestible | C4, B4, B7 |
 | 4 | B4, B5, C4 | launch gap gone, spec flips positive | the spec bar |
+| 5 | B7 | supra decode floor (1.17 -> 0.81 ms), if B0 allows | the supra-only edge over llama |
 
-Waves 1 and 2 are the answer to "far surpass llama at depth". Waves 3 and 4 are the answer to "do
-not regress, and beat it shallow too". If only one wave is funded, fund wave 1+2: it is the only one
-that changes the depth verdict.
+Waves 0-2 are the answer to "far surpass llama at depth", on both hosts. Waves 3-4 stop the shallow
+regression and flip spec positive. Wave 5 is the only item that beats llama's topology rather than
+its kernel quality, and it is supra-only by measurement. If only one wave is funded, fund 0-2.
 
 ## 10. Anti-goals
 
@@ -418,4 +612,10 @@ that changes the depth verdict.
 - Do not write a GEMM. Two native NVFP4 tensor-core prefill GEMMs already exist in-tree (§Q1).
 - Do not add a second `moe_step` entry point to avoid rewriting one test oracle.
 - Do not port the A-resident residency scheme or hop-byte compaction.
-- Do not claim a bar before T0 prints it.
+- Do not claim a bar before T0a/T0b print it, and never carry a supra row onto turbo.
+- Do not pick a topology by taste: B0's measured round cost decides, and an unmeasured TP/EP arm is
+  not allowed to become the default.
+- Do not put a serialized round per layer on the decode path when a span cut exists; at 27 us a hop
+  that is 1.4 ms/token before any compute.
+- Do not tensor-split on turbo. The x4 side is 2:1 asymmetric and `qwen35moe` already measured what
+  it costs.

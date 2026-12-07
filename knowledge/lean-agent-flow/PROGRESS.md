@@ -18,8 +18,15 @@ get here".
   per query with a `__syncthreads()` per position and no K/V tiling; prefill attention reads
   GQA-shared K/V 16x more than a query tile needs. At 8192-row prefill the GEMMs are still 71% and
   attention 14% (cross-over ~40k rows), so C1/C2 is the sub-40k lever and B3 (tensor-core attention)
-  is the depth one. Waves: T0 (print the four 258048 rows) -> B1 split-K decode -> B2/B3 tiled+MMA
-  prefill; then C1/C2/C3 -> B4/B5/C4. Spec stays **-12%** until verify is batched (N8 blocked on N2).
+  is the depth one. Waves: T0a/T0b (bars on **both hosts**) + B0 (fabric probe -> topology ruling) ->
+  B1 split-K decode -> B2/B3 tiled+MMA prefill -> B6 chunk pipelining; then C1/C2/C3 -> B4/B5/C4 ->
+  B7 EP. Spec stays **-12%** until verify is batched (N8 blocked on N2).
+  **Hosts differ, so bars are per host:** supra 2x5070 Ti, 1.79 TB/s pair, PCIe5 x8/x8, 0.81 ms/token
+  depth floor; turbo 2x5060 Ti, 0.90 TB/s, Gen4 **x4 + x8** with GPU0 behind the X570 chipset
+  (C-20261207-01), 1.61 ms floor. llama has only `-sm layer` (one card computes at a time); EP on the
+  23 MoE layers is the one topology edge we can take and B0 prices it, while **TP/EP stay off on
+  turbo** until a 32 KB round measures <= 10 us. B6 (overlap the spans on a long prompt) is the pp
+  half of the same argument and needs no per-layer round.
   AWAITING: the numeric "far surpass" bar + funding call; Q1 (reuse qwen38's NVFP4 prefill GEMM or
   build from inkling's) gates only C1/C2.
 - `qwen4` **PR-5c-ii speed: +20.4% tg so far, all bit-identical; capture (Phase B) unblocked, mechanical**
