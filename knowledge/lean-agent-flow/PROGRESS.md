@@ -10,6 +10,18 @@ bullets move into the journal; the head answers "where are we", not "how did we
 get here".
 
 ## In flight
+- `nemotron_h` **depth plan written and awaiting the bar + funding** (2026-12-07, R-20261207-03 +
+  P-20261207-04, T-20261207-06/07). Re-ranked the lever map against depth instead of 1024 ctx:
+  decode costs a measured **1.91 us per context position** (93.2 / 82.5 / 56.0 / 38.9 tok/s at
+  256 / 1024 / 4096 / 8192), so 258048 extrapolates to **~2 tok/s vs llama's 48** — a ~24x depth gap,
+  not the 2.3x the shallow table suggests. Cause is structural: both attention kernels are one block
+  per query with a `__syncthreads()` per position and no K/V tiling; prefill attention reads
+  GQA-shared K/V 16x more than a query tile needs. At 8192-row prefill the GEMMs are still 71% and
+  attention 14% (cross-over ~40k rows), so C1/C2 is the sub-40k lever and B3 (tensor-core attention)
+  is the depth one. Waves: T0 (print the four 258048 rows) -> B1 split-K decode -> B2/B3 tiled+MMA
+  prefill; then C1/C2/C3 -> B4/B5/C4. Spec stays **-12%** until verify is batched (N8 blocked on N2).
+  AWAITING: the numeric "far surpass" bar + funding call; Q1 (reuse qwen38's NVFP4 prefill GEMM or
+  build from inkling's) gates only C1/C2.
 - `qwen4` **PR-5c-ii started: MoE-hop choreography +3.2% tg, tg bench** (agent qwen4-mtp, 2026-12-07).
   Shared-expert projections now run BEFORE joining `s1_` so they overlap the peer's routed pass; the fold
   order (moe_out_ = home, then +peer, then +w*shared) is preserved so the output is bit-identical (greedy
