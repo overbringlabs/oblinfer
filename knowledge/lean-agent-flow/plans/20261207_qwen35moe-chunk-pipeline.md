@@ -91,6 +91,29 @@ NOTE for qwen4-slice5-engine: qwen4/model/collective.h was ported from the VULNE
 form (shared `s.arrived`, :189/:214) - same latent deadlock; split the counters before slice-5
 GPU gates.
 
+## PR-0c sub-stage marks: the cards' WORK is balanced - rebalancing is dead, only the schedule remains
+
+Codes 7>0>1>2>3 per mixer and 4>5>6 per MoE, recorded on the current card's stream inside the
+megatron d loops (`QWEN35MOE_CHUNK_PROF=1`, `[tp-sub]`). @105k per 1024-row block, card0/card1 ms:
+
+| interval | c0 | c1 | | interval | c0 | c1 |
+|---|---|---|---|---|---|---|
+| gdn in_proj | 18.6 | 18.4 | | attn qkv | 4.7 | 4.7 |
+| gdn conv+gather | 14.1 | 13.8 | | attn rope | 0.7 | 0.7 |
+| gdn recurrence | 9.3 | 9.2 | | attn flash | 178.9 | 178.2 |
+| gdn norm+out | 7.2 | 7.1 | | attn gate+out | 2.0 | 2.0 |
+| moe experts | 54.0 | 53.7 | | moe shared | 8.8 | 8.7 |
+
+Every section matches within 0.3-0.7 ms over a ~330 ms block. The mixer intervals END before the
+y round and the moe intervals before the moe round, so the round kernels' time is OUTSIDE what the
+marks measured - and the work inside them is equal. The spin probe's "card0's work is ~0.6 ms
+longer" was therefore a misreading: card1's round kernel finishes its pack ~0.65 ms before card0's
+publish lands, and the two cards' section starts stagger by exactly that at every close. Whether
+the stagger is born in the previous rendezvous' asymmetric add/wire phase or in launch order is
+NOT settled - but rebalancing is dead as an option: there is nothing to rebalance, the work is
+equal. PR-2b (staged rounds on the copy engine + A(k+1) overlap) is the only lever that touches
+the ~50 ms/block wait, and its ceiling stands.
+
 ## The constraint that shapes the design
 
 Blocks are sequential through: (a) the GDN WY state (registers-per-launch, carried by stream order),

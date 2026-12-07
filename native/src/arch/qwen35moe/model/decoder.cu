@@ -5926,6 +5926,7 @@ void Decoder::tp_chunk_linear_layer(int l, int n) {
       check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "meg chunk linear");
       const cudaStream_t st = d == 0 ? s_ : s1_;
       ChunkActs& a = ca_[d];
+      tp_sub_mark(d, l, 7);  // mixer section opens
       chunk_gemm(d, view(t.in_qkv, d, true), a.h, HIDDEN, a.qkv, kHalfConv, 0, n);
       chunk_gemm(d, view(t.in_z, d, true), a.h, HIDDEN, a.z, kHalfV, 0, n);
       ChunkDense small;
@@ -5936,6 +5937,7 @@ void Decoder::tp_chunk_linear_layer(int l, int n) {
       chunk_gemm(d, small, a.h, HIDDEN, a.a, kHalfVH, 0, n);
       small.w = t.in_b[d];
       chunk_gemm(d, small, a.h, HIDDEN, a.b, kHalfVH, 0, n);
+      tp_sub_mark(d, l, 0);  // in_proj gemms done
 
       float* conv_hist = acts_[d].conv_state + std::size_t(slot) * (CONV_K - 1) * LIN_CONV_DIM;
       chunk_conv_kernel<<<(kHalfConv + kChunkThreads - 1) / kChunkThreads, kChunkThreads, 0, st>>>(
@@ -5946,6 +5948,7 @@ void Decoder::tp_chunk_linear_layer(int l, int n) {
       chunk_gather_kernel<<<(n * kHalfConv + 255) / 256, 256, 0, st>>>(
           a.qkv2, a.q_lin, a.k_lin, a.v_lin, kHalfKH, LIN_KEY_DIM, kHalfVH, LIN_VALUE_DIM, n, grouped_qkv_);
       check(cudaGetLastError(), "meg chunk gdn rows");
+      tp_sub_mark(d, l, 1);  // conv+gates+gather done
       kernels::GdnStepsArgs step;
       step.q = a.q_lin;
       step.k = a.k_lin;
@@ -5983,9 +5986,11 @@ void Decoder::tp_chunk_linear_layer(int l, int n) {
           check(kernels::gdn_recurrent_steps(sub, st), "meg chunk gdn steps");
         }
       }
+      tp_sub_mark(d, l, 2);  // recurrence done
       chunk_gated_norm_kernel<<<n * kHalfVH, 128, 0, st>>>(a.gout, a.z, t.gdn_norm[d], LIN_VALUE_DIM, EPS);
       check(cudaGetLastError(), "meg chunk gdn norm");
       chunk_gemm(d, view(t.out_proj, d, true), a.gout, kHalfV, a.y, HIDDEN, 0, n);
+      tp_sub_mark(d, l, 3);  // norm + o_proj done
     }
     float* y[2] = {ca_[0].y, ca_[1].y};
     tp_batch_round(y, n * HIDDEN);
@@ -6061,10 +6066,12 @@ void Decoder::tp_chunk_full_layer(int l, int pos, int n) {
       const cudaStream_t st = d == 0 ? s_ : s1_;
       ChunkActs& a = ca_[d];
       const KvBand& band = bands.bands[d];
+      tp_sub_mark(d, l, 7);  // mixer section opens
       chunk_gemm(d, mview(t.q_proj, d, true), a.h, HIDDEN, a.qgate + std::size_t(d) * (Q_PROJ_ROWS / 2), Q_PROJ_ROWS,
                  0, n);
       chunk_gemm(d, mview(t.k_proj, d, true), a.h, HIDDEN, a.k + std::size_t(d) * (KV_DIM / 2), KV_DIM, 0, n);
       chunk_gemm(d, mview(t.v_proj, d, true), a.h, HIDDEN, a.v + std::size_t(d) * (KV_DIM / 2), KV_DIM, 0, n);
+      tp_sub_mark(d, l, 0);  // qkv gemms done
       const int split_total = n * per_card * HEAD_DIM;
       megatron_split_q_gate_rows_kernel<<<(split_total + 255) / 256, 256, 0, st>>>(a.qgate, a.q, a.gate, n, per_card,
                                                                                    d * per_card);
@@ -6072,6 +6079,7 @@ void Decoder::tp_chunk_full_layer(int l, int pos, int n) {
           a.q, a.k, t.q_norm[d], t.k_norm[d], pos, EPS, d * per_card, per_card, d, 1,
           chunk_mrope_ ? a.pos_t : nullptr, chunk_mrope_ ? a.pos_h : nullptr, chunk_mrope_ ? a.pos_w : nullptr);
       check(cudaGetLastError(), "meg chunk qk norm rope");
+      tp_sub_mark(d, l, 1);  // split+rope done
       if (chunk_attn_flash_ && n >= kernels::PREFILL_TILE_Q) {
         const Mixer m{a.q, a.k, a.v, a.attn, nullptr};
         chunk_attention_flash(m, pos, n, band, 1, d, d * per_card, per_card, chunk_partial_[d], st);
@@ -6105,7 +6113,9 @@ void Decoder::tp_chunk_full_layer(int l, int pos, int n) {
       tp_output_gate_rows_kernel<<<dim3((per_card * HEAD_DIM + 255) / 256, n), 256, 0, st>>>(
           a.attn, a.gate, per_card * HEAD_DIM, Q_DIM, d * per_card * HEAD_DIM);
       check(cudaGetLastError(), "meg chunk output gate");
+      tp_sub_mark(d, l, 2);  // attention done
       chunk_gemm(d, mview(t.o_proj, d), a.attn, Q_DIM, a.y, HIDDEN, 0, n);
+      tp_sub_mark(d, l, 3);  // gate + o_proj done
     }
     float* y[2] = {ca_[0].y, ca_[1].y};
     tp_batch_round(y, n * HIDDEN);
@@ -6288,6 +6298,7 @@ void Decoder::tp_chunk_moe(int l, int n) {
       chunk_router_select_kernel<<<n, attn::ROUTER_EXPERTS, 0, st>>>(a.router_logits, a.ids, a.weights);
       check(cudaGetLastError(), "meg chunk router");
       if (d == 0) log_route(l, last_pos_ - n + 1, n, a.ids, a.router_logits);
+      tp_sub_mark(d, l, 4);  // router done
 
       if (t.experts_fp8) {
         // FP8 experts (the unsloth export's layers 32+). PR-1' (P-20261207-02): the grouped QMMA tile is the
@@ -6386,6 +6397,7 @@ void Decoder::tp_chunk_moe(int l, int n) {
       check(kernels::prefill_moe_apply(ma, st), "meg chunk prefill moe");
       }
 
+      tp_sub_mark(d, l, 5);  // routed experts done
       chunk_gemm(d, view(t.shared_gate, d, true), a.h2, HIDDEN, a.sh, kHalfShared, 0, n);
       chunk_gemm(d, view(t.shared_up, d, true), a.h2, HIDDEN, a.su, kHalfShared, 0, n);
       check(kernels::silu_mul_batch(a.sh, a.su, n * kHalfShared, st), "meg chunk shared silu");
@@ -6393,6 +6405,7 @@ void Decoder::tp_chunk_moe(int l, int n) {
       chunk_scale_sigmoid_kernel<<<n, 256, 0, st>>>(a.shared, t.shared_gate_w[d], a.h2, HIDDEN);
       check(cudaGetLastError(), "meg chunk shared gate");
       check(attn::axpy(a.moe, a.shared, 1.0f, n * HIDDEN, st), "meg chunk moe+shared fuse");
+      tp_sub_mark(d, l, 6);  // shared expert done
     }
     float* moe[2] = {ca_[0].moe, ca_[1].moe};
     tp_batch_round(moe, n * HIDDEN, 3);
@@ -9414,6 +9427,13 @@ void Decoder::ensure_tp_batch() {
     check(cudaSetDevice(dev1_), "tp moe prof event device");
     for (cudaEvent_t& ev : tp_moe_ev1_) check(cudaEventCreate(&ev), "tp moe prof event 1");
     check(cudaSetDevice(dev0_), "tp moe prof event device restore");
+    // PR-0c: sub-stage events per card, under their own contexts.
+    for (int d = 0; d < 2; ++d) {
+      check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "tp sub event device");
+      tp_sub_ev_[d].resize(std::size_t(LAYERS) * kSubCodes);
+      for (cudaEvent_t& ev : tp_sub_ev_[d]) check(cudaEventCreate(&ev), "tp sub event");
+    }
+    check(cudaSetDevice(dev0_), "tp sub event device restore");
   }
   tp_batch_ready_ = true;
 }
@@ -9481,6 +9501,12 @@ void Decoder::tp_batch_gemv_local(int card, const TpMatmul& m, const float* x, i
   a.x_stride = x_stride;
   a.y_stride = y_stride;
   check(kernels::fp8_gemv_batch(a, st), "meg batch matmul");
+}
+
+void Decoder::tp_sub_mark(int d, int l, int code) {
+  if (!tp_moe_prof_ || tp_sub_ev_[0].empty()) return;
+  check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "tp sub mark device");
+  check(cudaEventRecord(tp_sub_ev_[d][std::size_t(l) * kSubCodes + code], d == 0 ? s_ : s1_), "tp sub mark");
 }
 
 void Decoder::tp_moe_prof_mark(int stage) {
@@ -9567,6 +9593,43 @@ void Decoder::chunk_prof_flush() {
   }
   std::fprintf(stderr, "[tp-chunk] ms/blocks c0/c1: mixer=%.2f/%.2f moe=%.2f/%.2f glue=%.2f/%.2f\n",
                acc[0], acc1[0], acc[1], acc1[1], acc[2], acc1[2]);
+  // PR-0c: sub-stage attribution. Per card, per interval, over the block; the interval that shows
+  // c0 - c1 ~ 0.6 ms x count is where card0's work excess lives. Mixer intervals per layer type:
+  // gdn = in_proj/conv/recurrence/out, attn = qkv/rope/attention/out; moe = experts/shared.
+  if (!tp_sub_ev_[0].empty()) {
+    double sub[3][4][2] = {};  // [0 gdn | 1 attn | 2 moe][interval][card]
+    static const int kMixPairs[4][2] = {{7, 0}, {0, 1}, {1, 2}, {2, 3}};
+    for (int l = 0; l < LAYERS; ++l) {
+      const int type = is_full_layer(l) ? 1 : 0;
+      for (int d = 0; d < 2; ++d) {
+        check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "tp sub elapsed");
+        for (int c = 0; c < 4; ++c) {
+          float ms = 0.0f;
+          check(cudaEventElapsedTime(&ms, tp_sub_ev_[d][std::size_t(l) * kSubCodes + kMixPairs[c][0]],
+                                     tp_sub_ev_[d][std::size_t(l) * kSubCodes + kMixPairs[c][1]]),
+                "tp sub elapsed");
+          sub[type][c][d] += double(ms);
+        }
+        for (int c = 0; c < 2; ++c) {
+          float ms = 0.0f;
+          check(cudaEventElapsedTime(&ms, tp_sub_ev_[d][std::size_t(l) * kSubCodes + 4 + c],
+                                     tp_sub_ev_[d][std::size_t(l) * kSubCodes + 5 + c]),
+                "tp sub elapsed moe");
+          sub[2][c][d] += double(ms);
+        }
+      }
+    }
+    check(cudaSetDevice(dev0_), "tp sub elapsed restore");
+    std::fprintf(stderr,
+                 "[tp-sub] ms/blk c0/c1 | gdn: in=%.1f/%.1f conv=%.1f/%.1f rec=%.1f/%.1f out=%.1f/%.1f |"
+                 " attn: qkv=%.1f/%.1f rope=%.1f/%.1f att=%.1f/%.1f out=%.1f/%.1f |"
+                 " moe: exp=%.1f/%.1f shared=%.1f/%.1f\n",
+                 sub[0][0][0], sub[0][0][1], sub[0][1][0], sub[0][1][1],
+                 sub[0][2][0], sub[0][2][1], sub[0][3][0], sub[0][3][1],
+                 sub[1][0][0], sub[1][0][1], sub[1][1][0], sub[1][1][1],
+                 sub[1][2][0], sub[1][2][1], sub[1][3][0], sub[1][3][1],
+                 sub[2][0][0], sub[2][0][1], sub[2][1][0], sub[2][1][1]);
+  }
   // QWEN35MOE_TP_SPIN=1 (PR-2b PR-0): the peer-wait cycles the poked bf16 rounds accumulated per card, in
   // ms. The bf16 form is chunk-only (decode rounds are f32), so bucket 0 is exactly the round-wait share of
   // the 103.6 ms the NOCOLL probe attributed to rounds: wait -> overlapable by a two-stream schedule,

@@ -7,13 +7,13 @@ This file is a whiteboard, not a ledger.
 
 ```
 ## agent: qwen35moe-chunkpipe   since: 2026-12-07T~now
-landed:  PR-0b ring fix f9b1eb8 + corrections 232204f. QWEN4 ring fix (this commit): collective.{h,cu}
-         arrived_pub/arrived_rel split, nvcc TU compile clean; TODO T-20261207-05 hands the qwen4
-         gates to their agents.
-writing: native/src/arch/qwen35moe/model/decoder.{cu,h}  (PR-0c sub-stage marks, current step)
-next:    sub-stage marks -> localize card0's ~0.6 ms/layer work excess; then PR-2b call.
+landed:  PR-0b ring fix f9b1eb8 + corrections 232204f. Qwen4 ring fix b0a5412 (T-20261207-05 owes
+         its gates). PR-0c sub-stage marks (this commit): work EQUAL c0/c1 every section -
+         rebalancing dead; only PR-2b touches the ~50 ms wait.
+next:    STOP - PR-2b funding call is Isaak's (L-scale; ceiling +17% pp, A-window caps 8-13%;
+         map P-20261207-03 carries the full evidence chain).
 gpu-window: none held. turbo ob-mm tree = this checkout's files, built.
-released: native/src/arch/qwen4/model/collective.{h,cu} (committed).
+released: native/src/arch/qwen4/model/collective.{h,cu} (committed b0a5412).
 aware:   qwen4-slice5-engine holds qwen4/model/decoder.cu + bisection tooling (disjoint).
 ```
 

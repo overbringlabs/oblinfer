@@ -20,15 +20,13 @@ get here".
   capture is refused → child-graph splice; a batched GR/QSA/PLE/MoE kernel surface), for a focused session.
   NOTE: the reconciled qwen4 trunk status (GREEN + PR-5d MTP) lives on branch `qwen4-on-lancer`; main's
   PROGRESS/TODO still show the pre-reconciliation slice-5 entry until main fast-forwards onto that branch.
-- `qwen35moe` **chunk pipeline: PR-0b CLOSED by a ring protocol fix; the skew survives, unfixed** (agent
-  qwen35moe-chunkpipe, P-20261207-03). The fused poked rounds shared ONE arrived counter for publish
-  and release; with inter-card skew the release branch can steal the publish firing - fill never
-  posted: ~1/26 deep runs deadlocked (card0 idle, card1 spinning), ~2/26 rows flips (slot
-  overwritten before read). Split into arrived_pub/arrived_rel (qwen38's form, the copy had drifted);
-  gate bitwise-identical, 20/20 hunt clean. Post-fix re-probe: the ~50 ms wait UNCHANGED - the equal
-  stage walls were a sync artifact (rounds rendezvous the ends); card0's WORK is genuinely ~0.6 ms
-  longer per layer in both stages, cause open (needs sub-stage marks). PR-2b funding call stands
-  (ceiling +17% pp, A-window caps it at 8-13%).
+- `qwen35moe` **chunk pipeline: PR-0b/0c CLOSED — ring bug fixed, work proven balanced; PR-2b is
+  the decision** (agent qwen35moe-chunkpipe, P-20261207-03). Ring: shared arrived counter split
+  (f9b1eb8), deadlock+flip class gone (20/20 hunt clean), qwen4 copy fixed too (b0a5412,
+  T-20261207-05 owes its gates). Skew: sub-stage marks show every section equal c0/c1 (≤0.7 ms) —
+  rebalancing is dead; the ~50 ms/block wait is the rounds' wire+rendezvous serialization and only
+  PR-2b (staged rounds on the copy engine + A(k+1) overlap) hides it. Ceiling +17% pp, A-window
+  caps 8-13%. AWAITING: Isaak's PR-2b funding call (L-scale chunk-engine refactor).
 - `qwen4` **slice 5 anchor live; bug #1 (router) fixed; engine still red** (agent qwen4-slice5-engine,
   2026-12-07). Anchor engine: llama.cpp is OUT (no safetensors loader; the GGUF repos are LFS pointers
   or lossy UD-Q4_K_XL requants) - BASALT converts the RadixArk checkpoint bit-exactly for the experts
@@ -271,6 +269,19 @@ get here".
   Decode is now 20x off its memory floor (1.05 GB of weights per token over 1.79 TB/s = 0.58 ms). The remaining
   gap is launch and sync latency: ~644 launches per token and 23 host `cudaStreamSynchronize` calls to read the
   router ids. N2 (device-side dispatch + grouped expert GEMM) is the biggest lever and is not started.
+- 2026-12-07: `qwen35moe` **PR-0c sub-stage marks: the work is BALANCED — rebalancing is dead, the
+  schedule is the only lever** (agent qwen35moe-chunkpipe, P-20261207-03). Codes 7>0>1>2>3 mixer +
+  4>5>6 moe, recorded per card inside the megatron d loops ([tp-sub] under CHUNK_PROF). @105k ms/block
+  c0/c1: gdn in 18.6/18.4, conv 14.1/13.8, rec 9.3/9.2, out 7.2/7.1; attn qkv 4.7/4.7, rope 0.7/0.7,
+  flash 178.9/178.2, out 2.0/2.0; moe exp 54.0/53.7, shared 8.8/8.7. Every section matches within
+  0.3-0.7 ms; the intervals end BEFORE the rounds, so the round kernels sit outside the measurement
+  and the work inside is equal. The spin probe's "card0's work is ~0.6 ms longer" was a misreading
+  (the same L-20261207-01 class): card1's pack lands ~0.65 ms before card0's publish at every close;
+  whether the stagger is born in the rendezvous' wire phase or launch order is open, but there is
+  NOTHING TO REBALANCE. PR-2b (staged rounds + A(k+1) overlap) is the only lever for the ~50 ms
+  wait; ceiling stands. Also landed: qwen4 ring fix b0a5412 (T-20261207-05 hands its gates to the
+  qwen4 agents).
+
 - 2026-12-07: `qwen35moe` **PR-0b closes with a RING PROTOCOL BUG fixed — the deep-run
   deadlock and the rows-gate flips were one race; the skew itself survives, unfixed** (agent
   qwen35moe-chunkpipe, P-20261207-03). Per-card stage marks showed EQUAL walls — read as "no

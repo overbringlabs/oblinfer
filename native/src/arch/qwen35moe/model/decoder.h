@@ -1201,6 +1201,12 @@ class Decoder {
   unsigned long long* spin_probe_[2] = {nullptr, nullptr};
   std::vector<cudaEvent_t> tp_moe_ev_;
   std::vector<cudaEvent_t> tp_moe_ev1_;  // PR-0b: the same marks on card 1's stream, for per-card stage walls
+  // PR-0c sub-stage marks: per layer, codes 0-3 the mixer sections and 4-6 the MoE sections, recorded on the
+  // card whose d-loop iteration just ended (the megatron chunk runs a card's whole section before the other's).
+  // Interval (c, c+1) per card attributes the ~0.6 ms/layer work excess the spin probe measured.
+  static constexpr int kSubCodes = 8;
+  std::vector<cudaEvent_t> tp_sub_ev_[2];
+  void tp_sub_mark(int d, int l, int code);
   std::vector<int> tp_moe_stage_;
   static constexpr int kTpMoeStages = 10;
   double tp_moe_acc_[kTpMoeStages] = {};
