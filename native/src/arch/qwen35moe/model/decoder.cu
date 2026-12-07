@@ -4912,8 +4912,10 @@ void Decoder::ensure_chunk() {
   // decision point (ensure_chunk) and before the first chunk.
   {
     const char* gdn_form = chunk_gdn_scan_ ? "WY" : "scan-pin";
+    // The megatron chunk is column-parallel: every card runs all chunk rows over its column half, so
+    // rows/card equals the chunk. (The balanced EP mirror is the one that splits rows; its own line says so.)
     std::fprintf(stderr, "[qwen35moe] prefill config: chunk=%d rows/card=%d dense=%s experts=%s attn=%s",
-                 kPrefillRows, tp_megatron_ ? kPrefillRows / 2 : kPrefillRows,
+                 kPrefillRows, kPrefillRows,
                  chunk_fp8mma_ ? "fp8-QMMA" : (chunk_mma_ ? "mma-f16" : "ffma"),
                  chunk_fp4_ ? "nvfp4" : "mma-f16", chunk_attn_flash_ ? "flash" : "tile");
     if (!chunk_attn_flash_)
@@ -4990,35 +4992,42 @@ void Decoder::chunk_gdn_steps(int l, int n, float* state, const float* q, const 
   // (tensor cores, two-term bf16 operands, bounded against the fp32 scan), below it the fp32 scan, which is
   // also what QWEN35MOE_GDN_WY=0 pins (the bitwise A/B's form). The two agree on the state's meaning, not its
   // bits; the bench's SKIP_MOE id gate and the kernel's FP64 bound are what hold that.
-  if (chunk_gdn_scan_ && n <= kernels::GDN_CHUNK_MAX) {
-    kernels::GdnStepsArgs step;
-    step.q = q;
-    step.k = k;
-    step.v = v;
-    step.beta = beta;
-    step.g = g;
-    step.state = state;
-    step.out = out;
-    step.v_heads = LIN_VALUE_HEADS;
-    step.n = n;
-    check(kernels::gdn_recurrent_chunk(step, st), "chunk gdn scan");
-    return;
-  }
-  // QWEN35MOE_GDN_CHUNK=0: the sub-block form, BATCH_MAX rows per launch, in order, each starting where the last
-  // ended. Same per-position arithmetic, so the two forms agree bitwise.
-  for (int t = 0; t < n; t += kernels::BATCH_MAX) {
-    const int rows = std::min<int>(kernels::BATCH_MAX, n - t);
-    kernels::GdnStepsArgs step;
-    step.q = q + std::size_t(t) * LIN_KEY_DIM_TOT;
-    step.k = k + std::size_t(t) * LIN_KEY_DIM_TOT;
-    step.v = v + std::size_t(t) * LIN_VALUE_DIM_TOT;
-    step.beta = beta + std::size_t(t) * LIN_VALUE_HEADS;
-    step.g = g + std::size_t(t) * LIN_VALUE_HEADS;
-    step.state = state;
-    step.out = out + std::size_t(t) * LIN_VALUE_DIM_TOT;
-    step.v_heads = LIN_VALUE_HEADS;
-    step.n = rows;
-    check(kernels::gdn_recurrent_steps(step, st), "chunk gdn steps");
+  // A chunk wider than the kernel's single-launch ceiling splits into GDN_CHUNK_MAX-row launches with the
+  // state carried in place: stream-ordered on one stream, so the next launch reads what the last wrote.
+  for (int t = 0; t < n; t += kernels::GDN_CHUNK_MAX) {
+    const int rows = std::min(kernels::GDN_CHUNK_MAX, n - t);
+    if (chunk_gdn_scan_) {
+      kernels::GdnStepsArgs step;
+      step.q = q + std::size_t(t) * LIN_KEY_DIM_TOT;
+      step.k = k + std::size_t(t) * LIN_KEY_DIM_TOT;
+      step.v = v + std::size_t(t) * LIN_VALUE_DIM_TOT;
+      step.beta = beta + std::size_t(t) * LIN_VALUE_HEADS;
+      step.g = g + std::size_t(t) * LIN_VALUE_HEADS;
+      step.state = state;
+      step.out = out + std::size_t(t) * LIN_VALUE_DIM_TOT;
+      step.v_heads = LIN_VALUE_HEADS;
+      step.n = rows;
+      check(kernels::gdn_recurrent_chunk(step, st), "chunk gdn scan");
+      continue;
+    }
+    // QWEN35MOE_GDN_CHUNK=0: the sub-block form, BATCH_MAX rows per launch, in order, each starting where the
+    // last ended. Same per-position arithmetic, so the two forms agree bitwise. GDN_CHUNK_MAX divides
+    // BATCH_MAX, so a split boundary is never a sub-block boundary.
+    for (int s0 = 0; s0 < rows; s0 += kernels::BATCH_MAX) {
+      const int sub = std::min<int>(kernels::BATCH_MAX, rows - s0);
+      const int t0 = t + s0;
+      kernels::GdnStepsArgs step;
+      step.q = q + std::size_t(t0) * LIN_KEY_DIM_TOT;
+      step.k = k + std::size_t(t0) * LIN_KEY_DIM_TOT;
+      step.v = v + std::size_t(t0) * LIN_VALUE_DIM_TOT;
+      step.beta = beta + std::size_t(t0) * LIN_VALUE_HEADS;
+      step.g = g + std::size_t(t0) * LIN_VALUE_HEADS;
+      step.state = state;
+      step.out = out + std::size_t(t0) * LIN_VALUE_DIM_TOT;
+      step.v_heads = LIN_VALUE_HEADS;
+      step.n = sub;
+      check(kernels::gdn_recurrent_steps(step, st), "chunk gdn steps");
+    }
   }
 }
 
@@ -5946,11 +5955,23 @@ void Decoder::tp_chunk_linear_layer(int l, int n) {
       step.state = acts_[d].gdn_state + std::size_t(slot) * LIN_VALUE_HEADS * LIN_KEY_DIM * LIN_VALUE_DIM;
       step.out = a.gout;
       step.v_heads = kHalfVH;
-      step.n = n;
-      if (chunk_gdn_scan_ && n <= kernels::GDN_CHUNK_MAX) {
-        check(kernels::gdn_recurrent_chunk(step, st), "meg chunk gdn");
-      } else {
-        for (int t0 = 0; t0 < n; t0 += kernels::BATCH_MAX) {
+      // Launches of at most GDN_CHUNK_MAX rows with the state carried in place (stream order on st); a
+      // chunk wider than the ceiling is several WY launches, not a fallback to the slow scan.
+      for (int t = 0; t < n; t += kernels::GDN_CHUNK_MAX) {
+        const int rows = std::min(kernels::GDN_CHUNK_MAX, n - t);
+        if (chunk_gdn_scan_) {
+          kernels::GdnStepsArgs wide = step;
+          wide.q = a.q_lin + std::size_t(t) * (LIN_KEY_DIM_TOT / 2);
+          wide.k = a.k_lin + std::size_t(t) * (LIN_KEY_DIM_TOT / 2);
+          wide.v = a.v_lin + std::size_t(t) * kHalfV;
+          wide.beta = a.beta + std::size_t(t) * kHalfVH;
+          wide.g = a.g + std::size_t(t) * kHalfVH;
+          wide.out = a.gout + std::size_t(t) * kHalfV;
+          wide.n = rows;
+          check(kernels::gdn_recurrent_chunk(wide, st), "meg chunk gdn");
+          continue;
+        }
+        for (int t0 = t; t0 < t + rows; t0 += kernels::BATCH_MAX) {
           kernels::GdnStepsArgs sub = step;
           sub.q = a.q_lin + std::size_t(t0) * (LIN_KEY_DIM_TOT / 2);
           sub.k = a.k_lin + std::size_t(t0) * (LIN_KEY_DIM_TOT / 2);
@@ -5958,7 +5979,7 @@ void Decoder::tp_chunk_linear_layer(int l, int n) {
           sub.beta = a.beta + std::size_t(t0) * kHalfVH;
           sub.g = a.g + std::size_t(t0) * kHalfVH;
           sub.out = a.gout + std::size_t(t0) * kHalfV;
-          sub.n = std::min<int>(kernels::BATCH_MAX, n - t0);
+          sub.n = std::min<int>(kernels::BATCH_MAX, t + rows - t0);
           check(kernels::gdn_recurrent_steps(sub, st), "meg chunk gdn steps");
         }
       }

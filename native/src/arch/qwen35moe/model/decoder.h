@@ -100,7 +100,7 @@ class Decoder {
   // pay; 256 is where an expert sees eight rows instead of four, which is the next step on its staging cost, and the
   // chunk state's cost is linear in it (the largest buffer, the tp grouped-MoE stage, is 12,288 floats a row).
   // The default chunk stays at kPrefillChunk; QWEN35MOE_PREFILL_CHUNK selects up to this.
-  static constexpr int kPrefillRows = 512;
+  static constexpr int kPrefillRows = 1024;
   // Vision (multimodal RoPE) form: `pos_t/h/w` are host arrays of n 3-D rope positions (null = the plain
   // scalar path, bitwise unchanged); `vision_slices` names the pinned BF16 [HIDDEN] rows of the tower that
   // replace the embedding of the image-token rows. Both are consumed inside this call only.
@@ -552,7 +552,8 @@ class Decoder {
   // the verify block's exchange at chunk width.
   void chunk_attention_head_split(int pos, int n, const Mixer& m, const KvBands& bands);
   int chunk_attn_splits(int head_count, int n, int impl, int kv_heads) const;
-  // The GDN scan over n rows: one chunk-width launch, or the BATCH_MAX-row sub-blocks when pinned off.
+  // The GDN scan over n rows: launches of at most GDN_CHUNK_MAX with the state carried in place (the WY
+  // kernel keeps it in registers), or the BATCH_MAX-row sub-blocks when pinned off.
   void chunk_gdn_steps(int l, int n, float* state, const float* q, const float* k, const float* v,
                        const float* beta, const float* g, float* out, cudaStream_t st);
   void tp_chunk_trunk(const int* ids, int n, int pos);

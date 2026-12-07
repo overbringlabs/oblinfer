@@ -48,8 +48,9 @@
 
 namespace oblinfer::arch::qwen35moe::kernels {
 
-// Largest chunk the batched GEMM is instantiated for. Eight token tiles of 64 at this width.
-inline constexpr int PREFILL_MAX_M = 512;
+// Largest chunk the batched GEMM is instantiated for. Sixteen token tiles of 64 at this width (the lever-#1
+// ceiling bump: 8 -> 16 tiles; the grid, smem and the plan arrays all scale with m, none cap below it).
+inline constexpr int PREFILL_MAX_M = 1024;
 
 enum class PrefillWeight : int {
   Fp8 = 0,    // e4m3 [rows, cols], one F32 tensor scale

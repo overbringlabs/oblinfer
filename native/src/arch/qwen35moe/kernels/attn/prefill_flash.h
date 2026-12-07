@@ -53,7 +53,8 @@
 namespace oblinfer::arch::qwen35moe::kernels {
 
 // Widest chunk the tile grid serves; the tile's query rows are a runtime choice between the two instantiations.
-inline constexpr int PREFILL_MAX_N = 512;
+// 1024 = the lever-#1 ceiling (the grid scales as ceil(n / TILE_Q) x heads x splits; no kernel cap below it).
+inline constexpr int PREFILL_MAX_N = 1024;
 // Query rows one block carries: four per warp, eight or sixteen warps to the block. The eight-warp block is the
 // default and the measured choice — two of them fit an SM, so one tile's barrier is covered by the other tile's
 // arithmetic, while the sixteen-warp block is alone on the SM and its barrier stalls the whole SM (measured on
