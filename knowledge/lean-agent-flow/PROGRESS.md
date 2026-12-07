@@ -19,8 +19,9 @@ get here".
   GQA-shared K/V 16x more than a query tile needs. At 8192-row prefill the GEMMs are still 71% and
   attention 14% (cross-over ~40k rows), so C1/C2 is the sub-40k lever and B3 (tensor-core attention)
   is the depth one. Waves: T0a/T0b (bars on **both hosts**) + B0 (fabric probe -> topology ruling) ->
-  B1 split-K decode -> B2/B3 tiled+MMA prefill -> B6 chunk pipelining; then C1/C2/C3 -> B4/B5/C4 ->
-  B7 EP. Spec stays **-12%** until verify is batched (N8 blocked on N2).
+  B1 split-K decode (**LANDED** `a9455ff`) -> G0 (fix the chunked==step gate) -> B2/B3 tiled+MMA
+  prefill -> B6 chunk pipelining; then C1/C2/C3 -> B4/B5/C4 -> B7 EP. Spec stays **-12%** until verify
+  is batched (N8 blocked on N2).
   **Hosts differ, so bars are per host:** supra 2x5070 Ti, 1.79 TB/s pair, PCIe5 x8/x8, 0.81 ms/token
   depth floor; turbo 2x5060 Ti, 0.90 TB/s, Gen4 **x4 + x8** with GPU0 behind the X570 chipset
   (C-20261207-01), 1.61 ms floor. llama has only `-sm layer` (one card computes at a time); EP on the
@@ -272,6 +273,19 @@ get here".
 
 ## Last completed
 
+- 2026-12-07: **G0 closed - the chunked-prefill gate was red from amplification, not a defect, and the gate is now
+  distribution-based.** `d5f14fa`, D-20261207-08. `model_nemotron_h_prefill` had never run (env-gated skip);
+  first execution read max |Δlogit| 0.18 against a 5e-2 bar. Decomposition instead of retuning: (1) new
+  `prefill_matches_decode` kernel test - `prefill_attn` vs `decode_attn` on the same cache and q differ by
+  **1.6e-6** relative at n=128, 4.8e-6 at 1024 (bar 1e-5), so the seed is fp32 reassociation; (2) branch taps
+  in `prefill_chunk` (mirroring the step path's `NEMOTRON_H_DUMP_LAYERS`) plus aux taps show layers 0-11
+  **bit-identical**, first drift at l=12 (the second attention layer), then hidden relrms 2.2e-4 at l=19 ->
+  1.1e-3 at l=29 -> 2.3e-3 at l=51, smooth and ~x10 per attention layer with no O(1) jump at any MoE layer -
+  chaotic residual amplification, not a routing flip or a lost KV band. The gate now asserts kernel rel <= 1e-5,
+  logits relrms <= 5e-2 (measured 1.9e-3..1.9e-2), top-8 overlap >= 6/8 (measured 7/8, 8/8) and next-token
+  argmax equality; max-abs stays a print, because a max over 131072 entries read 0.18 while the bulk was 2e-3.
+  All five nemotron gates green in one supra window (`kernels_nemotron_h_{attn,moe,mamba}`, `spec_round`,
+  `prefill`). B2/B3 may now use the chunked==step gate.
 - 2026-12-07: **Seppia + BasinKV port study filed (R-20261207-04) — SealKV is the P0 port, BasinKV's
   tier becomes the park store, BUSL means we reimplement from the paper.** Research session per
   Isaak: cloned `~/github/seppia` + `~/github/basinkv`, explored both plus oblinfer with a
@@ -292,6 +306,24 @@ get here".
   vram_balloon tool. AWAITING OWNER: fund seal wave-1 (T-20261207-08); re-scope the qwen35moe
   "never 4-bit" ruling to scalar formats — the paper's K4V4 beats FP8 itself (T-20261207-09).
   Doc: `reviews/20261207_seppia-basinkv-port-study.md`; rows T-20261207-08..12.
+- 2026-12-07: `nemotron_h` **split-K flash decode lands: depth decode 14.0 -> 67.6 tok/s at 32768, 39.2 ->
+  88.0 at 8192, 82.2 -> 96.3 at 1024, and the pre-existing prefill gate turns out to be red.**
+  P-20261207-04 task B1 (`a9455ff`). The decode kernel was one block per head walking every cached
+  position on a serial online-softmax chain (1.91 us/position); `kernels/attn/decode_split.cu` runs the
+  same warp-striped body over one position range per (head, split) block, writes the online-softmax
+  triple, and a per-head combine merges them. The fused kernel is still the `splits == 1` path and the
+  decoder owns `[heads, 16]` split states, so the step still allocates nothing. The split count rises
+  with the cache and plateaus at 16 (32/64 add nothing): rule = one split per 128 positions, capped 16.
+  Numerics: new `split_matches_single` covers rows 1..8193 x splits 1/3/7/16 plus the real 32-head /
+  2-KV geometry - split equals fused to **<= 3.6e-7** relative and both match the FP64 oracle, empty
+  splits included; `kernels_nemotron_h_{moe,mamba}` PASS, `model_nemotron_h_spec_round` ok.
+  Two things did not go as the plan said: (1) 32768 reads 67.6, not the 150-300 the 0.81 ms floor
+  allows - the residual slope is per-position FMA cost (GQA x16 re-read and no tensor cores), now
+  named as follow-ups rather than assumed away; (2) `model_nemotron_h_prefill` is **RED and
+  pre-existing** (prefill/step logits 0.1797/0.1041/0.1246 vs a 5e-2 bar, reproduces with
+  `NEMOTRON_H_ATTN_SPLITS=1`) because the test skips without `NEMOTRON_H_SNAPSHOT` and had never run
+  (L-20261207-04). It becomes plan task **G0** and blocks B2/B3's numerics gate; it is *not* evidence
+  against B1, whose attention oracle is exact.
 - 2026-12-07: `nemotron_h` **two nsys-driven engine fixes land — pp 1.63x and tg 1.48x over the first honest
   baseline, with the trunk numerics untouched.** `nsys` on a real 1000+32 row said the two largest costs were
   not GEMMs: `route_kernel` was 39.2% of GPU time at 168 us a launch, once per token per MoE layer, because it

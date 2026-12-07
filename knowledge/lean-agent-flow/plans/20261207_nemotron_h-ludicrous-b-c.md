@@ -128,7 +128,8 @@ byte-comparable ids at 1024.
 ## 3. Order, and why
 
     T0a/T0b (bars on supra and turbo) + B0 (fabric probe -> topology ruling)
-     |-- B1 split-K decode ........................ independent, fixes the worst number
+     |-- G0 chunked==step gate .................................... CLOSED 2026-12-07 (d5f14fa)
+     |-- B1 split-K decode ........................ LANDED 2026-12-07 (a9455ff)
      |-- B2 tiled prefill (FFMA) -> B3 (MMA) ...... depth pp on one card's math
      |-- B6 chunk pipelining ...................... depth pp on both cards (no TP)
      |-- C1 batched mamba/MoE projections -> C2 grouped expert GEMM (EP-aware layout)
@@ -252,6 +253,18 @@ ends up gated on the wrong one.
 
 ## 8. Tasks
 
+Status table — rewrite the row when a task's state changes; the body below carries the detail.
+
+| task | state | evidence |
+|---|---|---|
+| T0a/T0b | open | no 258048 row on either host yet |
+| B0 | open | probe not written |
+| G0 | **CLOSED** `d5f14fa` | not a defect: kernel seed 1.6e-6, x10/attention-layer amplification; gate is now relrms+top-8+argmax |
+| B1 | **LANDED** `a9455ff` | 1024 82.2->96.3, 8192 39.2->88.0, 32768 14.0->67.6 tok/s; split==fused <= 3.6e-7 |
+| B2, B3, B6 | open | G0 closed, so B3 may use the chunked==step gate |
+| B7 | open | gated on B0 + C2 |
+| C1, C2, C3, B4, B5, C4 | open | — |
+
 Each task ends in a commit with its gate output in the message. Times are agent-hours on supra with
 the checkout already synced; they exclude waiting for a GPU window.
 
@@ -301,8 +314,49 @@ input to B6/B7. Zero model code changes.
 
 ---
 
-### B1 — Split-K decode attention
+### G0 — CLOSED: the chunked == step gate was red and pre-existing
 
+**Files:** `tests/model/test_nemotron_h_prefill.cpp` (tolerance or decomposition),
+`model/prefill.cu` / `kernels/*` only if the cause is a defect.
+
+**State: CLOSED 2026-12-07 (`d5f14fa`).** With `NEMOTRON_H_SNAPSHOT` set,
+`model_nemotron_h_prefill` failed `prefill/step logits` at n=512/1003/1024 with max abs
+0.1797 / 0.1041 / 0.1246 against a 5e-2 bar, and reproduced at `NEMOTRON_H_ATTN_SPLITS=1` - the test
+had never run because it skips without the env var (L-20261207-04).
+
+Evidence:
+
+- **Kernel seed.** New `prefill_matches_decode` in `kernels_nemotron_h_attn`: same cache, same q,
+  `prefill_attn` vs `decode_attn` at the real 32-head / 2-KV-head geometry gives rel 0 / 7.9e-8 /
+  4.8e-7 / 1.6e-6 / 4.8e-6 at n = 1/2/8/128/1024 (bar 1e-5). Pure fp32 reassociation at the source.
+- **Amplification.** Branch taps (`NEMOTRON_H_DUMP_LAYERS`, mirrored into `prefill_chunk`) plus the
+  aux taps: layers 0-11 bit-identical, first drift at l=12 (second attention layer), hidden relrms
+  2.2e-4 at l=19, 1.1e-3 at l=29, 1.6e-3 at l=41, 2.3e-3 at l=51 - smooth, ~x10 per attention layer,
+  no O(1) jumps at MoE layers. Chaotic residual amplification of a 1e-6 seed, not a routing flip or
+  a lost KV band.
+- **Gate redesigned** (D-20261207-08): `prefill==decode` kernel rel <= 1e-5 (strict), logits
+  relrms <= 5e-2 (measured 1.9e-3..1.9e-2), top-8 set overlap >= 6/8 (measured 7/8, 8/8), next-token
+  argmax equal. Max-abs stays printed as a diagnostic: it is a max over 131072 entries and reads
+  0.18 while the bulk is 2e-3.
+
+All five nemotron gates GREEN in one supra window: `kernels_nemotron_h_{attn,moe,mamba}` PASS,
+`model_nemotron_h_spec_round` ok, `model_nemotron_h_prefill` PASS.
+
+- [x] **Step 1:** bound the two sides against per-subsystem oracles: attention already has one
+      (kernel test), so add the same for the chunked MoE/mamba path (or reuse the kernel tests) and
+      see whether the 0.10-0.18 is 52 layers of fp32 reassociation or one subsystem diverging.
+- [x] **Step 2:** decompose the tolerance: per-layer logit drift x sqrt(52) is the noise budget; a
+      routing flip or a KV tail is a defect, not noise. Assert the ids anchor too (top-1 equality is
+      the user-visible contract; logits are the diagnostic).
+- [x] **Step 3:** fix the defect, or replace the guessed `5e-2` with the derived bar and note why.
+- [x] **Step 4:** commit (`d5f14fa`); B2/B3 may use the gate.
+
+**Ruling:** the bar moved only after the seed and its amplification were measured (D-20261207-08), and
+the strict detector lives at the kernel level (`prefill_matches_decode`), not in this test.
+
+---
+
+### B1 — Split-K decode attention
 **Files:** create `kernels/attn/decode_split.cu/.h`; modify `kernels/attn/decode_attn.cu`,
 `kernels/attn/decode_attn.h`, `model/decoder.cu`, `CMakeLists.txt`,
 `tests/kernels/test_nemotron_h_attn.cpp`.
@@ -340,6 +394,31 @@ input to B6/B7. Zero model code changes.
 **Expected:** 258048 decode from ~2 to 150-300 tok/s [D: KV read 396 MB + weights 1.05 GB = 0.81 ms
 floor]. **Risk:** the combine kernel is a second launch per layer, adding 6 launches/token — measured
 before/after, not assumed.
+
+**Result (2026-12-07, `a9455ff`) — LANDED.** `decode_split.cu` + `DecodeSplitState` partials +
+combine; `decode_attn()` routes on `args.splits`, the fused kernel stays the `splits == 1` path, and
+the decoder's per-token scratch carries `[heads, 16]` states so the step still never allocates.
+
+| prompt | splits=1 | best | auto rule |
+|---|---|---|---|
+| 256 | 93.2 | 97.3 (16) | 2 |
+| 1024 | 82.2 | 96.3 (16) | 8 |
+| 8192 | 39.2 | 88.0 (16) | 16 |
+| 32768 | 14.0 | **67.6 (16)** | 16 |
+
+32 and 64 splits add nothing (96.1 / 95.6 at 1k), so the ceiling is 16 and the rule is one split per
+128 positions (`decode_attn_auto_splits`). Prefill and the cache store are untouched.
+`split_matches_single` proves split == fused to <= 3.6e-7 relative over rows 1..8193 x splits
+1/3/7/16 plus the 32-head/2-KV geometry, and both match the FP64 oracle including empty splits;
+`kernels_nemotron_h_{moe,mamba}` PASS and `model_nemotron_h_spec_round` ok.
+
+What is *not* yet the plan's number: 32768 reads 67.6, not the 150-300 the floor allows, so the
+remaining depth slope is the per-position FMA cost (6 layers x 32 heads x 128 dims per token), not
+the split scheduling. Two named follow-ups, both cheaper than they look: read each KV row once per
+*kv head* instead of once per query head (GQA x16), and run the score/value product on tensor cores
+(the prefill MMA of B3 applies unchanged). Neither is in B1.
+
+`model_nemotron_h_prefill` was RED at this commit and pre-existing — closed by **G0** (`d5f14fa`): amplification, not a defect.
 
 ---
 
@@ -596,7 +675,7 @@ task in the plan.**
 | wave | tasks | lands | unblocks |
 |---|---|---|---|
 | 0 | T0a, T0b, B0 | eight bars + the topology ruling | every claim, both hosts |
-| 1 | B1 | depth tg 2 -> 150+ | the decode bar |
+| 1 | B1 (**landed** `a9455ff`), G0 (**closed** `d5f14fa`) | depth tg 32k 14.0 -> 67.6 tok/s; chunked gate now distribution-based | the decode bar and B2/B3's gate |
 | 2 | B2, B3, B6 | depth pp on two cards -> far past | the pp bar |
 | 3 | C1, C2, C3 | shallow pp/tg, MoE 62% -> digestible | C4, B4, B7 |
 | 4 | B4, B5, C4 | launch gap gone, spec flips positive | the spec bar |
