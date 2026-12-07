@@ -304,6 +304,26 @@ struct State {
   Tensor ref_conv_k, ref_conv_v;        // fp32 [6, 3, 1024]
   Tensor ref_conv_attn, ref_conv_mlp;   // fp32 [6, 3, H]
 
+  // ---- SealKV (P-20261207-05, D-20261207-09; kernels/seal/seal.h is the format truth).
+  // kv_seal_b > 0: each full-attention visit's cache is a BF16 sink of positions [0, kSink) in the
+  // real frame, a rotated-BF16 ring of kRing physical slots (ring_slot(t)), and complete sealed
+  // blocks of kBlock tokens [kSink, seal_boundary) coded by the CPTC trellis (sealed_block(t)).
+  // Block arrays are [block][head] major with the Spec strides of seal.h. The linear k_full/v_full
+  // stay allocated at full size until the read arm lands (S3c shrinks them); the LoopCD-Logits
+  // reference coda keeps the linear cache (the seal arm does not cover it).
+  int kv_seal_b = 0;                     // payload bits per value (4 = seal4); 0 = off
+  int seal_nblk = 0;                     // blocks per head = (max_ctx - kSink) / kBlock
+  int seal_kbytes = 0, seal_vbytes = 0;  // block-record bytes per (block, head), incl. scales
+  int seal_auxbytes = 0;                 // mean-record bytes per (block, head)
+  int seal_sink_rows = 0, seal_ring_rows = 0;  // kSink / kRing at allocation time
+  Tensor seal_sink_k, seal_sink_v;       // bf16 [8, kSink, kv_heads, 128] (real frame)
+  Tensor seal_ring_k, seal_ring_v;       // bf16 [8, kRing, kv_heads, 128] (rotated frame)
+  Tensor seal_k, seal_v;                 // u8 [8, seal_nblk, kv_heads, seal_k/vbytes]
+  Tensor seal_aux;                       // u8 [8, seal_nblk, kv_heads, kAuxBytes] (shared K+V mean)
+  // the second device's shard (heads [kv_heads, 8)); allocated only with kv_seal_b and heads_second
+  Tensor seal_sink_k_hi, seal_sink_v_hi, seal_ring_k_hi, seal_ring_v_hi;
+  Tensor seal_k_hi, seal_v_hi, seal_aux_hi;
+
   std::vector<DeviceBuffer> storage;
 
   // per-visit views
@@ -326,6 +346,25 @@ struct State {
   float* ref_conv_v_at(int c) const { return ptr<float>(ref_conv_v) + std::size_t(c) * 3 * KV_DIM; }
   float* ref_conv_attn_at(int c) const { return ptr<float>(ref_conv_attn) + std::size_t(c) * 3 * HIDDEN; }
   float* ref_conv_mlp_at(int c) const { return ptr<float>(ref_conv_mlp) + std::size_t(c) * 3 * HIDDEN; }
+
+  // per-visit seal views: block arrays are [nblk, heads, record] major, bf16 regions [rows, heads, 128]
+  void* seal_k_at(int full) const { return ptr<char>(seal_k) + std::size_t(full) * seal_visit(); }
+  void* seal_v_at(int full) const { return ptr<char>(seal_v) + std::size_t(full) * seal_visit(); }
+  void* seal_aux_at(int full) const { return ptr<char>(seal_aux) + std::size_t(full) * seal_aux_visit(); }
+  void* seal_sink_k_at(int full) const {
+    return ptr<char>(seal_sink_k) + std::size_t(full) * std::size_t(seal_sink_rows) * kv_heads * HEAD_DIM * 2;
+  }
+  void* seal_sink_v_at(int full) const {
+    return ptr<char>(seal_sink_v) + std::size_t(full) * std::size_t(seal_sink_rows) * kv_heads * HEAD_DIM * 2;
+  }
+  void* seal_ring_k_at(int full) const {
+    return ptr<char>(seal_ring_k) + std::size_t(full) * std::size_t(seal_ring_rows) * kv_heads * HEAD_DIM * 2;
+  }
+  void* seal_ring_v_at(int full) const {
+    return ptr<char>(seal_ring_v) + std::size_t(full) * std::size_t(seal_ring_rows) * kv_heads * HEAD_DIM * 2;
+  }
+  std::size_t seal_visit() const { return std::size_t(seal_nblk) * kv_heads * seal_kbytes; }
+  std::size_t seal_aux_visit() const { return std::size_t(seal_nblk) * kv_heads * seal_auxbytes; }
 };
 
 // ----------------------------------------------------------------------------------------------- buffers

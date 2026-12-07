@@ -3,6 +3,8 @@
 
 #include "core/device.h"
 
+#include "kernels/seal/seal.h"
+
 #include <stdexcept>
 
 namespace oblinfer::model {
@@ -59,11 +61,20 @@ std::int64_t* State::ref_ring_pos_at(int r) const {
   return ptr<std::int64_t>(ref_ring_pos) + std::size_t(r) * WINDOW;
 }
 
-State make_state(int max_ctx, bool kv_fp8, const DeviceContext* second, int heads_second, bool loopcd_logits) {
+State make_state(int max_ctx, bool kv_fp8, const DeviceContext* second, int heads_second, bool loopcd_logits,
+                 int kv_seal_b) {
   // the attention kernel keeps positions in int32 and caps full caches at 2^30 rows
   if (max_ctx < 1 || max_ctx > (1 << 30)) throw std::invalid_argument("max_ctx must be in 1..2^30");
   if (heads_second < 0 || heads_second >= KV_HEADS) throw std::invalid_argument("heads_second must be in 0..7");
   if (heads_second > 0 && second == nullptr) throw std::invalid_argument("the second KV shard needs the second device");
+  namespace sl = arch::inkling::kernels::seal;
+  if (kv_seal_b != 0) {
+    if (kv_seal_b != 2 && kv_seal_b != 3 && kv_seal_b != 4)
+      throw std::invalid_argument("kv_seal_b must be 0, 2, 3 or 4");
+    if (!kv_fp8) throw std::invalid_argument("kv_seal_b needs the fp8 full caches (seal replaces them)");
+    if (max_ctx < sl::kSink + sl::kTail)
+      throw std::invalid_argument("kv_seal_b needs max_ctx >= kSink + kTail = 384");
+  }
   State st;
   st.max_ctx = max_ctx;
   st.kv_fp8 = kv_fp8;
@@ -76,6 +87,26 @@ State make_state(int max_ctx, bool kv_fp8, const DeviceContext* second, int head
   st.ring_pos = zeros(st.storage, DType::I64, {NUM_SLIDING_VISITS, WINDOW}, 0xff);  // -1 sentinel
   st.k_full = zeros(st.storage, full, {NUM_FULL_VISITS, max_ctx, st.kv_heads, HEAD_DIM});
   st.v_full = zeros(st.storage, full, {NUM_FULL_VISITS, max_ctx, st.kv_heads, HEAD_DIM});
+  if (kv_seal_b != 0) {
+    // SealKV regions (P-20261207-05 S3a): the linear k_full/v_full above stay full-size until the
+    // read arm lands (S3c shrinks them); these arrays hold the sink/rotated-ring/sealed-block
+    // layout the seal pack and attention arm use. [block][head] major, Spec strides (seal.h).
+    const sl::Spec sp = sl::spec(kv_seal_b, kv_seal_b);
+    st.kv_seal_b = kv_seal_b;
+    st.seal_nblk = (max_ctx - sl::kSink) / sl::kBlock;
+    st.seal_kbytes = int(sp.k_bytes);
+    st.seal_vbytes = int(sp.v_bytes);
+    st.seal_auxbytes = sl::kAuxBytes;
+    st.seal_sink_rows = sl::kSink;
+    st.seal_ring_rows = sl::kRing;
+    st.seal_sink_k = zeros(st.storage, DType::BF16, {NUM_FULL_VISITS, sl::kSink, st.kv_heads, HEAD_DIM});
+    st.seal_sink_v = zeros(st.storage, DType::BF16, {NUM_FULL_VISITS, sl::kSink, st.kv_heads, HEAD_DIM});
+    st.seal_ring_k = zeros(st.storage, DType::BF16, {NUM_FULL_VISITS, sl::kRing, st.kv_heads, HEAD_DIM});
+    st.seal_ring_v = zeros(st.storage, DType::BF16, {NUM_FULL_VISITS, sl::kRing, st.kv_heads, HEAD_DIM});
+    st.seal_k = zeros(st.storage, DType::U8, {NUM_FULL_VISITS, st.seal_nblk, st.kv_heads, st.seal_kbytes});
+    st.seal_v = zeros(st.storage, DType::U8, {NUM_FULL_VISITS, st.seal_nblk, st.kv_heads, st.seal_vbytes});
+    st.seal_aux = zeros(st.storage, DType::U8, {NUM_FULL_VISITS, st.seal_nblk, st.kv_heads, sl::kAuxBytes});
+  }
   st.conv_k = zeros(st.storage, DType::FP32, {NUM_VISITS, CONV_K - 1, KV_DIM});
   st.conv_v = zeros(st.storage, DType::FP32, {NUM_VISITS, CONV_K - 1, KV_DIM});
   st.conv_attn = zeros(st.storage, DType::FP32, {NUM_VISITS, CONV_K - 1, HIDDEN});
@@ -103,6 +134,15 @@ State make_state(int max_ctx, bool kv_fp8, const DeviceContext* second, int head
     st.storage_hi.device = second->device;
     st.k_full_hi = zeros(st.storage_hi.buffers, full, {NUM_FULL_VISITS, max_ctx, heads_second, HEAD_DIM});
     st.v_full_hi = zeros(st.storage_hi.buffers, full, {NUM_FULL_VISITS, max_ctx, heads_second, HEAD_DIM});
+    if (kv_seal_b != 0) {  // the shard mirrors the seal layout with heads_second heads
+      st.seal_sink_k_hi = zeros(st.storage_hi.buffers, DType::BF16, {NUM_FULL_VISITS, sl::kSink, heads_second, HEAD_DIM});
+      st.seal_sink_v_hi = zeros(st.storage_hi.buffers, DType::BF16, {NUM_FULL_VISITS, sl::kSink, heads_second, HEAD_DIM});
+      st.seal_ring_k_hi = zeros(st.storage_hi.buffers, DType::BF16, {NUM_FULL_VISITS, sl::kRing, heads_second, HEAD_DIM});
+      st.seal_ring_v_hi = zeros(st.storage_hi.buffers, DType::BF16, {NUM_FULL_VISITS, sl::kRing, heads_second, HEAD_DIM});
+      st.seal_k_hi = zeros(st.storage_hi.buffers, DType::U8, {NUM_FULL_VISITS, st.seal_nblk, heads_second, st.seal_kbytes});
+      st.seal_v_hi = zeros(st.storage_hi.buffers, DType::U8, {NUM_FULL_VISITS, st.seal_nblk, heads_second, st.seal_vbytes});
+      st.seal_aux_hi = zeros(st.storage_hi.buffers, DType::U8, {NUM_FULL_VISITS, st.seal_nblk, heads_second, sl::kAuxBytes});
+    }
     if (loopcd_logits) {
       st.ref_k_full_hi = zeros(st.storage_hi.buffers, full, {NUM_CODA_FULL, max_ctx, heads_second, HEAD_DIM});
       st.ref_v_full_hi = zeros(st.storage_hi.buffers, full, {NUM_CODA_FULL, max_ctx, heads_second, HEAD_DIM});

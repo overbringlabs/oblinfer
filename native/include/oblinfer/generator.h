@@ -157,6 +157,11 @@ struct RuntimeOptions {
   int prefill_chunk = 3072;
   bool dense_fp8 = true, kv_fp8 = false, spec = false;
   float spec_threshold = 0.8f;
+  // SealKV (arXiv 2612.02036, D-20261207-09): payload bits per value for the inkling full-attention
+  // caches - 4 = seal4 (the shipped rung), 2/3 reserved, 0 = off (the linear fp8/bf16 cache).
+  // With it set, the full visits keep a BF16 sink + rotated BF16 ring + sealed CPTC blocks instead
+  // of linear rows. Non-inkling architectures ignore this option.
+  int kv_seal_b = 0;
   // Conversation parking: device memory (MiB) for the checkpoints of conversations displaced by another
   // one, least recently used evicted, all released when a device allocation fails; 0 disables; negative:
   // min(3072, free memory after start-up - 4096), at least 0.

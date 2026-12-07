@@ -57,8 +57,10 @@ Layer load_layer(const std::filesystem::path& model_dir, int l, bool dense_fp8, 
 Ablation load_ablation(const std::filesystem::path& path);  // empty path: Ablation.none()
 // `second`/`heads_second`: the KV-head split (options.kv_split), which keeps heads_second of the 8
 // full-attention KV heads' caches on the second device; no second device or 0: the one-device layout.
+// `kv_seal_b` > 0 (options.kv_seal_b): the SealKV regions of model_data.h's State comment are
+// allocated alongside the linear caches (the read arm lands in S3c of P-20261207-05).
 State make_state(int max_ctx, bool kv_fp8, const DeviceContext* second = nullptr, int heads_second = 0,
-                 bool loopcd_logits = false);
+                 bool loopcd_logits = false, int kv_seal_b = 0);
 Buffers make_buffers(int m, bool loopcd_logits = false);
 // model.State.reset: ring_pos = -1, conv states = 0, length = 0 (caches keep their contents).
 void reset_state(State& state, cudaStream_t stream);

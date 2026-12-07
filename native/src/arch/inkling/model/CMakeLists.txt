@@ -24,7 +24,7 @@ target_link_libraries(oblinfer_model PUBLIC
   oblinfer_kernels_head
   nlohmann_json::nlohmann_json
   CUDA::cudart)
-foreach(area prefill draft)
+foreach(area prefill draft seal)
   if(TARGET oblinfer_kernels_${area})
     target_link_libraries(oblinfer_model PUBLIC oblinfer_kernels_${area})
   endif()

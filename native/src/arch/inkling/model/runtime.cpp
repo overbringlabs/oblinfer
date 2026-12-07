@@ -5,6 +5,8 @@
 
 #include "core/device.h"
 
+#include "kernels/seal/seal_kernels.h"
+
 #include <algorithm>
 #include <array>
 #include <cstdio>
@@ -136,7 +138,9 @@ void Runtime::init() {
       throw std::invalid_argument("loopcd logits/recommended is not compatible with --spec (use --loopcd hidden with --spec, or omit --spec)");
   }
   state_ = make_state(options.max_ctx, options.kv_fp8, options.kv_split ? second_device_.get() : nullptr,
-                      options.kv_split ? KV_SPLIT_SECOND_HEADS : 0, lc_logits);
+                      options.kv_split ? KV_SPLIT_SECOND_HEADS : 0, lc_logits, options.kv_seal_b);
+  if (options.kv_seal_b != 0)  // the CPTC codebook into constant memory (idempotent; init-path pattern)
+    arch::inkling::kernels::seal::upload_codebook(stream_);
   loopcd_answer_ = DeviceBuffer(sizeof(std::int32_t));
   loopcd_answer_.fill(0);
   decoder_ = std::make_unique<Decoder>(weights_, ablation_, state_, true, second_device_.get(), lc,
