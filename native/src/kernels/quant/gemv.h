@@ -119,4 +119,25 @@ cudaError_t quantize_bf16_to_mxfp6_rows(const __nv_bfloat16* w, std::uint8_t* co
 float e2m3_to_float(std::uint8_t code);
 std::uint8_t float_to_e2m3(float x);
 
+// ---- MXFP8 (OCP e4m3 + block-32 UE8M0 shared scale) -------------------------------------------
+// C1's shared-expert tier: per-row FP8 e4m3 costs -1.50% GSM8K on the always-active shared expert, but the
+// finer block-32 power-of-two scale restores it (and lifts HE). Same e4m3 elements as fp8_gemv, just block-32
+// UE8M0 scales instead of a per-row BF16 scale. Codes one-per-byte (2x over BF16).
+struct Mxfp8GemvArgs {
+  const std::uint8_t* w = nullptr;       // [rows, cols], e4m3
+  const std::uint8_t* scales = nullptr;  // [rows, cols / 32], UE8M0: value = 2^(code - 127)
+  const float* x = nullptr;              // [cols]
+  float* y = nullptr;                    // [rows]
+  int rows = 0;
+  int cols = 0;  // must be a multiple of 32
+};
+
+cudaError_t mxfp8_gemv(const Mxfp8GemvArgs& args, cudaStream_t stream);
+void mxfp8_gemv_cpu(const Mxfp8GemvArgs& args);
+
+// BF16 [rows, cols] -> e4m3 codes + block-32 UE8M0 scales. Per block: e = ceil(log2(amax/448)) (0 for a zero
+// block), scale = 2^e, each element encoded to e4m3 as v/2^e. cols % 32.
+cudaError_t quantize_bf16_to_mxfp8_rows(const __nv_bfloat16* w, std::uint8_t* codes, std::uint8_t* scales,
+                                         int rows, int cols, cudaStream_t stream);
+
 }  // namespace oblinfer::kernels::quant

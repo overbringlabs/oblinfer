@@ -67,7 +67,10 @@ get here".
   (`QWEN4_DENSE_QUALITY`): **top-1 96.9% vs BF16, mean KL 6.6e-03, ~9% tg (59.6→65.0 tok/s)** — that 9% is the
   GDN/QSA share only; lm_head is PR-5f (agent 3859771, MXFP6 exact-argmax since FP8 lm_head is −1.22% HE),
   shared_expert needs MXFP8 block-32, q/k/v/o need their own tier. Default path byte-identical (no flag).
-  `qwen4-on-lancer` is the trunk.
+  **Increment 5a (MXFP8 shared_expert): tool + wiring correct + quality-safe (98.4% top-1, KL 5e-03) but
+  tg-NEUTRAL** (64.6 vs MXFP6-only 64.8) — shared_expert is [512,2048], latency-bound not bandwidth-bound, so
+  halving its bytes saves nothing; it frees ~126 MB VRAM. Honest tg ceiling on turbo: BF16 59.5 → MXFP6 64.8;
+  the big remaining lever is lm_head (1GB, PR-5f) + 6-bit-packing the GDN MXFP6 codes. `qwen4-on-lancer` is the trunk.
 - `qwen4` **qwen4_fast studied — copy map R-20261207-05, tally done, 6 copyables + a banked
   graveyard** (agent qwen4fast-study, 2026-12-07). Third external engine for our exact model/checkpoint
   (Apache-2.0, RTX 5090 single-card, one-day agent-built). Already-have: QSA decode chain incl. the same
@@ -84,9 +87,13 @@ get here".
   split-KV draft-context attention (2.2->0.365 ms @2k — long-ctx spec's make-or-break), commit+rb hidden
   on aux stream. §3 lesson: their Gate A (0-diff) PASSED a silent OOB both arms shared — Gate B caught
   it; our ids anchor has the same blind spot, quality battery per quantization change, not slice end.
-  banked to skip experiments. Funded the same day: **D-20261207-11 — C2 = PR-5f (building now,
-  agent qwen4fast-study); C1/C5->PR-5e, C3/C4->PR-5c-ii, C6->PR-5d folds in the plan;
-  T-20261207-14 closed.**
+  banked to skip experiments. Funded the same day: **D-20261207-11 — C2 = PR-5f (agent
+  qwen4fast-study); C1/C5->PR-5e, C3/C4->PR-5c-ii, C6->PR-5d folds in the plan; T-20261207-14 closed.**
+  **PR-5f device gate GREEN 2026-12-08** (`8af76ef`, ctest `kernels_qwen4_lmhead` on supra sm_120a:
+  build mirror byte-identical, ids bit-exact vs host transcription AND the device dense::gemv_bf16
+  +argmax at B=1/2/8 x2 trials, tie->smaller-id ok; bound audit 0.065). Production-scale B=1 step
+  953.6 us vs ~1270 us dense gemv_bf16 (synthetic worst case; survivor-cap overflow path proven exact
+  at B=2/8). Only the decoder.cu hook (QWEN4_LM_JMEANS=1) remains, blocked on qwen4-mtp's release.
 - `qwen35moe` **chunk pipeline: PR-2b-5 LANDED — staged x split deadlock convicted (seq%3 shared
   slots across streams) and fixed structurally with role-based slots; staged x force 5/5 clean**
   (agent qwen35moe-chunkpipe, P-20261207-03, L-20261208-01). Campaign rows stand: engine beats
@@ -314,6 +321,16 @@ get here".
 
 ## Last completed
 
+- 2026-12-08: `inkling` **SealKV S2 lands: the device pack/step kernels are BIT-IDENTICAL to the
+  reference on sm_120.** `291538dabf`, gate green on supra (`/tmp/seal-gate.log`, RC=0): 2 blocks x
+  4 heads x 2 sides of model-like ring (per-channel offsets, spike channel) - 0 differing bytes in
+  k/v codes, scales, and INT4 mean records; re-pack idempotent; `seal_step` (grid fixed, block
+  index derived from device `pos` only) silent off the 16-token boundary and byte-equal to pack on
+  it. Reference hardened to the exact per-init tail-biting enumeration (3.7946 eff-bits b=4 ==
+  paper; no oscillation at any b - T-20261207-13 resolved for the reference), host and device
+  pinned to identical lane/butterfly add orders via explicit single-rounded intrinsics. Two
+  half-formed device skeletons were written and reverted en route - only the transcribed one
+  landed. S3 (attn.cu seal arm + State regions, default-off) is next; board re-checked.
 - 2026-12-07: **B0 correction - EP is +10 %/+26 % over the shipping span split, not a regression.** B0's first
   read (in `7009a1f`) compared EP + 251 us of rounds against EP's *own* round-free 0.81 ms floor and cancelled
   B7. The baseline is what ships: span bills the weight stream at one card's bandwidth, 1.17 ms supra /
@@ -358,7 +375,7 @@ get here".
   tier becomes the park store, BUSL means we reimplement from the paper.** Research session per
   Isaak: cloned `~/github/seppia` + `~/github/basinkv`, explored both plus oblinfer with a
   MiniCPM5-15B-A2.5B subagent on lancer llama-swap (6 serial missions, native tool_calls, forced
-  report endgame — L-20261207-05). Verdicts: (1) **SealKV trellis-coded KV** — 3.3-13x KV byte cut
+  report endgame — L-20261207-06). Verdicts: (1) **SealKV trellis-coded KV** — 3.3-13x KV byte cut
   (per-pack table in §4): inkling 262k->**1M fits the 2x16 GB pair** with 1M decode ~today's 250k
   rate; qwen4 span-0 fit clamp 5.9->1.4 GiB; nemotron_h depth slope 1.91->~0.6 us/pos; lfm3 fp32
   caches 13x. seppia's Inkling decode kernel is structurally OURS plus the seal regions — merge, not

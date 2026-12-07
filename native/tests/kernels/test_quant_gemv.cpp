@@ -350,6 +350,72 @@ bool mxfp6_quality_case(bool cuda) {
   return ok;
 }
 
+// MXFP8 (e4m3 + block-32 UE8M0) at a shared-expert shape. C1: per-row FP8 is -1.50% GSM8K on the shared
+// expert; the block-32 scale restores it. Same e4m3 elements as fp8_gemv, finer scale. Cross-checks device vs
+// CPU and reports the error profile.
+bool mxfp8_quality_case(bool cuda) {
+  if (!cuda) { std::printf("skip mxfp8_quality_case: needs sm_120\n"); return true; }
+  Rng rng(23);
+  const int rows = 14336, cols = 2048;  // a shared-expert MLP shape
+  std::vector<__nv_bfloat16> w(std::size_t(rows) * cols);
+  for (auto& v : w) v = __float2bfloat16(float(rng.normal()));
+  std::vector<float> x(cols);
+  for (auto& v : x) v = float(rng.normal());
+  std::vector<float> y_ref(rows);
+  for (int r = 0; r < rows; ++r) {
+    double acc = 0.0;
+    const __nv_bfloat16* wr = w.data() + std::size_t(r) * cols;
+    for (int c = 0; c < cols; ++c) acc += double(__bfloat162float(wr[c])) * double(x[c]);
+    y_ref[r] = float(acc);
+  }
+  DeviceArray<__nv_bfloat16> dw(w);
+  DeviceArray<float> dx(x);
+  DeviceArray<std::uint8_t> codes(std::size_t(rows) * cols);
+  DeviceArray<std::uint8_t> scales(std::size_t(rows) * (cols / 32));
+  if (quant::quantize_bf16_to_mxfp8_rows(dw.get(), codes.get(), scales.get(), rows, cols, nullptr) != cudaSuccess) {
+    std::printf("FAIL mxfp8 quantize launch\n");
+    return false;
+  }
+  DeviceArray<float> dy(rows);
+  quant::Mxfp8GemvArgs a;
+  a.w = codes.get();
+  a.scales = scales.get();
+  a.x = dx.get();
+  a.y = dy.get();
+  a.rows = rows;
+  a.cols = cols;
+  if (quant::mxfp8_gemv(a, nullptr) != cudaSuccess) { std::printf("FAIL mxfp8 gemv launch\n"); return false; }
+  OBLINFER_TEST_CUDA(cudaStreamSynchronize(nullptr));
+  const std::vector<float> y_m = dy.download();
+  double sumsq_err = 0.0, sumsq_ref = 0.0;
+  for (int r = 0; r < rows; ++r) {
+    const double e = double(y_m[r]) - y_ref[r];
+    sumsq_err += e * e;
+    sumsq_ref += double(y_ref[r]) * y_ref[r];
+  }
+  const double relrms = std::sqrt(sumsq_err / sumsq_ref);
+  const std::vector<std::uint8_t> hc = codes.download(), hs = scales.download();
+  std::vector<float> yc(rows);
+  quant::Mxfp8GemvArgs ca;
+  ca.w = hc.data();
+  ca.scales = hs.data();
+  ca.x = x.data();
+  ca.y = yc.data();
+  ca.rows = rows;
+  ca.cols = cols;
+  quant::mxfp8_gemv_cpu(ca);
+  double max_dev = 0.0, ref_scale = 0.0;
+  for (int r = 0; r < rows; ++r) {
+    max_dev = std::max(max_dev, std::fabs(double(yc[r]) - double(y_m[r])));
+    ref_scale = std::max(ref_scale, std::fabs(double(y_ref[r])));
+  }
+  std::printf("mxfp8 dense quality (%dx%d): relrms=%.3e device-vs-cpu max_abs=%.3e (ref scale %.1f)\n", rows, cols,
+              relrms, max_dev, ref_scale);
+  const bool ok = relrms < 0.03 && max_dev < 1e-2 * ref_scale;
+  std::printf("%s mxfp8 quality bar (relrms<0.03, dev==cpu)\n", ok ? "PASS" : "FAIL");
+  return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -361,6 +427,7 @@ int main() {
   ok &= nvfp4_case(cuda);
   ok &= fp8_quality_case(cuda);
   ok &= mxfp6_quality_case(cuda);
+  ok &= mxfp8_quality_case(cuda);
   if (ok) std::printf("ALL PASS\n");
   return ok ? 0 : 1;
 }

@@ -175,7 +175,17 @@ post-slice).
    big planes remain: lm_head (PR-5f, agent 3859771), shared_expert (needs MXFP8 block-32, C1 -1.50% under
    per-row FP8), q/k/v/o (own tier check). Codes are 1-byte containers (2x over BF16); true 6-bit packing (2.67x)
    and those planes are the follow-on increments. MXFP6 TG seq-hash dbfae3b6b54a8587 (differs from BF16 by
-   design; the quality gate, not the hash, is the correctness check for the quantized path).
+   design; the quality gate, not the hash, is the correctness check for the quantized path.
+ - **MXFP8 shared_expert (increment 5a, 2026-12-08): tool + wiring correct, quality-safe, but tg-NEUTRAL.**
+   Added quant::quantize_bf16_to_mxfp8_rows + mxfp8_gemv (e4m3 + block-32 UE8M0, kernel test relrms 2.69%,
+   device==cpu); build_mxfp8_planes() under QWEN4_DENSE_MXFP8 (120 planes = 3 shared_expert MLPs × 40 layers);
+   dense_gemv dispatches MXFP8. Quality gate: top-1 98.4% (63/64), mean KL 5.0e-03 - safe. But tg: BF16 59.5 ->
+   MXFP6 64.8 -> MXFP6+MXFP8 64.6 (steady) = MXFP8 adds ~0. FINDING: shared_expert is [512,2048] (SHARED_INTER=512),
+   a ~1MB matrix per projection - latency/launch-bound, NOT bandwidth-bound, so halving its bytes saves nothing
+   while the block-32 scale reads add a little. It does free ~126 MB VRAM. The real tg levers are the BIG
+   bandwidth-bound blocks: lm_head (1GB, PR-5f) and packing the already-MXFP6 GDN codes to true 6-bit (2x->2.67x).
+   Committing the tool + opt-in wiring (default path unchanged, tg-neutral but reusable + VRAM); not claiming a
+   speed win that isn't there.
 - **Anchor engine decision (2026-12-07)**: llama.cpp is OUT as the qwen4 anchor source - it has no
   safetensors loader (GGUF only), and the GGUF repos on the hosts are LFS pointers / UD-Q4_K_XL
   lossy requants, not the RadixArk codes. BASALT is the anchor: `convert.py --checkpoint` keeps the
@@ -233,9 +243,18 @@ post-slice).
   2.4 GiB free on turbo (same class as the lm_head-FP8 copy qwen4-mtp verified fits); superseded
   by an offline-dense-fp8 checkpoint if that path is ever funded (D-20261207-11 consequence 1).
   - **Status (2026-12-08)**: kernels + host gates LANDED (compile clean sm_120a on lancer nvcc 13.5 and
-    supra 13.3; host bound audit 0.065 <= 1.0, planted-row argmax ok). Device gate `kernels_qwen4_lmhead`
-    QUEUED on supra (behind t0a.sh's held lock; detached queue pid + watcher live, tree
-    supra:/home/tisaak/work/ob-q4f). Call-site hook NOT done (qwen4-mtp holds decoder.cu).
+    supra 13.3; host bound audit 0.065 <= 1.0, planted-row argmax ok). **DEVICE GATE GREEN on supra
+    sm_120a** (`/tmp/q4f-gate.log`, commit 8af76ef): build mirror byte-identical (bytes + norms),
+    seed table ok, ids bit-exact vs BOTH oracles (host transcription AND device
+    dense::gemv_bf16+argmax) at B=1/2/8 x 2 trials, tie->smaller-id 17/17 ok. Survivor counts on the
+    synthetic uniform table sit at ~77% of rows (flat logit distribution makes the bounds
+    unrepresentative - exactness unaffected; on real peaked logits their v2 reports ~22/token).
+    **Production-scale row (248,320 table, single 5070 Ti, QWEN4_LMHEAD_FULL=1, `/tmp/q4f-gate-full.log`):
+    B=1 step 953.6 us vs ~1270 us for dense::gemv_bf16 at the same shape - a WORST-CASE envelope
+    (17-19k synthetic survivors under cap); and the B=2/B=8 arms overflowed the 32k survivor cap
+    (200k+ on flat logits) which exercised the full-scan fallback: ids still bit-exact vs both oracles
+    across trials. Hook into decoder.cu NOT done (qwen4-mtp holds decoder.cu); the real-logit survivor
+    count and step win land with that hook's model gate.**
 
 Deltas that block reuse (decoder.cu specifics): attention call sites (QSA kernels vs
 decode_attn/prefill_flash — the QSA kernels exist but the paged-KV cache plumbing + indexer cache are

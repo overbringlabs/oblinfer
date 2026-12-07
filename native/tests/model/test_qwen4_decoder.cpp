@@ -132,12 +132,13 @@ int main() {
   // Band: top-1 >= 88% and mean KL < 0.05 (R-20261206-01 §3.9). QWEN4_DENSE_QUALITY=<n>.
   if (const char* qq = std::getenv("QWEN4_DENSE_QUALITY")) {
     const int n = std::atoi(qq);
-    if (!dec.mxfp6_ready()) {
-      std::printf("FAIL: QWEN4_DENSE_QUALITY needs QWEN4_DENSE_MXFP6 (planes not built)\n");
+    if (!dec.mxfp6_ready() && !dec.mxfp8_ready()) {
+      std::printf("FAIL: QWEN4_DENSE_QUALITY needs QWEN4_DENSE_MXFP6 and/or QWEN4_DENSE_MXFP8 (no planes built)\n");
       q4::free_text_arena(&arena);
       return 1;
     }
     dec.set_use_mxfp6(false);
+    dec.set_use_mxfp8(false);
     dec.reset_state();
     std::vector<int> inputs;
     std::vector<std::vector<float>> la;
@@ -150,6 +151,7 @@ int main() {
       tok = nx;
     }
     dec.set_use_mxfp6(true);
+    dec.set_use_mxfp8(true);
     dec.reset_state();
     std::vector<std::vector<float>> lb;
     for (int i = 0; i < n; ++i) {
@@ -193,9 +195,10 @@ int main() {
   // pos-0 PLE host-gather page faults and the CUDA context are outside the measurement. QWEN4_TG=<n>.
   if (const char* tg = std::getenv("QWEN4_TG")) {
     const int n = std::atoi(tg);
-    // QWEN4_DENSE_MXFP6=1 times the MXFP6 decode path (the seq-hash then differs from BF16 by design - the
+    // QWEN4_DENSE_MXFP6/8=1 time the quantized decode path (the seq-hash then differs from BF16 by design - the
     // quality gate, not this hash, is the correctness check for the quantized path).
     if (std::getenv("QWEN4_DENSE_MXFP6")) dec.set_use_mxfp6(true);
+    if (std::getenv("QWEN4_DENSE_MXFP8")) dec.set_use_mxfp8(true);
     int tok = 760;
     for (int i = 0; i < 16 && i < n; ++i) { int nx = -1; CHECK(dec.step(tok, i, &nx, &error)); tok = nx; }
     dec.reset_state();

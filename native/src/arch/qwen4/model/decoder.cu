@@ -440,6 +440,7 @@ bool Decoder::init(const TextArena& arena, int max_pos, std::string* error) {
       check(cudaSetDevice(dev0_), "init handoff restore");
     }
     build_mxfp6_planes();  // PR-5e: no-op unless QWEN4_DENSE_MXFP6 is set
+    build_mxfp8_planes();  // PR-5e: no-op unless QWEN4_DENSE_MXFP8 is set
     std::fprintf(stderr,
                  "[qwen4] decoder init: max_pos %d, kv caches %.2f GB + indexer %.2f GB, experts %d/%d, "
                  "ple table %llu MiB\n",
@@ -502,6 +503,42 @@ void Decoder::build_mxfp6_planes() {
   std::fprintf(stderr, "[qwen4] MXFP6 dense planes built: %zu (QWEN4_DENSE_MXFP6)\n", mxfp6_w_.size());
 }
 
+// PR-5e: quantize the shared-expert MLPs (gate/up/down, every layer - the always-active expert) to MXFP8
+// block-32 at init. No-op unless QWEN4_DENSE_MXFP8. C1: per-row FP8 e4m3 costs -1.50% GSM8K on the shared
+// expert; the block-32 scale restores it. The shared_expert_gate scalar (1 row) stays BF16 (negligible bytes).
+void Decoder::build_mxfp8_planes() {
+  if (!std::getenv("QWEN4_DENSE_MXFP8")) return;
+  auto alloc_at = [this](std::size_t bytes) {
+    void* p = nullptr;
+    check(cudaMalloc(&p, std::max<std::size_t>(bytes, 1)), "mxfp8 alloc");
+    int dev = -1;
+    check(cudaGetDevice(&dev), "mxfp8 alloc dev");
+    alloc_dev_.emplace_back(dev, p);
+    return p;
+  };
+  auto quantize_one = [&](const std::string& name, int rows, int cols) {
+    if (cols <= 0 || cols % 32) return;
+    const auto it = placed_.find(name);
+    if (it == placed_.end()) return;
+    const int dev = arena_->spans[std::size_t(it->second->span)].cuda_device;
+    check(cudaSetDevice(dev), "mxfp8 quant device");
+    const __nv_bfloat16* w = static_cast<const __nv_bfloat16*>(ptr(name));
+    std::uint8_t* codes = static_cast<std::uint8_t*>(alloc_at(std::size_t(rows) * cols));
+    std::uint8_t* scales = static_cast<std::uint8_t*>(alloc_at(std::size_t(rows) * (cols / 32)));
+    check(quant::quantize_bf16_to_mxfp8_rows(w, codes, scales, rows, cols, nullptr), "mxfp8 quantize");
+    mxfp8_w_[name] = {codes, scales};
+  };
+  for (int l = 0; l < LAYERS; ++l) {
+    const std::string mp = kLayer + std::to_string(l) + ".mlp.shared_expert.";
+    quantize_one(mp + "gate_proj.weight", SHARED_INTER, HIDDEN);
+    quantize_one(mp + "up_proj.weight", SHARED_INTER, HIDDEN);
+    quantize_one(mp + "down_proj.weight", HIDDEN, SHARED_INTER);
+  }
+  check(cudaSetDevice(dev0_), "mxfp8 restore device");
+  mxfp8_ready_ = !mxfp8_w_.empty();
+  std::fprintf(stderr, "[qwen4] MXFP8 dense planes built: %zu (QWEN4_DENSE_MXFP8)\n", mxfp8_w_.size());
+}
+
 cudaError_t Decoder::dense_gemv(const std::string& name, const float* x, float* y, int rows, int cols,
                                cudaStream_t s) {
   if (use_mxfp6_) {
@@ -515,6 +552,19 @@ cudaError_t Decoder::dense_gemv(const std::string& name, const float* x, float* 
       a.rows = rows;
       a.cols = cols;
       return quant::mxfp6_gemv(a, s);
+    }
+  }
+  if (use_mxfp8_) {
+    const auto it = mxfp8_w_.find(name);
+    if (it != mxfp8_w_.end()) {
+      quant::Mxfp8GemvArgs a;
+      a.w = it->second.first;
+      a.scales = it->second.second;
+      a.x = x;
+      a.y = y;
+      a.rows = rows;
+      a.cols = cols;
+      return quant::mxfp8_gemv(a, s);
     }
   }
   return dense::gemv_bf16(static_cast<const __nv_bfloat16*>(ptr(name)), x, y, rows, cols, s);
@@ -1294,13 +1344,11 @@ void Decoder::moe(int l) {
   // stream instead of serialising after the join, and the gate-scalar host read hides behind the peer.
   // The shared partial is still folded LAST (moe_out_ = home, then +peer, then +w*shared), so the
   // addition order - and therefore the bits - are unchanged (the determinism gate proves it).
-  check(dense::gemv_bf16(static_cast<const __nv_bfloat16*>(ptr(p + "shared_expert.gate_proj.weight")),
-                         h2_, shared_h_, SHARED_INTER, HIDDEN, st_), "shared gate");
-  check(dense::gemv_bf16(static_cast<const __nv_bfloat16*>(ptr(p + "shared_expert.up_proj.weight")),
-                         h2_, shared_up_, SHARED_INTER, HIDDEN, st_), "shared up");
+  check(dense_gemv(p + "shared_expert.gate_proj.weight", h2_, shared_h_, SHARED_INTER, HIDDEN, st_), "shared gate");
+  check(dense_gemv(p + "shared_expert.up_proj.weight", h2_, shared_up_, SHARED_INTER, HIDDEN, st_), "shared up");
   silu_mul_kernel<<<4, 256, 0, st_>>>(shared_h_, shared_up_, SHARED_INTER);
-  check(dense::gemv_bf16(static_cast<const __nv_bfloat16*>(ptr(p + "shared_expert.down_proj.weight")),
-                         shared_h_, shared_out_, HIDDEN, SHARED_INTER, st_), "shared down");
+  check(dense_gemv(p + "shared_expert.down_proj.weight", shared_h_, shared_out_, HIDDEN, SHARED_INTER, st_),
+        "shared down");
   check(dense::gemv_bf16(
             static_cast<const __nv_bfloat16*>(ptr(p + "shared_expert_gate.weight")), h2_, gate_scalar_,
             1, HIDDEN, st_), "shared gate scalar");

@@ -138,6 +138,8 @@ class Decoder {
   // planes; mxfp6_ready() reports that). Lets one decoder score BF16 vs MXFP6 on the same sequence.
   bool mxfp6_ready() const { return mxfp6_ready_; }
   void set_use_mxfp6(bool u) { use_mxfp6_ = u && mxfp6_ready_; }
+  bool mxfp8_ready() const { return mxfp8_ready_; }
+  void set_use_mxfp8(bool u) { use_mxfp8_ = u && mxfp8_ready_; }
 
   // The trunk's final hyper-connection stack after the last layer's mlp write, pre-final-mixer - exactly the
   // [HC_COUNT*HIDDEN] FP32 residual the MTP drafter feeds its fc_hidden. Valid until the next step() overwrites
@@ -152,6 +154,7 @@ class Decoder {
   // PR-5e: quantize the GDN/QSA-indexer dense planes to MXFP6 at init (when QWEN4_DENSE_MXFP6 is set), and the
   // dispatch used at those call sites - mxfp6_gemv when use_mxfp6_ && the plane is quantized, else gemv_bf16.
   void build_mxfp6_planes();
+  void build_mxfp8_planes();
   cudaError_t dense_gemv(const std::string& name, const float* x, float* y, int rows, int cols, cudaStream_t s);
 
   void ple_gather_host(int token);                       // CPU n-gram gather + ple_hist_ advance (outside graph)
@@ -264,6 +267,11 @@ class Decoder {
   bool mxfp6_ready_ = false;
   bool use_mxfp6_ = false;
   std::map<std::string, std::pair<std::uint8_t*, std::uint8_t*>> mxfp6_w_;  // name -> {e2m3 codes, UE8M0 scales}
+
+  // PR-5e MXFP8 dense planes (shared_expert gate/up/down - the always-active MLP, the biggest single BF16 block).
+  bool mxfp8_ready_ = false;
+  bool use_mxfp8_ = false;
+  std::map<std::string, std::pair<std::uint8_t*, std::uint8_t*>> mxfp8_w_;  // name -> {e4m3 codes, UE8M0 scales}
   float* peer_x_ = nullptr, *peer_h_ = nullptr, *peer_up_ = nullptr, *peer_out_ = nullptr;
   int* peer_ids_ = nullptr;
   float* peer_weights_ = nullptr;
