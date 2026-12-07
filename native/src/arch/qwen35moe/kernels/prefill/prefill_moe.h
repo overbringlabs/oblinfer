@@ -77,7 +77,10 @@ struct PrefillMoeArgs {
   // MmaF16 stages the weights and activations as fp16 and runs mma.sync.m16n8k16 (fp32 accumulate), which is
   // lossy: the test bounds it at 2e-3 of the output scale. Fp4Mma keeps the NVFP4 weights packed and runs the
   // native block-scaled FP4 tensor-core instruction over quantized activations, with its own bound (see the
-  // parity test). MmaF16 and Fp4Mma run a 16-slot token tile at minimum.
+  // parity test). MmaF16 and Fp4Mma run a 16-slot token tile at minimum. Fp8Mma is the unsloth dialect: the
+  // expert planes are e4m3 bytes with one BF16 scale per output row (the table's *_s offsets address that row
+  // vector), run on the native e4m3 m16n8k32 instruction with the row factor folded into the store. It is the
+  // only form valid when the layer's experts are FP8; the others read those bytes as nibble-packed garbage.
   PrefillGemm gemm = PrefillGemm::Ffma;
   // The checkpoint's per-tensor activation scale, [EXPERTS][3] with gate, up and down in that order (the layout
   // of BatchExpertBlock's gate_scale2/up_scale2/down_scale2). Read by Fp4Mma only; null means 1 for every

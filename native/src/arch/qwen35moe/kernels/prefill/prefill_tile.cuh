@@ -154,6 +154,9 @@ struct DenseRows {
     return m0 + t < m ? y + std::size_t(m0 + t) * y_stride : nullptr;
   }
   __device__ __forceinline__ float weight(int) const { return 1.0f; }
+  // The FP8 expert form (PR-1') multiplies a per-output-row BF16 scale into the store; the dense FP8 arm
+  // keeps its scales in the post-GEMM row-scale pass and reads 1 here.
+  __device__ __forceinline__ float row_scale(int) const { return 1.0f; }
 };
 
 // One compaction tile of a grouped expert projection: slots [slot0, slot0 + rows) of `slot_pair`.
@@ -170,6 +173,7 @@ struct MoeRows {
   int slot0 = 0;
   int count = 0;  // slots this tile owns
   int pair_div = 1;
+  const __nv_bfloat16* scales = nullptr;  // FP8 expert form: one BF16 factor per output row (PR-1')
 
   __device__ __forceinline__ const float* in(int t) const {
     if (t >= count) return nullptr;
@@ -181,6 +185,9 @@ struct MoeRows {
   }
   __device__ __forceinline__ float weight(int t) const {
     return pair_weight ? pair_weight[slot_pair[slot0 + t]] : 1.0f;
+  }
+  __device__ __forceinline__ float row_scale(int n) const {
+    return scales ? __bfloat162float(scales[n]) : 1.0f;
   }
 };
 
@@ -988,14 +995,16 @@ __device__ __forceinline__ void tile_gemm(char* smem, const std::uint8_t* w, con
         const int token = sl * 16 + g;
         if (float* const yo = token < MT ? rows.out(token) : nullptr) {
           const float wgt = rows.weight(token) * out_scale;
-          if (r_out < n_rows) yo[r_out] = d[rs][sl][0] * wgt;
-          if (r_out + 1 < n_rows) yo[r_out + 1] = d[rs][sl][1] * wgt;
+          // The FP8 expert dialect's per-row scale; 1.0f for every other user of this branch, and the
+          // multiply by an exact 1.0f leaves the dense arm's bits untouched.
+          if (r_out < n_rows) yo[r_out] = d[rs][sl][0] * wgt * rows.row_scale(r_out);
+          if (r_out + 1 < n_rows) yo[r_out + 1] = d[rs][sl][1] * wgt * rows.row_scale(r_out + 1);
         }
         const int token_hi = sl * 16 + g + 8;
         if (float* const yh = token_hi < MT ? rows.out(token_hi) : nullptr) {
           const float wgt = rows.weight(token_hi) * out_scale;
-          if (r_out < n_rows) yh[r_out] = d[rs][sl][2] * wgt;
-          if (r_out + 1 < n_rows) yh[r_out + 1] = d[rs][sl][3] * wgt;
+          if (r_out < n_rows) yh[r_out] = d[rs][sl][2] * wgt * rows.row_scale(r_out);
+          if (r_out + 1 < n_rows) yh[r_out + 1] = d[rs][sl][3] * wgt * rows.row_scale(r_out + 1);
         }
       }
     }

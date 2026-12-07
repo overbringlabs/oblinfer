@@ -5573,8 +5573,13 @@ void Decoder::chunk_moe(int l, int n) {
     args.scratch_down = c.down;
     args.plan = c.plan;
     args.m = n;
-    args.gemm = chunk_fp4_ ? kernels::PrefillGemm::Fp4Mma
-                           : chunk_mma_ ? kernels::PrefillGemm::MmaF16 : kernels::PrefillGemm::Ffma;
+    // The EP chunk only ever runs NVFP4 experts: init refuses FP8 expert layers under ep/layer outright
+    // (:2147). The grouped tile's Fp8Mma arm (PR-1') exists for the megatron profile, where the SIMT form
+    // remains the default (equal wall time, better numerics — see tp_chunk_moe).
+    const bool layer_fp8 = tp_ ? tp_layers_[l].experts_fp8 : false;
+    args.gemm = layer_fp8 ? kernels::PrefillGemm::Fp8Mma
+                          : (chunk_fp4_ ? kernels::PrefillGemm::Fp4Mma
+                                        : chunk_mma_ ? kernels::PrefillGemm::MmaF16 : kernels::PrefillGemm::Ffma);
     check(kernels::prefill_moe_apply(args, st), "chunk moe");
   }
 
@@ -6249,6 +6254,9 @@ void Decoder::tp_chunk_moe(int l, int n) {
     };
     constexpr int kHalfInter = MOE_INTER / 2;
     constexpr int kHalfShared = SHARED_INTER / 2;
+    // The SIMT sub-block A/B pin (PR-1'): the grouped QMMA tile is the default (equal wall time, and it
+    // passes the strict chunk-vs-token parity gate the SIMT form fails); this pin restores the pre-PR form.
+    const bool fp8_simt = std::getenv("QWEN35MOE_CHUNK_FP8SIMT") != nullptr;
     for (int d = 0; d < 2; ++d) {
       check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "meg chunk moe");
       const cudaStream_t st = d == 0 ? s_ : s1_;
@@ -6261,9 +6269,31 @@ void Decoder::tp_chunk_moe(int l, int n) {
       if (d == 0) log_route(l, last_pos_ - n + 1, n, a.ids, a.router_logits);
 
       if (t.experts_fp8) {
-        // FP8 experts (the unsloth export's layers 32+): the prefill MoE tiles decode NVFP4 only. Run the
-        // verify-width split kernels in sub-blocks of eight rows — same arithmetic as the batch graph, more
-        // launches, correct bytes.
+        // FP8 experts (the unsloth export's layers 32+). PR-1' (P-20261207-02): the grouped QMMA tile is the
+        // default. Measured against the SIMT sub-block form it replaces: identical wall time @105k (274.14
+        // against 274.37 ms/block — the nsys kernel-total share that scoped this as a 40% lever was
+        // concurrency double-counting, R-20261207-01 §2), and the tile PASSES the strict chunk-vs-token
+        // parity gate at 4096 where the SIMT form fails it (RC 0 against 1): its e4m3 activation rung is the
+        // same class the nvfp4 layers already ship by default, and lands closer to the per-token reference
+        // than the SIMT's fp32-activation storm of 768 launches per block. QWEN35MOE_CHUNK_FP8SIMT=1 pins
+        // the old form as the A/B. Without the FP8 MMA arm (QWEN35MOE_PREFILL_FP8MMA=0) SIMT is the only
+        // correct reader.
+        if (chunk_fp8mma_ && !fp8_simt) {
+          kernels::PrefillMoeArgs ma;
+          ma.layers = meg_experts_[d] + std::size_t(l) * EXPERTS;
+          ma.x = a.h2;
+          ma.ids = a.ids;
+          ma.weights = a.weights;
+          ma.y = a.moe;
+          ma.scratch_gate = cm.gate;
+          ma.scratch_up = cm.up;
+          ma.scratch_down = cm.down;
+          ma.plan = cm.plan;
+          ma.m = n;
+          ma.gemm = kernels::PrefillGemm::Fp8Mma;
+          ma.inter_dim = kHalfInter;
+          check(kernels::prefill_moe_apply(ma, st), "meg chunk fp8 prefill moe");
+        } else {
         const TpExpertBlock& b = t.experts[d];
         constexpr int kSub = 8;
         const int groups = (b.row_count + kGateUpRowsPerBlock - 1) / kGateUpRowsPerBlock;
@@ -6314,6 +6344,7 @@ void Decoder::tp_chunk_moe(int l, int n) {
           da.n = ns;
           split_down_rows_kernel<<<HIDDEN / kDownRowsPerBlock, kExpertThreads, 0, st>>>(da);
           check(cudaGetLastError(), "meg chunk fp8 down");
+        }
         }
       } else {
       kernels::PrefillMoeArgs ma;
