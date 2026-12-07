@@ -12,42 +12,39 @@ question: What is left for LUDICROUS speed on qwen35moe after PR-1' closed pp-at
 
 # LUDICROUS lever map (post tile-default)
 
-Current: supra pp 5,717 @105k / 4,146 @258k; tg plain 200.5 @105k / 157.7 @258k; tg spec 214.5 @105k.
-llama.cpp on the same cards: pp 4,645 / tg 207.3-inflated / ~90 prose. The budget per 512-token block
-@105k (supra): 89.6 ms wall, of which card-0's kernels are ~35-40 ms — **the rest is the peer's wait
-at the 4 rounds/layer** (§1). Decode @258k: ~3.2 GB/card/token against 630 GB/s — 80% of DRAM, mostly
-KV (1.32 GB) + experts.
+Current (post-#1, chunk 1024): supra pp 7,779 @32k / 6,310 @105k / 4,479 @258k; turbo pp 3,824 /
+3,109 / 2,221, tg plain 122.3 @105k / 93.6 @258k (turbo, the 1024 binary), tg spec 218.7 @262144
+short-prompt (turbo) / 338.2 (supra). The pre-#1 supra tg rows (200.5 @105k / 157.7 @258k) and the
+supra spec row (214.5) were 512-row blocks; supra's 1024 tg rows are pending. llama.cpp on supra:
+pp 4,645 @105k spec-loaded (4,039 plain @251k-era), tg 207.3 acceptance-inflated / ~90 prose. The
+engine leads pp at depth on both hosts. The round cost at the true 1024-row block (turbo @105k):
+329.23 ms with rounds vs 225.63 without — 103.6 ms (31.5%) is the round total (wire time + peer
+wait; the probe cannot separate them, and the wire is real bytes — the SM-idle share, which is what
+the window-capped pipeline recovers, is the part below the wire floor and needs one more probe:
+the staged form at the same schedule). The earlier "the rest is the peer's wait" claim was wrong.
+Decode @258k: ~3.2 GB/card/token against 630 GB/s — 80% of DRAM, mostly KV (1.32 GB) + experts.
 
-## 1. PR-2' staged bf16 exchange — CLOSED NO-OP (the argument, so nobody re-funds it)
+## 1. PR-2' staged bf16 exchange — CLOSED as a standalone lever; it is PR-2a of the pipeline plan instead
 
-- The wire is already half-width: `exchange_sum_bf16_kernel` __stwt's uint4-packed bf16 (16 B writes)
-  to mapped host memory and consumes with `__ldcv` **uint4** vector reads — not 2-byte pokes. A staged
-  mirror (pack kernel, D2H, H2D, unpack-add) moves the SAME bytes through two extra copies and a
-  kernel pair, and its consumer-side wait is the identical flag poll.
-- The 652 µs average of the bf16 kernel IS the peer-wait: rounds are lockstep rendezvous, so the wait
-  equals the other card's compute imbalance. Staging cannot shorten it; only overlap can (§2).
-- The f32 rounds (decode step, embed) keep their staged path because it was measured there; the
-  chunk's big rounds chose zero-copy bf16 deliberately (`tp_bf16_wire_` default ON, decoder.cu:2487,
-  for rounds >= 32 rows — the wire bytes halve, which is the same win staging was supposed to
-  deliver, already banked).
-- If anyone re-funds this: the experiment is a staged `post_sum_bf16` behind an env, one pp row @105k,
-  and it must beat 89.56 ms/block to live. The prior says it won't.
+Standalone, staging is a no-op: the wire is already half-width bf16 (`exchange_sum_bf16_kernel`
+__stwt uint4 writes, `__ldcv` uint4 reads), a staged mirror moves the same bytes through two extra
+copies, and the 652 µs kernel average is the peer-wait at a lockstep rendezvous — staging cannot
+shorten a wait that is the other card's compute. That argument stands and killed the standalone
+funding. What changes the verdict's SHAPE, not its substance: the copy engine is a prerequisite for
+overlapping rounds with compute (P-20261207-03 PR-2a) — the staged form is dead alone, alive as the
+first half of the pipeline. (The original "must beat 89.56 ms/block" bar was a mislabel: that was
+162 ms/block on supra divided by the wrong block count. The honest bars: 162 ms supra / 329 ms turbo
+per 1024-row block @105k.)
 
-## 2. Chunk pipelining (double-buffered blocks) — the balance lever, ~1.4x pp INFERRED (re-sized post-#1)
+## 2. Chunk pipelining (double-buffered blocks) — the balance lever, +8-13% pp REALISTIC (measured ceiling 31.5%, window-capped)
 
-Issue block k+1's embedding+dense stages while block k's rounds are still waiting. After the #1
-ceiling bump the supra block is 65.6 ms @105k (1,024-token blocks at 6,310 pp) against a kernel sum
-of ~45-50 ms — the wait is ~15-20 ms/block, and it lands mostly on the SECOND card's stream (card 0
-posts its round, card 1's compute arrives late, card 0's next stage stalls). A pipelined schedule
-(one chunk block in rounds while the next block's embed+dense-proj stages are issued) converts the
-wait into overlap. Needs: per-block double-buffering of the chunk state (ca_ activations, cm scratch,
-plan, pinned slots — ~1.1 GB/card of extra device memory at 1024 rows: does NOT fit the 16 GB pair at
-262144 with the tile default — the pipeline must share the scratch between blocks where the state
-carry allows, or run at 1024-row blocks with 512-row scratch rings), and the GDN/conv state carry +
-KV window sequencing across blocks (the numerics risk: the contract is per-block; overlap must not
-reorder the carry).
-Cost: L (decoder.cu's chunk engine). Gate: parity + ids + pp x3 both hosts. Re-measure the wait with
-the [tp-chunk] marks on the 1024 binary before writing code — the 50 ms figure was pre-#1.
+The NOCOLL probe at the true 1024-row block (ssh-turbo-32): 329.23 ms with rounds vs 225.63 without
+— **rounds cost 103.6 ms of every 329 ms block (31.5%)**. That is the ceiling, not the prize: the
+GDN/conv state carry and the KV window make blocks strictly sequential, so only block k+1's
+pre-recurrence stages (embed + input norms + in_proj, ~15-20% of compute) can overlap block k's
+rounds. Realistic recovery 25-40 ms/block -> +8-13% pp. Full design + PR breakdown:
+P-20261207-03 (chunk-pipeline plan). PR-2a (staged bf16 rounds, the enabling piece) is a measurable
+no-op until PR-2b (the half-overlap schedule) exists — fund as a pair or not at all.
 
 ## 3. Chunk width 1024 (the ceiling bump) — **LANDED (f9a7127 + the kPrefillChunk flip), +7-8% pp measured both hosts**
 
