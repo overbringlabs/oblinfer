@@ -55,17 +55,16 @@ aware:   qwen4-mtp + qwen4-slice5-engine active on qwen4; nemotron_h active; qwe
 ```
 ## agent: nemotron-depth   since: 2026-12-07T~now
 landed:  B1 split-K decode `a9455ff` (32768 14.0->67.6, 8192 39.2->88.0, 1024 82.2->96.3 tok/s).
-         G0 `d5f14fa`: chunked==step delta is amplification (seed 1.6e-6, x10/attention layer); gate now
-         relrms+top-8+argmax, D-20261207-08. All five nemotron gates green.
-next:    B0 fabric probe (tools/nemotron_h/fabric_probe.cu|.sh) - author now, run when a window frees.
-         Then T0a/T0b bars (258048 on supra and turbo). C2/B2 not started.
-writing: tools/nemotron_h/fabric_probe.cu|.sh (new),
-         knowledge/lean-agent-flow/{IN_FLIGHT,PROGRESS,DECISIONS}.md, decisions/*, plans/*, lessons_learned/*
-released: native/tests/{kernels/test_nemotron_h_attn.cpp,model/test_nemotron_h_prefill.cpp},
-         native/src/arch/nemotron_h/model/decoder.cu, native/src/arch/nemotron_h/kernels/attn/* (all committed)
-gpu-window: none held (last window closed; VRAM idle).
-```
-
+         G0 `d5f14fa`: chunked==step delta is amplification (seed 1.6e-6, x10/attention layer).
+         B0 `7009a1f`: 32 KB staged round 10.9 us supra / 20.7 turbo -> EP is off the decode path,
+         span split stays, B7 cancelled. Report tools/nemotron_h/reports/20261207_fabric_probe.md.
+running: T0a on supra (four 258048 rows under flock /tmp/supra-gpu.lock) -> /tmp/t0a.log.
+         T0b setup on turbo: llama bin + GGUFs + HF snapshots -> /TANK/nh-data, build-nh building.
+next:    write plans/20261207_nemotron_h-depth-bars.md from the eight rows; then B2 tiled prefill attention.
+writing: tools/nemotron_h/fabric_probe.cu|.sh (committed 7009a1f),
+         knowledge/lean-agent-flow/{IN_FLIGHT,TODO,PROGRESS,DECISIONS}.md, plans/*, decisions/*, lessons_learned/*
+released: native/tests/*, native/src/arch/nemotron_h/model/decoder.cu, native/src/arch/nemotron_h/kernels/attn/*
+gpu-window: supra cards held by T0a under the flock; turbo cards idle (build only).
 ```
 ## agent: qwen38-ctx-step01   since: 2026-12-05T19:0xZ (resumed after interruption)
 writing: native/src/arch/qwen38/model/{placement.cpp,decoder.cu|.h,chunk.cu,mtp.cu,uploader.cpp,decode_graph.cu|.h}
