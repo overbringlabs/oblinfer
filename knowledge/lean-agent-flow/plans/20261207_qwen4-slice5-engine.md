@@ -176,6 +176,42 @@ post-slice).
 - **PR-5e acceptance**: `prefill_quality` PPL/KL + top-1 agreement band (88-92 % vs BF16 per
   R-20261206-01 §3.9); serve 262144 K8V8/K4V4 on turbo, then supra (operator go), PLE never in VRAM,
   tok/s at 250k vs the ≥100-120 bar.
+- **PR-5e folds (R-20261207-05, funded by D-20261207-11 — C1/C5)**: the qwen4_fast Gate B per-plane
+  budget is the ablation prior for the FP8-dense series — GR/HC per-row FP8 safe at 0.00%
+  (HumanEval-164 + GSM8K-200, same model); GDN/QSA projections safe at MXFP6; **shared expert is NOT
+  per-row-FP8 safe** (-1.5% GSM8K — keep BF16 or block-32 MXFP8, which *outscored* BF16); MoE
+  FP16-TC dequant beats the BF16-accumulate path on quality and speed; PLE key/value projections
+  stay exact BF16 (their FP8 attempt hid a K=256 tile OOB that parity gates passed — §3 lesson: the
+  quality battery runs per plane change, not at slice end). C5: use their `expert_profile_q4ep.bin`
+  ("Q4EP" = 40x256 u32 routing hits; top-75% experts = 98.76% of mass) to weight `plan_expert_split`
+  by hit mass in the PR-5e fit-clamp tune; regenerate on our trunk before trusting it.
+- **PR-5c-ii folds (C3/C4)**: size every new/retuned grid to wave multiples of the card's SM count
+  (supra 70, turbo 45 — query at init, their 1.00/2.00-wave discipline), gate hot kernels on
+  `cuobjdump --dump-resource-usage` STACK: 0 in the build scripts; QSA `select` early-out when
+  `n_complete <= budget`; head-major `[2][max_seq][dim]` QSA cache layout before the cache manager
+  hardens; TC-ify the indexer scorer (reads ~= 650 MB/token at 250k on turbo, C4) once PR-5f lands
+  the e2m3/e4m3 MMA helpers; dense attention below ~16K, QSA-sparse above (their measured crossover).
+- **PR-5d folds (C6)**: `df_vocab = 32768` + a 16k/32k/49k sweep gated on end-to-end tok/s (their
+  draft lmhead_topk16 = 43 us vs our full-248k gemv + HOST memcpy+argmax per draft, mtp.cu:440-443 —
+  fix device-side first); TC split-KV for the drafter's context attention (2.2->0.365 ms @2k on the
+  5090 — without it drafting dies at depth on our cards); commit+rollback on the aux stream hidden
+  behind draft+verify. Acceptance priors: K=8 avg_accept 3.2-7.2 by domain (edit/json >> prose).
+- **PR-5f (FUNDED D-20261207-11, agent qwen4fast-study)**: jmeans-MXFP6 exact-argmax lm_head —
+  port `kernels_tc.cuh §16` + `kernels_w15.cuh` (Apache-2.0, attribution kept) into NEW
+  `arch/qwen4/kernels/head/{lmhead_jmeans.h,cu,lmhead_ref.cpp}` + target `qwen4_head`:
+  (i) one-time `k_quantize_lmhead_bf16_to_mxfp6_bounds` (~397 MB side table + per-row
+  `||w_j||`, `||w_j-w_hat_j||`); (ii) per-token activation quant with exact
+  `||x||, ||x_hat||, ||x-x_hat||`; (iii) MXFP6 TC scan with online-tau Cauchy-Schwarz prune
+  (99.991% pruned, ~22 survivors avg, JM_MAX_SURV=32768 with an exact fallback — overflow must be
+  correct, not merely fast); (iv) exact-BF16 survivor re-score + merge -> argmax BIT-EXACT vs the
+  brute BF16 scan. Gates: `kernels_qwen4_lmhead` (host oracle + device 1/1 & 8/8 exact, B=1..8,
+  synthetic worst-case survivor stress), then the step-level ids anchor UNCHANGED (exactness = no
+  re-bank), then B=1 step-time row vs `gemv_bf16` 2.388 ms @turbo. Default OFF (`QWEN4_LM_JMEANS=1`
+  opt-in until the gate is green; flag stays per house rule). NOT touched: decoder.cu,
+  dense_ops — qwen4-mtp's live files; the call-site hook is the last increment after their release
+  (coordination sent to agent://3817469 + board). VRAM: ~400 MB side table fits the measured
+  2.4 GiB free on turbo (same class as the lm_head-FP8 copy qwen4-mtp verified fits); superseded
+  by an offline-dense-fp8 checkpoint if that path is ever funded (D-20261207-11 consequence 1).
 
 Deltas that block reuse (decoder.cu specifics): attention call sites (QSA kernels vs
 decode_attn/prefill_flash — the QSA kernels exist but the paged-KV cache plumbing + indexer cache are

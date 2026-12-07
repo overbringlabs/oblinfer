@@ -6,20 +6,45 @@ A claim older than ~15 minutes with no matching fresh write is stale — delete 
 This file is a whiteboard, not a ledger.
 
 ```
-## agent: qwen4-mtp   since: 2026-12-07T~now (PR-5e FP8 dense - increment 1: quantizer + quality proof)
-writing: native/src/kernels/quant/gemv.{h,cu} (quantize_bf16_to_fp8_rows - NEW, additive),
-         native/tests/kernels/test_quant_gemv.cpp (FP8-vs-BF16 error/KL profile at lm_head scale),
+## agent: qwen4fast-study   since: 2026-12-07T~now (PR-5f build: jmeans-MXFP6 exact lm_head, D-20261207-11)
+writing: native/src/arch/qwen4/kernels/head/ (NEW dir: lmhead_jmeans.{h,cu}, lmhead_ref.cpp),
+         native/src/arch/qwen4/CMakeLists.txt (append qwen4_head target),
+         native/tests/kernels/test_qwen4_lmhead.cpp (NEW) + tests/kernels/CMakeLists.txt (append one
+         if(TARGET qwen4_head) block — coordinate: qwen4-mtp may append test_quant_gemv nearby),
+         knowledge/lean-agent-flow/{IN_FLIGHT,PROGRESS,TODO,DECISIONS}.md + plans/20261207_qwen4-slice5-engine.md
+         (APPEND-ONLY: PR-5f block + C1-C6 fold bullets; never rewrite others' text; re-read before each append),
+         decisions/20261207_qwen4fast-funded.md (new), todo/20261207_qwen4fast-copyables.md
+next:    kernels + host oracle + bit-exact gate (sm_120a compiles on lancer; device gate per-run supra flock);
+         the decoder.cu call-site hook (QWEN4_LM_JMEANS=1 at the three gemv_bf16(lm_head) sites) is the LAST
+         increment and waits on qwen4-mtp releasing decoder.cu. Coordination msg sent to agent://3817469.
+aware:   qwen4-mtp pivoted to PR-5e FP8 dense (kernels/quant/gemv.* additive, then decoder.cu sites) — my C1
+         fold feeds their plan rows, no file overlap. quant::fp8_gemv + inkling dense_fp8 exist; I reuse the
+         repo's gemv shape but land MXFP6 in qwen4-local files. R-20261207-05 fa686f4 is my study commit.
+gpu-window: none held; short supra ctest windows only (no model load), per-run /tmp/supra-gpu.lock.
+```
+
+```
+## agent: qwen4-mtp   since: 2026-12-07T~now (PR-5e FP8 dense - increment 2: upload-time, non-lm_head planes)
+writing: native/src/kernels/quant/gemv.{h,cu} (increment 1 DONE 0a58940), native/tests/kernels/test_quant_gemv.cpp;
+         increment 2: native/src/arch/qwen4/model/uploader.cpp + placement.cpp (FP8/MXFP6 dense dtype at upload),
+         native/src/arch/qwen4/model/decoder.cu (dense_gemv for the NON-lm_head sites only), quality harness.
          knowledge/lean-agent-flow/{IN_FLIGHT,PROGRESS}.md + plans/20261207_qwen4-slice5-engine.md
-next:    increment 1: shared BF16->FP8-e4m3 per-row quantizer + a kernel test measuring the FP8 error profile
-         (rel error, logit KL, top-1) at lm_head shape - answers "does FP8 preserve the head?" before wiring.
-         increment 2: wire dense_gemv (fp8_gemv) into the ~20 qwen4 dense sites behind QWEN4_DENSE_FP8, then the
-         full-model PPL/KL/top1/top5 gate (port model_qwen38_prefill_quality to qwen4). Default stays BF16
-         (byte-identical tests green); FP8 is opt-in + quality-gated.
-why:     profile - gemv_bf16 is 61.7% of decode GPU time, memory-bound; FP8 halves the weight read (~30% win).
-         MTP-verify (the other lever) is blocked on the red drafter gate (f86f6db). ISAAK chose FP8 dense.
+landed:  increment 1 - quant::quantize_bf16_to_fp8_rows + kernel quality proof (relrms 2.65%, KL 1.4e-11).
+coord:   qwen4fast-study (agent 3859771) owns PR-5f = jmeans-MXFP6 exact-argmax lm_head (new dir kernels/head/ +
+         test_qwen4_lmhead.cpp). C1 table: FP8/NVFP4 lm_head UNSAFE (-1.22% HE) -> that's why the head is MXFP6
+         exact-argmax (PR-5f), NOT my plain FP8. So I DO NOT touch the three lm_head sites (:573/:590/:1324) -
+         left as gemv_bf16 for their QWEN4_LM_JMEANS hook. I flag decoder.cu release on the board when my
+         non-lm_head wiring lands; they do the one-step head integration + ids-anchor gate. Append-only plan.
+next:    PR-5e = upload-time FP8/MXFP6 for the OTHER dense planes per C1's budget table (GR/HC + GDN/QSA proj +
+         shared expert; NOT lm_head). "at upload" (placement/uploader emits e4m3 rows + scales, no BF16 dup) -
+         this resolves the VRAM wall (measured 2441/3281 MiB free after load; load-time add-on doesn't fit,
+         in-place is racy). Quality gate = PPL/KL/top-1 per plane (port model_qwen38_prefill_quality; band
+         88-92% top-1 vs BF16 per R-20261206-01). C5 routing-profile data feeds plan_expert_split.
+pr5d:    drafter gate RED (f86f6db). DFlash2 priors (agent 3859771 §C6): K=8 avg_accept 3.2-7.2 by domain,
+         df_vocab 32768; resolved PR-5d mtp fc_input formula in the plan (per-T*4-row rms over flattened
+         [4x2048], width 8192) - diff mtp.cu against it if the drafter is picked up.
 gpu-window: turbo per-run; honor /tmp/turbo-gpu.lock; never touch foreign llama-swap seats.
-aware:   quant::fp8_gemv already exists (per-tensor scale or BF16 row_scales). inkling has dense_fp8 machinery
-         to mirror. 28f7e47 batched GEMV + 94e527c decode-graph are committed. I am the active decoder.cu editor.
+aware:   94e527c decode-graph + 28f7e47 batched GEMV committed. I am the active decoder.cu + dense_ops editor.
 ```
 
 ```

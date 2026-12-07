@@ -1,7 +1,10 @@
 ---
 id: T-20261207-14
 date: 2026-12-07
-status: open
+status: closed
+resolved: ruled by D-20261207-11 the same day — C2 funded as PR-5f (plan block, agent
+  qwen4fast-study); C1+C5 folded into PR-5e rows, C3+C4 into PR-5c-ii rows, C6 into PR-5d rows.
+  The funding question is answered; the work lives in plans/20261207_qwen4-slice5-engine.md.
 areas: [qwen4, gpu, serving]
 question: Fund which qwen4_fast copyables — C1 per-plane FP8/MXFP dense budget, C2 jmeans-MXFP6 exact
   lm_head (proposed PR-5f), C3 wave-fit grids + STACK:0 audit, C4 TC QSA scorer + head-major KV,

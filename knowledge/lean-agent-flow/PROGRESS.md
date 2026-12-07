@@ -77,8 +77,9 @@ get here".
   split-KV draft-context attention (2.2->0.365 ms @2k — long-ctx spec's make-or-break), commit+rb hidden
   on aux stream. §3 lesson: their Gate A (0-diff) PASSED a silent OOB both arms shared — Gate B caught
   it; our ids anchor has the same blind spot, quality battery per quantization change, not slice end.
-  C10 graveyard (L2-pin regression, output-stationary MoE-down, NVFP4-bound lm_head, W4A4-vs-FP16-TC)
-  banked to skip experiments. Awaiting funding call: T-20261207-14.
+  banked to skip experiments. Funded the same day: **D-20261207-11 — C2 = PR-5f (building now,
+  agent qwen4fast-study); C1/C5->PR-5e, C3/C4->PR-5c-ii, C6->PR-5d folds in the plan;
+  T-20261207-14 closed.**
 - `qwen35moe` **chunk pipeline: PR-2b-2/3a landed (trunk split + feed events, measured NEUTRAL);
   the re-aimed real lever is PR-2b-4 — staged rounds with deferred consume** (agent
   qwen35moe-chunkpipe, P-20261207-03). Stream-level A-overlap cannot win (same-SM competition,
