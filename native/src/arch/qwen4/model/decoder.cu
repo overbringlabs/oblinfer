@@ -89,6 +89,15 @@ __global__ void silu_mul_kernel(float* __restrict__ gate_out, const float* __res
   }
 }
 
+// The shared-expert gate folded on the device (PR-5c-ii: removes the host scalar read, a capture blocker).
+// w = 1/(1+exp(-gs)) with a DOUBLE exp rounded to float - matching glibc's correctly-rounded std::exp(float)
+// bit-for-bit, so the fold does not perturb the result (the seq-hash proves it). moe_out_ += w*shared_out_.
+__global__ void shared_merge_kernel(float* __restrict__ moe_out, const float* __restrict__ shared_out,
+                                    const float* __restrict__ gate_scalar) {
+  const float w = 1.0f / (1.0f + (float)exp(-(double)gate_scalar[0]));
+  for (int i = threadIdx.x; i < HIDDEN; i += blockDim.x) moe_out[i] += w * shared_out[i];
+}
+
 }  // namespace
 
 namespace {
@@ -708,9 +717,8 @@ void Decoder::moe(int l) {
   check(dense::gemv_bf16(
             static_cast<const __nv_bfloat16*>(ptr(p + "shared_expert_gate.weight")), h2_, gate_scalar_,
             1, HIDDEN, nullptr), "shared gate scalar");
-  float gs = 0.0f;
-  check(cudaMemcpy(&gs, gate_scalar_, 4, cudaMemcpyDeviceToHost), "shared gate read");
-  const float w = 1.0f / (1.0f + std::exp(-gs));
+  // The gate scalar stays on the device (PR-5c-ii): shared_merge_kernel below folds the sigmoid in, so there
+  // is no host read to stall the step or block graph capture.
 
   if (hop) {
     if (dump_moe) dump_bin("l0_moe_home.bin", moe_out_, HIDDEN * 4);
@@ -724,7 +732,8 @@ void Decoder::moe(int l) {
     dump_bin("l0_moe_merged.bin", moe_out_, HIDDEN * 4);
   }
 
-  check(xattn::axpy(moe_out_, shared_out_, w, HIDDEN, nullptr), "shared merge");
+  shared_merge_kernel<<<1, 256>>>(moe_out_, shared_out_, gate_scalar_);
+  check(cudaGetLastError(), "shared merge");
 }
 
 void Decoder::dump_bin(const char* file, const void* buf, std::size_t bytes) {

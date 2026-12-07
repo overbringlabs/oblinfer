@@ -22,7 +22,7 @@ get here".
   prefill; then C1/C2/C3 -> B4/B5/C4. Spec stays **-12%** until verify is batched (N8 blocked on N2).
   AWAITING: the numeric "far surpass" bar + funding call; Q1 (reuse qwen38's NVFP4 prefill GEMM or
   build from inkling's) gates only C1/C2.
-- `qwen4` **PR-5c-ii speed: +20.4% tg so far, all bit-identical; capture (Phase B) needs a numerics call**
+- `qwen4` **PR-5c-ii speed: +20.4% tg so far, all bit-identical; capture (Phase B) unblocked, mechanical**
   (agent qwen4-mtp, 2026-12-07). Three verified increments on turbo @65536 (`QWEN4_TG` bench, FNV-1a seq-hash
   over the greedy sequence, baseline `edca0a09…` unchanged by every step): (1) MoE-hop choreography - shared-
   expert projections before the `s1_` join, fold order preserved, 49.4→51.0; (2) device argmax - greedy index
@@ -31,11 +31,13 @@ get here".
   within-layer `ev_y_` wait), no host stalls, 56.0→59.5, race-free across 10×150-step runs. Cumulative
   49.4→59.5 tok/s. The eager path is **launch-bound** (~17 ms/token for a 46 GB model = launch overhead), so
   the real win is the capture (Phase B: enqueue_graph + child-graph splice for the cross-device hop + position
-  patching - qwen4's QSA kernels take the args struct by value, so pos/n_kv/tail_start are patchable). But the
-  capture needs the shared-gate sigmoid on DEVICE (the host `std::exp` scalar read is a capture blocker) - a
-  ~1-ULP numerics change vs the validated eager path, so the graph can't be hash-identical to eager; it needs
-  HF re-validation (arguably closer to HF, which uses the device sigmoid). That's a decision, not a mechanical
-  step. Reconciled trunk status lives on branch `qwen4-on-lancer`; main is the squash + these increments.
+  patching - qwen4's QSA kernels take the args struct by value, so pos/n_kv/tail_start are patchable). The
+  last host-sync blocker, the shared-gate scalar read, is now folded into a device `shared_merge_kernel` whose
+  sigmoid uses a DOUBLE exp rounded to float - verified bit-identical to the host `std::exp(float)` (200-step
+  seq-hash `edca0a09…` unchanged across 3 runs), so the graph can stay hash-identical to eager. Remaining
+  Phase B is mechanical-but-large: device token (embedding_row_dev), the logits/argmax as graph memcpy nodes,
+  and the child-graph splice for the cross-device hop. Reconciled trunk status lives on branch
+  `qwen4-on-lancer`; main is the squash + these increments.
 - `qwen35moe` **chunk pipeline: PR-0b/0c CLOSED — ring bug fixed, work proven balanced; PR-2b is
   the decision** (agent qwen35moe-chunkpipe, P-20261207-03). Ring: shared arrived counter split
   (f9b1eb8), deadlock+flip class gone (20/20 hunt clean), qwen4 copy fixed too (b0a5412,
