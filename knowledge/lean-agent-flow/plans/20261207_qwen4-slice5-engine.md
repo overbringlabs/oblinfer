@@ -216,6 +216,17 @@ post-slice).
    lever is making the table FIT in 15 GB RAM (quantize n-gram FP8->FP4 ~9.5 GB, quality-gated) - not bandwidth.
    prewarm auto-skips on supra (avail < table+8GiB guard) - that guard is arguably wrong for a machine whose ONLY
    copy is the table; forcing it warms ~13/19 GB and helps (19->41).
+   **CORRECTED (Isaak): the "turbo better / supra gather-bound" conclusion above was WRONG - cold-page-cache
+   noise.** Clean 5-rep supra run warms 25->42->33->45->**71.67** tok/s; warm supra (71.67) > turbo (59.5), as
+   the hardware demands (Gen5 x8/x8 2x5070Ti ≈ a 5090 aggregate vs turbo's Gen4 x4-bottlenecked 2x5060Ti). The
+   PLE gather is NOT the bottleneck (n-gram touched too rarely); the per-rep variance is page-cache/clock
+   warmup. supra is the better host. FP4 n-gram quantization is DROPPED (Isaak: nobody ships 4-bit PLE, quality
+   is measurably worse; the future is FULL 16-bit n-gram on turbo's RAM when it's not full of Chrome).
+   THE REAL REASON qwen4 sits at ~60-72 (not llama.cpp's 131-206 on the same supra): **my engine has NO
+   speculative decoding wired.** The MTP drafter exists (mtp.cu) but its acceptance gate is RED and it is not in
+   the serving loop - every token is a full serial forward. llama.cpp gets 131-206 WITH MTP. The multi-hundreds
+   lever is speculative decoding (fix the red drafter -> batched verify -> wire into serving), NOT dense
+   micro-quant. Re-orient to studying inkling's supra spec/EP + llama.cpp MTP (the Frankenstein recipe).
 - **Anchor engine decision (2026-12-07)**: llama.cpp is OUT as the qwen4 anchor source - it has no
   safetensors loader (GGUF only), and the GGUF repos on the hosts are LFS pointers / UD-Q4_K_XL
   lossy requants, not the RadixArk codes. BASALT is the anchor: `convert.py --checkpoint` keeps the
