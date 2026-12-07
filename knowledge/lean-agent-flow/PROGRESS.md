@@ -230,6 +230,20 @@ get here".
 
 ## Last completed
 
+- 2026-12-07: `qwen35moe` **PR-1' landed — grouped QMMA tile learns the FP8 e4m3+row-scale dialect,
+  +55% pp @105k on turbo, parity gate green for the first time** (agent qwen35moe-fp8tiles, 06d9167,
+  P-20261207-02). `expert_kernel` gains the FP8W arm (`kTypeFp8` staging verbatim + QMMA + the BF16 row
+  scale folded into the store via `MoeRows::row_scale`; `DenseRows` default 1.0f keeps the dense arm
+  bitwise); `tp_chunk_moe`'s fp8 branch defaults to `prefill_moe_apply(gemm=Fp8Mma)` — the SIMT
+  sub-block fallback (768 launches/block, row-scale gate FAIL 4.7e-01) stays behind
+  QWEN35MOE_CHUNK_FP8SIMT=1. Turbo one-binary A/B: pp 1,871 -> 2,897 @105k, 2,133 -> 3,545 @32k,
+  1,489 -> 2,082 @258k; moe interval 170 -> 27 ms (SKIP_MOE floor 1.5 — the tile hits the nvfp4
+  tile's byte-rate class); rows gate 7.9e-02 PASS; bench parity RC=0 (first ever on this checkpoint);
+  serve coherent 391 at 262144 with spec; gemv_group/quant_gemv/moe/shared_expert oracles ALL PASS.
+  The A/B itself taught L-20261204-06 rule 6: the first "equal wall" pair was a stale bench binary
+  (both columns SIMT) — relink every artifact in a gate. Supra's tile row pending behind the owner's
+  Qwen4 seat (projection ~4,400-5,000 @105k vs llama's 4,645 — inference until measured).
+
 - 2026-12-07: `qwen35moe` **P-20261207-02 PR-0 landed — the pp-at-depth anatomy KILLS the GDN lever
   and funds two better ones** (agent qwen35moe-pp-anatomy, R-20261207-01). Startup config line prints
   the arm truth (chunk 512, dense fp8-QMMA, experts nvfp4, attn flash+mma-v2 with 51 MiB/side f16

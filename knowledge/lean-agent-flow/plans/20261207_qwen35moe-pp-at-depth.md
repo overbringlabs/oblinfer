@@ -58,21 +58,20 @@ for nvidia: -27% vs their plain) is NOT operand math in the two big stages. It i
 > prize to win in a stage that costs 5 ms. Kept for the audit trail; the levers that survived
 > attribution are PR-1' and PR-2' below.
 
-## 2'. PR-1' — FP8 grouped expert tiles (the funded lever, 104 ms = 40% of the block)
+## 2'. PR-1' — FP8 grouped expert tiles — **LANDED 2026-12-07 (06d9167), +55% pp @105k**
 
-`tp_chunk_moe`'s `experts_fp8` branch (decoder.cu:6270-6313) runs the verify-width SIMT kernels in
-8-row sub-blocks: expert weights stream ~32x per chunk. Port the plan-driven grouped form the NVFP4
-layers use (`prefill_moe_apply` / `expert_kernel<16>`, 24 ms for 32 layers) to the e4m3+row-scale
-dialect — QMMA e4m3 tiles or qwengine's bf16-HMMA recipe (`moe_prefill.cu`, Apache-2.0 attribution).
-Gates: FP64 oracle for the tile (the batch fp8 branch's arithmetic is the ref), bench pp @32k/105k/258k
-x3 both hosts, ids anchors bitwise (the stage is new-form-only; the nvidia export never enters it).
-Expected: turbo block 273 -> ~185 ms (+45% pp), supra 3,431 -> ~5,000 @105k.
+> The grouped QMMA tile learned the e4m3+row-scale dialect (MoeRows::row_scale folded into the store,
+> DenseRows default 1.0 keeps the dense arm bitwise) and replaced the SIMT sub-block fallback as the
+> megatron chunk default. Turbo: pp 1,871 -> 2,897 @105k, 2,133 -> 3,545 @32k, 1,489 -> 2,082 @258k;
+> rows gate 4.7e-01 -> 7.9e-02 PASS; parity gate RC=0 first time; serve coherent. QWEN35MOE_CHUNK_FP8SIMT=1
+> pins the old arm. Supra's measured tile row is pending behind the owner seat (projection: ~4,400-5,000
+> against llama's 4,645). R-20261207-01 §2 has the numbers and the stale-binary A/B lesson.
 
-## 2''. PR-2' — staged bf16 exchange (52 ms = 20%)
+## 2''. PR-2' — staged bf16 exchange — **reframed by PR-1'; measure supra first**
 
-`post_sum_bf16` (collective.cu:814-822) is the one round form without the staged path; its 652 us
-average is peer spin, not wire (PCIe5 x8 moves the payload in ~60 us). Port `stage_produce`/
-`stage_copy_in`/`sum_staged_kernel` to the bf16 form. Same gates; expected 25-40 ms/block back.
+With the tile default the expert interval collapses toward the nvfp4 tile's rate; what remains of the
+exchange spin is inter-card BALANCE (the spin is the peer's compute), not wire time. Re-measure the
+stage split on the supra tile row before funding the staged-bf16 port.
 
 ## 3. PR-2 — attention arm at depth — **answered by PR-0 for 105k; open at 262144**
 

@@ -55,6 +55,12 @@ already at their own.
 5. **Check the roofline before proposing a math change.** 73% of DRAM peak leaves ≤27% on the table for
    *any* instruction-mix lever. That single number bounds the whole family, and it came from the ablation
    plus a byte count, not from a kernel read.
+6. **An A/B is only as fresh as every artifact it runs.** 2026-12-07, PR-1' (R-20261207-01 §2): the first
+   "equal wall time" pair was produced because the bench binary had not been relinked with the new arm —
+   both columns silently ran the old form, and the honest conclusion drawn from it ("the lever is a
+   concurrency artifact, no win") was wrong until the default-vs-pin rows ran on the rebuilt binary
+   (+55% pp). Relink the library, the server AND the bench before any gate; one grep on the build log is
+   cheaper than one misfiled verdict.
 
 ## What the ablation bought that static analysis missed
 

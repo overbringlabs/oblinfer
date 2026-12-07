@@ -6,6 +6,8 @@ A claim older than ~15 minutes with no matching fresh write is stale — delete 
 This file is a whiteboard, not a ledger.
 
 
+
+
 ```
 ## agent: qwen38-ctx-step01   since: 2026-12-05T19:0xZ (resumed after interruption)
 writing: native/src/arch/qwen38/model/{placement.cpp,decoder.cu|.h,chunk.cu,mtp.cu,uploader.cpp,decode_graph.cu|.h}

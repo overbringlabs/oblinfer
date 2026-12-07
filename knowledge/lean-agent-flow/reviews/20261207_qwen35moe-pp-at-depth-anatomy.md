@@ -35,34 +35,47 @@ when it does — the ladder's `enough` gate is the one open arm question at full
 | **1.8%** | **4.6** | `gdn_wy_kernel` | the GDN chunked WY solve |
 | 5% | ~12 | router/conv/silu/row-scale/axpy/dequant | glue |
 
-## 2. Verdicts
+## 2. Verdicts — settled by the clean A/B (2026-12-07)
 
-- **KILL (P-20261207-02 PR-1 as scoped): GDN occupancy slicing.** The WY kernel is 1.8% of the block.
-  llama.cpp's adaptive V-slicing cannot be worth more than ~3 ms/block here. The "1.83-wave tail"
-  thesis measured dead before any code was written — the stage it targeted is nearly free. This is
-  L-20261204-06 again: ablate before extrapolating from the competitor's schedule.
-- **FUND PR-1': FP8 grouped expert tiles (the 104 ms).** Root cause is structural, in-code:
-  `tp_chunk_moe`'s `experts_fp8` branch (decoder.cu:6270-6313) runs the verify-width SIMT kernels in
-  8-row sub-blocks — each sub-block streams its ~60 unique experts' bytes again, so expert weights
-  cross DRAM ~32x per chunk (≈23 GiB/card/block against the grouped tile's ~1.2). The fix is the
-  same plan-driven grouped form the NVFP4 layers already use (`prefill_moe_apply`, 24 ms for 4x the
-  layers at half the bytes), extended to the e4m3+row-scale dialect — QMMA e4m3 tiles (the dense
-  stage proves the tile at ~700 GB/s class) or qwengine's bf16-HMMA recipe (`moe_prefill.cu`,
-  Apache-2.0, "Adapted from ingine"). Expected: 104 → ~15 ms → block 273 → ~185 on turbo (+~45% pp),
-  supra ~175 → ~120 (pp 3,431 → ~5,000, past llama's 4,645).
-- **FUND PR-2': staged bf16 exchange (the 52 ms).** `post_sum_bf16` (collective.cu:814-822) is the
-  only round form without the staged path (`stage_produce` + `stage_copy_in` + `sum_staged_kernel`
-  exist for the f32 form). The 652 us average is peer-wait, not wire: PCIe5 x8 moves the 2 MB round
-  in ~60 us. Port the staging to the bf16 form; expected ~25-40 ms/block back.
-- **HOLD: flash v2's 46 ms** — it is tensor-core and depth-shaped; compare against llama's fattn
-  share only after PR-1' lands (it changes the overlap balance).
-- The nvidia-export byte-identity argument: PR-1'/2' touch arms the nvidia export never enters
-  (`experts_fp8 == false`, bf16 rounds exist only for the row-scaled planes' partial widths — verify
-  per PR before shipping; the ids gates stay the ref).
+The kernel table above is a true cost statement for the SIMT arm — and the first "equal wall" A/B
+(274.14 against 274.37) was worthless for a different reason: the bench binary in that run had never
+been relinked with the tile arm, so BOTH columns silently ran SIMT. The clean pair, one binary,
+default against the pin:
 
-## 3. What the gap actually was
+| arm | @105k ms/block | pp @105k | pp @32k | pp @258k | rows gate @4096 (bound 3e-1) | parity gate |
+|---|---:|---:|---:|---:|---|---|
+| SIMT sub-blocks (pre-PR default) | 274.4 | 1,871 | 2,133 | 1,489 | row 63 = 4.7e-01 **FAIL** | RC=1 |
+| grouped QMMA tile (PR-1') | 176.8 | **2,897** | **3,545** | **2,082** | row 63 = 7.9e-02 **PASS** | **RC=0** |
 
-llama.cpp @105k: 110 ms/block-equivalent (pp 4,645, ub 512, TP2). Ours: 273 (turbo) / ~175 (supra).
-The deficit was never the schedules we copied from them (GDN WY, flash MMA — both shipped and both
-cheap). It is the two arms the unsloth dialect ADDED to the chunk path: the FP8 expert SIMT fallback
-and the bf16 spin rounds. Fixing them is worth more than every lever in the original plan combined.
++55% pp @105k, +66% @32k, +40% @258k on turbo's cards, and the first time the unsloth arm passes the
+strict chunk-vs-token parity gate. The `[tp-chunk]` moe interval confirms the mechanism honestly:
+**170 ms SIMT -> 27 ms tile** (SKIP_MOE floor 1.5), and the tile's byte rate lands where the nvfp4
+grouped tile's does (fp8 layers carry 2x the bytes of nvfp4's, 8 layers against 32 — 27 ms is the
+same GB/s class). The nsys kernel totals were right; the stale-binary A/B was the only lie. Two
+lessons banked (L-20261204-06 rule 6): relink EVERY artifact in a gate, and the SIMT fallback written
+during the compatibility work was never gated at the strict bound it now fails.
+
+Corrected lever list:
+
+- **PR-1' LANDED — the grouped QMMA tile is the default** (`QWEN35MOE_CHUNK_FP8SIMT=1` pins the old
+  arm). Serve coherent (391) at 262144 with spec. The nvidia export never enters this branch
+  (`experts_fp8 == false`).
+- **supra projection:** the earlier 3,431 pp @105k was the SIMT arm; the tile should land ~4,400-5,000
+  against llama's 4,645. The supra anatomy row (ssh-supra-15) will measure it when the owner seat
+  drains — it runs the pre-PR binary; a re-run on the tile binary is the follow-up row.
+- **KILLED (stands): GDN occupancy slicing** — 1.8% of the block.
+- **PR-2' (staged bf16 exchange) re-evaluated:** with the tile default the moe interval shrinks toward
+  the nvfp4 tile's ~72 ms; the exchange spin's share of what remains is a balance question, not a
+  wire question. Measure on the supra row before funding.
+
+## 3. What the gap actually is (post-correction)
+
+llama.cpp @105k: ~110 ms/block-equivalent on supra's cards (pp 4,645, ub 512, TP2). Ours on turbo's
+45-SM cards: 274 with the SIMT arm, 177 with the tile. On supra's 70-SM cards the tile projects
+~115-125 ms/block — at or past llama's rate. The remaining kernel mix under the tile (flash v2 46,
+nvfp4+fp8 grouped tiles ~85, dense QMMA 20, gdn 5, glue) is a per-card balance question against the
+exchange rounds, not a missing-form question. The earlier "fixing the two unsloth arms is worth more
+than the plan" claim was right about the direction and wrong about the magnitude's source — the SIMT
+arm's cost was real (the stale-binary A/B hid it), and the GDN half of the claim was dead from the
+start. Supra's measured tile row is the next fact; until it lands, treat the supra projection as
+inference.
