@@ -278,3 +278,12 @@ if(TARGET qwen4_ple)
   oblinfer_add_test(NAME kernels_qwen4_ple SOURCES test_qwen4_ple.cpp
                   LIBS qwen4_ple qwen4_ple_store CUDA::cudart ORACLE TIMEOUT 300)
 endif()
+
+# Qwen4-35B-A3B PR-5f (D-20261207-11) jmeans-MXFP6 exact-argmax lm_head: ids bit-exact vs the
+# dense::gemv_bf16+argmax reference (host transcription AND device path) at B=1/2/8, deterministic,
+# tie->smaller-id, device build mirror byte-identical, bound audit <= 1.0 on every row. Off sm_120
+# only the host halves run. QWEN4_LMHEAD_FULL=1 adds the 248,320-row production timing.
+if(TARGET qwen4_head)
+  oblinfer_add_test(NAME kernels_qwen4_lmhead SOURCES test_qwen4_lmhead.cpp
+                  LIBS qwen4_head oblinfer_kernels_dense_ops CUDA::cudart ORACLE TIMEOUT 600)
+endif()

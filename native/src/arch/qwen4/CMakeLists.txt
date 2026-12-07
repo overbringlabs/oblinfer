@@ -94,6 +94,15 @@ target_link_libraries(qwen4_decoder PUBLIC qwen4_qsa qwen4_gr qwen4_ple qwen4_pl
                       oblinfer_kernels_dense_ops oblinfer_kernels_quant oblinfer_core
                       PRIVATE qwen4_data CUDA::cudart)
 
+# Slice 5 PR-5f (D-20261207-11): the jmeans-MXFP6 exact-argmax lm_head - side-table build, fused
+# Cauchy-Schwarz scan on the native sm_120a block-scaled mma, exact survivor verify in the
+# dense::gemv_bf16 order. Ported from chenwainuo/qwen4_fast (Apache-2.0); the host mirrors live in
+# lmhead_ref.cpp; the kernels_qwen4_lmhead test links it.
+add_library(qwen4_head OBJECT kernels/head/lmhead_jmeans.cu kernels/head/lmhead_ref.cpp)
+oblinfer_cuda_target(qwen4_head)
+target_include_directories(qwen4_head PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(qwen4_head PRIVATE qwen4_data CUDA::cudart)
+
 # Slice 5 PR-5d (T-20261205-01): the MTP drafter. The layer body is the trunk's full_layer + moe with the mtp
 # name prefix and a single-slot cache; the packed BF16 routed experts reuse qwen35moe's bf16_moe_apply
 # (qwen35moe_mtp_kernels), the rope/split/axpy its attn/moe TUs - the same cross-pack link the decoder uses.

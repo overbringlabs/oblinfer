@@ -1,0 +1,569 @@
+// PR-5f jmeans-MXFP6 exact-argmax lm_head. Ported from chenwainuo/qwen4_fast (Apache-2.0);
+// see lmhead_jmeans.h for the scheme, the adaptations, and the exactness contract.
+// The MMA fragment wiring (planar lo4/hi2 interleave, register order, scale lanes) is transcribed
+// verbatim from csrc/kernels_w15.cuh + csrc/kernels_tc.cuh §16 and validated independently against
+// the FP64/dequant host oracle in test_qwen4_lmhead.cpp - do not "tidy" it.
+#include "arch/qwen4/kernels/head/lmhead_jmeans.h"
+
+#include "arch/qwen4/model/model_data.h"
+
+#include <cuda_fp8.h>
+
+namespace oblinfer::arch::qwen4::kernels {
+
+__constant__ const int c_jm_common_ids[kJmSeedCount] = {11,  13,  198, 220, 262, 279, 315, 323,
+                                                        369, 374, 389, 25,  284, 304, 311, 90};
+
+namespace {
+
+constexpr int kH = HIDDEN;  // 2048; the chunk-64 layout bakes it
+static_assert(kH == 2048, "the MXFP6 interleaved layout is defined for HIDDEN = 2048");
+
+// --- helpers (qwen4_fast kernels_gemm.cuh / kernels_w15.cuh, verbatim) -------------------------
+
+__device__ __forceinline__ float ue8m0_to_f32(uint8_t e) {
+  return __uint_as_float(static_cast<uint32_t>(e) << 23);
+}
+
+__device__ __forceinline__ float warp_reduce_sum(float v) {
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffffu, v, off);
+  return v;
+}
+
+// Order-preserving float <-> int32 for lock-free atomicMax on signed floats.
+__device__ __forceinline__ int float_to_ordered_int(float f) {
+  const int i = __float_as_int(f);
+  return (i >= 0) ? i : (i ^ 0x7FFFFFFF);
+}
+__device__ __forceinline__ float ordered_int_to_float(int i) {
+  return __int_as_float((i >= 0) ? i : (i ^ 0x7FFFFFFF));
+}
+
+// Exact OCP MXFP6 e2m3 (sign:1, exp:2 bias=1, mant:3, range [-7.5, +7.5]).
+__device__ __forceinline__ uint8_t f32_to_e2m3(float x) {
+  const uint8_t sgn = (x < 0.0f) ? 0x20u : 0x00u;
+  const float a = fabsf(x);
+  int mag;
+  if (a >= 7.5f)      mag = 31;
+  else if (a >= 4.0f) mag = min(31, 24 + __float2int_rn((a - 4.0f) * 2.0f));
+  else if (a >= 2.0f) mag = 16 + __float2int_rn((a - 2.0f) * 4.0f);
+  else if (a >= 1.0f) mag = 8 + __float2int_rn((a - 1.0f) * 8.0f);
+  else                mag = __float2int_rn(a * 8.0f);
+  return static_cast<uint8_t>(sgn | (mag & 0x1F));
+}
+
+__device__ __forceinline__ float e2m3_to_f32(uint8_t q6) {
+  const int mag = q6 & 0x1F;
+  const int e = mag >> 3;
+  const int m = mag & 7;
+  const float v = (e == 0) ? (m * 0.125f) : ((8 + m) * (0.0625f * float(1 << e)));
+  return (q6 & 0x20u) ? -v : v;
+}
+
+__device__ __forceinline__ float fp8_e4m3_to_f32(uint8_t q8) {
+  return __half2float(__half(__nv_cvt_fp8_to_halfraw(q8, __NV_E4M3)));
+}
+
+// SWAR unpack 4 packed e2m3 codes from lo16 (4 low nibbles) + hi8 (4 high 2-bit pairs) -> 4 bytes [5:0].
+__device__ __forceinline__ uint32_t unpack4_e2m3(uint32_t lo16, uint32_t hi8) {
+  const uint32_t a = (lo16 & 0x000Fu) | ((lo16 & 0x00F0u) << 4) | ((lo16 & 0x0F00u) << 8) |
+                     ((lo16 & 0xF000u) << 12);
+  const uint32_t b = ((hi8 & 0x03u) << 4) | ((hi8 & 0x0Cu) << 10) | ((hi8 & 0x30u) << 16) |
+                     ((hi8 & 0xC0u) << 22);
+  return a | b;
+}
+
+// Native Blackwell sm_120a block-scaled MXFP6 (e2m3) x MXFP8 (e4m3) tensor core.
+__device__ __forceinline__ void mma_m16n8k32_mxfp6_e2m3_e4m3(float& d0, float& d1, float& d2,
+                                                             float& d3, uint32_t a0, uint32_t a1,
+                                                             uint32_t a2, uint32_t a3, uint32_t b0,
+                                                             uint32_t b1, uint32_t sfa, uint32_t sfb) {
+  asm volatile(
+      "mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e2m3.e4m3.f32."
+      "ue8m0 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3}, %10, {0, 0}, %11, {0, 0};\n"
+      : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(sfa), "r"(sfb));
+}
+
+// --- 1. one-time build: MXFP6 planar table + exact Cauchy-Schwarz bounds -----------------------
+// Grid: (rows), Block: (128 = 4 warps x 16 block-32s). Ported from k_quantize_lmhead_bf16_to_mxfp6_bounds.
+__global__ __launch_bounds__(128) void k_mxfp6_quant_bounds(
+    const __nv_bfloat16* __restrict__ W, uint8_t* __restrict__ W_lo4, uint8_t* __restrict__ W_hi2,
+    uint8_t* __restrict__ W_sc, float* __restrict__ out_w_norm, float* __restrict__ out_fp6_eps, int rows) {
+  const int r = blockIdx.x;
+  if (r >= rows) return;
+  const int tid = threadIdx.x;
+  const int wid = tid >> 5;
+  const int lane = tid & 31;
+
+  __shared__ uint8_t s_q[kH];  // 2 KB linear e2m3 [5:0]
+  float w2 = 0.0f, e2 = 0.0f;
+
+  for (int it = 0; it < 16; ++it) {
+    const int blk = wid * 16 + it;  // 0..63
+    const int k = blk * 32 + lane;
+    const float v = __bfloat162float(W[static_cast<size_t>(r) * kH + k]);
+    w2 = fmaf(v, v, w2);
+
+    float amax = fabsf(v);
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+    const float ratio = fmaxf(amax * (1.0f / 7.5f), 1e-30f);
+    const int e_i = max(1, min(253, int((__float_as_uint(ratio) + 0x007FFFFFu) >> 23)));
+    const float sc = ue8m0_to_f32(static_cast<uint8_t>(e_i));
+    const float inv_sc = ue8m0_to_f32(static_cast<uint8_t>(254 - e_i));
+    const uint8_t q6 = f32_to_e2m3(v * inv_sc);
+    s_q[k] = q6;
+    if (lane == 0) W_sc[static_cast<size_t>(r) * 64 + blk] = static_cast<uint8_t>(e_i);
+
+    const float df = v - e2m3_to_f32(q6) * sc;
+    e2 = fmaf(df, df, e2);
+  }
+
+  w2 = warp_reduce_sum(w2);
+  e2 = warp_reduce_sum(e2);
+  __shared__ float sw[4], se[4];
+  if (lane == 0) {
+    sw[wid] = w2;
+    se[wid] = e2;
+  }
+  __syncthreads();
+  if (tid == 0) {
+    out_w_norm[r] = sqrtf(sw[0] + sw[1] + sw[2] + sw[3]);
+    out_fp6_eps[r] = sqrtf(se[0] + se[1] + se[2] + se[3]);
+  }
+
+  // Repack 32 chunks of 64 elems, one (c64, t4) pair per thread: uint2 {lo nibbles 0..3, 4..7} +
+  // uint32 {high 2-bit pairs}, exactly the layout k_tc_lmhead_jmeans_mxfp6 reads.
+  const int c64 = tid >> 2;
+  const int t4 = tid & 3;
+  const uint8_t* p0 = &s_q[c64 * 64 + t4 * 8];
+  const uint8_t* p1 = &s_q[c64 * 64 + 32 + t4 * 8];
+  uint32_t lo0 = 0, lo1 = 0, hi = 0;
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    const uint32_t a = p0[i], b = p1[i];
+    lo0 |= (a & 0xFu) << (i * 4);
+    lo1 |= (b & 0xFu) << (i * 4);
+    hi |= ((a >> 4) & 0x3u) << (i * 2);
+    hi |= ((b >> 4) & 0x3u) << (16 + i * 2);
+  }
+  reinterpret_cast<uint2*>(W_lo4 + static_cast<size_t>(r) * 1024)[tid] = make_uint2(lo0, lo1);
+  reinterpret_cast<uint32_t*>(W_hi2 + static_cast<size_t>(r) * 512)[tid] = hi;
+}
+
+// --- 2. per-step: FP32 activation -> MXFP8 + exact norms + reference-order seed tau -------------
+// Grid: (B), Block: (256 = 8 warps). Ported from k_jm_quant_and_preseed_bf16; X is fp32 here and the
+// seed dots run in the dense::gemv_bf16 order so tau_arr/seed values are bit-identical logits.
+__global__ __launch_bounds__(256) void k_jm_quant_preseed(
+    const float* __restrict__ X, const __nv_bfloat16* __restrict__ W, const int* __restrict__ seed_ids,
+    uint8_t* __restrict__ X_fp8, uint8_t* __restrict__ X_sc, float* __restrict__ x_hat_norm,
+    float* __restrict__ x_err_norm, int* __restrict__ tau_ord, float* __restrict__ seed_tau,
+    int64_t* __restrict__ seed_id, int* __restrict__ surv_cnt, int rows, int B) {
+  const int b = blockIdx.x;
+  const int tid = threadIdx.x;
+  const int wid = tid >> 5;
+  const int lane = tid & 31;
+
+  float h2 = 0.0f, e2 = 0.0f;
+#pragma unroll
+  for (int it = 0; it < 8; ++it) {
+    const int blk = wid * 8 + it;
+    const int k = blk * 32 + lane;
+    const float v = X[static_cast<size_t>(b) * kH + k];
+    float amax = fabsf(v);
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+    const float ratio = fmaxf(amax * (1.0f / 448.0f), 1e-30f);
+    const int e_i = max(1, min(253, int((__float_as_uint(ratio) + 0x007FFFFFu) >> 23)));
+    const float sc = ue8m0_to_f32(static_cast<uint8_t>(e_i));
+    const float inv_sc = ue8m0_to_f32(static_cast<uint8_t>(254 - e_i));
+    const uint8_t q8 =
+        static_cast<uint8_t>(__nv_cvt_float_to_fp8(v * inv_sc, __NV_SATFINITE, __NV_E4M3));
+    X_fp8[static_cast<size_t>(b) * kH + k] = q8;
+    if (lane == 0) X_sc[static_cast<size_t>(b) * 64 + blk] = static_cast<uint8_t>(e_i);
+    const float xh = fp8_e4m3_to_f32(q8) * sc;
+    const float df = v - xh;
+    h2 = fmaf(xh, xh, h2);
+    e2 = fmaf(df, df, e2);
+  }
+  h2 = warp_reduce_sum(h2);
+  e2 = warp_reduce_sum(e2);
+  __shared__ float sh[8], se[8];
+  if (lane == 0) {
+    sh[wid] = h2;
+    se[wid] = e2;
+  }
+  if (tid == 0) surv_cnt[b] = 0;
+
+  // 16 seed candidates, two per warp, exact dots in the gemv_bf16 order; ties -> smaller id.
+  const float* x_row = X + static_cast<size_t>(b) * kH;
+  float bv = -1e30f;
+  int bi = 0;
+#pragma unroll
+  for (int p = 0; p < 2; ++p) {
+    const int c = wid * 2 + p;
+    int cand;
+    if (seed_ids != nullptr) {
+      cand = seed_ids[b * kJmSeedCount + c];
+      if (cand < 0 || cand >= rows) cand = c_jm_common_ids[c];
+    } else {
+      cand = c_jm_common_ids[c];
+    }
+    if (cand < 0 || cand >= rows) cand = 0;  // rows < id: the seed is inert, tau stays valid
+    const __nv_bfloat16* wrow = W + static_cast<size_t>(cand) * kH;
+    float acc = 0.0f;
+    for (int cv = lane; cv < kH; cv += 32) acc += __bfloat162float(wrow[cv]) * x_row[cv];
+    const float s = warp_reduce_sum(acc);
+    if (lane == 0 && (s > bv || (s == bv && cand < bi))) {
+      bv = s;
+      bi = cand;
+    }
+  }
+  __shared__ float sv[8];
+  __shared__ int si[8];
+  if (lane == 0) {
+    sv[wid] = bv;
+    si[wid] = bi;
+  }
+  __syncthreads();
+  if (tid == 0) {
+    float fv = sv[0];
+    int fi = si[0];
+#pragma unroll
+    for (int w = 1; w < 8; ++w)
+      if (sv[w] > fv || (sv[w] == fv && si[w] < fi)) {
+        fv = sv[w];
+        fi = si[w];
+      }
+    x_hat_norm[b] = sqrtf(sh[0] + sh[1] + sh[2] + sh[3] + sh[4] + sh[5] + sh[6] + sh[7]);
+    x_err_norm[b] = sqrtf(se[0] + se[1] + se[2] + se[3] + se[4] + se[5] + se[6] + se[7]);
+    seed_tau[b] = fv;
+    seed_id[b] = static_cast<int64_t>(fi);
+    tau_ord[b] = float_to_ordered_int(fv);
+  }
+}
+
+// --- 3. fused single-pass MXFP6 scan: Cauchy-Schwarz prune + online LB tightening --------------
+// Grid: (5 x SMs, suggested), Block: (128 = 4 warps). Ported from k_tc_lmhead_jmeans_mxfp6_fused
+// (their v2 adds the per-survivor ub write, kept here; PDL triggers dropped - no PDL launches yet).
+__global__ __launch_bounds__(128) void k_tc_lmhead_jmeans_mxfp6(
+    const uint8_t* __restrict__ X_fp8, const uint8_t* __restrict__ X_sc,
+    const uint8_t* __restrict__ W_lo4, const uint8_t* __restrict__ W_hi2, const uint8_t* __restrict__ W_sc,
+    const float* __restrict__ w_norm, const float* __restrict__ fp6_eps, const float* __restrict__ x_hat_norm,
+    const float* __restrict__ x_err_norm, int* __restrict__ tau_ord, const int64_t* __restrict__ seed_ids,
+    int* __restrict__ surv_ids, float* __restrict__ surv_ub, int* __restrict__ surv_cnt, int rows, int B) {
+  __shared__ __align__(16) uint8_t s_x[8][kH];
+  __shared__ __align__(16) uint8_t s_xsc[8][kH / 32];
+
+  const int tid = threadIdx.x;
+  for (int i = tid; i < (B * kH) >> 4; i += 128)
+    reinterpret_cast<uint4*>(&s_x[0][0])[i] = reinterpret_cast<const uint4*>(X_fp8)[i];
+  for (int i = tid; i < B * (kH >> 5); i += 128) s_xsc[0][i] = X_sc[i];
+  __syncthreads();
+
+  const int warp_id = tid >> 5;
+  const int lane = tid & 31;
+  const int grp = lane >> 2;
+  const int t4 = lane & 3;
+  const int c0 = t4 * 2, c1 = t4 * 2 + 1;
+  const int total_warps = gridDim.x * 4;
+  const int global_warp = blockIdx.x * 4 + warp_id;
+
+  const float xhn0 = (c0 < B) ? x_hat_norm[c0] : 0.0f;
+  const float xen0 = (c0 < B) ? x_err_norm[c0] : 0.0f;
+  const float xhn1 = (c1 < B) ? x_hat_norm[c1] : 0.0f;
+  const float xen1 = (c1 < B) ? x_err_norm[c1] : 0.0f;
+  const int sd0 = (c0 < B) ? static_cast<int>(seed_ids[c0]) : -1;
+  const int sd1 = (c1 < B) ? static_cast<int>(seed_ids[c1]) : -1;
+  float tau0 = (c0 < B) ? ordered_int_to_float(tau_ord[c0]) : 1e30f;
+  float tau1 = (c1 < B) ? ordered_int_to_float(tau_ord[c1]) : 1e30f;
+  const uint8_t* x_row = (grp < B) ? &s_x[grp][0] : &s_x[0][0];
+
+  for (int row0 = global_warp * 16; row0 < rows; row0 += total_warps * 16) {
+    // Refresh the globally tightened tau every row tile (L2 hit, ~0 cost).
+    if (c0 < B) tau0 = fmaxf(tau0, ordered_int_to_float(*reinterpret_cast<const volatile int*>(&tau_ord[c0])));
+    if (c1 < B) tau1 = fmaxf(tau1, ordered_int_to_float(*reinterpret_cast<const volatile int*>(&tau_ord[c1])));
+
+    const int r_lo = row0 + grp;
+    const int r_hi = row0 + grp + 8;
+    const int r_lo_c = min(r_lo, rows - 1);
+    const int r_hi_c = min(r_hi, rows - 1);
+
+    const uint2* lo4_l = reinterpret_cast<const uint2*>(W_lo4 + static_cast<size_t>(r_lo_c) * 1024);
+    const uint2* lo4_h = reinterpret_cast<const uint2*>(W_lo4 + static_cast<size_t>(r_hi_c) * 1024);
+    const uint32_t* hi2_l = reinterpret_cast<const uint32_t*>(W_hi2 + static_cast<size_t>(r_lo_c) * 512);
+    const uint32_t* hi2_h = reinterpret_cast<const uint32_t*>(W_hi2 + static_cast<size_t>(r_hi_c) * 512);
+    const uint8_t* sl = W_sc + static_cast<size_t>(r_lo_c) * 64;
+    const uint8_t* sh = W_sc + static_cast<size_t>(r_hi_c) * 64;
+
+    float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+#pragma unroll 4
+    for (int c64 = 0; c64 < kH / 64; ++c64) {
+      const int idx = c64 * 4 + t4;
+      const uint2 l0 = lo4_l[idx], l1 = lo4_h[idx];
+      const uint32_t h0 = hi2_l[idx], h1 = hi2_h[idx];
+
+      const int j = c64 * 2;
+      const uint16_t sc2 = (t4 == 0) ? *reinterpret_cast<const uint16_t*>(sl + j)
+                         : (t4 == 1) ? *reinterpret_cast<const uint16_t*>(sh + j)
+                         : uint16_t(0);
+      const uint32_t sfb0 = (t4 == 0 && grp < B) ? uint32_t(s_xsc[grp][j]) : 127u;
+      const uint32_t sfb1 = (t4 == 0 && grp < B) ? uint32_t(s_xsc[grp][j + 1]) : 127u;
+      const uint2 xv0 = (grp < B) ? reinterpret_cast<const uint2*>(x_row + c64 * 64)[t4] : make_uint2(0, 0);
+      const uint2 xv1 =
+          (grp < B) ? reinterpret_cast<const uint2*>(x_row + c64 * 64 + 32)[t4] : make_uint2(0, 0);
+
+      const uint32_t a0_lo = unpack4_e2m3(l0.x & 0xFFFFu, h0 & 0xFFu);
+      const uint32_t a0_hi = unpack4_e2m3(l0.x >> 16, (h0 >> 8) & 0xFFu);
+      const uint32_t a1_lo = unpack4_e2m3(l1.x & 0xFFFFu, h1 & 0xFFu);
+      const uint32_t a1_hi = unpack4_e2m3(l1.x >> 16, (h1 >> 8) & 0xFFu);
+      mma_m16n8k32_mxfp6_e2m3_e4m3(d0, d1, d2, d3, a0_lo, a1_lo, a0_hi, a1_hi, xv0.x, xv0.y, sc2 & 0xFFu, sfb0);
+
+      const uint32_t b0_lo = unpack4_e2m3(l0.y & 0xFFFFu, (h0 >> 16) & 0xFFu);
+      const uint32_t b0_hi = unpack4_e2m3(l0.y >> 16, h0 >> 24);
+      const uint32_t b1_lo = unpack4_e2m3(l1.y & 0xFFFFu, (h1 >> 16) & 0xFFu);
+      const uint32_t b1_hi = unpack4_e2m3(l1.y >> 16, h1 >> 24);
+      mma_m16n8k32_mxfp6_e2m3_e4m3(d0, d1, d2, d3, b0_lo, b1_lo, b0_hi, b1_hi, xv1.x, xv1.y, sc2 >> 8, sfb1);
+    }
+
+    // Inline Cauchy-Schwarz bound check: LB raises tau, UB keeps the row as a survivor.
+    auto check_row = [&](int r, float v0, float v1) {
+      if (r >= rows) return;
+      const float wn = w_norm[r], ep = fp6_eps[r];
+      if (c0 < B) {
+        const float dm = fmaf(xhn0, ep, fmaf(xen0, wn, fmaf(2e-3f * xhn0, wn, 0.05f)));
+        const float lb = v0 - dm;
+        if (lb > tau0) {
+          tau0 = lb;
+          atomicMax(&tau_ord[c0], float_to_ordered_int(lb));
+        }
+        if (r != sd0 && (v0 + dm) >= tau0) {
+          const int pos = atomicAdd(&surv_cnt[c0], 1);
+          if (pos < kJmMaxSurv) {
+            surv_ids[static_cast<size_t>(c0) * kJmMaxSurv + pos] = r;
+            surv_ub[static_cast<size_t>(c0) * kJmMaxSurv + pos] = v0 + dm;
+          }
+        }
+      }
+      if (c1 < B) {
+        const float dm = fmaf(xhn1, ep, fmaf(xen1, wn, fmaf(2e-3f * xhn1, wn, 0.05f)));
+        const float lb = v1 - dm;
+        if (lb > tau1) {
+          tau1 = lb;
+          atomicMax(&tau_ord[c1], float_to_ordered_int(lb));
+        }
+        if (r != sd1 && (v1 + dm) >= tau1) {
+          const int pos = atomicAdd(&surv_cnt[c1], 1);
+          if (pos < kJmMaxSurv) {
+            surv_ids[static_cast<size_t>(c1) * kJmMaxSurv + pos] = r;
+            surv_ub[static_cast<size_t>(c1) * kJmMaxSurv + pos] = v1 + dm;
+          }
+        }
+      }
+    };
+    check_row(r_lo, d0, d1);
+    check_row(r_hi, d2, d3);
+  }
+}
+
+// --- 4. exact BF16 survivor verify in the reference arithmetic, final-tau re-prune --------------
+// Grid: (B, 64), Block: (128 = 4 warps, one survivor row per warp). Ported from
+// k_jm_lmhead_exact_bf16_verify (surv_ub + tau_ord arms always on here); the dot reproduces
+// dense::gemv_bf16's per-lane order + reduce tree so each value IS the reference logit bit-for-bit.
+__global__ __launch_bounds__(128) void k_jm_exact_verify(
+    const float* __restrict__ X, const __nv_bfloat16* __restrict__ W, const int* __restrict__ surv_ids,
+    const float* __restrict__ surv_ub, const int* __restrict__ surv_cnt, const float* __restrict__ tau_arr,
+    const int* __restrict__ tau_ord, const int64_t* __restrict__ seed_ids, float* __restrict__ part_val,
+    int* __restrict__ part_id, int rows) {
+  const int b = blockIdx.x;
+  const int blk = blockIdx.y;
+  const int tid = threadIdx.x;
+  const int warp_id = tid >> 5;
+  const int lane = tid & 31;
+
+  const int raw_cnt = surv_cnt[b];
+  const bool ovf = (raw_cnt > kJmMaxSurv);
+  const int limit = ovf ? rows : raw_cnt;
+  const float f_tau = fmaxf(tau_arr[b], ordered_int_to_float(tau_ord[b]));
+
+  float best_v = (blk == 0 && warp_id == 0) ? tau_arr[b] : -1e30f;
+  int best_i = (blk == 0 && warp_id == 0) ? static_cast<int>(seed_ids[b]) : 0;
+
+  if (limit > 0) {
+    const float* x_row = X + static_cast<size_t>(b) * kH;
+    const int* s_ids = surv_ids + static_cast<size_t>(b) * kJmMaxSurv;
+    const float* s_ub = surv_ub + static_cast<size_t>(b) * kJmMaxSurv;
+    const int total_w = gridDim.y * 4;
+    const int gw = blk * 4 + warp_id;
+
+    for (int idx = gw; idx < limit; idx += total_w) {
+      if (!ovf && s_ub[idx] < f_tau) continue;  // provably cannot win: skip, 1 cycle
+      const int row = ovf ? idx : s_ids[idx];
+      const __nv_bfloat16* wrow = W + static_cast<size_t>(row) * kH;
+      float acc = 0.0f;
+      for (int cv = lane; cv < kH; cv += 32) acc += __bfloat162float(wrow[cv]) * x_row[cv];
+      const float s = warp_reduce_sum(acc);
+      if (lane == 0 && (s > best_v || (s == best_v && row < best_i))) {
+        best_v = s;
+        best_i = row;
+      }
+    }
+  }
+
+  __shared__ float sv[4];
+  __shared__ int si[4];
+  if (lane == 0) {
+    sv[warp_id] = best_v;
+    si[warp_id] = best_i;
+  }
+  __syncthreads();
+  if (tid == 0) {
+    float fv = sv[0];
+    int fi = si[0];
+#pragma unroll
+    for (int w = 1; w < 4; ++w)
+      if (sv[w] > fv || (sv[w] == fv && si[w] < fi)) {
+        fv = sv[w];
+        fi = si[w];
+      }
+    part_val[b * gridDim.y + blk] = fv;
+    part_id[b * gridDim.y + blk] = fi;
+  }
+}
+
+// --- 5. merge the 64 partials -> token ids (ties -> smaller id, same rule as dense::argmax) ------
+__global__ __launch_bounds__(256) void k_jm_merge(const float* __restrict__ part_val,
+                                                  const int* __restrict__ part_id, int* __restrict__ out_ids,
+                                                  int B, int n_part) {
+  const int b = blockIdx.x;
+  if (b >= B) return;
+  const int lane = threadIdx.x & 31;
+  const int warp = threadIdx.x >> 5;
+  __shared__ float wv[8];
+  __shared__ int wi[8];
+
+  float best = -INFINITY;
+  int best_i = 0;
+  for (int i = threadIdx.x; i < n_part; i += 256) {
+    const float v = part_val[b * n_part + i];
+    const int id = part_id[b * n_part + i];
+    if (v > best || (v == best && id < best_i)) {
+      best = v;
+      best_i = id;
+    }
+  }
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    const float other = __shfl_down_sync(0xffffffffu, best, off);
+    const int other_i = __shfl_down_sync(0xffffffffu, best_i, off);
+    if (other > best || (other == best && other_i < best_i)) {
+      best = other;
+      best_i = other_i;
+    }
+  }
+  if (lane == 0) {
+    wv[warp] = best;
+    wi[warp] = best_i;
+  }
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    float top = wv[0];
+    int top_i = wi[0];
+    for (int w = 1; w < 8; ++w)
+      if (wv[w] > top || (wv[w] == top && wi[w] < top_i)) {
+        top = wv[w];
+        top_i = wi[w];
+      }
+    out_ids[b] = top_i;
+  }
+}
+
+}  // namespace
+
+cudaError_t lmhead_get_seed_ids(int out[kJmSeedCount]) {
+  return cudaMemcpyFromSymbol(out, c_jm_common_ids, sizeof(int) * kJmSeedCount);
+}
+
+cudaError_t lmhead_mxfp6_alloc(LmheadMxfp6& t, int rows) {
+  if (rows <= 0 || (rows % 16) != 0) return cudaErrorInvalidValue;
+  if (cudaMalloc(&t.lo4, static_cast<size_t>(rows) * 1024) != cudaSuccess) return cudaErrorMemoryAllocation;
+  if (cudaMalloc(&t.hi2, static_cast<size_t>(rows) * 512) != cudaSuccess) return cudaErrorMemoryAllocation;
+  if (cudaMalloc(&t.sc, static_cast<size_t>(rows) * 64) != cudaSuccess) return cudaErrorMemoryAllocation;
+  if (cudaMalloc(&t.w_norm, static_cast<size_t>(rows) * 4) != cudaSuccess) return cudaErrorMemoryAllocation;
+  if (cudaMalloc(&t.fp6_eps, static_cast<size_t>(rows) * 4) != cudaSuccess) return cudaErrorMemoryAllocation;
+  t.rows = rows;
+  return cudaSuccess;
+}
+
+void lmhead_mxfp6_free(LmheadMxfp6& t) {
+  cudaFree(t.lo4);
+  cudaFree(t.hi2);
+  cudaFree(t.sc);
+  cudaFree(t.w_norm);
+  cudaFree(t.fp6_eps);
+  t = LmheadMxfp6{};
+}
+
+cudaError_t lmhead_mxfp6_build(LmheadMxfp6& t, const __nv_bfloat16* w, cudaStream_t stream) {
+  if (!w || t.rows <= 0) return cudaErrorInvalidValue;
+  k_mxfp6_quant_bounds<<<t.rows, 128, 0, stream>>>(w, t.lo4, t.hi2, t.sc, t.w_norm, t.fp6_eps, t.rows);
+  return cudaGetLastError();
+}
+
+cudaError_t lmhead_jm_scratch_alloc(LmheadJmScratch& s) {
+  size_t off = 0;
+  auto take = [&](size_t bytes) {
+    const size_t at = off;
+    off += (bytes + 255) & ~size_t(255);
+    return at;
+  };
+  const size_t a_x8 = take(8 * kH), a_xsc = take(8 * 64), a_norms = take(8 * 8 * 4), a_surv =
+      take(static_cast<size_t>(8) * kJmMaxSurv * 4), a_ub = take(static_cast<size_t>(8) * kJmMaxSurv * 4),
+      a_part = take(8 * 64 * 8);
+  void* base = nullptr;
+  if (cudaMalloc(&base, off) != cudaSuccess) return cudaErrorMemoryAllocation;
+  char* p = static_cast<char*>(base);
+  s.x_fp8 = reinterpret_cast<uint8_t*>(p + a_x8);
+  s.x_sc = reinterpret_cast<uint8_t*>(p + a_xsc);
+  s.x_hat_norm = reinterpret_cast<float*>(p + a_norms);
+  s.x_err_norm = s.x_hat_norm + 8;
+  s.tau_ord = reinterpret_cast<int*>(p + a_norms + 64);
+  s.seed_tau = reinterpret_cast<float*>(p + a_norms + 96);
+  s.seed_id = reinterpret_cast<int64_t*>(p + a_norms + 128);
+  s.surv_cnt = reinterpret_cast<int*>(p + a_norms + 192);
+  s.surv_ids = reinterpret_cast<int*>(p + a_surv);
+  s.surv_ub = reinterpret_cast<float*>(p + a_ub);
+  s.part_val = reinterpret_cast<float*>(p + a_part);
+  s.part_id = reinterpret_cast<int*>(p + a_part + 2048);
+  return cudaSuccess;
+}
+
+void lmhead_jm_scratch_free(LmheadJmScratch& s) {
+  // One block: x_fp8 is the base of the union-of-arrays allocation.
+  void* base = s.x_fp8;
+  cudaFree(base);
+  s = LmheadJmScratch{};
+}
+
+cudaError_t lmhead_exact_argmax(const LmheadMxfp6& t, const __nv_bfloat16* w, const float* x, int B,
+                                int* out_ids, LmheadJmScratch& s, int grid, cudaStream_t stream,
+                                const int* seed_ids) {
+  if (!w || !x || B < 1 || B > 8 || t.rows <= 0 || grid < 1) return cudaErrorInvalidValue;
+  if ((t.rows % 16) != 0) return cudaErrorInvalidValue;  // the mma tile takes 16 rows
+  k_jm_quant_preseed<<<B, 256, 0, stream>>>(x, w, seed_ids, s.x_fp8, s.x_sc, s.x_hat_norm, s.x_err_norm,
+                                            s.tau_ord, s.seed_tau, s.seed_id, s.surv_cnt, t.rows, B);
+  if (cudaError_t e = cudaGetLastError(); e != cudaSuccess) return e;
+  k_tc_lmhead_jmeans_mxfp6<<<grid, 128, 0, stream>>>(s.x_fp8, s.x_sc, t.lo4, t.hi2, t.sc, t.w_norm,
+                                                     t.fp6_eps, s.x_hat_norm, s.x_err_norm, s.tau_ord,
+                                                     s.seed_id, s.surv_ids, s.surv_ub, s.surv_cnt, t.rows, B);
+  if (cudaError_t e = cudaGetLastError(); e != cudaSuccess) return e;
+  k_jm_exact_verify<<<dim3(B, 64), 128, 0, stream>>>(x, w, s.surv_ids, s.surv_ub, s.surv_cnt, s.seed_tau,
+                                                     s.tau_ord, s.seed_id, s.part_val, s.part_id, t.rows);
+  if (cudaError_t e = cudaGetLastError(); e != cudaSuccess) return e;
+  k_jm_merge<<<B, 256, 0, stream>>>(s.part_val, s.part_id, out_ids, B, 64);
+  return cudaGetLastError();
+}
+
+}  // namespace oblinfer::arch::qwen4::kernels

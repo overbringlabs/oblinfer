@@ -212,6 +212,10 @@ post-slice).
   (coordination sent to agent://3817469 + board). VRAM: ~400 MB side table fits the measured
   2.4 GiB free on turbo (same class as the lm_head-FP8 copy qwen4-mtp verified fits); superseded
   by an offline-dense-fp8 checkpoint if that path is ever funded (D-20261207-11 consequence 1).
+  - **Status (2026-12-08)**: kernels + host gates LANDED (compile clean sm_120a on lancer nvcc 13.5 and
+    supra 13.3; host bound audit 0.065 <= 1.0, planted-row argmax ok). Device gate `kernels_qwen4_lmhead`
+    QUEUED on supra (behind t0a.sh's held lock; detached queue pid + watcher live, tree
+    supra:/home/tisaak/work/ob-q4f). Call-site hook NOT done (qwen4-mtp holds decoder.cu).
 
 Deltas that block reuse (decoder.cu specifics): attention call sites (QSA kernels vs
 decode_attn/prefill_flash — the QSA kernels exist but the paged-KV cache plumbing + indexer cache are

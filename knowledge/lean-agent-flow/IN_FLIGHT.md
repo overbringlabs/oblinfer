@@ -7,20 +7,18 @@ This file is a whiteboard, not a ledger.
 
 ```
 ## agent: qwen4fast-study   since: 2026-12-07T~now (PR-5f build: jmeans-MXFP6 exact lm_head, D-20261207-11)
-writing: native/src/arch/qwen4/kernels/head/ (NEW dir: lmhead_jmeans.{h,cu}, lmhead_ref.cpp),
-         native/src/arch/qwen4/CMakeLists.txt (append qwen4_head target),
-         native/tests/kernels/test_qwen4_lmhead.cpp (NEW) + tests/kernels/CMakeLists.txt (append one
-         if(TARGET qwen4_head) block — coordinate: qwen4-mtp may append test_quant_gemv nearby),
-         knowledge/lean-agent-flow/{IN_FLIGHT,PROGRESS,TODO,DECISIONS}.md + plans/20261207_qwen4-slice5-engine.md
-         (APPEND-ONLY: PR-5f block + C1-C6 fold bullets; never rewrite others' text; re-read before each append),
-         decisions/20261207_qwen4fast-funded.md (new), todo/20261207_qwen4fast-copyables.md
-next:    kernels + host oracle + bit-exact gate (sm_120a compiles on lancer; device gate per-run supra flock);
-         the decoder.cu call-site hook (QWEN4_LM_JMEANS=1 at the three gemv_bf16(lm_head) sites) is the LAST
-         increment and waits on qwen4-mtp releasing decoder.cu. Coordination msg sent to agent://3817469.
-aware:   qwen4-mtp pivoted to PR-5e FP8 dense (kernels/quant/gemv.* additive, then decoder.cu sites) — my C1
-         fold feeds their plan rows, no file overlap. quant::fp8_gemv + inkling dense_fp8 exist; I reuse the
-         repo's gemv shape but land MXFP6 in qwen4-local files. R-20261207-05 fa686f4 is my study commit.
-gpu-window: none held; short supra ctest windows only (no model load), per-run /tmp/supra-gpu.lock.
+landed:  kernels COMPILE sm_120a (nvcc 13.5, mxf8f6f4 PTX ok) + host gates GREEN 2026-12-08 on lancer:
+         bound audit worst |approx-exact|/dm = 0.065 (rows=512 planted), reference argmax ok. New files:
+         arch/qwen4/kernels/head/{lmhead_jmeans.h,cu,lmhead_ref.cpp} + qwen4_head target + test.
+writing: supra:/home/tisaak/work/ob-q4f (NEW mirror tree of this checkout, build-q4f) - device gate run,
+         knowledge/lean-agent-flow/{IN_FLIGHT,PROGRESS}.md + plans/20261207_qwen4-slice5-engine.md
+         (status row when the gate lands), commit of the PR-5f code step.
+next:    device gate kernels_qwen4_lmhead on supra sm_120a via per-run /tmp/gpu-run.sh (no model load);
+         decoder.cu call-site hook (QWEN4_LM_JMEANS=1) stays blocked on qwen4-mtp releasing decoder.cu.
+aware:   qwen4-mtp pivoted to PR-5e FP8 dense; division agreed via agent://3817469 (they will NOT touch
+         the three lm_head sites; I do NOT touch kernels/quant/gemv.* or decoder.cu). R-20261207-05
+         fa686f4 study, D-20261207-11 2893184 funding; my plan edits are append-only.
+gpu-window: none held; one short supra ctest run (4096-row table ~16 MB; full-scale row opt-in only).
 ```
 
 ```
