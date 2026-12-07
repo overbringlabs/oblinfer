@@ -79,15 +79,14 @@ the syvai W4A16 one is Qwen3.8-27B). And every past trial of MTP vs Dflash on th
 coding showed MTP delivers better speedups. The qwen4 pack keeps its own DFlash2 item (T-20261206-01)
 — this retires only the qwen35moe line.
 
-## 5'. NVFP4 DRAFTER KV — the owner-blessed variant of #3
+## 5'. NVFP4 DRAFTER KV — **DEAD for qwen35moe (checked before funding, 2026-12-07)**
 
-Main KV NEVER goes to 4 bits for this model (owner ruling 2026-12-07, DECISIONS D-20261207-01). The
-MTP drafter's own cache is the 4-bit candidate — honest sizing: it is 1 layer × 2 kv heads × 256 ×
-1 byte = 512 B/position at q8_0 (~134 MB at 262144, ~67 MB/card under the split), so the DIRECT read
-saving is ~0.2 ms/token at full depth (single-digit % of tg). The real value is the freed ~67 MB/card
-feeding lever #1's workspace and #2's double-buffering, and the precedent that draft-side loss is
-absorbed by verify (a worse drafter costs acceptance, never output — ids-safe by construction).
-Cost S; fund as a companion to #1/#2, not as a headline.
+The map's original sizing was wrong twice: the drafter cache is already K4V4 (q4_0) in the serving
+profile, not q8_0 — 256 B/position, 67 MB/card at 262144, not 134/67 — so NVFP4's byte advantage is
+NEGATIVE (4.5 vs 4.25 bits/elem with the block scale). And the format's speed was already measured
+on this pack (R-20261204-02 §0, inkling's hw cvt): **K4V4 -> NVFP4 = +1.1% tg, ALU-bound at
+327 GB/s, not bandwidth-bound**. No VRAM prize, no bandwidth prize, negative bytes. Closed.
+(QEngine's own K4V4 measurement agrees: 8.25 ms vs K8V4's 6.90 — the 4-bit rung loses on this shape.)
 
 ## 6. PDL chain (qwengine's whole-chain pattern) — decode launch tax, small but free-ish
 
