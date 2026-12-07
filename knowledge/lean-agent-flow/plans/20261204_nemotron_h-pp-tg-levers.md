@@ -89,6 +89,50 @@ ms/token. Prefill at 16.8 ms/token is the same number as decode, i.e. batching i
 Order: N1 → N4 (free) → N2 → N5 → N3 → N7 → N6 → N8-conditional. N1 and N4 are GPU-free now; N2 is the
 single biggest number on the board and everything else is smaller than it.
 
+### 2026-12-05 baseline on the *correct* trunk (supra 2×5070 Ti, 1024 ctx, 992+32 tokens)
+
+The trunk now matches an fp32 reference layer by layer (`tools/nemotron_h/ref_layer.py`, commit 6d6adc8), so
+these are the first honest rows: llama.cpp **961.8 pp / 188.5 tg**, ingine **99.9 pp / 55.8 tg** — 0.104× pp,
+0.30× tg. Spec rows: ingine 99.6 pp / 50.9 tg at 0.647 acceptance (22/34), i.e. **spec is net-negative**.
+
+Why spec loses: `verify_draft_round` (`model/spec_round.h`) verifies with `SpecStepAndSample` per token, so an
+8-wide round costs 8 full single-token trunk steps (17.9 ms each) plus 7 drafter steps — exactly the plain
+decode cost plus draft overhead. A batched verify needs per-row logits over the draft window (one NVFP4 GEMM
+on lm_head), which is the same work as N2's dense-GEMM path. **N8 is blocked on N2, not on acceptance.**
+
+llama.cpp flags that matter on this pair (from the operator's live llama-swap recipe, and 12991 OOMs without
+them): `-sm layer -fit off`, and `-md ... --spec-draft-ngl 999 --spec-draft-n-max 6` for the drafter. `-ts 1,1`
+was tried and reverted: it makes even the spec-off row fail to load. Most spec-row failures were llama-swap
+re-taking the cards mid-load, not flags.
+
+Measured llama spec1 at 1024 ctx: **1126.4 pp / 880.7 ms ttft / 287.5 tg**, acceptance 24/24. So llama's batched
+verify turns drafting into 1.53× decode; our per-token verify costs 9%. Decode gap in the spec configuration is
+5.6×, the widest of the four cells.
+
+### 2026-12-05: two structural fixes landed (nsys-driven)
+
+`nsys` on decode+prefill (HEAD `7406a7a`) showed the two largest costs were not GEMMs at all:
+
+- `route_kernel` 39.2% of GPU time, 168 µs per launch, once per token per MoE layer. It ran the whole
+  128×2688 gate dot from a single block with one thread per expert. Rewritten as a warp-per-row GEMV with the
+  token row staged in shared plus a warp-per-token top-k (`1bfa426`). MoE stage at 1000 tokens 7654 → 3809 ms;
+  prefill 99.8 → 161.8 tok/s, decode 55.8 → 63.3.
+- `decode_kernel` (attention) 957 µs per launch at 1k context: one block ran the entire position loop with a
+  `__syncthreads()` per position and seven more for the tree reduction, 8k barriers per head per layer.
+  Rewritten as four warps striping positions, lane-owned dims, shuffle-only dots, one merge at the end
+  (`aa0c1a3`). Decode 63.3 → 82.3 tok/s at 1024 (+30%), 93.2 at 256, 55.8 at 4096.
+
+Both are numerically clean: the MoE kernel test passes at E=128/304/496 plus the tie case, and the fp32
+reference layer still reads 0.000000 / 0.000008 / 2.6e-4 / 2.1e-4 at l=5/12/19/26.
+
+Decode is now 20× off its memory floor (1.05 GB of weights per token over 1.79 TB/s = 0.58 ms), and the
+remaining gap is launch and sync latency, not bandwidth: ~644 kernel launches per token, 23 host
+`cudaStreamSynchronize` calls to read the router ids, and 69 `cudaMallocAsync`/`cudaFreeAsync` pairs (the
+allocation half of that is gone: the MoE scratch is now resident, `2e60b13`). N2
+(device-side dispatch + grouped expert GEMM) is still the biggest lever; the host sync in `moe_step` is the
+part of it that does not need a batched GEMM.
+
+
 ## 5. Not to port
 
 - A-resident tile rewrite (qwen38's 3-6 week project): nemotron's MoE/Mamba dominate, not attention.

@@ -230,6 +230,28 @@ get here".
 
 ## Last completed
 
+- 2026-12-07: `nemotron_h` **two nsys-driven engine fixes land — pp 1.63x and tg 1.48x over the first honest
+  baseline, with the trunk numerics untouched.** `nsys` on a real 1000+32 row said the two largest costs were
+  not GEMMs: `route_kernel` was 39.2% of GPU time at 168 us a launch, once per token per MoE layer, because it
+  ran the whole 128x2688 gate dot from a single block with one thread per expert; `decode_kernel` was 957 us a
+  launch at 1k context because one block ran the entire position loop with a `__syncthreads()` per position plus
+  seven for the tree reduction. Router now warp-per-row over a shared token row with a warp-per-token top-k
+  (`1bfa426`), attention now four warps striping positions with lane-owned dims and shuffle-only dots
+  (`aa0c1a3`), and the MoE step's 69 alloc/free pairs per token are caller scratch (`2e60b13`).
+  At 1024 ctx on supra: 99.9 -> 162.4 pp, 55.8 -> 82.4 tg (93.2 at 256, 55.8 at 4096). MoE prefill stage
+  7654 -> 3809 ms per 1000 tokens.
+  Numerics held: `kernels_nemotron_h_{moe,attn,mamba}` PASS, `model_nemotron_h_spec_round` ok, and the fp32
+  reference layer still reads 0.000000 / 0.000008 / 2.6e-4 / 2.1e-4 at l=5/12/19/26. Two real bugs surfaced on
+  the way: the top-k was copying the *biased* score into the routing weight instead of the raw sigmoid, and
+  `cudaMallocAsync` on the legacy default stream fails silently, which left ids/weights unwritten in the kernel
+  test.
+  Honest four-row table at 1024 (llama / oblinfer x spec0 / spec1): 961.8 / 162.4 / 188.5 / 82.4 and
+  1126.4 / 160.8 / 287.5 / 72.3. pp gap 0.169x, tg gap 0.437x plain and 0.251x spec. llama's batched verify is
+  worth 1.53x decode; ours is 0.88x, so **N8 still waits on N2**, since per-token verify means an 8-wide round
+  costs 8 full trunk steps.
+  Decode is now 20x off its memory floor (1.05 GB of weights per token over 1.79 TB/s = 0.58 ms). The remaining
+  gap is launch and sync latency: ~644 launches per token and 23 host `cudaStreamSynchronize` calls to read the
+  router ids. N2 (device-side dispatch + grouped expert GEMM) is the biggest lever and is not started.
 - 2026-12-07: `qwen35moe` **lever #1 landed — chunk 1024, +7-12% pp at depth on both hosts; the
   campaign now reads 1.11x llama's plain pp @258k** (agent qwen35moe-chunk1024, f9a7127 + the
   kPrefillChunk flip, R-20261207-02 §3). Three ceilings (PREFILL_MAX_M/N, kPrefillRows 512->1024) +
