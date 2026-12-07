@@ -6,6 +6,18 @@ A claim older than ~15 minutes with no matching fresh write is stale — delete 
 This file is a whiteboard, not a ledger.
 
 ```
+## agent: inkling-sealkv   since: 2026-12-07T~now (P-20261207-05 S1)
+writing: native/src/arch/inkling/seal/** (NEW area), native/tests/kernels/test_inkling_seal.cpp +
+         native/tests/kernels/CMakeLists.txt, native/src/arch/inkling/CMakeLists.txt,
+         native/KERNELS.md (seal area section),
+         knowledge/lean-agent-flow/{IN_FLIGHT,PROGRESS,DECISIONS,TODO}.md + decisions/* + plans/20261207_inkling-sealkv.md
+next:    S1 host codec + oracle green locally; S2 device kernels (needs a supra window per-run);
+         S3 touches model/{state,runtime,decoder,prefill}.cpp + kernels/attn/attn.cu - recheck this
+         board before S3 starts.
+gpu-window: none held. per-run flock only; seats outrank.
+```
+
+```
 ## agent: qwen35moe-chunkpipe   since: 2026-12-07T~now (campaign closed)
 landed:  Ring fixes f9b1eb8/b0a5412; PR-0c 188c4bd; phase probe 761f609; topology campaign
          39b6937+amendment: engine beats llama pp BOTH hosts (turbo +8.2%, supra +45.4%),

@@ -1,0 +1,37 @@
+---
+id: P-20261207-05
+date: 2026-12-07
+status: active
+areas: [inkling, serving, gpu, capacity, quality]
+source: D-20261207-09 (Isaak funds the seal wave, seal4 first, inkling first) on R-20261207-04.
+---
+
+# Inkling SealKV (seal4-first) — implementation plan
+
+Design truth: arXiv 2612.02036 (CC-BY) + this repo's verified notes in
+`reviews/20261207_seppia-basinkv-port-study.md` §3/§5/§5.5. seppia (`~/github/seppia`) is a
+read-only design map (BUSL-1.1): constants from the paper, code from scratch, no transcription.
+
+Frame (D-20261207-09): ship `seal4` (K4V4) behind a flag, codec built b-parameterized
+(b_K,b_V ∈ {2,3,4}) so seal2/3/42 are later instantiations. fp8 default untouched; the default
+flip is a separate ruling after the battery.
+
+## Steps
+
+| # | step | write-set | deps | status |
+|---|---|---|---|---|
+| S1 | seal area: format header (constants, region geometry, boundary math host+device, block record layout, `SealFmt<B>` byte calc), codebook init from the paper's construction, FP64 host oracle codec (encode Viterbi + decode), `kernels_qwen...`= `tests/kernels/test_inkling_seal.cpp` host half | `native/src/arch/inkling/seal/{seal.h,seal_kernels.cu,seal_ref.h,seal_ref.cpp,CMakeLists}` (new area -> `oblinfer_kernels_seal`), `native/tests/kernels/test_inkling_seal.cpp` + `native/tests/kernels/CMakeLists.txt`, `native/src/arch/inkling/CMakeLists.txt`, `native/KERNELS.md` (area section) | — | pending |
+| S2 | device codec kernels: `seal_pack_block` (16-token block -> codes+scales+aux from ring rows), `seal_step` (one position per step, batched over visits x sides x heads, device-pos, graph-clean), `seal_lut_fill`, fwht128 device helpers — same tests' CUDA halves green | same as S1 | S1 | pending |
+| S3 | attn integration: State allocation (blocks/aux/sink/ring beside k_full; heads-split 4+4 unchanged), prefill pack path (write ring BF16-rotated + pack completed blocks), `attn.cu` seal decode arm (LutMode 1 for M<=2 = 64 KiB packed-pair, mode 0 fallback; sink/ring BF16 direct; nb_seal_far rel-skip; one online softmax; M=1..8) | `native/src/arch/inkling/model/{state.cpp,runtime.cpp,runtime.h,decoder.cpp,prefill.cpp,model_data.h,generator.cpp}`, `native/src/arch/inkling/kernels/attn/{attn.cu,attn.h}` | S2 | pending |
+| S4 | gates battery: codec self-consistency + MSE-vs-FP64 (eff-bits >= 3.7 Gaussian @b=4) + idempotence; model: PPL/KL envelope vs fp8 reference (bar: seal4 <= today's next-tier-prefill gate class, |dPPL| <= 1.5%, meanKL <= 3.2e-2, top1 >= 96.5%), ids anchors re-baselined (tolerance regime, first-divergence recorded), spec-violation count vs BF16 (bar 0 at m<=8), EP 4+4 bit-identical vs single-card, graph replay with growing pos, park/restore byte-exact | `native/tests/model/test_inkling_seal_quality.cpp` (+ CMake), gate scripts in supra/turbo `/tmp/…` (tree files only) | S3 + GPU window | pending |
+| S5 | capacity rows + docs: 262k/512k/1M boot+tg/pp rows both hosts vs fp8, `--kv seal4` in README env table + runtime-manifest note, PROGRESS | `README.md`, `native/src/arch/inkling/README.md`, ledgers | S4 | pending |
+
+GPU windows: per-run flock (`/tmp/supra-gpu.lock` / `/tmp/turbo-gpu.lock`), never held across
+turns; llama-swap seats outrank; qwen4-mtp is WAITING on turbo's seat — S2/S4 supra first.
+
+Reroute rule: an attn.cu/state.cpp write claimed by another agent -> take S1/S2 (new-area files
+only) steps further; circle back.
+
+## Status notes
+
+- 2026-12-07: plan opened, S1 started (this session).

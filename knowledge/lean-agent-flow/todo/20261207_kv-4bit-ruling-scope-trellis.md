@@ -1,7 +1,7 @@
 ---
 id: T-20261207-09
 date: 2026-12-07
-status: open
+status: closed (ruled by D-20261207-10 the same day: re-scoped to scalar; trellis admitted to proposal, battery arbitrates)
 trigger: Isaak's call on the scalar-vs-trellis distinction (R-20261207-04 §8.1).
 areas: [qwen35moe, serving, quality]
 question: Does D-20261207 "main KV never 4-bit (qwen35moe)" also forbid TRELLIS-coded 4-bit
