@@ -730,6 +730,22 @@ void NemotronDecoder::prefill_chunk(const int32_t* ids, int64_t pos0, int n, cud
     lap(kind_ms, t0, stream_[span]);
     t0 = mark();
     add_into(span, b[span].x, b[span].out, static_cast<int>(rows * hidden_));
+    // TEMP diagnostic, mirrors the step path's NEMOTRON_H_DUMP_LAYERS: only the chunk's last row is comparable to
+    // a step() call, and that is the row the whole comparison ends on.
+    if (std::getenv("NEMOTRON_H_DUMP_LAYERS") != nullptr) {
+      float bh[3] = {0, 0, 0}, bt[3] = {0, 0, 0}, head[3] = {0, 0, 0}, tail[3] = {0, 0, 0};
+      const std::size_t last = (rows - 1) * hidden_;
+      check(cudaMemcpy(bh, b[span].out + last, 3 * sizeof(float), cudaMemcpyDeviceToHost), "dump branch");
+      check(cudaMemcpy(bt, b[span].out + last + hidden_ - 3, 3 * sizeof(float), cudaMemcpyDeviceToHost),
+            "dump branch");
+      check(cudaMemcpy(head, b[span].x + last, 3 * sizeof(float), cudaMemcpyDeviceToHost), "dump head");
+      check(cudaMemcpy(tail, b[span].x + last + hidden_ - 3, 3 * sizeof(float), cudaMemcpyDeviceToHost),
+            "dump tail");
+      std::printf("PREBRANCH pos=%lld l=%d %9.5f %9.5f %9.5f | %9.5f %9.5f %9.5f\n",
+                  static_cast<long long>(pos0 + n - 1), l, bh[0], bh[1], bh[2], bt[0], bt[1], bt[2]);
+      std::printf("PRELAYER pos=%lld l=%d %9.5f %9.5f %9.5f | %9.5f %9.5f %9.5f\n",
+                  static_cast<long long>(pos0 + n - 1), l, head[0], head[1], head[2], tail[0], tail[1], tail[2]);
+    }
     for (int i = 0; i < 12; ++i) {
       if (aux_layer_[i] != l) continue;
       check(cudaMemcpyAsync(aux_[static_cast<std::size_t>(i)], b[span].x + (rows - 1) * hidden_,

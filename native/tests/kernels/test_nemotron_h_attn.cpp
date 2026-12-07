@@ -220,6 +220,76 @@ void split_case(std::int64_t rows, int splits, int heads, int kv_heads, const st
   cudaFree(partial);
 }
 
+// Same cache, same q, two kernels: prefill's last row versus a decode call at that position. This is the seed the
+// whole-model chunked-vs-step comparison starts from, so it is measured at the real 32-head geometry and a bar
+// that only allows fp32 reassociation - a defect here would show up as a much larger number and would explain the
+// model-level delta, a match says the delta is amplification through the residual stream.
+void prefill_matches_decode(int n, int heads, int kv_heads, const std::string& what) {
+  Rng r;
+  std::vector<float> q(size_t(n) * heads * D), kn(size_t(n) * kv_heads * D), vn(size_t(n) * kv_heads * D);
+  for (auto& v : q) v = r.normal();
+  for (auto& v : kn) v = r.normal() * 0.5f;
+  for (auto& v : vn) v = r.normal() * 0.5f;
+  for (auto& v : kn) v = float(decode_fp8(nearest_code(v)));
+  for (auto& v : vn) v = float(decode_fp8(nearest_code(v)));
+  std::vector<std::uint8_t> kc(size_t(n) * kv_heads * D), vc(size_t(n) * kv_heads * D);
+  for (auto& b : kc) b = fp8();
+  for (auto& b : vc) b = fp8();
+
+  float* qd = dev(q);
+  float* knd = dev(kn);
+  float* vnd = dev(vn);
+  std::uint8_t* kcd = dev(kc);
+  std::uint8_t* vcd = dev(vc);
+  float* pout = nullptr;
+  float* dout = nullptr;
+  cudaMalloc(&pout, q.size() * sizeof(float));
+  cudaMalloc(&dout, q.size() * sizeof(float));
+  AttnPrefillArgs p;
+  p.q = qd;
+  p.k_new = knd;
+  p.v_new = vnd;
+  p.k_cache = kcd;
+  p.v_cache = vcd;
+  p.out = pout;
+  p.pos0 = 0;
+  p.n = n;
+  p.pos_begin = 0;
+  p.cache_rows = n;
+  p.max_pos = n;
+  p.heads = heads;
+  p.kv_heads = kv_heads;
+  p.head_dim = D;
+  p.kv_fp8 = true;
+  expect(prefill_attn(p, nullptr), what + " prefill accepted");
+  AttnArgs a;
+  a.q = qd + size_t(n - 1) * heads * D;
+  a.k_new = knd + size_t(n - 1) * kv_heads * D;
+  a.v_new = vnd + size_t(n - 1) * kv_heads * D;
+  a.k_cache = kcd;
+  a.v_cache = vcd;
+  a.out = dout + size_t(n - 1) * heads * D;
+  a.position = n - 1;
+  a.pos_count = n;
+  a.cache_rows = n;
+  a.max_pos = n;
+  a.heads = heads;
+  a.kv_heads = kv_heads;
+  a.head_dim = D;
+  a.kv_fp8 = true;
+  expect(decode_attn(a, nullptr), what + " decode accepted");
+  std::vector<float> got(size_t(heads) * D), want(size_t(heads) * D);
+  cudaMemcpy(got.data(), dout + size_t(n - 1) * heads * D, got.size() * sizeof(float), cudaMemcpyDeviceToHost);
+  cudaMemcpy(want.data(), pout + size_t(n - 1) * heads * D, want.size() * sizeof(float), cudaMemcpyDeviceToHost);
+  double sq = 0.0, maxd = 0.0;
+  for (float v : want) sq += double(v) * v;
+  for (std::size_t i = 0; i < want.size(); ++i) maxd = std::max(maxd, std::fabs(double(got[i]) - want[i]));
+  const double rel = maxd / std::sqrt(sq / want.size());
+  std::printf("  %s: prefill vs decode rel=%.2e\n", what.c_str(), rel);
+  expect(rel <= 1e-5, what + " prefill==decode rel=" + std::to_string(rel));
+  cudaFree(qd); cudaFree(knd); cudaFree(vnd); cudaFree(kcd); cudaFree(vcd); cudaFree(pout); cudaFree(dout);
+}
+
 void limit_case() {  std::vector<float> q(size_t(H) * D, 0.0f), kn(size_t(KVH) * D, 0.0f), vn(size_t(KVH) * D, 0.0f);
   float* qd = dev(q); float* knd = dev(kn); float* vnd = dev(vn);
   std::uint8_t *kc = nullptr, *vc = nullptr;
@@ -321,6 +391,10 @@ int main() {
                    std::to_string(decode_attn_auto_splits(rows)));
   }
   prefill_case();
+  for (int n : {1, 2, 8, 128, 1024}) {
+    prefill_matches_decode(n, NH_ATTN_HEADS, NH_KV_HEADS,
+                           "prefill==decode n=" + std::to_string(n) + " at 32 heads / 2 kv heads");
+  }
   limit_case();
   std::printf("%s nemotron_h attn\n", ok ? "PASS" : "FAIL");
   return ok ? 0 : 1;
