@@ -5013,7 +5013,7 @@ Decoder::ChunkDense Decoder::chunk_dense(int card, const std::string& base, int 
 }
 
 void Decoder::chunk_gemm(int card, const ChunkDense& m, const float* x, int x_stride, float* y, int y_stride,
-                         int row_begin, int rows) {
+                         int row_begin, int rows, cudaStream_t st) {
   if (rows <= 0) return;
   kernels::PrefillGemmArgs a;
   a.w = m.w;
@@ -5039,9 +5039,9 @@ void Decoder::chunk_gemm(int card, const ChunkDense& m, const float* x, int x_st
   int current = dev0_;
   check(cudaGetDevice(&current), "chunk gemm device");
   check(cudaSetDevice(card == 0 ? dev0_ : dev1_), "chunk gemm device");
-  check(kernels::prefill_gemm(a, card == 0 ? s_ : s1_), "chunk gemm");
+  check(kernels::prefill_gemm(a, st ? st : (card == 0 ? s_ : s1_)), "chunk gemm");
   if (m.row_scales) {
-    chunk_row_scale_kernel<<<a.m, 256, 0, card == 0 ? s_ : s1_>>>(a.y, ys, m.rows, m.row_scales);
+    chunk_row_scale_kernel<<<a.m, 256, 0, st ? st : (card == 0 ? s_ : s1_)>>>(a.y, ys, m.rows, m.row_scales);
     check(cudaGetLastError(), "chunk row scale");
   }
   check(cudaSetDevice(current), "chunk gemm device");
@@ -5964,7 +5964,7 @@ void Decoder::megatron_ensure_experts() {
   check(cudaSetDevice(current), "meg experts restore");
 }
 
-void Decoder::tp_chunk_linear_layer(int l, int n, int set) {
+void Decoder::tp_chunk_linear_layer(int l, int n, int set, int phase) {
   // PR-2b-2-ii: a per-call view over the active act set; the body's `ca_[d]` reads resolve through it, so the
   // megatron and non-megatron branches need no per-site threading (set is 0 outside the overlap path anyway).
   struct ActsView {
@@ -5995,20 +5995,24 @@ void Decoder::tp_chunk_linear_layer(int l, int n, int set) {
     constexpr int kHalfVH = LIN_VALUE_HEADS / 2;
     for (int d = 0; d < 2; ++d) {
       check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "meg chunk linear");
-      const cudaStream_t st = d == 0 ? s_ : s1_;
+      const cudaStream_t st = d == 0 ? (phase == 1 ? s2_ : s_) : (phase == 1 ? s3_ : s1_);
       ChunkActs& a = ca_[d];
-      tp_sub_mark(d, l, 7);  // mixer section opens
-      chunk_gemm(d, view(t.in_qkv, d, true), a.h, HIDDEN, a.qkv, kHalfConv, 0, n);
-      chunk_gemm(d, view(t.in_z, d, true), a.h, HIDDEN, a.z, kHalfV, 0, n);
-      ChunkDense small;
-      small.w = t.in_a[d];
-      small.rows = kHalfVH;
-      small.cols = HIDDEN;
-      small.type = kernels::PrefillWeight::Bf16;
-      chunk_gemm(d, small, a.h, HIDDEN, a.a, kHalfVH, 0, n);
-      small.w = t.in_b[d];
-      chunk_gemm(d, small, a.h, HIDDEN, a.b, kHalfVH, 0, n);
-      tp_sub_mark(d, l, 0);  // in_proj gemms done
+      if (phase == 0) tp_sub_mark(d, l, 7);  // mixer section opens (diagnostics stay on the primary timeline)
+      if (phase == 2) tp_sub_mark(d, l, 0);  // B's join is the primary timeline's in-proj-done witness
+      if (phase != 2) {
+        chunk_gemm(d, view(t.in_qkv, d, true), a.h, HIDDEN, a.qkv, kHalfConv, 0, n, st);
+        chunk_gemm(d, view(t.in_z, d, true), a.h, HIDDEN, a.z, kHalfV, 0, n, st);
+        ChunkDense small;
+        small.w = t.in_a[d];
+        small.rows = kHalfVH;
+        small.cols = HIDDEN;
+        small.type = kernels::PrefillWeight::Bf16;
+        chunk_gemm(d, small, a.h, HIDDEN, a.a, kHalfVH, 0, n, st);
+        small.w = t.in_b[d];
+        chunk_gemm(d, small, a.h, HIDDEN, a.b, kHalfVH, 0, n, st);
+        if (phase != 1) tp_sub_mark(d, l, 0);  // in_proj gemms done
+      }
+      if (phase == 1) continue;  // A's share of layer 0 ends with the in_proj gemms
 
       float* conv_hist = acts_[d].conv_state + std::size_t(slot) * (CONV_K - 1) * LIN_CONV_DIM;
       chunk_conv_kernel<<<(kHalfConv + kChunkThreads - 1) / kChunkThreads, kChunkThreads, 0, st>>>(
@@ -6063,6 +6067,7 @@ void Decoder::tp_chunk_linear_layer(int l, int n, int set) {
       chunk_gemm(d, view(t.out_proj, d, true), a.gout, kHalfV, a.y, HIDDEN, 0, n);
       tp_sub_mark(d, l, 3);  // norm + o_proj done
     }
+    if (phase == 1) return;  // A's share ends at the in_proj gemms; the y round belongs to B
     float* y[2] = {ca_[0].y, ca_[1].y};
     tp_batch_round(y, n * HIDDEN);
     return;
@@ -6618,10 +6623,12 @@ void Decoder::tp_chunk_moe(int l, int n, int set) {
   }
 }
 
-void Decoder::tp_chunk_A(const int* ids, int n, int set) {
+void Decoder::tp_chunk_A(const int* ids, int n, int set, bool l0_pre) {
+  // l0_pre doubles as the role flag: it is true exactly on the overlap path, where A rides the SECONDARY
+  // streams regardless of buffer parity (set alternates the acts, not the streams).
   for (int d = 0; d < 2; ++d) {
     check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "tp chunk A device");
-    const cudaStream_t st = d == 0 ? (set ? s2_ : s_) : (set ? s3_ : s1_);
+    const cudaStream_t st = d == 0 ? (l0_pre ? s2_ : s_) : (l0_pre ? s3_ : s1_);
     ChunkActs& a = chunk_acts(d, set);
     check(cudaMemcpyAsync(a.dev_ids, ids, std::size_t(n) * 4, cudaMemcpyHostToDevice, st), "tp chunk ids");
     if (embed_split_) {
@@ -6636,12 +6643,26 @@ void Decoder::tp_chunk_A(const int* ids, int n, int set) {
   if (embed_split_) {
     const int eslot = tp_round_seq_++ % tp_ring_.slots();
     for (int d = 0; d < 2; ++d)
-      tp_embed_round(d, chunk_acts(d, set).x, n, eslot, d == 0 ? (set ? s2_ : s_) : (set ? s3_ : s1_));
+      tp_embed_round(d, chunk_acts(d, set).x, n, eslot, d == 0 ? (l0_pre ? s2_ : s_) : (l0_pre ? s3_ : s1_));
   }
   chunk_inject_vision();  // no-op on text chunks (the overlap path admits only text blocks)
+  if (l0_pre) {
+    // PR-2b-3a: the layer-0 input norm and in_proj GEMMs read ONLY this block's x - they are independent of
+    // the previous block's carry, so they belong in A. The conv that follows needs the conv_hist carry, so
+    // the split lands here: A = embed..in_proj, B = conv..head. Layer 0 is always a GDN layer (interval 4).
+    const TpLayer& t = tp_layers_[0];
+    for (int d = 0; d < 2; ++d) {
+      check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "tp chunk A norm device");
+      const cudaStream_t st = d == 0 ? s2_ : s3_;  // here l0_pre is true by construction
+      chunk_rms_norm_kernel<<<n, kChunkThreads, 0, st>>>(chunk_acts(d, set).x, t.input_norm[d],
+                                                         chunk_acts(d, set).h, HIDDEN, EPS);
+      check(cudaGetLastError(), "tp chunk A input norm");
+    }
+    tp_chunk_linear_layer(0, n, set, 1);  // phase 1: the in_proj GEMMs (and their rounds in non-megatron form)
+  }
 }
 
-void Decoder::tp_chunk_B(int n, int pos, int set) {
+void Decoder::tp_chunk_B(int n, int pos, int set, bool l0_pre) {
   const bool skip_attn = std::getenv("QWEN35MOE_SKIP_ATTN") != nullptr;
   const bool skip_moe = std::getenv("QWEN35MOE_SKIP_MOE") != nullptr;
   const std::size_t rows = std::size_t(n) * HIDDEN * 4;
@@ -6649,11 +6670,13 @@ void Decoder::tp_chunk_B(int n, int pos, int set) {
   for (int l = 0; l < LAYERS; ++l) {
     const TpLayer& t = tp_layers_[l];
     tp_moe_prof_mark(0);  // chunk stage: opens the layer (PR-0 attribution; the flush names the intervals)
-    for (int d = 0; d < 2; ++d) {
-      check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "tp chunk device");
-      chunk_rms_norm_kernel<<<n, kChunkThreads, 0, d == 0 ? s_ : s1_>>>(chunk_acts(d, set).x, t.input_norm[d],
-                                                                        chunk_acts(d, set).h, HIDDEN, EPS);
-      check(cudaGetLastError(), "tp chunk input norm");
+    if (!(l == 0 && l0_pre)) {
+      for (int d = 0; d < 2; ++d) {
+        check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "tp chunk device");
+        chunk_rms_norm_kernel<<<n, kChunkThreads, 0, d == 0 ? s_ : s1_>>>(chunk_acts(d, set).x, t.input_norm[d],
+                                                                          chunk_acts(d, set).h, HIDDEN, EPS);
+        check(cudaGetLastError(), "tp chunk input norm");
+      }
     }
     if (is_full_layer(l) && skip_attn) {
       for (int d = 0; d < 2; ++d) {
@@ -6662,6 +6685,8 @@ void Decoder::tp_chunk_B(int n, int pos, int set) {
       }
     } else if (is_full_layer(l)) {
       tp_chunk_full_layer(l, pos, n, set);
+    } else if (l == 0 && l0_pre) {
+      tp_chunk_linear_layer(0, n, set, 2);  // A already ran the in_proj gemms; do conv..o_proj + round
     } else {
       tp_chunk_linear_layer(l, n, set);
     }
@@ -6734,7 +6759,7 @@ void Decoder::tp_chunk_trunk(const int* ids, int n, int pos) {
     check(cudaStreamWaitEvent(as, cev_b_[d][set], 0), "overlap wait B");
     check(cudaStreamWaitEvent(as, cev_feed_[set], 0), "overlap wait feed");
   }
-  tp_chunk_A(ids, n, set);
+  tp_chunk_A(ids, n, set, true);
   for (int d = 0; d < 2; ++d) {  // A done witness for B(k)
     check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "overlap record device");
     check(cudaEventRecord(cev_a_[d][set], d == 0 ? s2_ : s3_), "overlap record a");
@@ -6745,7 +6770,7 @@ void Decoder::tp_chunk_trunk(const int* ids, int n, int pos) {
     check(cudaStreamWaitEvent(d == 0 ? s_ : s1_, cev_a_[d][set], 0), "overlap wait A");
   }
   check(cudaSetDevice(dev0_), "overlap join restore");
-  tp_chunk_B(n, pos, set);
+  tp_chunk_B(n, pos, set, true);
   for (int d = 0; d < 2; ++d) {  // B(k) done witness: the carry AND the set's readers are drained
     check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "overlap done device");
     check(cudaEventRecord(cev_b_[d][set], d == 0 ? s_ : s1_), "overlap record b");

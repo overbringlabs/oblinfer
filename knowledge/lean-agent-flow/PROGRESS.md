@@ -79,13 +79,13 @@ get here".
   it; our ids anchor has the same blind spot, quality battery per quantization change, not slice end.
   C10 graveyard (L2-pin regression, output-stationary MoE-down, NVFP4-bound lm_head, W4A4-vs-FP16-TC)
   banked to skip experiments. Awaiting funding call: T-20261207-14.
-- `qwen35moe` **chunk pipeline: PR-2b BUILDING — 2b-1 (ring depth 3 + slot rotation) and 2b-2-i
-  (second act set 199 MiB/card, headroom gate, streams+events, dormant) landed bitwise-clean;
-  2b-2-ii (the trunk split + feed events) is next** (agent qwen35moe-chunkpipe, P-20261207-03).
-  Campaign closed first (R-20261207-03: engine beats llama pp BOTH topologies, turbo +8.2% /
-  supra +45.4%). Overlap arms at 105k (headroom 1511 MiB), refuses at 262144 by construction.
-  Feed collision caught at design time: A(k+2) waits cev_feed, not cev_b. Gates for 2b-2-ii:
-  ids bitwise vs OFF arm, pp x3 both hosts (win turbo, no-regress supra), 262144 boot overlap-off.
+- `qwen35moe` **chunk pipeline: PR-2b-2/3a landed (trunk split + feed events, measured NEUTRAL);
+  the re-aimed real lever is PR-2b-4 — staged rounds with deferred consume** (agent
+  qwen35moe-chunkpipe, P-20261207-03). Stream-level A-overlap cannot win (same-SM competition,
+  +0.6% noise @105k turbo, ids bitwise both arms); the wire must flow during compute via the
+  staged path (PR-2a, kept compiled) with consume deferred across the split — the split is now
+  the structure that makes that expressible. Campaign rows stand (engine beats llama pp both
+  topologies). NEXT: PR-2b-4 (target +8-13% turbo, ~0 supra no-regress, no extra VRAM).
 - `qwen4` **slice 5 anchor live; bug #1 (router) fixed; engine still red** (agent qwen4-slice5-engine,
   2026-12-07). Anchor engine: llama.cpp is OUT (no safetensors loader; the GGUF repos are LFS pointers
   or lossy UD-Q4_K_XL requants) - BASALT converts the RadixArk checkpoint bit-exactly for the experts
@@ -392,6 +392,20 @@ get here".
   Decode is now 20x off its memory floor (1.05 GB of weights per token over 1.79 TB/s = 0.58 ms). The remaining
   gap is launch and sync latency: ~644 launches per token and 23 host `cudaStreamSynchronize` calls to read the
   router ids. N2 (device-side dispatch + grouped expert GEMM) is the biggest lever and is not started.
+- 2026-12-07: `qwen35moe` **PR-2b-2/3a landed: the trunk split is real, stream-level overlap is
+  NEUTRAL - the lever is re-aimed at staged rounds with deferred consume** (agent qwen35moe-chunkpipe,
+  P-20261207-03). 920678c split tp_chunk_trunk into A (secondary streams, parity sets, feed events
+  replacing the per-block device sync) and B; 3a extended A to norm+in_proj via a phase-split linear
+  layer (stream-role bug caught in review: A derived its stream from PARITY, not role - even blocks
+  ran A on the primary; chunk_gemm/gemm-row-scale gained a stream override for the same reason).
+  Clean arms @105k turbo: ON 3,117 vs OFF 3,100 = +0.6% noise; rows bitwise-identical both arms,
+  cache PASS, RC=0. Verdict: reordering compute cannot win when both streams compete for the same
+  SMs - total work conserved; the wire must flow DURING compute, which is the staged path (PR-2a,
+  kept compiled) with consume deferred across the A/B boundary the split now provides. PR-2b-4 is
+  the re-aimed real lever (+8-13% turbo target, ~0 supra no-regress, no extra VRAM). The split
+  stays default-armed (headroom-gated) as 2b-4's structure - it costs nothing neutral and it is
+  correct (two gate arms + feed async path all green).
+
 - 2026-12-07: `qwen35moe` **PR-2b-2-i landed (dormant): second ChunkActs set, headroom gate, overlap
   streams + events** (agent qwen35moe-chunkpipe, P-20261207-03). Act set measured at 199 MiB/card
   (byte counter at the arm; earlier 150-450 MB guesses superseded); arm needs free > set + 256 MB -

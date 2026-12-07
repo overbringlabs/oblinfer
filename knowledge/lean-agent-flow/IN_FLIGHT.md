@@ -39,14 +39,16 @@ gpu-window: none held; S2 needs short supra windows for the ctest only (no model
 
 ```
 ## agent: qwen35moe-chunkpipe   since: 2026-12-07T~now (PR-2b build)
-landed:  Campaign 39b6937/03ca0fb. PR-2b-1 f493ab2 (depth 3 + rotation). PR-2b-2-i 0dc84c7
-         (second act set 199 MiB/card, headroom gate, streams+events, DORMANT - ids bitwise).
-writing: native/src/arch/qwen35moe/model/decoder.{cu,h} (trunk A/B split, stage set params),
-         native/src/arch/qwen35moe/model/prefill.cu (feed waits cev_b, records cev_feed; sync gone)
-next:    PR-2b-2-ii gate: ids bitwise vs OFF arm at 105k, pp both hosts, 262144 boot overlap-off.
-gpu-window: none held; turbo ob-mm = this checkout, built.
-aware:   FAKE_DEPTH broken both hosts (T-20261207-06) - gates use REAL-depth. qwen4-mtp active
-         (qwen4 decoder.cu); nemotron_h active (G0).
+landed:  Campaign 39b6937/03ca0fb. PR-2b-1 f493ab2 (depth 3 + rotation). PR-2b-2-i 0dc84c7 (second
+         set + gate). PR-2b-2 920678c (trunk split + feed events + async drafter tail). PR-2b-3a
+         (this commit): A extended to norm+in_proj - measured NEUTRAL (+0.6% noise), ids bitwise;
+         verdict: stream overlap can't win (same SMs), the lever is 2b-4 staged+deferred-consume.
+next:    PR-2b-4 design + build (staged rounds as the chunk round form, consume deferred across
+         the A/B boundary). Write-set: collective.{h,cu} staged entry + decoder.{cu,h} rounds.
+gpu-window: none held; turbo ob-mm = this checkout, built, both arms RC=0.
+released: qwen4 collective (b0a5412), mtp.{h,cu} + prefill.cu feed contract (committed here).
+aware:   qwen4-mtp + qwen4-slice5-engine active on qwen4; nemotron_h active; qwen4_fast study
+         landed elsewhere (T-20261207-14 funding call is not mine).
 ```
 
 ```

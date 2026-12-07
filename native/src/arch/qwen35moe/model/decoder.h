@@ -539,8 +539,9 @@ class Decoder {
   };
   // One projection of the chunk on one card through the prefill GEMM, on that card's stream: `rows` rows of the
   // chunk starting at `row_begin`, whole output rows over the weight's full reduction range.
+  // `st` overrides the card's primary stream (the overlap's A section launches on the secondary ones).
   void chunk_gemm(int card, const ChunkDense& m, const float* x, int x_stride, float* y, int y_stride,
-                  int row_begin, int rows);
+                  int row_begin, int rows, cudaStream_t st = nullptr);
   ChunkDense chunk_dense(int card, const std::string& base, int rows, int cols,
                          kernels::PrefillWeight type) const;
   void ensure_chunk();
@@ -573,9 +574,9 @@ class Decoder {
   // PR-2b-2-ii: the trunk split. A = {ids H2D, embedding, embed round, vision inject} - the only work with NO
   // dependency on the previous block - runs on s2_/s3_; B = the 40 layers + final norm on s_/s1_ (stream order
   // IS the gdn/conv/KV carry). set alternates the act buffers; the sequential path always uses 0.
-  void tp_chunk_A(const int* ids, int n, int set);
-  void tp_chunk_B(int n, int pos, int set);
-  void tp_chunk_linear_layer(int l, int n, int set = 0);
+  void tp_chunk_A(const int* ids, int n, int set, bool l0_pre = false);
+  void tp_chunk_B(int n, int pos, int set, bool l0_pre = false);
+  void tp_chunk_linear_layer(int l, int n, int set = 0, int phase = 0);  // phase: 0 full, 1 in_proj only, 2 rest
   void tp_chunk_full_layer(int l, int pos, int n, int set = 0);
   void tp_chunk_moe(int l, int n, int set = 0);
 

@@ -216,8 +216,22 @@ H2D memcpyAsync -> staged add). Then:
   vision blocks keep the sequential path.** Gate: ids bitwise vs the OFF arm at 105k x2, pp x3
   turbo (expect embed+round hidden) and supra (no-regress), capacity boot 262144 (must report
   overlap off).
-- **PR-2c (S, only if 2b lands):** extend the window to the shared-expert GEMMs (also input-free
-  w.r.t. the carry).
+- **PR-2b-3a (LANDED this commit): A extended to norm+in_proj (phase-split linear layer) - measured
+  NEUTRAL (+0.6% @105k turbo, within noise).** Verdict from the two clean arms: stream-level overlap
+  of the A section cannot win, because A's GEMMs compete with B's GEMMs for the same SMs - total work
+  is conserved. The win requires the WIRE to flow during compute, not the compute to be reordered:
+  the rounds must go STAGED (PR-2a's pack/D2H/publish/wait/H2D/add on the copy engine) with the
+  consume deferred across the A/B boundary the trunk split now provides.
+- **PR-2b-4 (next, the real lever): staged rounds with deferred consume.** Use the staged path
+  (kept compiled, STAGED=1) as the round form in the chunk engine, and move each round's consume
+  (wait+H2D+add) to after the next stage's independent work is enqueued - the trunk split is the
+  structure that makes this expressible: block k's closing moe round's consume runs after block
+  k+1's A is enqueued on s2_/s3_, so the peer's x4 wire flows while BOTH cards compute. Gate: ids
+  bitwise vs the poked arm (the staged form is bitwise-clean by construction), pp x3 both hosts,
+  expect the +8-13% on turbo and ~0 on supra (no-regress), 262144 boot unaffected (staged needs no
+  extra VRAM - it uses the ring's own scratch).
+- **PR-2c (S, after 2b-4):** widen the deferred-consume window with the shared-expert GEMMs (they
+  read the post-norm h2, independent of the moe round's result until the finish kernel).
 
 ## The honest ask
 
