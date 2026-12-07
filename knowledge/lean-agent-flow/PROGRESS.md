@@ -230,6 +230,20 @@ get here".
 
 ## Last completed
 
+- 2026-12-07: `qwen35moe` **P-20261207-02 PR-0 landed — the pp-at-depth anatomy KILLS the GDN lever
+  and funds two better ones** (agent qwen35moe-pp-anatomy, R-20261207-01). Startup config line prints
+  the arm truth (chunk 512, dense fp8-QMMA, experts nvfp4, attn flash+mma-v2 with 51 MiB/side f16
+  scratch ALLOCATED at 105k, gdn WY) + `[tp-chunk]` stage marks now run under CHUNK_PROF on the
+  megatron chunk (the tp_moe event ring, chunk semantics) + the bench banner mislabeled megatron
+  placement as tp-output (fixed). nsys on turbo @105k, 206 blocks: split_gate_up_rows+split_down_rows
+  (the FP8-expert SIMT sub-block fallback) **104 ms/block = 40%** — expert weights re-streamed ~32x
+  per chunk; exchange_sum_bf16 **52 ms = 20%** (spin rounds, no staged path); flash_v2 46 ms; NVFP4
+  grouped tiles 24 ms (32 layers!); dense QMMA 20 ms; **gdn_wy 4.6 ms = 1.8% — the scoped PR-1
+  (occupancy slicing) is dead before writing code** (L-20261204-06 re-confirmed: ablate first).
+  Funded: PR-1' FP8 grouped expert tiles (104 -> ~15 ms, pp +~45% turbo / supra 3,431 -> ~5,000
+  projected) and PR-2' staged bf16 exchange. Supra's anatomy row queued behind an owner llama-swap
+  seat (Qwen4 GGUF — outranks, never kill).
+
 - 2026-12-07: `qwen35moe` **deep pp/tg campaign on the unsloth arm, both boxes — tg plain WINS, pp
   loses 0.73x, and both candidate levers were already shipped** (agent qwen35moe-unsloth-native;
   P-20261207-02 opened). Rows (greedy, K8V8, megatron TP, logs `~/keep/q35-depth-unsloth/` both hosts):

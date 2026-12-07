@@ -1,7 +1,7 @@
 ---
 id: P-20261207-02
 date: 2026-12-07
-status: proposed
+status: active
 areas: [qwen35moe, serving, gpu]
 question: How does qwen35moe close the pp-at-depth gap to llama.cpp (0.73x @105k on the unsloth arm),
   given that the two "obvious" levers (3-term bf16 GDN WY, tensor-core chunk flash) are already shipped?
@@ -52,32 +52,43 @@ for nvidia: -27% vs their plain) is NOT operand math in the two big stages. It i
 - Deliverable: `reviews/20261207_qwen35moe-pp-at-depth-anatomy.md` with a per-stage table (ours vs theirs,
   same depth) and a ranked, MEASURED lever list. Kill anything PR-0 attributes < 10% of the block.
 
-## 2. PR-1 — GDN occupancy-adaptive slicing (the one concrete delta found)
+## 2. PR-1 — GDN occupancy-adaptive slicing — **KILLED by PR-0 (2026-12-07)**
 
-- Template the WY kernel over `V in {32, 128}` and blocks-per-SM, port llama's selection rule
-  (grid vs nsm), keep C=16 and the 3-term product. Our swizzle pitch already parameterizes on V
-  (`kPitchV`); whole-head V=128 reuses the state-in-registers layout at 4x columns/warp budget —
-  occupancy math first (register file: 128x32 fp32 state = 16 KB/block = fits one block/SM at 256
-  threads; llama's `whole_head` path is exactly this).
-- Gates: `kernels_qwen35moe_batch` WY oracle (bound unchanged — per-column arithmetic is invariant to
-  slicing, so ids MUST stay bitwise); bench pp @32k/105k/258k x3 both hosts, 4% spread bar; tg rows
-  unchanged.
-- Expected: the 1.83-wave tail is ~31% of GDN stage time at supra; GDN is 30/40 layers. If PR-0 says the
-  GDN stage is, say, 35% of the block, this is worth ~1.25-1.35x on pp — the whole gap.
+> R-20261207-01 §2: `gdn_wy_kernel` measures 1.8% of the block (4.6 ms of 273). There is no 31%-tail
+> prize to win in a stage that costs 5 ms. Kept for the audit trail; the levers that survived
+> attribution are PR-1' and PR-2' below.
 
-## 3. PR-2 — attention arm at depth (conditional on PR-0)
+## 2'. PR-1' — FP8 grouped expert tiles (the funded lever, 104 ms = 40% of the block)
 
-If the arm fell to v1/FFMA at 262144 because the f16 scratch can't fit next to 13 GB of weights: the fix
-is capacity-side (scratch sized to the CHUNK rows x used KV, not max_pos — the prefill only needs
-`[used_rows, kv_heads, 256]` f16 per side, and `used_rows <= pos+n`, so at 105k depth it's ~270 MB/side,
-not the 262144-sized ~1 GB). Re-scope the allocation to depth-at-need + the ladder already prints the
-rung. Bitwise-safe (arm choice is numerics-visible → ids gate + record-and-tolerance if it moves).
+`tp_chunk_moe`'s `experts_fp8` branch (decoder.cu:6270-6313) runs the verify-width SIMT kernels in
+8-row sub-blocks: expert weights stream ~32x per chunk. Port the plan-driven grouped form the NVFP4
+layers use (`prefill_moe_apply` / `expert_kernel<16>`, 24 ms for 32 layers) to the e4m3+row-scale
+dialect — QMMA e4m3 tiles or qwengine's bf16-HMMA recipe (`moe_prefill.cu`, Apache-2.0 attribution).
+Gates: FP64 oracle for the tile (the batch fp8 branch's arithmetic is the ref), bench pp @32k/105k/258k
+x3 both hosts, ids anchors bitwise (the stage is new-form-only; the nvidia export never enters it).
+Expected: turbo block 273 -> ~185 ms (+45% pp), supra 3,431 -> ~5,000 @105k.
 
-## 4. PR-3 — MoE prefill form (only if PR-0 attributes >= 15%)
+## 2''. PR-2' — staged bf16 exchange (52 ms = 20%)
 
-Port the qwengine recipe (NVFP4→bf16 tiles, cp.async ring, fused shared+gate write) with attribution
-header (Apache-2.0; lineage note: theirs is "Adapted from ingine", a sibling — our own
-`prefill_moe`/`wgemm` equivalents may already be that form; PR-0 decides).
+`post_sum_bf16` (collective.cu:814-822) is the one round form without the staged path; its 652 us
+average is peer spin, not wire (PCIe5 x8 moves the payload in ~60 us). Port `stage_produce`/
+`stage_copy_in`/`sum_staged_kernel` to the bf16 form. Same gates; expected 25-40 ms/block back.
+
+## 3. PR-2 — attention arm at depth — **answered by PR-0 for 105k; open at 262144**
+
+The startup line shows v2 + f16 scratch ALLOCATED at max_pos 105k — 51 MiB/side (the split gives each
+card one KV head). At 262144 the same sizing needs ~134 MiB/side against a ~300 MiB spare — the
+`enough` gate may fall there; the line now prints "NOT allocated -> v1 fallback" loudly when it does,
+so the ladder decision is on the record instead of inferred. Follow-up (not a lever): if the 262144
+boot shows the fallback, size the scratch to `used_rows` (pos+n at request time) instead of max_pos.
+Bitwise-safe either way (arm choice is numerics-visible → ids gate + record-and-tolerance if it moves).
+
+## 4. PR-3 — MoE prefill form — **folded into PR-1' (the funded lever)**
+
+PR-0 attributes 104 ms/block (40%) to the fp8 SIMT sub-block fallback — see PR-1'. The qwengine recipe
+(NVFP4→bf16 tiles, cp.async ring, `moe_prefill.cu`, Apache-2.0, lineage "Adapted from ingine") is one
+of the two implementation options named there; our NVFP4 grouped tiles already exist and are cheap
+(24 ms for 32 layers), so the port target is the e4m3+row-scale dialect of the same tile.
 
 ## 5. Explicitly not in this plan
 
