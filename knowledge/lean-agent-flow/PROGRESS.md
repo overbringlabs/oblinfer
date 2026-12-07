@@ -30,22 +30,28 @@ get here".
   half of the same argument and needs no per-layer round.
   AWAITING: the numeric "far surpass" bar + funding call; Q1 (reuse qwen38's NVFP4 prefill GEMM or
   build from inkling's) gates only C1/C2.
-- `qwen4` **PR-5c-ii speed: +20.4% tg so far, all bit-identical; capture (Phase B) unblocked, mechanical**
+- `qwen4` **PR-5c-ii speed: +20.4% tg so far, all bit-identical; capture (Phase B) machinery BUILT, verifying**
   (agent qwen4-mtp, 2026-12-07). Three verified increments on turbo @65536 (`QWEN4_TG` bench, FNV-1a seq-hash
   over the greedy sequence, baseline `edca0a09…` unchanged by every step): (1) MoE-hop choreography - shared-
   expert projections before the `s1_` join, fold order preserved, 49.4→51.0; (2) device argmax - greedy index
   from a device kernel, no 248k host scan, 51.0→56.0; (3) event-driven hop - the hop memcpys are async and
-  ordered by per-slot `ev_x_/ev_y_` (peer waits `ev_x_`, home waits `ev_y_`, slot reuse gated by the
-  within-layer `ev_y_` wait), no host stalls, 56.0→59.5, race-free across 10×150-step runs. Cumulative
-  49.4→59.5 tok/s. The eager path is **launch-bound** (~17 ms/token for a 46 GB model = launch overhead), so
-  the real win is the capture (Phase B: enqueue_graph + child-graph splice for the cross-device hop + position
-  patching - qwen4's QSA kernels take the args struct by value, so pos/n_kv/tail_start are patchable). The
-  last host-sync blocker, the shared-gate scalar read, is now folded into a device `shared_merge_kernel` whose
-  sigmoid uses a DOUBLE exp rounded to float - verified bit-identical to the host `std::exp(float)` (200-step
-  seq-hash `edca0a09…` unchanged across 3 runs), so the graph can stay hash-identical to eager. Remaining
-  Phase B is mechanical-but-large: device token (embedding_row_dev), the logits/argmax as graph memcpy nodes,
-  and the child-graph splice for the cross-device hop. Reconciled trunk status lives on branch
-  `qwen4-on-lancer`; main is the squash + these increments.
+  ordered by per-slot `ev_x_/ev_y_`, no host stalls, 56.0→59.5, race-free across 10×150-step runs. The eager
+  path is **launch-bound** (~17 ms/token for a 46 GB model), so the capture is the win. Phase B findings, in
+  order: **hop_probe (53e09ac)** overturned the qwen35moe child-graph assumption - the inline cross-device hop
+  DOES capture (the `cudaStreamWaitEvent(s1_, ev_x_)` links `s1_` into the ThreadLocal graph), no splice needed.
+  **full_capture_probe (10cd25d)** extracted `enqueue_body(pos)` (whole GPU body, no host syncs; eager byte-
+  identical) and proved the WHOLE step captures into one graph and replays at a fixed position (argmax 5414==
+  5414). **Position-patch + PLE-split machinery now BUILT, VERIFIED, and committed.** All four gates green on
+  turbo: eager trunk byte-identical after the append_* struct kernels + PLE split (3 greedy passes + determinism
+  + fresh-decoder); full_capture_probe 5414==5414; full_patch_probe cap5→rep6 760==760 (70 pos nodes = 7 per
+  full layer × 10); graph_decode_probe N=32 seq-hash eager==graph (cd1afd8842a6e2b5). **KEY FINDING: the graph
+  is only ~5% faster, not the hoped-for big win** — instrumented N=32: eager 17.37 ms/tok, build 6.9 ms, replay
+  16.52 ms/tok, gather 0.00 ms/tok. qwen4 decode on turbo is **GPU-execution-bound** (40 layers of
+  dependency-serialized small kernels + the cross-PCIe hop), NOT launch-bound — the Phase-A "launch-bound" note
+  was an unverified inference, and a CUDA graph removes CPU launch overhead, not GPU execution time. The
+  machinery is correct and kept (regression probes + byte-identical guarantee), but wiring the graph into step()
+  for serving is the wrong lever; the real decode win is reducing GPU-side execution (kernel fusion, hop-latency
+  overlap, or the MTP verify path) — a different slice. `qwen4-on-lancer` is the trunk.
 - `qwen35moe` **chunk pipeline: campaign DONE - engine beats llama.cpp pp on BOTH topologies; PR-2b
   is the funded next build** (agent qwen35moe-chunkpipe, P-20261207-03, R-20261207-03, D-20261207-03).
   Rows (engine pp | llama pp @~105-112k): turbo 3,118 vs 2,881 (+8.2%), supra 6,309 vs 4,339

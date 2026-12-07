@@ -102,6 +102,21 @@ post-slice).
       but "can it replay at a different position/token": (a) position patching (the rope/qsa kernels bake the
       capture-time pos into their node args - rewrite them per replay), and (b) the PLE gather is CPU so it does
       not replay - re-issue it eagerly before each replay so the graph's staging upload reads fresh n-gram rows.
+    - **Position patching + PLE split VERIFIED, but the launch-bound premise is FALSE (2026-12-07).** Built
+      `Qwen4GraphCapture` (records the 70 position-bearing nodes = 7 per full layer × 10 full layers) +
+      `patch_positions` (rewrites pos/n_kv/n_complete/tail_start via cudaGraphExecKernelNodeSetParams) + PLE split
+      (`ple_gather_host` CPU gather outside the graph, `ple_stage_gpu` upload on st_). All four gates green on
+      turbo: eager trunk byte-identical (append_* struct kernels + PLE split, 3 greedy passes + determinism);
+      full_capture_probe 5414==5414; full_patch_probe cap5→rep6 760==760; graph_decode_probe N=32 seq-hash
+      eager==graph (cd1afd8842a6e2b5). **But the graph is only ~5% faster, not the hoped-for big win:** instrumented
+      N=32 gives eager 17.37 ms/tok, graph build 6.9 ms, graph replay 16.52 ms/tok, gather 0.00 ms/tok. Collapsing
+      ~hundreds of launches into one cudaGraphLaunch saves only ~0.85 ms/token, and the CPU PLE gather is free
+      (warm mmap). So qwen4 decode on turbo is **GPU-execution-bound** (40 layers of dependency-serialized small
+      kernels + the cross-PCIe hop), not launch-bound - the Phase-A "launch-bound" note was an unverified
+      inference. A CUDA graph removes CPU launch overhead, not GPU execution time, so it cannot fix that. The
+      machinery is correct and worth keeping (regression probes + the byte-identical guarantee), but wiring the
+      graph into step() for serving is NOT the lever; the decode win, if any, is in reducing GPU-side execution
+      (kernel fusion, hop-latency overlap, or the MTP verify path), which is a different slice.
 - **Anchor engine decision (2026-12-07)**: llama.cpp is OUT as the qwen4 anchor source - it has no
   safetensors loader (GGUF only), and the GGUF repos on the hosts are LFS pointers / UD-Q4_K_XL
   lossy requants, not the RadixArk codes. BASALT is the anchor: `convert.py --checkpoint` keeps the

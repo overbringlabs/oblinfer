@@ -102,6 +102,29 @@ int main() {
     return full ? 0 : 1;
   }
 
+  // Position-patch de-risk (PR-5c-ii): capture the body at cap_pos and replay the SAME graph patched to
+  // rep_pos, checking the argmax matches an eager body at rep_pos. cap 5 -> rep 6 stays in one qsa_score grid
+  // bucket (n_complete 1), so the launch grids agree and only the position fields are rewritten. QWEN4_PATCH=1.
+  if (std::getenv("QWEN4_PATCH")) {
+    std::string perr;
+    const bool patch = dec.full_patch_probe(5, 6, &perr);
+    std::printf("full_patch_probe %s%s\n", patch ? "PASS" : "FAIL", patch ? "" : (": " + perr).c_str());
+    q4::free_text_arena(&arena);
+    return patch ? 0 : 1;
+  }
+
+  // Decode-graph integration (PR-5c-ii): greedy-decode N tokens through one captured graph (patching the
+  // position each step) and check the seq-hash matches pure eager, plus report the graph decode tok/s. N must
+  // stay inside one qsa_score grid bucket (N <= 32). QWEN4_GRAPHSEQ=<n>.
+  if (const char* gs = std::getenv("QWEN4_GRAPHSEQ")) {
+    const int n = std::atoi(gs);
+    std::string serr;
+    const bool seq = dec.graph_decode_probe(n, &serr);
+    std::printf("graph_decode_probe %s%s\n", seq ? "PASS" : "FAIL", seq ? "" : (": " + serr).c_str());
+    q4::free_text_arena(&arena);
+    return seq ? 0 : 1;
+  }
+
   // tg bench (PR-5c-ii): time N eager decode steps on a fresh sequence. Warm up 16 steps first so the
   // pos-0 PLE host-gather page faults and the CUDA context are outside the measurement. QWEN4_TG=<n>.
   if (const char* tg = std::getenv("QWEN4_TG")) {

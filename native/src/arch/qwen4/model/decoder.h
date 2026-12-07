@@ -29,11 +29,52 @@
 #include <vector>
 
 #include <cuda_bf16.h>
+#include <cuda_runtime.h>
 
 #include "arch/qwen4/kernels/gr/gr.h"
 #include "arch/qwen4/model/uploader.h"
 
 namespace oblinfer::arch::qwen4 {
+
+// PR-5c-ii position patching. The rope / QSA / KV-append kernels take their position-derived values by value,
+// so a captured node bakes the position that was current at capture time; a replay at a different position must
+// rewrite them. Each pos-bearing launch is recorded as one kernel node plus the list of int fields inside its
+// argument struct, each with how it derives from the position:
+//   POS                       value = pos                       (rope angle, KV row)
+//   POS_PLUS_1                value = pos + 1                   (QSA n_kv: keys 0..pos inclusive)
+//   POS_PLUS_1_DIV_R          value = (pos + 1) / IDX_R         (indexer complete blocks)
+//   POS_PLUS_1_DIV_R_MUL_R    value = ((pos + 1) / IDX_R)*IDX_R (tail_start: first unindexed key)
+// The capture opens a window around a launch, takes the node it appended, and verifies the node holds the
+// recorded argument - so a launch that dropped out of the capture cannot pass unnoticed.
+struct PosField {
+  std::size_t offset;  // byte offset of the int field within the argument struct
+  enum Derive { POS, POS_PLUS_1, POS_PLUS_1_DIV_R, POS_PLUS_1_DIV_R_MUL_R } derive;
+};
+
+struct PosNode {
+  cudaGraphNode_t node = nullptr;
+  cudaKernelNodeParams params{};  // func/grid/block as captured; kernelParams and extra cleared
+  std::vector<char> bytes;        // the captured argument struct, fields rewritten in place per replay
+  std::vector<PosField> fields;
+};
+
+class Qwen4GraphCapture {
+ public:
+  void begin(cudaStream_t stream);
+  // `expected` is the number of nodes the launch must append (one kernel per pos-bearing wrapper). A mismatch
+  // throws - the capture did not do what the caller asked, which is the signal to run eagerly.
+  void end(cudaStream_t stream, const void* args, std::size_t size, std::vector<PosField> fields, int expected = 1);
+  std::vector<PosNode> take() { return std::move(pos_nodes_); }
+
+ private:
+  std::size_t window_ = 0;
+  bool open_ = false;
+  std::vector<PosNode> pos_nodes_;
+};
+
+// Rewrites every recorded field to its value at `pos` and pushes it into the live executable. Returns false with
+// the reason on the first node that refuses the patch. The caller must have drained the previous replay first.
+bool patch_positions(cudaGraphExec_t exec, std::vector<PosNode>& nodes, int pos, std::string* error);
 
 class Decoder {
  public:
@@ -71,6 +112,23 @@ class Decoder {
   // cross-device hop, the head - captures and replays as one graph. Returns false with the reason on any step.
   bool full_capture_probe(int pos, int token, std::string* error);
 
+  // PR-5c-ii position-patch de-risk: capture the body at cap_pos (recording its position-bearing nodes), then
+  // replay that SAME graph patched to a different position rep_pos, and check the replayed argmax equals an
+  // eager body at rep_pos. This is the real decode-graph question - can one captured step be reused across
+  // positions by rewriting the baked position fields. cap_pos and rep_pos must sit in the same qsa_score grid
+  // bucket so the launch grids match (rep_pos = cap_pos + 1 is always safe); grid patching for cross-bucket
+  // replays is the integration slice. Uses a fixed token so only the position varies. Returns false with the
+  // reason on any step.
+  bool full_patch_probe(int cap_pos, int rep_pos, std::string* error);
+
+  // PR-5c-ii decode-graph integration: greedy-decode `n` tokens through ONE captured graph - eager for the
+  // first few positions (n_complete 0, no qsa_score node to patch), then capture at the first scored position
+  // and replay it, patching the position each step, for the rest. The FNV-1a seq-hash over the greedy ids must
+  // equal the pure-eager baseline's, and the wall time is the tg win the whole capture exists for. Assumes one
+  // qsa_score grid bucket (n small enough that the grid never changes); cross-bucket recapture is the follow-on
+  // slice. Returns false with the reason if the graph deviates from eager or any CUDA step fails.
+  bool graph_decode_probe(int n, std::string* error);
+
   // The last step's logits (host, VOCAB).
   const std::vector<float>& logits() const { return logits_host_; }
   int max_pos() const { return max_pos_; }
@@ -86,7 +144,8 @@ class Decoder {
   float scalar(const std::string& name, float fallback) const;
   const float* f32(const std::string& name, bool plus_one);  // lazy fp32 view of a bf16 tensor
 
-  void ple_stage(int token);                             // gather + dequant + projections + mix
+  void ple_gather_host(int token);                       // CPU n-gram gather + ple_hist_ advance (outside graph)
+  void ple_stage_gpu();                                  // upload + dequant + projections + mix (capturable)
   void dump_bin(const char* file, const void* buf, std::size_t bytes);  // QWEN4_DUMP bisection hook
   void gr_read(const std::string& base, bool with_inject, float* mixed, float* inject);
   void gr_write(const float* block_out, const float* inject);  // writes back into s_ in place
@@ -95,9 +154,10 @@ class Decoder {
   void moe(int l);
 
   // PR-5c-ii: the step's GPU body (embed -> 40 layers -> mixer -> head -> argmax) enqueued on st_, with no
-  // host syncs and no dumps. step() wraps it with the host-side token write / logits read / drain; the graph
-  // capture wraps it with cudaStreamBeginCapture/EndCapture. Reads token from token_dev_, writes argmax_dev_.
-  void enqueue_body(int pos, int token);
+  // host syncs and no dumps. The PLE CPU gather is NOT here (the caller runs ple_gather_host first); at layer 1
+  // the body calls ple_stage_gpu, which uploads the staging the gather filled. step() wraps it with the
+  // host-side token write / logits read / drain; the graph capture wraps it with cudaStreamBeginCapture/EndCapture.
+  void enqueue_body(int pos);
 
   const TextArena* arena_ = nullptr;
   bool dump_step0_ = false;  // QWEN4_DUMP active for the current pos-0 step
@@ -183,6 +243,9 @@ class Decoder {
   // (nullptr); enqueue_graph sets it to the capture stream so the whole step lands in one graph.
   cudaStream_t st_ = nullptr;
   cudaStream_t graph_stream_ = nullptr;
+  // PR-5c-ii: during a capture this points at the recorder so full_layer registers its position-bearing
+  // nodes; eager and the fixed-position probes leave it null (the begin/end guards are skipped).
+  Qwen4GraphCapture* cap_ = nullptr;
   float* peer_x_ = nullptr, *peer_h_ = nullptr, *peer_up_ = nullptr, *peer_out_ = nullptr;
   int* peer_ids_ = nullptr;
   float* peer_weights_ = nullptr;

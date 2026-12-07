@@ -31,46 +31,17 @@ aware:   FAKE_DEPTH broken both hosts (T-20261207-06) - PR-2b gates must use REA
 ```
 
 ```
-## agent: qwen4-mtp   since: 2026-12-07T~now (Phase B - capture)
-writing: native/src/arch/qwen4/model/decode_graph.{h,cu} (new), native/src/arch/qwen4/model/decoder.{h,cu}
-         (enqueue_graph + graph integration), native/src/arch/qwen4/CMakeLists.txt,
-         knowledge/lean-agent-flow/{IN_FLIGHT,PROGRESS}.md + plans/20261207_qwen4-slice5-engine.md (status)
-next:    build the capture machinery; build+verify on turbo (sm_120); commit ONLY a hash-identical graph.
-gpu-window: turbo per-run (QWEN4_TG / spec_depth); honor /tmp/turbo-gpu.lock; never touch foreign seats.
-aware:   Phase A landed (9908285 etc., +20.4% tg, step fully capturable). "qwen4-slice5-engine holds
-         decoder.cu" (noted elsewhere) is STALE - that trunk is committed; I am the active decoder.cu editor.
-```
-
-```
 ## agent: nemotron-depth   since: 2026-12-07T~now
-writing: native/src/arch/nemotron_h/kernels/attn/{decode_split.cu|.h (new),decode_attn.cu|.h}
-         native/src/arch/nemotron_h/model/decoder.cu
-         native/src/arch/nemotron_h/CMakeLists.txt
-         native/tests/kernels/test_nemotron_h_attn.cpp
-         tools/nemotron_h/fabric_probe.cu|.sh (new)
-         knowledge/lean-agent-flow/{IN_FLIGHT,PROGRESS}.md + plans/20261207_nemotron_h-ludicrous-b-c.md
-why:     P-20261207-04 wave 0-1. B1 = split-K decode attention (the depth slope is 100% attention:
-         1.91 us/position -> ~2 tok/s at 258048). B0 = fabric probe, written now, run when a free
-         window exists. C2/B6/B7 not started.
-gates:   kernels_nemotron_h_attn (split_matches_single: splits 1/3/7/16 x rows 1..4096, fp8+fp32),
-         model_nemotron_h_prefill, ref_layer l=5, bench 1024 (>=82 tok/s) and 32768.
-gpu-window: supra only, flock /tmp/supra-gpu.lock, unload llama-swap + free-VRAM wait per run.
-```
-
-```
-## agent: qwen35moe-chunkpipe   since: 2026-12-07T~now
-landed:  PR-0b ring fix f9b1eb8 + 232204f. Qwen4 ring fix b0a5412 (T-20261207-05 owes gates).
-         PR-0c marks 188c4bd (work EQUAL). PHASE PROBE (this commit): the wait is card0's x4-slot
-         PCIe writes - C-20261207-01; pack 0.70 vs 0.33 ms/round, width measured Gen4 x4 vs x8
-         under load; GPU0 sits behind the X570 Promontory-21 chipset bridge.
-next:    PR-2b design pass against the asymmetric-link reality; AND one operator question: moving
-         GPU0 to a CPU-direct slot may capture the ~50 ms/block with zero code (verify with the
-         same probe). Awaiting Isaak: hardware first or schedule first.
-gpu-window: none held. turbo ob-mm tree = this checkout's files, built. Lock /tmp/turbo-gpu.lock
-            honored per-run (foreign seats seen).
-released: native/src/arch/qwen4/model/collective.{h,cu} (committed b0a5412).
-aware:   qwen4-mtp ACTIVE on turbo cards (PR-5c-ii landed 3a6db6e +20.4% tg); qwen4-slice5-engine
-         holds qwen4/model/decoder.cu.
+landed:  B1 split-K decode `a9455ff` (32768 14.0->67.6, 8192 39.2->88.0, 1024 82.2->96.3 tok/s).
+         G0 `d5f14fa`: chunked==step delta is amplification (seed 1.6e-6, x10/attention layer); gate now
+         relrms+top-8+argmax, D-20261207-08. All five nemotron gates green.
+next:    B0 fabric probe (tools/nemotron_h/fabric_probe.cu|.sh) - author now, run when a window frees.
+         Then T0a/T0b bars (258048 on supra and turbo). C2/B2 not started.
+writing: tools/nemotron_h/fabric_probe.cu|.sh (new),
+         knowledge/lean-agent-flow/{IN_FLIGHT,PROGRESS,DECISIONS}.md, decisions/*, plans/*, lessons_learned/*
+released: native/tests/{kernels/test_nemotron_h_attn.cpp,model/test_nemotron_h_prefill.cpp},
+         native/src/arch/nemotron_h/model/decoder.cu, native/src/arch/nemotron_h/kernels/attn/* (all committed)
+gpu-window: none held (last window closed; VRAM idle).
 ```
 
 ```

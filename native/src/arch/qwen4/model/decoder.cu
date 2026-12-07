@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -70,19 +71,36 @@ __global__ void bf16_to_f32_kernel(const __nv_bfloat16* __restrict__ in, float* 
     out[i] = __bfloat162float(in[i]);
 }
 
-// One token's K and V rows into the two BF16 cache slabs.
-__global__ void append_kv_kernel(const float* __restrict__ k, const float* __restrict__ v,
-                                 __nv_bfloat16* __restrict__ k_row,
-                                 __nv_bfloat16* __restrict__ v_row) {
-  for (int i = threadIdx.x; i < KV_DIM; i += blockDim.x) {
-    k_row[i] = __float2bfloat16_rn(k[i]);
-    v_row[i] = __float2bfloat16_rn(v[i]);
+// One token's K and V rows into the two BF16 cache slabs. Takes the row BASE and the position so the captured
+// graph node holds `pos` as a plain scalar field the replay rewrites (PR-5c-ii position patching), instead of a
+// row pointer baked from the capture-time position. The row address is computed on-device.
+struct AppendKvArgs {
+  const float* __restrict__ k;
+  const float* __restrict__ v;
+  __nv_bfloat16* __restrict__ k_base;
+  __nv_bfloat16* __restrict__ v_base;
+  int pos;
+  int kv_dim;
+};
+__global__ void append_kv_kernel(AppendKvArgs a) {
+  __nv_bfloat16* k_row = a.k_base + std::size_t(a.pos) * a.kv_dim;
+  __nv_bfloat16* v_row = a.v_base + std::size_t(a.pos) * a.kv_dim;
+  for (int i = threadIdx.x; i < a.kv_dim; i += blockDim.x) {
+    k_row[i] = __float2bfloat16_rn(a.k[i]);
+    v_row[i] = __float2bfloat16_rn(a.v[i]);
   }
 }
 
-__global__ void append_idxk_kernel(const float* __restrict__ raw, __nv_bfloat16* __restrict__ row) {
-  for (int i = threadIdx.x; i < INDEXER_HEAD_DIM; i += blockDim.x)
-    row[i] = __float2bfloat16_rn(raw[i]);
+struct AppendIdxkArgs {
+  const float* __restrict__ raw;
+  __nv_bfloat16* __restrict__ base;
+  int pos;
+  int dim;
+};
+__global__ void append_idxk_kernel(AppendIdxkArgs a) {
+  __nv_bfloat16* row = a.base + std::size_t(a.pos) * a.dim;
+  for (int i = threadIdx.x; i < a.dim; i += blockDim.x)
+    row[i] = __float2bfloat16_rn(a.raw[i]);
 }
 
 __global__ void silu_mul_kernel(float* __restrict__ gate_out, const float* __restrict__ up_out, int n) {
@@ -449,6 +467,103 @@ void Decoder::reset_state() {
   ple_hist_ = NgramHistory::start(EOS_TOKEN_ID);
 }
 
+namespace {
+// The graph a stream is capturing into, plus how many nodes it holds so far. Captured nodes keep launch order,
+// so the range a single launch produced is a contiguous window at the end of the list.
+cudaGraph_t capturing_graph(cudaStream_t stream, std::size_t* nodes) {
+  cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
+  cudaGraph_t graph = nullptr;
+  const cudaGraphNode_t* deps = nullptr;
+  const cudaGraphEdgeData* edges = nullptr;
+  std::size_t n = 0;
+  check(cudaStreamGetCaptureInfo(stream, &status, nullptr, &graph, &deps, &edges, &n), "capture state");
+  if (status != cudaStreamCaptureStatusActive) throw std::runtime_error("the step stream is not capturing");
+  if (nodes) {
+    std::size_t count = 0;
+    check(cudaGraphGetNodes(graph, nullptr, &count), "captured node count");
+    *nodes = count;
+  }
+  return graph;
+}
+}  // namespace
+
+void Qwen4GraphCapture::begin(cudaStream_t stream) {
+  if (open_) throw std::runtime_error("a capture window is already open");
+  capturing_graph(stream, &window_);
+  open_ = true;
+}
+
+void Qwen4GraphCapture::end(cudaStream_t stream, const void* args, std::size_t size,
+                            std::vector<PosField> fields, int expected) {
+  if (!open_) throw std::runtime_error("no capture window is open");
+  open_ = false;
+  std::size_t after = 0;
+  cudaGraph_t graph = capturing_graph(stream, &after);
+  if (after - window_ != std::size_t(expected))
+    throw std::runtime_error("the position-bearing launch added " + std::to_string(after - window_) +
+                             " nodes instead of " + std::to_string(expected));
+  std::vector<cudaGraphNode_t> nodes(after);
+  check(cudaGraphGetNodes(graph, nodes.data(), &after), "captured nodes");
+  // Every pos-bearing argument struct opens with a pointer member. Reading the first 8 bytes of the recorded
+  // argument and of the node's captured buffer and requiring them equal catches a launch that dropped out of
+  // the capture or a node that is not the one we wrapped - the fields themselves are copied from the node, so
+  // they are correct by construction.
+  const void* want_key = *static_cast<const void* const*>(args);
+  for (std::size_t i = window_; i < after; ++i) {
+    cudaGraphNodeType type = cudaGraphNodeTypeKernel;
+    check(cudaGraphNodeGetType(nodes[i], &type), "captured node type");
+    if (type != cudaGraphNodeTypeKernel)
+      throw std::runtime_error("a position-bearing launch captured a node that is not a kernel");
+    cudaKernelNodeParams p{};
+    check(cudaGraphKernelNodeGetParams(nodes[i], &p), "captured node params");
+    if (!p.func || !p.kernelParams || !p.kernelParams[0])
+      throw std::runtime_error("a captured kernel node exposes no argument buffer");
+    const void* node_key = *static_cast<const void* const*>(p.kernelParams[0]);
+    if (node_key != want_key)
+      throw std::runtime_error("a captured node does not hold the argument it was recorded with");
+    PosNode pn;
+    pn.node = nodes[i];
+    pn.params = p;
+    pn.params.kernelParams = nullptr;  // the node's own array is not ours to keep
+    pn.params.extra = nullptr;
+    pn.bytes.assign(static_cast<const char*>(p.kernelParams[0]),
+                    static_cast<const char*>(p.kernelParams[0]) + size);
+    pn.fields = fields;
+    pos_nodes_.push_back(std::move(pn));
+  }
+}
+
+bool patch_positions(cudaGraphExec_t exec, std::vector<PosNode>& nodes, int pos, std::string* error) {
+  for (auto& node : nodes) {
+    for (const auto& f : node.fields) {
+      int v;
+      switch (f.derive) {
+        case PosField::POS: v = pos; break;
+        case PosField::POS_PLUS_1: v = pos + 1; break;
+        case PosField::POS_PLUS_1_DIV_R: v = (pos + 1) / ple_k::IDX_R; break;
+        case PosField::POS_PLUS_1_DIV_R_MUL_R: v = ((pos + 1) / ple_k::IDX_R) * ple_k::IDX_R; break;
+        default: v = pos; break;
+      }
+      if (f.offset + sizeof(v) > node.bytes.size()) {
+        if (error) *error = "the captured argument is shorter than its position field";
+        return false;
+      }
+      std::memcpy(node.bytes.data() + f.offset, &v, sizeof(v));
+    }
+    // The argument struct is the kernel's single by-value parameter; the array only has to outlive the call.
+    void* kp = node.bytes.data();
+    cudaKernelNodeParams p = node.params;
+    p.kernelParams = &kp;
+    p.extra = nullptr;
+    const cudaError_t err = cudaGraphExecKernelNodeSetParams(exec, node.node, &p);
+    if (err != cudaSuccess) {
+      if (error) *error = std::string("rewrite the captured position: ") + cudaGetErrorString(err);
+      return false;
+    }
+  }
+  return true;
+}
+
 bool Decoder::graph_probe(int pos, std::string* error) {
   (void)pos;  // the head region carries no position; kept for signature symmetry with the future capture.
   try {
@@ -595,7 +710,8 @@ bool Decoder::full_capture_probe(int pos, int token, std::string* error) {
     // read the same KV[0..pos] - the fixed-position case is self-consistent.
     check(cudaMemcpy(token_dev_, &token, sizeof(int), cudaMemcpyHostToDevice), "full eager token");
     st_ = nullptr;
-    enqueue_body(pos, token);
+    ple_gather_host(token);
+    enqueue_body(pos);
     check(cudaGetLastError(), "full eager launch");
     check(cudaDeviceSynchronize(), "full eager sync");
     int eager = -1;
@@ -611,7 +727,7 @@ bool Decoder::full_capture_probe(int pos, int token, std::string* error) {
       return false;
     }
     st_ = cs;
-    enqueue_body(pos, token);
+    enqueue_body(pos);
     st_ = nullptr;
     cudaGraph_t graph = nullptr;
     const cudaError_t enderr = cudaStreamEndCapture(cs, &graph);
@@ -653,6 +769,175 @@ bool Decoder::full_capture_probe(int pos, int token, std::string* error) {
   }
 }
 
+bool Decoder::full_patch_probe(int cap_pos, int rep_pos, std::string* error) {
+  cudaStream_t cs = nullptr;
+  cudaGraph_t graph = nullptr;
+  cudaGraphExec_t exec = nullptr;
+  auto cleanup = [&] {
+    if (exec) cudaGraphExecDestroy(exec);
+    if (graph) cudaGraphDestroy(graph);
+    if (cs) cudaStreamDestroy(cs);
+    cap_ = nullptr;
+    st_ = nullptr;
+  };
+  try {
+    check(cudaSetDevice(dev0_), "patch probe device");
+    dump_step0_ = false;
+    const int tok = 760;  // fixed token throughout: only the position varies, so eager and replay share state.
+    // 1. Fill the caches and ple_hist_ to cap_pos-1 with eager steps.
+    for (int i = 0; i < cap_pos; ++i) { int nx = -1; if (!step(tok, i, &nx, error)) return false; }
+    // 2. Capture the body at cap_pos. The CPU gather runs at capture time (staging for cap_pos, hist advances);
+    //    the graph records the upload that reads it and every position-bearing kernel below.
+    check(cudaStreamCreateWithFlags(&cs, cudaStreamNonBlocking), "patch stream");
+    Qwen4GraphCapture cap;
+    const cudaError_t berr = cudaStreamBeginCapture(cs, cudaStreamCaptureModeThreadLocal);
+    if (berr != cudaSuccess) { cleanup(); if (error) *error = std::string("begin capture: ") + cudaGetErrorString(berr); return false; }
+    ple_gather_host(tok);
+    st_ = cs; cap_ = &cap;
+    enqueue_body(cap_pos);
+    cap_ = nullptr; st_ = nullptr;
+    const cudaError_t enderr = cudaStreamEndCapture(cs, &graph);
+    if (enderr != cudaSuccess || !graph) { cleanup(); if (error) *error = std::string("end capture: ") + cudaGetErrorString(enderr); return false; }
+    std::vector<PosNode> pos_nodes = cap.take();
+    const cudaError_t ierr = cudaGraphInstantiate(&exec, graph, 0);
+    if (ierr != cudaSuccess) { cleanup(); if (error) *error = std::string("instantiate: ") + cudaGetErrorString(ierr); return false; }
+    // 3. Fill cap_pos+1..rep_pos-1 eagerly so the caches reach rep_pos-1.
+    for (int i = cap_pos + 1; i < rep_pos; ++i) { int nx = -1; if (!step(tok, i, &nx, error)) { cleanup(); return false; } }
+    // 4. Eager reference at rep_pos: fresh gather (staging for rep_pos), body, argmax E.
+    ple_gather_host(tok);
+    check(cudaMemcpy(token_dev_, &tok, sizeof(int), cudaMemcpyHostToDevice), "patch eager token");
+    st_ = nullptr;
+    enqueue_body(rep_pos);
+    check(cudaGetLastError(), "patch eager launch");
+    check(cudaDeviceSynchronize(), "patch eager sync");
+    int eager = -1;
+    check(cudaMemcpy(&eager, argmax_dev_, sizeof(int), cudaMemcpyDeviceToHost), "patch eager read");
+    // 5. Rewrite the captured position to rep_pos and replay the SAME graph. The staging is still rep_pos's
+    //    (step 4's gather), so the graph's captured upload reads the fresh n-gram rows; the KV write at rep_pos
+    //    is deterministic, so the replay re-writes the same row the eager reference wrote.
+    if (!patch_positions(exec, pos_nodes, rep_pos, error)) { cleanup(); return false; }
+    check(cudaMemcpy(token_dev_, &tok, sizeof(int), cudaMemcpyHostToDevice), "patch replay token");
+    const cudaError_t lerr = cudaGraphLaunch(exec, cs);
+    if (lerr != cudaSuccess) { cleanup(); if (error) *error = std::string("launch: ") + cudaGetErrorString(lerr); return false; }
+    check(cudaStreamSynchronize(cs), "patch replay sync");
+    int replay = -1;
+    check(cudaMemcpy(&replay, argmax_dev_, sizeof(int), cudaMemcpyDeviceToHost), "patch replay read");
+    cleanup();
+    std::fprintf(stderr, "[qwen4] full_patch_probe: cap %d rep %d pos_nodes %zu eager argmax %d replay argmax %d\n",
+                 cap_pos, rep_pos, pos_nodes.size(), eager, replay);
+    if (replay != eager) {
+      if (error) *error = "patched replay argmax differs from eager at rep_pos";
+      return false;
+    }
+    return true;
+  } catch (const std::exception& e) {
+    cleanup();
+    if (error) *error = e.what();
+    return false;
+  }
+}
+
+bool Decoder::graph_decode_probe(int n, std::string* error) {
+  using ull = unsigned long long;
+  auto fnv = [](ull h, int t) { return (h ^ (unsigned)t) * 1099511628211ull; };
+  const ull SEED = 1469598103934665603ull;
+  check(cudaSetDevice(dev0_), "graph decode device");
+  dump_step0_ = false;
+
+  // 1. Pure-eager baseline over the greedy sequence.
+  reset_state();
+  int tok = 760;
+  ull h_e = SEED;
+  const auto te0 = std::chrono::steady_clock::now();
+  for (int i = 0; i < n; ++i) {
+    int nx = -1;
+    if (!step(tok, i, &nx, error)) return false;
+    h_e = fnv(h_e, tok);
+    tok = nx;
+  }
+  const auto te1 = std::chrono::steady_clock::now();
+  const double eager_ms = std::chrono::duration<double, std::milli>(te1 - te0).count();
+
+  // 2. Graph decode: eager for the n_complete==0 prefix, then one captured graph replayed with the position
+  //    rewritten each step. Stays inside a single qsa_score grid bucket (n small), so the baked grid is right.
+  reset_state();
+  tok = 760;
+  ull h_g = SEED;
+  cudaStream_t cs = nullptr;
+  cudaGraph_t graph = nullptr;
+  cudaGraphExec_t exec = nullptr;
+  std::vector<PosNode> nodes;
+  auto free_graph = [&] {
+    if (exec) cudaGraphExecDestroy(exec);
+    if (graph) cudaGraphDestroy(graph);
+    if (cs) cudaStreamDestroy(cs);
+    exec = nullptr; graph = nullptr; cs = nullptr; nodes.clear(); cap_ = nullptr; st_ = nullptr;
+  };
+  bool built = false;
+  double build_ms = 0.0, replay_ms = 0.0, gather_ms = 0.0;
+  int replays = 0;
+  for (int i = 0; i < n; ++i) {
+    const int n_complete = (i + 1) / ple_k::IDX_R;
+    if (n_complete < 1) {  // no qsa_score node exists to patch; run this step eagerly
+      int nx = -1;
+      if (!step(tok, i, &nx, error)) { free_graph(); return false; }
+      h_g = fnv(h_g, tok);
+      tok = nx;
+      continue;
+    }
+    if (!built) {
+      // Capture the body at position i (caches are at i-1 from the eager prefix). The PLE staging content is
+      // irrelevant at capture (the upload node records the pinned-buffer read; the value is set at replay).
+      const auto tb0 = std::chrono::steady_clock::now();
+      check(cudaStreamCreateWithFlags(&cs, cudaStreamNonBlocking), "graph decode stream");
+      Qwen4GraphCapture cap;
+      const cudaError_t berr = cudaStreamBeginCapture(cs, cudaStreamCaptureModeThreadLocal);
+      if (berr != cudaSuccess) { free_graph(); if (error) *error = std::string("begin capture: ") + cudaGetErrorString(berr); return false; }
+      st_ = cs; cap_ = &cap;
+      enqueue_body(i);
+      cap_ = nullptr; st_ = nullptr;
+      const cudaError_t enderr = cudaStreamEndCapture(cs, &graph);
+      if (enderr != cudaSuccess || !graph) { free_graph(); if (error) *error = std::string("end capture: ") + cudaGetErrorString(enderr); return false; }
+      nodes = cap.take();
+      const cudaError_t ierr = cudaGraphInstantiate(&exec, graph, 0);
+      if (ierr != cudaSuccess) { free_graph(); if (error) *error = std::string("instantiate: ") + cudaGetErrorString(ierr); return false; }
+      const auto tb1 = std::chrono::steady_clock::now();
+      build_ms = std::chrono::duration<double, std::milli>(tb1 - tb0).count();
+      built = true;
+    }
+    // Fresh gather for this token, rewrite the position into the captured nodes, replay, read the greedy id.
+    const auto tr0 = std::chrono::steady_clock::now();
+    ple_gather_host(tok);
+    const auto trg = std::chrono::steady_clock::now();
+    check(cudaMemcpy(token_dev_, &tok, sizeof(int), cudaMemcpyHostToDevice), "graph decode token");
+    if (!patch_positions(exec, nodes, i, error)) { free_graph(); return false; }
+    const cudaError_t lerr = cudaGraphLaunch(exec, cs);
+    if (lerr != cudaSuccess) { free_graph(); if (error) *error = std::string("launch: ") + cudaGetErrorString(lerr); return false; }
+    check(cudaStreamSynchronize(cs), "graph decode sync");
+    int nx = -1;
+    check(cudaMemcpy(&nx, argmax_dev_, sizeof(int), cudaMemcpyDeviceToHost), "graph decode read");
+    const auto tr1 = std::chrono::steady_clock::now();
+    replay_ms += std::chrono::duration<double, std::milli>(tr1 - tr0).count();
+    gather_ms += std::chrono::duration<double, std::milli>(trg - tr0).count();
+    ++replays;
+    h_g = fnv(h_g, tok);
+    tok = nx;
+  }
+  free_graph();
+
+  const double eager_rate = eager_ms / n;
+  const double replay_rate = replays ? replay_ms / replays : 0.0;
+  std::fprintf(stderr, "[qwen4] graph_decode_probe: %d steps, eager hash %016llx, graph hash %016llx\n", n, h_e, h_g);
+  std::fprintf(stderr, "[qwen4]   eager %.1f ms (%.2f tok/s, %.2f ms/tok); build %.1f ms; %d replays %.1f ms (%.2f tok/s, %.2f ms/tok) of which gather %.2f ms/tok\n",
+               eager_ms, n * 1000.0 / eager_ms, eager_rate, build_ms, replays, replay_ms,
+               replay_rate > 0 ? 1000.0 / replay_rate : 0.0, replay_rate, replays ? gather_ms / replays : 0.0);
+  if (h_g != h_e) {
+    if (error) *error = "graph decode seq-hash differs from eager";
+    return false;
+  }
+  return true;
+}
+
 // ------------------------------------------------------------------ the step's stages
 
 void Decoder::gr_read(const std::string& base, bool with_inject, float* mixed, float* inject) {
@@ -681,11 +966,21 @@ void Decoder::gr_write(const float* block_out, const float* inject) {
   check(ple_k::gr_write(a, st_), "gr_write");
 }
 
-void Decoder::ple_stage(int token) {
-  // The host gather (PleStore mmaps; on supra this faults NVMe pages), then 2 KB to the card.
+// PR-5c-ii PLE split-capture: the n-gram gather is pure CPU work (the PleStore mmap + the pinned staging), so
+// it cannot live inside the graph. The decode loop calls this eagerly before each step/replay - it fills
+// ple_staging_host_ and advances ple_hist_ - and ple_stage_gpu() below uploads and consumes that staging. For
+// a replayed graph the gather re-runs with the new token, the captured upload re-reads the fresh pinned rows,
+// and the dequant/projections/mix replay unchanged.
+void Decoder::ple_gather_host(int token) {
   ple_->gather_tokens(&token, 1, ple_hist_, static_cast<std::uint8_t*>(ple_staging_host_));
+  ple_hist_ = ple_hist_.advanced(&token, 1);
+}
+
+void Decoder::ple_stage_gpu() {
+  // The staging upload is on st_ (not the legacy stream) so it is captured and replays against the fresh
+  // pinned rows the eager gather wrote; in the eager path st_ is nullptr, so this is the same call as before.
   check(cudaMemcpyAsync(ple_staging_dev_, ple_staging_host_, PLE_EMBED_DIM, cudaMemcpyHostToDevice,
-                        nullptr), "ple staging up");
+                        st_), "ple staging up");
   check(ple_k::ple_dequant(ple_staging_dev_, 1, ple_->weight_scale(), ple_e_, st_), "ple dequant");
   bf16_to_f32_kernel<<<1, 256, 0, st_>>>(ple_e_, ple_e32_, PLE_EMBED_DIM);
   const std::string p = kPle;
@@ -700,7 +995,6 @@ void Decoder::ple_stage(int token) {
       f32(p + "norm_conv.weight", true), f32(p + "conv1d.weight", false)};
   check(ple_k::ple_mix(s_, ple_k_, ple_v_, mw, ple_conv_state_, ple_c_record_, 1, /*commit=*/true,
                        ple_ws_, ple_ws_bytes_, st_), "ple_mix");
-  ple_hist_ = ple_hist_.advanced(&token, 1);
 }
 
 void Decoder::linear_layer(int l) {
@@ -785,11 +1079,20 @@ void Decoder::full_layer(int l, int pos) {
   rope.k_weight = f32(p + "k_norm.weight", true);
   rope.pos = pos;
   rope.eps = EPS;
+  if (cap_) cap_->begin(st_);
   check(xattn::qk_norm_rope(rope, st_), "qk norm rope");
+  if (cap_) cap_->end(st_, &rope, sizeof(rope), std::vector<PosField>{{offsetof(xattn::NormRopeArgs, pos), PosField::POS}});
 
-  __nv_bfloat16* k_row = k_cache_ + std::size_t(slot) * max_pos_ * KV_DIM + std::size_t(pos) * KV_DIM;
-  __nv_bfloat16* v_row = v_cache_ + std::size_t(slot) * max_pos_ * KV_DIM + std::size_t(pos) * KV_DIM;
-  append_kv_kernel<<<1, 256, 0, st_>>>(k_, v_, k_row, v_row);
+  AppendKvArgs akv;
+  akv.k = k_;
+  akv.v = v_;
+  akv.k_base = k_cache_ + std::size_t(slot) * max_pos_ * KV_DIM;
+  akv.v_base = v_cache_ + std::size_t(slot) * max_pos_ * KV_DIM;
+  akv.pos = pos;
+  akv.kv_dim = KV_DIM;
+  if (cap_) cap_->begin(st_);
+  append_kv_kernel<<<1, 256, 0, st_>>>(akv);
+  if (cap_) cap_->end(st_, &akv, sizeof(akv), std::vector<PosField>{{offsetof(AppendKvArgs, pos), PosField::POS}});
 
   // The indexer: one fused projection, the query half normed + rotated, the key row cached raw.
   check(dense::gemv_bf16(
@@ -799,10 +1102,17 @@ void Decoder::full_layer(int l, int pos) {
   qa.q = idxqk_;
   qa.q_weight = static_cast<const __nv_bfloat16*>(ptr(p + "indexer.q_layernorm.weight"));
   qa.pos = pos;
+  if (cap_) cap_->begin(st_);
   check(ple_k::qsa_q_norm_rope(qa, st_), "indexer q rope");
-  __nv_bfloat16* idx_row = idx_cache_ + std::size_t(slot) * max_pos_ * ple_k::IDX_DIM +
-                           std::size_t(pos) * ple_k::IDX_DIM;
-  append_idxk_kernel<<<1, 128, 0, st_>>>(idxqk_ + ple_k::IDX_HEADS * ple_k::IDX_DIM, idx_row);
+  if (cap_) cap_->end(st_, &qa, sizeof(qa), std::vector<PosField>{{offsetof(ple_k::QsaQNormRopeArgs, pos), PosField::POS}});
+  AppendIdxkArgs aidx;
+  aidx.raw = idxqk_ + ple_k::IDX_HEADS * ple_k::IDX_DIM;
+  aidx.base = idx_cache_ + std::size_t(slot) * max_pos_ * ple_k::IDX_DIM;
+  aidx.pos = pos;
+  aidx.dim = ple_k::IDX_DIM;
+  if (cap_) cap_->begin(st_);
+  append_idxk_kernel<<<1, 128, 0, st_>>>(aidx);
+  if (cap_) cap_->end(st_, &aidx, sizeof(aidx), std::vector<PosField>{{offsetof(AppendIdxkArgs, pos), PosField::POS}});
 
   float* scores = scores_ + std::size_t(slot) * (max_pos_ / ple_k::IDX_R);
   ple_k::QsaScoreArgs sa;
@@ -811,7 +1121,9 @@ void Decoder::full_layer(int l, int pos) {
   sa.k_weight = static_cast<const __nv_bfloat16*>(ptr(p + "indexer.k_layernorm.weight"));
   sa.n_kv = pos + 1;
   sa.scores = scores;
+  if (cap_) cap_->begin(st_);
   check(ple_k::qsa_score(sa, st_), "indexer score");
+  if (cap_) cap_->end(st_, &sa, sizeof(sa), std::vector<PosField>{{offsetof(ple_k::QsaScoreArgs, n_kv), PosField::POS_PLUS_1}});
 
   int* sel = sel_ + std::size_t(slot) * ple_k::IDX_TOPK_BLOCKS;
   int* n_sel = n_sel_ + slot;
@@ -820,7 +1132,9 @@ void Decoder::full_layer(int l, int pos) {
   se.n_complete = (pos + 1) / ple_k::IDX_R;
   se.sel_blocks = sel;
   se.n_sel = n_sel;
+  if (cap_) cap_->begin(st_);
   check(ple_k::qsa_select(se, st_), "indexer select");
+  if (cap_) cap_->end(st_, &se, sizeof(se), std::vector<PosField>{{offsetof(ple_k::QsaSelectArgs, n_complete), PosField::POS_PLUS_1_DIV_R}});
 
   ple_k::QsaAttendArgs at;
   at.q = q_attn_;
@@ -832,7 +1146,11 @@ void Decoder::full_layer(int l, int pos) {
   at.tail_start = se.n_complete * ple_k::IDX_R;
   at.n_kv = pos + 1;
   at.out = attn_out_;
+  if (cap_) cap_->begin(st_);
   check(ple_k::qsa_attend(at, st_), "qsa attend");
+  if (cap_) cap_->end(st_, &at, sizeof(at), std::vector<PosField>{
+      {offsetof(ple_k::QsaAttendArgs, n_kv), PosField::POS_PLUS_1},
+      {offsetof(ple_k::QsaAttendArgs, tail_start), PosField::POS_PLUS_1_DIV_R_MUL_R}});
   if (l == 3 && dump_step0_) {
     dump_bin("l3_q.bin", q_attn_, Q_DIM * 4);
     dump_bin("l3_gate.bin", gate_attn_, Q_DIM * 4);
@@ -962,15 +1280,14 @@ void Decoder::dump_bin(const char* file, const void* buf, std::size_t bytes) {
 // PR-5c-ii: the step's GPU body, enqueued on st_ with no host syncs and no dumps unless dump_step0_ is set
 // (the capture path leaves it false, so the body is pure stream work). step() wraps it with the host-side
 // token write / logits read / drain; the graph capture wraps it with cudaStreamBeginCapture/EndCapture.
-// Reads token from token_dev_ (written before the call), writes argmax_dev_ (read after). `token` is the host
-// token for the PLE n-gram gather - that gather is CPU work and runs at capture time; for replayed graphs the
-// gather must be re-issued eagerly before each replay (PR-5c-iii split-capture).
-void Decoder::enqueue_body(int pos, int token) {
+// Reads token from token_dev_ (written before the call), writes argmax_dev_. The PLE CPU gather is the
+// caller's job (ple_gather_host before this); at layer 1 the body runs ple_stage_gpu on the staging it filled.
+void Decoder::enqueue_body(int pos) {
   embed_to_stack_kernel<<<1, 256, 0, st_>>>(
       static_cast<const __nv_bfloat16*>(ptr("model.language_model.embed_tokens.weight")), token_dev_, s_);
   for (int l = 0; l < LAYERS; ++l) {
     if (l == PLE_TENSOR_LAYER && dump_step0_) dump_bin("ple_in.bin", s_, HC_COUNT * HIDDEN * 4);
-    if (l == PLE_TENSOR_LAYER) ple_stage(token);
+    if (l == PLE_TENSOR_LAYER) ple_stage_gpu();
     if (l == PLE_TENSOR_LAYER && dump_step0_) dump_bin("ple_out.bin", s_, HC_COUNT * HIDDEN * 4);
     gr_read(kLayer + std::to_string(l) + ".attn_hyper_connection", true, h_, inject_);
     if (l == 0 && dump_step0_) dump_bin("l0_attn_in.bin", h_, HIDDEN * 4);
@@ -1028,7 +1345,8 @@ bool Decoder::step(int token, int pos, int* next_token, std::string* error) {
   dump_tok_ = token;
     check(cudaMemcpy(token_dev_, &token, sizeof(int), cudaMemcpyHostToDevice), "token dev");
     st_ = nullptr;
-    enqueue_body(pos, token);
+    ple_gather_host(token);
+    enqueue_body(pos);
     check(cudaGetLastError(), "body launch");
     check(cudaMemcpy(logits_host_.data(), logits_dev_, std::size_t(VOCAB) * 4,
                      cudaMemcpyDeviceToHost), "logits read");
