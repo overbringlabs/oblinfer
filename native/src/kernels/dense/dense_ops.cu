@@ -26,6 +26,32 @@ __global__ __launch_bounds__(kThreads) void gemv_bf16_kernel(const __nv_bfloat16
   if (lane == 0) y[row] = acc;
 }
 
+// One warp owns a weight row and reads it ONCE, dotting it against all N token activations. The per-lane
+// accumulation order over c and the warp reduction are character-for-character the single-vector kernel's, so
+// each y[t*rows+row] is bit-identical to gemv_bf16 on x_t. N is a template so the accumulator array is a
+// register-resident unrolled loop (no local-memory spill) and the inner multiply-adds pipeline.
+template <int N>
+__global__ __launch_bounds__(kThreads) void gemv_bf16_batch_kernel(const __nv_bfloat16* w, const float* x,
+                                                                   float* y, int rows, int cols) {
+  const int row = blockIdx.x * kRowsPerBlock + (threadIdx.x >> 5);
+  if (row >= rows) return;
+  const int lane = threadIdx.x & 31;
+  const __nv_bfloat16* wrow = w + std::size_t(row) * cols;
+  float acc[N];
+#pragma unroll
+  for (int t = 0; t < N; ++t) acc[t] = 0.0f;
+  for (int c = lane; c < cols; c += 32) {
+    const float wv = __bfloat162float(wrow[c]);
+#pragma unroll
+    for (int t = 0; t < N; ++t) acc[t] += wv * x[std::size_t(t) * cols + c];
+  }
+#pragma unroll
+  for (int t = 0; t < N; ++t) {
+    const float a = warp_sum(acc[t]);
+    if (lane == 0) y[std::size_t(t) * rows + row] = a;
+  }
+}
+
 __global__ __launch_bounds__(kThreads) void rms_norm_kernel(const float* x, const float* weight, float* y, int n,
                                                            float eps) {
   __shared__ float warp_sums[kThreads / 32];
@@ -110,6 +136,20 @@ void gemv_bf16_cpu(const __nv_bfloat16* w, const float* x, float* y, int rows, i
     for (int c = 0; c < cols; ++c) acc += double(__bfloat162float(wrow[c])) * double(x[c]);
     y[r] = float(acc);
   }
+}
+
+cudaError_t gemv_bf16_batch(const __nv_bfloat16* w, const float* x, float* y, int rows, int cols, int n,
+                            cudaStream_t stream) {
+  if (!w || !x || !y || rows <= 0 || cols <= 0 || n <= 0) return cudaErrorInvalidValue;
+  const int blocks = (rows + kRowsPerBlock - 1) / kRowsPerBlock;
+  switch (n) {
+    case 1: gemv_bf16_batch_kernel<1><<<blocks, kThreads, 0, stream>>>(w, x, y, rows, cols); break;
+    case 2: gemv_bf16_batch_kernel<2><<<blocks, kThreads, 0, stream>>>(w, x, y, rows, cols); break;
+    case 4: gemv_bf16_batch_kernel<4><<<blocks, kThreads, 0, stream>>>(w, x, y, rows, cols); break;
+    case 8: gemv_bf16_batch_kernel<8><<<blocks, kThreads, 0, stream>>>(w, x, y, rows, cols); break;
+    default: return cudaErrorInvalidValue;  // other widths: the general (non-power-of-two) path is a later increment
+  }
+  return cudaGetLastError();
 }
 
 cudaError_t rms_norm(const float* x, const float* weight, float* y, int n, float eps, cudaStream_t stream) {

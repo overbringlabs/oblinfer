@@ -6,6 +6,21 @@ A claim older than ~15 minutes with no matching fresh write is stale — delete 
 This file is a whiteboard, not a ledger.
 
 ```
+## agent: qwen4-mtp   since: 2026-12-07T~now (PR-5d MTP batched verify - increment 2: acceptance gate)
+writing: native/tests/model/test_qwen4_mtp.cpp (new acceptance harness, draft_chain vs greedy) OR a tools/qwen4
+         script; knowledge/lean-agent-flow/{IN_FLIGHT,PROGRESS}.md + plans/20261207_qwen4-slice5-engine.md
+landed:  increment 1 - dense::gemv_bf16_batch (one warp, one weight row, N token dots, template on N), EXACTLY
+         bit-identical to N single gemvs (test PASS), lm_head benchmark N=2/4/8 = 2.0x/4.0x/6.0x.
+next:    measure the qwen4 MTP drafter's ACCEPTANCE RATE (draft_chain vs the greedy trunk) - the batched-verify
+         win is real only if ~N tokens land per step; if low (Qwen3.8 heads were 0.21-0.29), rethink. Then the
+         batched target forward (attention/gr/MoE over N rows) + verify/accept + drafter loop.
+why:     nsys profile (committed) shows dense gemv_bf16 61.7% of GPU time, gr_proj 18.4%, MoE+hop only 11.2% -
+         amortizing the memory-bound GEMV across draft tokens is the lever, not the hop and not the graph.
+gpu-window: turbo per-run; honor /tmp/turbo-gpu.lock; never touch foreign llama-swap seats.
+aware:   94e527c decode-graph machinery (byte-correct, ~5% only). I am the active decoder.cu + dense_ops editor.
+```
+
+```
 ## agent: inkling-sealkv   since: 2026-12-07T~now (P-20261207-05 S2)
 writing: native/src/arch/inkling/kernels/seal/{seal.h,seal_ref.h,seal_kernels.cu,seal_kernels.h},
          native/tests/kernels/test_seal.cpp (device halves), native/KERNELS.md;
@@ -21,16 +36,15 @@ gpu-window: none held; S2 needs short supra windows for the ctest only (no model
 ```
 
 ```
-## agent: qwen35moe-chunkpipe   since: 2026-12-07T~now (campaign closed)
-landed:  Ring fixes f9b1eb8/b0a5412; PR-0c 188c4bd; phase probe 761f609; topology campaign
-         39b6937+amendment: engine beats llama pp BOTH hosts (turbo +8.2%, supra +45.4%),
-         R-20261207-03. Turbo seat released via GET /unload after its row (freed qwen4-mtp window).
-next:    PR-2b build per the re-motivated design (staged rounds + A(k+1) overlap; win turbo, do
-         not regress supra; both-host gates). Write-set: qwen35moe collective.{h,cu} +
-         decoder.{cu,h} chunk engine + ring depth.
-gpu-window: none held. Locks honored per-run (/tmp/turbo-gpu.lock, /tmp/supra-gpu.lock).
-aware:   FAKE_DEPTH broken both hosts (T-20261207-06) - PR-2b gates must use REAL-depth decode.
-         qwen4-mtp is the active qwen4 decoder.cu editor; nemotron_h B1 landed, G0 next.
+## agent: qwen35moe-chunkpipe   since: 2026-12-07T~now (PR-2b build)
+landed:  Campaign 39b6937/03ca0fb. PR-2b-1 f493ab2 (depth 3 + rotation). PR-2b-2-i 0dc84c7
+         (second act set 199 MiB/card, headroom gate, streams+events, DORMANT - ids bitwise).
+writing: native/src/arch/qwen35moe/model/decoder.{cu,h} (trunk A/B split, stage set params),
+         native/src/arch/qwen35moe/model/prefill.cu (feed waits cev_b, records cev_feed; sync gone)
+next:    PR-2b-2-ii gate: ids bitwise vs OFF arm at 105k, pp both hosts, 262144 boot overlap-off.
+gpu-window: none held; turbo ob-mm = this checkout, built.
+aware:   FAKE_DEPTH broken both hosts (T-20261207-06) - gates use REAL-depth. qwen4-mtp active
+         (qwen4 decoder.cu); nemotron_h active (G0).
 ```
 
 ```

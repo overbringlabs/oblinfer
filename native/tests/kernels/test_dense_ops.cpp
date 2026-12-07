@@ -8,6 +8,7 @@
 
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <vector>
 
 using namespace oblinfer::test;
@@ -125,12 +126,94 @@ int cuda_cases() {
   return ok ? 0 : 1;
 }
 
+// The batched GEMV must be bit-identical to N single-vector GEMVs: same per-lane accumulation order and warp
+// reduction, so exact equality (not a tolerance) is the contract that lets the batched verify stay
+// byte-identical to the greedy baseline.
+int cuda_batch_cases() {
+  Rng rng(13);
+  const int rows = 4096, cols = 2048, N = 8;
+  std::vector<__nv_bfloat16> w(std::size_t(rows) * cols);
+  for (auto& v : w) v = __float2bfloat16(float(rng.normal()));
+  std::vector<float> x(std::size_t(N) * cols);
+  for (auto& v : x) v = float(rng.normal());
+  DeviceArray<__nv_bfloat16> dw(w);
+  DeviceArray<float> dx(x);
+
+  DeviceArray<float> dref(std::size_t(N) * rows);
+  for (int t = 0; t < N; ++t) {
+    if (dense::gemv_bf16(dw.get(), dx.get() + std::size_t(t) * cols, dref.get() + std::size_t(t) * rows, rows, cols,
+                         nullptr) != cudaSuccess) {
+      std::printf("FAIL gemv single launch\n");
+      return 1;
+    }
+  }
+  OBLINFER_TEST_CUDA(cudaStreamSynchronize(nullptr));
+  const std::vector<float> ref = dref.download();
+
+  DeviceArray<float> dy(std::size_t(N) * rows);
+  if (dense::gemv_bf16_batch(dw.get(), dx.get(), dy.get(), rows, cols, N, nullptr) != cudaSuccess) {
+    std::printf("FAIL gemv batch launch\n");
+    return 1;
+  }
+  OBLINFER_TEST_CUDA(cudaStreamSynchronize(nullptr));
+  const std::vector<float> got = dy.download();
+
+  bool bitexact = (got == ref);
+  std::printf("%s gemv_bf16_batch bit-identical to N single gemvs (N=%d, %dx%d)\n", bitexact ? "PASS" : "FAIL", N,
+              rows, cols);
+  if (!bitexact) {
+    for (size_t i = 0; i < got.size(); ++i) {
+      if (got[i] != ref[i]) {
+        std::printf("  first diff at %zu (token %d row %d): got %.9g ref %.9g\n", i, int(i / rows), int(i % rows),
+                    got[i], ref[i]);
+        break;
+      }
+    }
+  }
+  return bitexact ? 0 : 1;
+}
+
+// DENSE_BENCH=1: quantify the batched-GEMV win at the lm_head shape (memory-bound). Reports per-token time and
+// effective speedup vs N=1; if the weight read dominates, per-token time falls ~linearly with N.
+int gemv_batch_benchmark() {
+  const int rows = 248320, cols = 2048, Nmax = 8;  // lm_head: ~1.02 GB BF16
+  DeviceArray<__nv_bfloat16> dw(std::size_t(rows) * cols);
+  DeviceArray<float> dx(std::size_t(Nmax) * cols);
+  DeviceArray<float> dy(std::size_t(Nmax) * rows);
+
+  auto bench = [&](int n) {
+    dense::gemv_bf16_batch(dw.get(), dx.get(), dy.get(), rows, cols, n, nullptr);
+    cudaStreamSynchronize(nullptr);
+    cudaEvent_t a, b;
+    cudaEventCreate(&a);
+    cudaEventCreate(&b);
+    cudaEventRecord(a);
+    const int reps = 20;
+    for (int r = 0; r < reps; ++r) dense::gemv_bf16_batch(dw.get(), dx.get(), dy.get(), rows, cols, n, nullptr);
+    cudaEventRecord(b);
+    cudaEventSynchronize(b);
+    float ms;
+    cudaEventElapsedTime(&ms, a, b);
+    cudaEventDestroy(a);
+    cudaEventDestroy(b);
+    return double(ms) / reps;
+  };
+  const double t1 = bench(1), t2 = bench(2), t4 = bench(4), t8 = bench(8);
+  std::printf("gemv_bf16_batch lm_head (%dx%d, %.2f GB): N=1 %.3f ms/tok | N=2 %.3f ms/tok (%.1fx) | N=4 %.3f "
+              "(%.1fx) | N=8 %.3f (%.1fx)\n",
+              rows, cols, double(rows) * cols * 2 / 1e9, t1, t2 / 2, t1 / (t2 / 2), t4 / 4, t1 / (t4 / 4), t8 / 8,
+              t1 / (t8 / 8));
+  return 0;
+}
+
 }  // namespace
 
 int main() {
   int failures = rms_cases();
   if (have_matching_gpu()) {
     failures += cuda_cases();
+    failures += cuda_batch_cases();
+    if (std::getenv("DENSE_BENCH")) failures += gemv_batch_benchmark();
   } else {
     std::printf("skip CUDA comparison: needs sm_120\n");
   }

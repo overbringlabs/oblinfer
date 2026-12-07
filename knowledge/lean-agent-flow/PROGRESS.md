@@ -51,7 +51,12 @@ get here".
   was an unverified inference, and a CUDA graph removes CPU launch overhead, not GPU execution time. The
   machinery is correct and kept (regression probes + byte-identical guarantee), but wiring the graph into step()
   for serving is the wrong lever; the real decode win is reducing GPU-side execution (kernel fusion, hop-latency
-  overlap, or the MTP verify path) — a different slice. `qwen4-on-lancer` is the trunk.
+  overlap, or the MTP verify path) — a different slice. **Pivoted to MTP batched verify (PR-5d) after an nsys
+  profile** showed dense `gemv_bf16` is 61.7% of GPU time, `gr_proj` 18.4%, MoE experts+hop only 11.2% — so the
+  hop is not the lever; amortizing the memory-bound GEMV across draft tokens is. **Increment 1 landed:**
+  `dense::gemv_bf16_batch` (one warp, one weight row, N token dots; template on N) is EXACTLY bit-identical to N
+  single gemvs (test PASS), and at lm_head shape gives 2.0×/4.0×/6.0× at N=2/4/8. Next gate: measure the qwen4
+  MTP drafter's acceptance rate before building the batched target forward. `qwen4-on-lancer` is the trunk.
 - `qwen35moe` **chunk pipeline: PR-2b BUILDING — 2b-1 (ring depth 3 + slot rotation) and 2b-2-i
   (second act set 199 MiB/card, headroom gate, streams+events, dormant) landed bitwise-clean;
   2b-2-ii (the trunk split + feed events) is next** (agent qwen35moe-chunkpipe, P-20261207-03).

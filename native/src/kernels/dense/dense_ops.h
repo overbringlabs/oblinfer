@@ -13,6 +13,14 @@ namespace oblinfer::kernels::dense {
 cudaError_t gemv_bf16(const __nv_bfloat16* w, const float* x, float* y, int rows, int cols, cudaStream_t stream);
 void gemv_bf16_cpu(const __nv_bfloat16* w, const float* x, float* y, int rows, int cols);
 
+// MTP batched verify: y[t*rows + r] = W[rows, cols] @ x[t*cols .. (t+1)*cols] for t in [0, n). W is read once
+// and shared across the n tokens, so a memory-bound GEMV (the lm_head and every projection run at ~peak
+// bandwidth) costs roughly the same for n tokens as for one - the whole point of speculative verify. Each
+// output uses the identical per-lane accumulation order and warp reduction as gemv_bf16, so y[t*rows+r] is
+// bit-identical to a single-vector gemv_bf16 on x_t. x is [n, cols] token-major, y is [n, rows]. n in {1,2,4,8}.
+cudaError_t gemv_bf16_batch(const __nv_bfloat16* w, const float* x, float* y, int rows, int cols, int n,
+                            cudaStream_t stream);
+
 // y[n] = x[n] * rsqrt(mean(x^2) + eps) * weight[n]. `y` may alias `x`.
 cudaError_t rms_norm(const float* x, const float* weight, float* y, int n, float eps, cudaStream_t stream);
 void rms_norm_cpu(const float* x, const float* weight, float* y, int n, float eps);

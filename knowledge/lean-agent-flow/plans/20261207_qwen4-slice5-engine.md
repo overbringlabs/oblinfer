@@ -117,6 +117,18 @@ post-slice).
       machinery is correct and worth keeping (regression probes + the byte-identical guarantee), but wiring the
       graph into step() for serving is NOT the lever; the decode win, if any, is in reducing GPU-side execution
       (kernel fusion, hop-latency overlap, or the MTP verify path), which is a different slice.
+ - **MTP batched verify, increment 1 (2026-12-07): batched GEMV kernel, bit-identical + measured win.** Added
+   `dense::gemv_bf16_batch` (one warp reads a weight row ONCE, dots it against N token activations; template on
+   N so the accumulators stay in registers). The per-lane accumulation order and warp reduction are
+   character-for-character the single-vector kernel's, so the test asserts EXACT bit-equality to N single
+   gemvs (PASS at 4096x2048, N=8) - the batched verify can stay byte-identical to the greedy baseline.
+   Benchmark at lm_head shape (248320x2048, 1.02 GB, DENSE_BENCH=1): N=1 2.388 ms/tok, N=2 1.197 (2.0x),
+   N=4 0.602 (4.0x), N=8 0.395 (6.0x) - near-linear amortization through N=4, compute adds at N=8. This
+   confirms the lever the profile pointed at: the 61.7% dense-GEMV cost falls ~N-fold under batched verify.
+   NEXT gate before building the batched forward: measure the qwen4 MTP drafter's ACCEPTANCE RATE (draft_chain
+   vs greedy) - the win is real only if ~N tokens are accepted per verify step; a low-acceptance drafter
+   (Qwen3.8 MTP heads measured 0.21-0.29 and were left off) would shrink it. Then: batched target forward
+   (attention/gr/MoE over N rows) + verify/accept + the drafter loop.
 - **Anchor engine decision (2026-12-07)**: llama.cpp is OUT as the qwen4 anchor source - it has no
   safetensors loader (GGUF only), and the GGUF repos on the hosts are LFS pointers / UD-Q4_K_XL
   lossy requants, not the RadixArk codes. BASALT is the anchor: `convert.py --checkpoint` keeps the
