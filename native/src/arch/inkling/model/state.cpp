@@ -106,6 +106,7 @@ State make_state(int max_ctx, bool kv_fp8, const DeviceContext* second, int head
     st.seal_k = zeros(st.storage, DType::U8, {NUM_FULL_VISITS, st.seal_nblk, st.kv_heads, st.seal_kbytes});
     st.seal_v = zeros(st.storage, DType::U8, {NUM_FULL_VISITS, st.seal_nblk, st.kv_heads, st.seal_vbytes});
     st.seal_aux = zeros(st.storage, DType::U8, {NUM_FULL_VISITS, st.seal_nblk, st.kv_heads, sl::kAuxBytes});
+    st.seal_ctr = zeros(st.storage, DType::I32, {NUM_FULL_VISITS, st.kv_heads, 2});
   }
   st.conv_k = zeros(st.storage, DType::FP32, {NUM_VISITS, CONV_K - 1, KV_DIM});
   st.conv_v = zeros(st.storage, DType::FP32, {NUM_VISITS, CONV_K - 1, KV_DIM});
@@ -142,6 +143,9 @@ State make_state(int max_ctx, bool kv_fp8, const DeviceContext* second, int head
       st.seal_k_hi = zeros(st.storage_hi.buffers, DType::U8, {NUM_FULL_VISITS, st.seal_nblk, heads_second, st.seal_kbytes});
       st.seal_v_hi = zeros(st.storage_hi.buffers, DType::U8, {NUM_FULL_VISITS, st.seal_nblk, heads_second, st.seal_vbytes});
       st.seal_aux_hi = zeros(st.storage_hi.buffers, DType::U8, {NUM_FULL_VISITS, st.seal_nblk, heads_second, sl::kAuxBytes});
+      st.seal_ctr_hi = zeros(st.storage_hi.buffers, DType::I32, {NUM_FULL_VISITS, heads_second, 2});
+      // seal_ctr_hi reset: the second device's stream (S3d wires it into the reset path with
+      // park/restore); zeros() already fills it at allocation.
     }
     if (loopcd_logits) {
       st.ref_k_full_hi = zeros(st.storage_hi.buffers, full, {NUM_CODA_FULL, max_ctx, heads_second, HEAD_DIM});
@@ -155,6 +159,8 @@ State make_state(int max_ctx, bool kv_fp8, const DeviceContext* second, int head
 
 void reset_state(State& st, cudaStream_t stream) {
   CUDA_CHECK(cudaMemsetAsync(st.ring_pos.data, 0xff, st.ring_pos.bytes(), stream));
+  if (st.kv_seal_b != 0)  // sealed bytes stay (positions gate reads); counters restart with the request
+    CUDA_CHECK(cudaMemsetAsync(st.seal_ctr.data, 0, st.seal_ctr.bytes(), stream));
   for (Tensor* t : {&st.conv_k, &st.conv_v, &st.conv_attn, &st.conv_mlp})
     CUDA_CHECK(cudaMemsetAsync(t->data, 0, t->bytes(), stream));
   if (st.has_ref_coda) {

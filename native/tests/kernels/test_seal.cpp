@@ -64,10 +64,10 @@ void test_spec() {
 
 void test_geometry() {
   expect(seal_boundary(0) == 0 && seal_boundary(1) == 1 && seal_boundary(127) == 127, "boundary small N");
-  expect(seal_boundary(128) == 128 && seal_boundary(367) == 128 && seal_boundary(368) == 128 &&
-             seal_boundary(383) == 144,
-         "boundary staged from 368");
-  expect(seal_boundary(400) == 160 && seal_boundary(1000) == 768, "boundary staged");
+  expect(seal_boundary(128) == 128 && seal_boundary(351) == 128 && seal_boundary(352) == 144 &&
+             seal_boundary(383) == 160,
+         "boundary from the seal distance (kDelta), not the stage");
+  expect(seal_boundary(400) == 192 && seal_boundary(1000) == 784, "boundary staged");
   int prev = 0;
   for (int N = 1; N <= 4000; ++N) {
     const int b = seal_boundary(N);
@@ -77,11 +77,13 @@ void test_geometry() {
     if (b > kSink) expect((b - kSink) % kBlock == 0, "boundary block-aligned");
     if (N >= kSink + kTail) expect(N - b <= kRing, "reader window fits the ring");
     if (b - kBlock >= kSink) expect(block_sealable(b - kBlock, N), "last exposed block sealable");
+    if (b >= kSink && N > kSink && b + kBlock <= N)
+      expect(!block_sealable(b, N), "boundary block NOT yet sealable (maximality)");
     if (N >= kSink + kDelta + 8 && b > kSink) expect(N - b >= kDelta - kRing + kTail, "seal lead time");
   }
   expect(ring_slot(128) == 0 && ring_slot(128 + kRing) == 0 && ring_slot(300) == 172, "ring slot wrap");
   expect(sealed_block(128) == 0 && sealed_block(128 + kBlock) == 1, "block index");
-  expect(sealed_blocks_at(1000) == 40, "sealed blocks @1000 == (768-128)/16");
+  expect(sealed_blocks_at(1000) == 41, "sealed blocks @1000 == (784-128)/16");
 }
 
 // --- 3. codebook properties (paper App. H) -------------------------------------------------------
@@ -303,7 +305,7 @@ void test_device_pack(int dev_index) {
     std::printf("INFO device is sm_%d%d, not sm_120: pack bit-identity gate skipped\n", p.major, p.minor);
     return;
   }
-  const int heads = 4, nblk = 2, bb = 4;
+  const int heads = 4, nblk = 2, nref = 3, bb = 4;
   const Spec sp = spec(bb, bb);
   Rng r;
 
@@ -317,7 +319,7 @@ void test_device_pack(int dev_index) {
       sig_c[c] = static_cast<float>(0.25 + 0.75 * std::fabs(r.normal()));
     }
     sig_c[77] *= 8.0f;
-    for (int t = 0; t < kSink + nblk * kBlock; ++t) {  // sink rows never read by pack; fill anyway
+    for (int t = 0; t < kSink + nref * kBlock; ++t) {  // sink rows never read by pack; fill anyway
       for (int side = 0; side < 2; ++side) {
         float raw[kHeadDim], rot[kHeadDim];
         for (int c = 0; c < kHeadDim; ++c)
@@ -333,10 +335,11 @@ void test_device_pack(int dev_index) {
     }
   }
 
-  // host expectation via the reference codec on the same bf16 ring values
-  std::vector<uint8_t> exp_k(static_cast<std::size_t>(nblk) * heads * sp.k_bytes, 0);
-  std::vector<uint8_t> exp_v(exp_k.size(), 0), exp_aux(static_cast<std::size_t>(nblk) * heads * kAuxBytes, 0);
-  for (int bi = 0; bi < nblk; ++bi)
+  // host expectation via the reference codec on the same bf16 ring values (nref blocks; the
+  // bulk pack below writes nblk of them, the step trigger seals the rest)
+  std::vector<uint8_t> exp_k(static_cast<std::size_t>(nref) * heads * sp.k_bytes, 0);
+  std::vector<uint8_t> exp_v(exp_k.size(), 0), exp_aux(static_cast<std::size_t>(nref) * heads * kAuxBytes, 0);
+  for (int bi = 0; bi < nref; ++bi)
     for (int h = 0; h < heads; ++h)
       for (int side = 0; side < 2; ++side) {
         const std::vector<uint16_t>& ring = side == 0 ? ring_k : ring_v;
@@ -401,16 +404,18 @@ void test_device_pack(int dev_index) {
   cudaMemcpy(got_v.data(), dv, got_v.size(), cudaMemcpyDeviceToHost);
   cudaMemcpy(got_aux.data(), da, got_aux.size(), cudaMemcpyDeviceToHost);
   int bad = 0;
-  for (std::size_t i = 0; i < got_k.size(); ++i) bad += got_k[i] != exp_k[i];
-  for (std::size_t i = 0; i < got_v.size(); ++i) bad += got_v[i] != exp_v[i];
-  for (std::size_t i = 0; i < got_aux.size(); ++i) bad += got_aux[i] != exp_aux[i];
+  const std::size_t cmp_k = static_cast<std::size_t>(nblk) * heads * sp.k_bytes;
+  const std::size_t cmp_a = static_cast<std::size_t>(nblk) * heads * kAuxBytes;
+  for (std::size_t i = 0; i < cmp_k; ++i) bad += got_k[i] != exp_k[i];
+  for (std::size_t i = 0; i < cmp_k; ++i) bad += got_v[i] != exp_v[i];
+  for (std::size_t i = 0; i < cmp_a; ++i) bad += got_aux[i] != exp_aux[i];
   char msg[128];
   std::snprintf(msg, sizeof msg, "device pack bit-identical to reference (bad bytes = %d of %zu)",
-                bad, got_k.size() * 2 + got_aux.size());
+                bad, cmp_k * 2 + cmp_a);
   expect(bad == 0, msg);
   if (bad != 0) {
     // first divergence, for diagnosis
-    for (std::size_t i = 0; i < got_k.size(); ++i)
+    for (std::size_t i = 0; i < cmp_k; ++i)
       if (got_k[i] != exp_k[i]) { std::printf("   K diff @%zu got %02x want %02x\n", i, got_k[i], exp_k[i]); break; }
   }
 
@@ -424,37 +429,85 @@ void test_device_pack(int dev_index) {
   cudaMemcpy(again.data(), dk, again.size(), cudaMemcpyDeviceToHost);
   expect(again == got_k, "device pack idempotent");
 
-  // seal_step: no boundary -> silence; boundary -> the same bytes for that block
-  const int64_t pos_miss = kSink + 1 * kBlock + kDelta + 7;  // mid-block: no crossing
-  cudaMemcpy(dpos, &pos_miss, 8, cudaMemcpyHostToDevice);
-  cudaMemset(dk, 0xAB, exp_k.size());
+  // seal_step (counter trigger): seals [ctr, sealed_blocks_at(pos + step_m)). A verify round
+  // advances the frontier by 1..8 and may roll it back - no boundary can be skipped, and
+  // already-sealed bytes are never rewritten.
+  int32_t* dctr = nullptr;
+  cudaMalloc(&dctr, heads * 2 * sizeof(int32_t));
   a.pos_dev = dpos;
-  seal_step(0, a);
-  cudaDeviceSynchronize();
-  cudaMemcpy(got_k.data(), dk, got_k.size(), cudaMemcpyDeviceToHost);
-  bool silent = true;
-  for (std::size_t i = 0; i < exp_k.size(); ++i) silent = silent && got_k[i] == 0xAB;
-  expect(silent, "seal_step silent off the 16-token boundary");
+  a.ctr = dctr;
+  const std::size_t kb = static_cast<std::size_t>(heads) * sp.k_bytes;  // one block of one side
+  const std::size_t ab = static_cast<std::size_t>(heads) * kAuxBytes;
+  auto step_at = [&](int64_t pos, int m) {
+    cudaMemcpy(dpos, &pos, 8, cudaMemcpyHostToDevice);
+    a.step_m = m;
+    seal_step(0, a);
+    cudaDeviceSynchronize();
+  };
+  auto block_state = [&](int bi, int fill) {  // fill < 0: expect reference bytes; else expect untouched
+    std::vector<uint8_t> gk(kb), gv(kb), ga(ab);
+    cudaMemcpy(gk.data(), dk + bi * kb, kb, cudaMemcpyDeviceToHost);
+    cudaMemcpy(gv.data(), dv + bi * kb, kb, cudaMemcpyDeviceToHost);
+    cudaMemcpy(ga.data(), da + bi * ab, ab, cudaMemcpyDeviceToHost);
+    bool good = true;
+    for (std::size_t i = 0; i < kb && good; ++i)
+      good = good && gk[i] == (fill < 0 ? exp_k[bi * kb + i] : static_cast<uint8_t>(fill));
+    for (std::size_t i = 0; i < kb && good; ++i)
+      good = good && gv[i] == (fill < 0 ? exp_v[bi * kb + i] : static_cast<uint8_t>(fill));
+    // aux: bytes 132..143 are pad - neither the kernel nor the reference writes them; don't care
+    for (int h = 0; h < heads && good; ++h)
+      for (std::size_t i = 0; i < 132 && good; ++i)
+        good = ga[h * kAuxBytes + i] ==
+               (fill < 0 ? exp_aux[(bi * heads + h) * kAuxBytes + i] : static_cast<uint8_t>(fill));
+    return good;
+  };
+  auto ctr_at = [&](int idx) {
+    int v = -1;
+    cudaMemcpy(&v, dctr + idx, 4, cudaMemcpyDeviceToHost);
+    return v;
+  };
+  cudaMemset(dk, 0xAA, exp_k.size());
+  cudaMemset(dv, 0xAA, exp_v.size());
+  cudaMemset(da, 0xAA, exp_aux.size());
+  cudaMemset(dctr, 0, heads * 2 * sizeof(int32_t));
+  step_at(359, 1);  // n = 360: avail 24 -> target 1: seals block 0 only, block 1 stays untouched
+  bool c0 = block_state(0, -1), c1 = block_state(1, 0xAA), cc = ctr_at(0) == 1;
+  bool s1 = c0 && c1 && cc;
+  expect(s1, "step seals [ctr, target): block 0 at n=360");
+  if (!s1) {  // clause-level verdict + first-divergence dump
+    std::printf("   clauses: block0==ref %s, block1 untouched %s, ctr0==1 %s (ctr[0..7] =", c0 ? "y" : "N",
+                c1 ? "y" : "N", cc ? "y" : "N");
+    for (int i = 0; i < heads * 2; ++i) std::printf(" %d", ctr_at(i));
+    std::printf(")\n");
+    std::vector<uint8_t> gk(kb), gv(kb), ga(ab), ek(kb), ev(kb), ea(ab);
+    cudaMemcpy(gk.data(), dk, kb, cudaMemcpyDeviceToHost);
+    cudaMemcpy(gv.data(), dv, kb, cudaMemcpyDeviceToHost);
+    cudaMemcpy(ga.data(), da, ab, cudaMemcpyDeviceToHost);
+    std::memcpy(ek.data(), exp_k.data(), kb);
+    std::memcpy(ev.data(), exp_v.data(), kb);
+    std::memcpy(ea.data(), exp_aux.data(), ab);
+    int dk_ = 0, dv_ = 0, da_ = 0;
+    for (std::size_t i = 0; i < kb; ++i) { dk_ += gk[i] != ek[i]; dv_ += gv[i] != ev[i]; }
+    for (std::size_t i = 0; i < ab; ++i) da_ += ga[i] != ea[i];
+    std::printf("   block0 diffs: k %d/%zu v %d aux %d/%zu\n", dk_, kb, dv_, da_, ab);
+  }
+  step_at(368, 1);  // n = 369: target 2 -> block 1
+  expect(block_state(1, -1) && block_state(2, 0xAA) && ctr_at(0) == 2, "step seals block 1 at n=369");
+  step_at(352, 1);  // n = 353: target 1 < ctr=2 - rollback bounce, silent
+  expect(block_state(1, -1) && block_state(2, 0xAA), "step silent on rollback bounce (target < ctr)");
+  step_at(368, 1);  // recovery: target == ctr - silent, no re-pack
+  expect(block_state(1, -1), "step silent on recovery (target == ctr)");
+  step_at(376, 8);  // verify width 8: n = 384: target 3 -> block 2 (the exact-match trigger's skip case)
+  expect(block_state(2, -1) && ctr_at(0) == 3, "step_m covers the verify frontier (n=384 from pos=376, m=8)");
+  bool all_ctr = true;
+  int32_t hc[8] = {};
+  cudaMemcpy(hc, dctr, sizeof hc, cudaMemcpyDeviceToHost);
+  for (int i = 0; i < heads * 2; ++i) all_ctr = all_ctr && hc[i] == 3;
+  expect(all_ctr, "every (head, side) counter reached target");
+  expect(block_state(0, -1) && block_state(1, -1) && block_state(2, -1),
+         "step-sealed bytes bit-identical to reference for all blocks");
 
-  const int64_t pos_hit = kSink + 2 * kBlock + kDelta;  // t_end crosses block 1's end
-  cudaMemcpy(dpos, &pos_hit, 8, cudaMemcpyHostToDevice);
-  cudaMemset(dk, 0, exp_k.size());
-  cudaMemset(dv, 0, exp_v.size());
-  cudaMemset(da, 0, exp_aux.size());
-  a.nblk = 1;  // grid.x=1: STEP derives bi = (t_end - kSink)/16 - 1 = 1 from device pos
-  seal_step(0, a);
-  cudaDeviceSynchronize();
-  cudaMemcpy(got_k.data(), dk, got_k.size(), cudaMemcpyDeviceToHost);
-  cudaMemcpy(got_aux.data(), da, got_aux.size(), cudaMemcpyDeviceToHost);
-  int sbad = 0;
-  const std::size_t blk1 = static_cast<std::size_t>(1) * heads * sp.k_bytes;
-  for (std::size_t i = blk1; i < blk1 * 2 && i < got_k.size(); ++i) sbad += got_k[i] != exp_k[i];
-  const std::size_t aux1 = static_cast<std::size_t>(1) * heads * kAuxBytes;
-  for (std::size_t i = aux1; i < aux1 * 2 && i < got_aux.size(); ++i) sbad += got_aux[i] != exp_aux[i];
-  std::snprintf(msg, sizeof msg, "seal_step boundary fires, matches pack (diffs = %d)", sbad);
-  expect(sbad == 0, msg);
-
-  cudaFree(drk); cudaFree(drv); cudaFree(dk); cudaFree(dv); cudaFree(da); cudaFree(dpos);
+  cudaFree(drk); cudaFree(drv); cudaFree(dk); cudaFree(dv); cudaFree(da); cudaFree(dpos); cudaFree(dctr);
 }
 
 void test_device_mirror() {

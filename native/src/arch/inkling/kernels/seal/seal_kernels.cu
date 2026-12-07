@@ -189,16 +189,24 @@ __global__ void __launch_bounds__(256, 1) seal_pack_kernel(const __grid_constant
   const unsigned lane = threadIdx.x & 31u;
 
   int bi = static_cast<int>(blockIdx.x) + a.blk_first;
+  int n_loop = 1, target = 0;
   if (STEP_MODE) {
-    const int64_t t_end = *a.pos_dev - kDelta;  // device frontier: fixed grid, graph-replay stable
-    if (t_end - kSink < 2 * kBlock || ((t_end - kSink) % kBlock) != 0) return;
-    bi = static_cast<int>((t_end - kSink) / kBlock) - 1;  // the block that just completed
+    // counter-driven: seal [ctr, sealed_blocks_at(frontier)). A verify round advances the
+    // frontier by 1..8 and may roll it back; an exact-match trigger could skip a boundary -
+    // this cannot (rollback: target <= ctr -> silent; recovery re-fires only the missing ones).
+    const int64_t n = *a.pos_dev + a.step_m;  // rows in the cache after this call
+    target = sealed_blocks_at(static_cast<int>(n));
+    const int c = a.ctr[g * 2 + side];        // this block owns its cell: no cross-block race
+    if (c >= target) return;
+    bi = c;
+    n_loop = target - c;                      // accepted advance <= 8 < kBlock: at most 2
   }
 
   fill_ctab(threadIdx.x, blockDim.x);
   __syncthreads();
 
   const uint16_t* ring = side == 0 ? a.ring_k : a.ring_v;
+  for (int it = 0; it < n_loop; ++it, ++bi) {  // STEP_MODE: blocks [ctr, target); pack: one block
   const int64_t row_base = static_cast<int64_t>(bi) * kBlock;  // ring slot of block row t: (row_base+t)&255
 
   // ---- block mean + aux record (seal_ref::block_mean / quantize_mean) ----
@@ -279,6 +287,8 @@ __global__ void __launch_bounds__(256, 1) seal_pack_kernel(const __grid_constant
     if (lane == 0) reinterpret_cast<uint16_t*>(obase + kBlock * CR)[t] = a_bits;
     __syncwarp();
   }
+  }  // for it (sealed blocks of this launch)
+  if (STEP_MODE && threadIdx.x == 0) a.ctr[g * 2 + side] = target;  // stream-ordered after stores
 }
 
 }  // namespace

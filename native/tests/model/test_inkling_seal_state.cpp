@@ -72,6 +72,7 @@ int main() {
   check(std::size_t(st.seal_aux.bytes()) == visit * nblk * 8 * std::size_t(sl::kAuxBytes), "seal_aux bytes");
   check(std::size_t(st.seal_sink_k.bytes()) == visit * sl::kSink * 8 * sl::kHeadDim * 2, "seal_sink_k bytes");
   check(std::size_t(st.seal_ring_k.bytes()) == visit * sl::kRing * 8 * sl::kHeadDim * 2, "seal_ring_k bytes");
+  check(std::size_t(st.seal_ctr.bytes()) == visit * 8 * 2 * 4, "seal_ctr bytes");
   check(std::size_t(st.k_full.bytes()) == off_kfull, "linear cache unchanged until the read arm (S3c)");
 
   // 3) views: per-visit strides are the contract the pack/read arms index by
@@ -89,6 +90,7 @@ int main() {
   check(static_cast<char*>(st.seal_ring_k_at(2)) - static_cast<char*>(st.seal_ring_k_at(0)) ==
             std::ptrdiff_t(2 * sl::kRing * 8 * sl::kHeadDim * 2),
         "seal_ring_k_at stride");
+  check(st.seal_ctr_at(3) - st.seal_ctr_at(0) == 3 * 8 * 2, "seal_ctr_at stride");
 
   // 4) invalid configurations are rejected loudly
   rejects([&] { model::make_state(1024, false, nullptr, 0, false, 4); }, "bf16 full cache + seal rejected");
@@ -96,13 +98,19 @@ int main() {
   rejects([&] { model::make_state(1024, true, nullptr, 0, false, 5); }, "b = 5 rejected");
   rejects([&] { model::make_state(1024, true, nullptr, 0, false, 1); }, "b = 1 rejected");
 
-  // 5) reset_state must not touch the seal arrays (contents are position-gated like k_full)
+  // 5) reset_state must not touch the seal data bytes (contents are position-gated like k_full)
+  //    but must zero the seal_step counters (a new request re-seals from block 0)
   char probe = 0;
   CUDA_CHECK(cudaMemcpy(&probe, st.seal_k.data, 1, cudaMemcpyDeviceToHost));
+  int32_t dirty = 7;
+  CUDA_CHECK(cudaMemcpy(st.seal_ctr.data, &dirty, 4, cudaMemcpyHostToDevice));
   model::reset_state(st, 0);
   char after = 0;
   CUDA_CHECK(cudaMemcpy(&after, st.seal_k.data, 1, cudaMemcpyDeviceToHost));
+  int32_t ctr_after = -1;
+  CUDA_CHECK(cudaMemcpy(&ctr_after, st.seal_ctr.data, 4, cudaMemcpyDeviceToHost));
   check(probe == after, "reset_state leaves seal bytes");
+  check(ctr_after == 0, "reset_state zeroes seal_ctr");
   st = model::State{};  // free before the capacity case (shared cards; keep the peak small)
 
   // 6) capacity arithmetic for the S5 rows (8192 allocated; the 262144 figure is derived, not

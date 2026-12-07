@@ -43,6 +43,14 @@ only) steps further; circle back.
   (oscillation filed T-20261207-13, does not affect seal4); eff-bits 3.72/2.70/1.82; block rel-rms
   4.7%. encode_row returns a NEGATIVE cost to signal non-convergence - the device-vs-reference
   diff (S2) reads it. A latent self-assignment UB in the test's ratio math died in the same pass.
+- 2026-12-08 S3b-b0 (pre-integration design fix, L-20261208-02): the exact-match `seal_step`
+  trigger can SKIP boundaries at verify widths 1..8 (frontier bounces) - replaced by
+  per-(head, side) counters sealing `[ctr, sealed_blocks_at(pos + step_m))` (State.seal_ctr,
+  zeroed by reset_state); and `seal_boundary` (stage-kTail) disagreed with `block_sealable`
+  (kDelta) for every non-stage N - one truth now: boundary = kSink + floor((N-kDelta-kSink)/16)*16,
+  geometry sweep extended to every N with a maximality assertion. Gates: kernels_seal PASS on
+  supra sm_120 (counter scenarios incl. bounce/recovery/m=8, bit-identity kept); aux pad
+  bytes 132..143 are don't-care (neither writer touches them - comparator fixed).
 - 2026-12-07 S2 design pass (first skeleton attempt reverted - it was placeholder CUDA and got
   deleted before it could reach the tree; the findings it forced are what matters):
   * A BIT-level DP (state = last L-1 bits, 1024 states) is WRONG for a warp: the owner-lane mapping

@@ -40,15 +40,23 @@ struct SealPackArgs {
   int blk_first = 0;         // sealed-block index of grid.x == 0 (block b covers kSink+b*16 ...)
   int nblk = 1;              // blocks to pack
   const int64_t* pos_dev = nullptr;  // seal_step only; null for pack
+  int step_m = 1;            // seal_step only: rows in this call; frontier = *pos_dev + step_m
+  int* ctr = nullptr;        // seal_step only: int32 [heads][2] per (head, side) count of sealed
+                             // blocks. Each step block owns its counter cell (no cross-block
+                             // races), seals [ctr, sealed_blocks_at(frontier)) and stores back -
+                             // so a verify round that advances the frontier by 1..8 or rolls it
+                             // back cannot skip a boundary (the exact-match trigger could).
 };
 
 // Seal nblk complete blocks per head per side. Deterministic; identical inputs -> bit-identical
 // outputs; equal to seal_ref::seal_side on the same ring bytes.
 void seal_pack_blocks(cudaStream_t stream, const SealPackArgs& a);
 
-// Per-decode-step variant: fixed grid, derives the block from device pos, fires only on the
-// step whose (pos - kDelta) crosses a 16-token boundary (seals the just-completed block).
-// CUDA-graph capturable: no host reads of pos, no allocation, constant launch shape.
+// Per-decode-step variant: fixed grid, derives the frontier from device pos (+ step_m), and
+// seals [ctr, sealed_blocks_at(frontier)) per (head, side) - the counter trigger cannot skip a
+// boundary when a verify round advances the frontier by 1..8 or rolls it back, which an
+// exact-match trigger can. CUDA-graph capturable: no host reads of pos, no allocation,
+// constant launch shape.
 void seal_step(cudaStream_t stream, const SealPackArgs& a);
 
 }  // namespace oblinfer::arch::inkling::kernels::seal

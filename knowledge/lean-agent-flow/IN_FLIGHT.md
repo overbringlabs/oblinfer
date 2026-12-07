@@ -43,17 +43,19 @@ aware:   94e527c decode-graph + 28f7e47 batched GEMV committed. I am the active 
 ```
 
 ```
-## agent: inkling-sealkv   since: 2026-12-08T~now (P-20261207-05 S3)
-writing: (S3) native/src/arch/inkling/model/{state.cpp,runtime.h,runtime.cpp,decoder.cpp,prefill.cpp,
-         model_data.h,generator.cpp} + native/src/arch/inkling/kernels/attn/{attn.cu,attn.h}
-         - RECHECKED BOARD 2026-12-08: Pr3HopFp8 (Dec-4, inkling/model/spec.cpp, plan closed by
-         D-20261204-06) is stale per the 15-min rule; I do not touch spec.cpp either way.
-landed:  S1 + S2 DONE and VERIFIED ON SUPRA sm_120 (/tmp/seal-gate.log RC=0): device pack
-         bit-identical to reference, idempotent; seal_step graph-safe (silent off-boundary,
-         exact on-boundary). Commits 1dd79d95 d2f48e78 97676cb3 291538da.
-next:    S3 = flag plumbing + State seal regions (default-off, zero VRAM when off) + prefill pack
-         + attn.cu F8-parallel seal arm (LutMode1 M<=2). S4 battery after.
-gpu-window: none held; supra gate runs via long-wait flock, writes /tmp/*.log, never polls.
+## agent: inkling-sealkv   since: 2026-12-08T~now (P-20261207-05 S3b)
+writing: (S3b) native/src/arch/inkling/kernels/attn/attn.cu (owner store -> sink/ring rotated +
+         seal_step launch sites in model/decoder.cpp), kernels/seal/** (trigger already landed);
+         S3c re-checks this board BEFORE the attn read arm.
+landed:  S1 + S2 verified on supra (bit-identical device pack). S3a 64f3b7c8 (State seal regions
+         + kv_seal_b, allocation gate green both binaries on supra). S3b-b0 (this commit):
+         counter-driven seal_step trigger (exact-match could SKIP boundaries at verify widths -
+         L-20261208-02) + seal_boundary/block_sealable unified on the kDelta truth + maximality
+         sweep; kernels_seal PASS on sm_120 incl. bounce/recovery/m=8 scenarios.
+next:    S3b-b1: attn.cu owner store writes sink (real frame) / ring (rotated) when seal is on,
+         seal_step launched per full visit in decoder.cpp (graph-captured); k_full keeps being
+         written until S3c so outputs stay bit-identical to fp8 during the transition.
+gpu-window: none held; supra gates via short flock runs on /tmp/supra-gpu.lock, never held.
 ```
 
 ```

@@ -149,13 +149,16 @@ inline float seal_sign(int c) {
 
 // --- region geometry ---------------------------------------------------------------------------
 
-// First position that is not yet ring: sealed interior covers [kSink, sealed_boundary(N)),
-// the ring covers [sealed_boundary... well: [max(kSink, S - kTail), N) where S = seal stage of N.
-// A block starting at p is sealable iff p + kBlock <= N - kDelta (paper Alg. 1).
+// First position that is not yet ring: sealed interior covers [kSink, seal_boundary(N)), the ring
+// covers [seal_boundary, N). One truth shared by pack and read: a block is sealed iff its end is
+// <= N - kDelta (block_sealable below) - the previous stage-kTail form undercounted blocks for
+// every N that was not a kBlock multiple (caught in S3b design: the step trigger and the read
+// arm would have disagreed). Ring occupancy stays N - boundary <= kDelta + kBlock - 1 = 223 <= kTail.
 constexpr int seal_boundary(int tokens) {
-  if (tokens < kSink + kTail) return tokens < kSink ? (tokens > 0 ? tokens : 0) : kSink;
-  const int stage = ((tokens + kBlock - 1) / kBlock) * kBlock;
-  return stage - kTail;
+  if (tokens <= kSink) return tokens > 0 ? tokens : 0;
+  const int avail = tokens - kDelta - kSink;  // rows behind the seal distance
+  if (avail < kBlock) return kSink;           // no complete sealable block yet
+  return kSink + (avail / kBlock) * kBlock;   // complete blocks only
 }
 
 constexpr bool block_sealable(int block_start, int tokens) {

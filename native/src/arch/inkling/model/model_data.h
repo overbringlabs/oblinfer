@@ -320,9 +320,10 @@ struct State {
   Tensor seal_ring_k, seal_ring_v;       // bf16 [8, kRing, kv_heads, 128] (rotated frame)
   Tensor seal_k, seal_v;                 // u8 [8, seal_nblk, kv_heads, seal_k/vbytes]
   Tensor seal_aux;                       // u8 [8, seal_nblk, kv_heads, kAuxBytes] (shared K+V mean)
+  Tensor seal_ctr;                       // i32 [8, kv_heads, 2] sealed-block counters (seal_step)
   // the second device's shard (heads [kv_heads, 8)); allocated only with kv_seal_b and heads_second
   Tensor seal_sink_k_hi, seal_sink_v_hi, seal_ring_k_hi, seal_ring_v_hi;
-  Tensor seal_k_hi, seal_v_hi, seal_aux_hi;
+  Tensor seal_k_hi, seal_v_hi, seal_aux_hi, seal_ctr_hi;
 
   std::vector<DeviceBuffer> storage;
 
@@ -365,6 +366,9 @@ struct State {
   }
   std::size_t seal_visit() const { return std::size_t(seal_nblk) * kv_heads * seal_kbytes; }
   std::size_t seal_aux_visit() const { return std::size_t(seal_nblk) * kv_heads * seal_auxbytes; }
+  int* seal_ctr_at(int full) const {
+    return ptr<int>(seal_ctr) + std::size_t(full) * kv_heads * 2;
+  }
 };
 
 // ----------------------------------------------------------------------------------------------- buffers
