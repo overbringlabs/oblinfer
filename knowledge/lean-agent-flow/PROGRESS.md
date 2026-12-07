@@ -10,7 +10,97 @@ bullets move into the journal; the head answers "where are we", not "how did we
 get here".
 
 ## In flight
-- `qwen4` **T-20261205-01 slice 2 landed in code** (agent qwen4-qsa): QSA decode kernels — indexer query
+- `qwen4` **slice 5 anchor live; bug #1 (router) fixed; engine still red** (agent qwen4-slice5-engine,
+  2026-12-07). Anchor engine: llama.cpp is OUT (no safetensors loader; the GGUF repos are LFS pointers
+  or lossy UD-Q4_K_XL requants) - BASALT converts the RadixArk checkpoint bit-exactly for the experts
+  (`convert.py --checkpoint`, 42.26 GiB pack on turbo AND supra in ~2 min) and `basalt --model ...
+  --tokens-file ... --spec 8 --prefill 2048 --kv fp16 --temperature 0` prints `output : <ids>`
+  (greedy is bitwise drafting-invariant per its docs; `--spec 0` is refused by this pack shape;
+  `generate` is not a subcommand). Harness: tools/qwen4/anchor_basalt.sh; gate mode: QWEN4_ANCHOR
+  with the lfm3 first-divergence convention (>= 8 ids; basalt's dense Q8_0 + re-rounded PLE make
+  24/24 the wrong bar). First finding: the anchor's "Paris" sat at OUR rank 30363 - a wiring bug,
+  not quant noise. Bug #1: qwen35moe's router renormalizes the top-8 weights (norm_topk_prob=true
+  there); this export leaves norm_topk_prob unset and the reference uses raw full-softmax
+  probabilities bf16-rounded (modeling_qwen4_exp.py:961-968) - fixed with the pack's own
+  kernels/moe/router.{h,cu} (same selection order/ties, full-softmax denominator, bf16 rounding,
+  FP64 oracle). After the fix: rank 17808, margin 2.83 - improved, still wrong. Next: per-layer
+  activation dumps + a numpy FP64 reference for layers 0-2 on the real weights to bisect the
+  remaining wiring error. The gate is RED by design until then; determinism stays green.
+- `qwen4` **T-20261205-01 slice 4 LANDED — PLE host path** (agent qwen4-ple-slice4, resumed after a crash).
+  `model/ple_store.{h,cpp}`: parses the 128 FP8-E4M3 n-gram shards + metadata from the RadixArk dialect,
+  mmaps each shard **file** once (tensor offsets are not page-aligned — per-shard mmap is EINVAL; the
+  gather indexes base+shard-offset+row*128), a MemAvailable-gated sequential page-cache prewarm thread,
+  a threaded gather for T>=64, and `read_shard()` for the VRAM-upload deployment variant.
+  `kernels/ple/`: `ple_dequant` (bitwise FP8->bf16), `ple_gather_dequant` (fused device-side hash + gather,
+  bitwise against `ngram_row_ids`), `ple_mix` (gated value / dilated conv, X += in place) and `ple_fold`
+  (conv-state commit for speculative rollback) with FP64/bit oracles. Gates: `model_qwen4_ple_store`
+  (synthetic two-file checkpoint; an independent transformers-formula hash transcription cross-checks
+  the gather bitwise; loader refusals) and `kernels_qwen4_ple` (host oracle everywhere, CUDA half on
+  device) — **5/5 qwen4 tests green on turbo sm_120** (`/tmp/q4-ctest-ple3.log`), host half green on
+  the workstation. Gate-design finding: the bf16 c-record comparison is a flip-budget metric (worst
+  <= 2 ulp, <= 1024 flips) — the fp32 device chain vs the FP64 oracle flips ~316/524288 values at
+  T=64 (expf/sqrtf and the block-sum order are not IEEE-identical; a 1-ulp gv flip cascades through
+  rc into 2), while the rival reading flips a large fraction, so the budget still discriminates
+  (L-20261129-04 discipline). Oracle bug caught by the device gate: `ple_mix_oracle` computed the gate
+  sig but never wrote `args.gate_sig`. Next: slice 5 (placement/load/spec_depth gates, real-model PPL/KL).
+- `qwen4` **slice 5 PR-5a landed — placement planner** (agent qwen4-slice5-engine, 2026-12-07).
+  `model/placement.{h,cpp}`: the qwen35moe planner copy-adapted - dense slots + expert blocks + EP/TP/LP
+  modes + bandwidth expert split (halves on both equal-card hosts; the Gen5-vs-Gen4 link asymmetry prices
+  collective rounds, not this split), with the pack's own rules: the PLE n-gram table is validated as a
+  HOST block (128 equal [R,128] shards + 3 meta + 1 scale, all-or-nothing) and never gets arena bytes;
+  no dialect detection (one exporter); `index_qk_proj` [640,2048] stays whole because 320 would cut the
+  4Q+1K row boundary. Checkpoint facts verified live on turbo (11 files, 46.86 GB, config ==
+  model_data.h; `value_proj` is [2048,2048] shared-V - matches the transformers reference :1194 and
+  qwengine; packed MTP experts publish WITHOUT artifact suffixes). Gate `model_qwen4_placement` green
+  (EP arithmetic + PLE geometry/refusals + packed MTP + split halves + TP layouts + mode parse); turbo
+  qwen4 suite 6/6. Slice-5 plan: `plans/20261207_qwen4-slice5-engine.md`. Next: PR-5b loader/uploader.
+- `qwen4` **slice 3 GR gamma corrected — the export stores raw w** (agent qwen4-slice5-engine,
+  2026-12-07). Sampling the real checkpoint showed every gamma (hc_norm, q_norm, ple norms,
+  pre_fc_norms) stored as the RAW delta w; the reference applies (1+w) in fp32
+  (modeling_qwen4_exp.py:1333). The slice-3 kernel had inherited basalt's converter convention
+  ("stored as 1+w, used as stored") — self-consistent kernel/oracle/fixture triangle, wrong
+  provenance (L-20261207-01). Kernel + oracle now add the one in fp32; fixture generates raw w;
+  `kernels_qwen4_gr` re-green on sm_120. The slice-2 indexer kernels had the same bug (q_layernorm,
+  k_layernorm) — fixed identically; full-scale q_idx fp32-vs-FP64 tolerance 1e-2 -> 2e-2 (rounding
+  boundaries moved, structure gates unchanged); qwen4 7/7 on turbo. The decoder feeds GR + the
+  indexer the stored bf16 directly; the PLE and attention/GDN norms ride the fp32 `f32(name, true)`
+  lazy views, which match the reference exactly.
+- `qwen4` **slice 5 PR-5c-i landed — the eager decode step runs the real checkpoint** (agent
+  qwen4-slice5-engine, 2026-12-07). `model/decoder.{h,cu}`: correctness path per qwen35moe's shape —
+  GR stack [4x2048] fp32 driven by gr_read/gr_write around every sublayer, PLE at layer 1 (host
+  gather -> H2D -> ple_dequant -> key/value bf16 GEMVs -> ple_mix commit), QSA chain over BF16
+  contiguous caches (K/V [max_pos,2,256] + indexer raw-key [max_pos,128] per full layer, scores/
+  sel/n_sel device-side), GDN via the shared kernels with bf16 GEMVs, EP MoE via qwen35moe's router/
+  fused-table/hop kernels (identical dialect + geometry; nemotron-dflash link precedent), shared
+  expert as bf16 GEMV + silu-mul + host-sigmoid axpy, final mixer read -> lm_head -> host argmax.
+  Determinism gate `model_qwen4_decoder` **ALL PASS on supra** (3 passes incl. fresh decoder: 24/24
+  ids + logits fingerprint bit-identical). The gate caught a real hop race (L-20261207-02): the
+  synchronous cross-device cudaMemcpy feeding the peer's non-blocking stream is not ordered against
+  it — replaced by qwen35moe's pinned-slot bounce with the peer transfers enqueued ON s1_. Init
+  hygiene zeroes every cache-like buffer; the step drains both cards (graph choreography comes with
+  PR-5c-ii). Anchor harness `tools/qwen4/anchor_llama.sh` (llama.cpp qwen4exp on turbo, /completion
+  tokens:true) + QWEN4_ANCHOR mode in the gate ready; the ids anchor itself is the next item —
+  blocked on turbo's llama-swap seat. Next: PR-5c-ii (verify width + chunked prefill + graph).
+- `qwen4` **slice 5 PR-5b landed — loading layer on the real checkpoint** (agent qwen4-slice5-engine,
+  2026-12-07). `model/{capacity,collective,uploader}` ported from qwen35moe: EP default, the PLE host
+  block skipped by the plan and opened as a PleStore after upload (the arena keeps the SafetensorsModel
+  alive for the store's mmaps — deletion order store-then-model), the uploader's `placed` table is the
+  typed registry. Gate `model_qwen4_upload` (ring checks no-checkpoint + real-checkpoint byte-compares)
+  **green on turbo against RadixArk NVFP4**: 123,802 placed tensors = 124,267 − 333 vision − 132 PLE
+  host, 25.49 GB arenas + 20.48 GB host PLE (the decision's numbers exactly), q_proj/expert-200/packed
+  MTP/final-mixer byte-compares exact, PLE gather == read_shard on the real table, warm load 9.5 s.
+  Findings: (1) the fit clamp binds on turbo — span 0 holds model+dense (~7.3 GB), experts fit 6.1 GiB
+  -> 71/185, not the bandwidth halves; the MoE stage then runs ~2.6x unbalanced per token, so PR-5e
+  tunes the profile (K8V4, cache band toward span 1, embed/head placement) before the tok/s bar.
+  (2) `ExchangeRing::post_sum` doubles per lockstep round (both publish their accumulator) — the gate
+  asserts 2^6(a+b) after 7 rounds, integers for bitwise exactness. (3) A malformed rsync clobbered
+  turbo's top-level native/CMakeLists.txt (restored from git; nested native/native removed) — per-file
+  rsync targets re-verified. Turbo qwen4 suite 7/7. **Supra verified same day** (Isaak: "make sure it
+  works with both machine's topologies"; cards idle): fresh tree `/home/tisaak/work/ob-q4`, 7/7 green —
+  expert split 70/186 (same clamp mechanism, 896 GB/s equal cards), real-checkpoint load 18.9 s from
+  NVMe, PLE gather == read_shard faulting through the 12 GiB-RAM mmap (prewarm correctly gated off).
+  Next: PR-5c decoder step wiring.
+- `qwen4` **T-20261205-01 slices 2+3 landed in code** (agents qwen4-qsa, qwen4-gr): QSA decode kernels — indexer query
   norm+rope, per-block pooled scores, radix top-512 block selection, block-sparse gated attend — plus
   FP64 host oracles; `kernels_qwen4_qsa` is **ALL PASS** through the full 262144-cell radix case on
   sm_120. Three kernel bugs found and fixed en route: the score dot was missing its warp reduction
@@ -22,7 +112,32 @@ get here".
   noise-immune gate at depth; oracle set-equality runs only when the boundary gap exceeds 2x the
   measured score noise — fp32 rope at 262k carries ~3e-3 of angle-quantisation the double oracle does
   not (the model's own fp32 chain has the same), so set-equality there would measure noise. Next:
-  GR kernels, PLE host path, placement/load gates.
+  GR kernels LANDED as slice 3 (agent qwen4-gr): build_hc_mix / build_hc_combine — 4-stream gated
+  residual, lowrank 256, around every attention/MoE sublayer — vs FP64 oracles carrying the rival-reading
+  switches; `kernels_qwen4_gr` **18/18 PASS on device** (sm_120, no skips): per-stream mixed/inject/R_out,
+  zero-injection-is-a-plain-add, silu/sigmoid swap, sum-over-streams, bf16-activation rival, fp32-contract
+  fixture. One test bug fixed en route: the final mixer (use_inject=false) copied an empty inject buffer,
+  an invalid-value memcpy that poisoned the error state into a silent FAIL; no write-back when inject is
+  empty. Next: PLE host path, placement/load gates.
+- `qwen4` **external engine map filed** (agent qwen4-pack, released): R-20261206-01
+  (`reviews/20261206_qwengine-qwen4-optimizations.md`) — qwengine (Apache-2.0) + QEngine (MIT)
+  mapped onto the pack. Slice 4 PLE design input = qwengine `ple_store` (128 shards MADV_RANDOM,
+  MemAvailable-gated prewarm, worker-pool gather + prefetch, host FP8 dequant). Post-slice backlog
+  led by the DFlash2 drafter (+28% code, 0.23 GB/card, RadixArk file) and qwengine `moe_decode.cu`
+  (order-key top-8, slot_mask dedup, DOWN_PAR=4, fused y+GR write, L2 no-allocate). QEngine's
+  no-P2P data matches our bandwidth class (decode ~4% / prefill ~30% penalty); D3 is NO-TRANSFER
+  (16 GB cards lack its headroom; pack is EP, not TP). Turbo gates re-run green on sm_120 (2/2);
+  record corrected: the lancer re-run was host-oracle only. No engine code, cards free.
+- `qwen38` **T-20261204-10 step 1 landed in code, GPU gates queued** (agent qwen38-ctx-step01, resumed
+  after an interruption). `embed_tokens` is now vocab-parallel: `axis_of` returns `SplitAxis::Output`,
+  each span holds half the rows, the lookup zero-fills ids outside the span's half
+  (`embedding_rows_vocab`, `embedding_row_vocab[_dev]` + the FP8 twins) and **one** exchange round
+  restores the whole row — `x + 0.0f == x`, so the ids anchors must be unchanged. The MTP `enter_card`
+  and both fill paths pair the same round (card 1's copy is discarded). `QWEN38_EMBED_FP8=1` still
+  boots: the uploader converts either axis against one whole-table scale. `kRoundsPerToken` and
+  `kRoundsPerTokenSplit` are +2. Host gate green: **9.804 GB per span** (was 10.4), 227 reductions.
+  GPU gates are queued behind foreign seats — the container's `nvidia-smi` reports 15.7 GB free while
+  `cudaMemGetInfo` says 2.4 GB, so the waiter probes real free VRAM (`/tmp/q38ctx/gate.sh`).
 
 - `qwen35moe` layer-split: all faults + nondeterminism resolved and gated (see the 2026-12-01 entry);
   next is plan step 4 (chunk_trunk wiring), awaiting the operator's go. Agent qwen35moe-layersplit,
@@ -97,24 +212,21 @@ get here".
   is the platform, width is the board, and one-card operation is impossible (weights exceed 16 GB).
   `current_link_speed` reading Gen1 at idle is link power management, not a fault.
 
-- `qwen35moe` **operator re-ruled the checkpoint direction: native unsloth compatibility** (agent
-  qwen35moe-mmangkad-canonical → qwen35moe-unsloth-native). The mmangkad detour + offline converter
-  (9f7ab4a) are RETIRED — operator: "I don't want you to convert anything; oblinfer must be compatible
-  with ONE specific mostly-NVFP4 checkpoint" = unsloth/Qwen3.6-35B-A3B-NVFP4 (safetensors; on
-  /DATA/llm/huggingface/hub on BOTH supra and turbo), and it must also support
-  Ornith-1.5-35B-A3B-NVFP4 (safetensors, NOT on either box yet; GGUF copies ignored per operator).
-  Why unsloth fits the ruling: lm_head is FP8 E4M3 (Q8-class, not NVFP4 — operator's quality bar),
-  experts + shared experts are NVFP4, MTP inline (packed BF16, engine-native), vision BF16, embed/
-  router/norms/GDN-BF16 — all accepted formats. GAPS to close (measured from the export's headers):
-  (1) every FP8 tensor carries PER-ROW scales `weight_scale BF16 [rows,1]` while the engine's fp8_gemv
-  family applies per-tensor F32 scalars (scalar(name, 1.0f) — unsloth today boots but computes garbage);
-  (2) lm_head is FP8 [248320,2048]+row scales while the head path is nvfp4_gemv_argmax — wiring exists
-  (fp8_gemv + dense::argmax on logits buffers, already used by the megatron graph path). TP/megatron
-  per-row semantics: scale must apply AFTER the column-split partial sum — fold into the exchange
-  post_sum, not the per-card gemv. Format probe at init: weight_scale shape [rows,1] BF16 -> row mode.
-  Superseded facts from the earlier step, still true: the /DATA/llm nvidia copy has MTP inline and
-  booted 262144 K8V8+spec+drafter on turbo at 9f7ab4a (211.1 tok/s shallow, coherent) — that boot also
-  regression-proved the classifier. The converted mmangkad orphan on supra was deleted per operator.
+- `qwen35moe` **native unsloth support LANDED (f4af9be) — coherent text with and without spec at
+  262144** (agent qwen35moe-unsloth-native). The unsloth export is a MIXED dialect (measured from the
+  file, turbo /DATA/llm): layers 0-31 NVFP4 experts (`weight_packed` + block scales +
+  `weight_global_scale` = the QUANTIZATION scale, reciprocated at scalar registration), layers 32-39
+  FP8 experts (F8_E4M3 + per-row BF16 scales, no global scale; same for the shared expert). Dense +
+  lm_head are FP8 + per-row scales everywhere; the config `ignore` list keeps embed/norms/conv/a-b
+  and the WHOLE MTP block BF16. Five defects found and fixed: per-family format detection (was
+  gate_proj-only), chunk view() dropped row_scales (the soup — dense planes ran at scale 1.0),
+  row_scales_for resolved span 1 to span 0's arena (the nondeterministic illegal access), the batched
+  expert kernels had no fp8 branch (the spec soup), the chunk expert loop left ids/weights null.
+  Verified on turbo: greedy 17x23 -> 391 with and without --spec, haiku coherent; gemv_group 140
+  PASS, quant_gemv/shared_expert/moe/names/placement/moe_paths green; batch_attention stays the
+  pre-existing T-20261204-08 RED. REMAINING: the nvidia byte-identity boot is blocked (its snapshot
+  is gone from both boxes — host tests + null-row_scales gating carry the argument); a tok/s row on
+  the unsloth arm at depth; Ornith-1.5-35B-A3B-NVFP4 when its safetensors land.
 
 ## Last completed
 

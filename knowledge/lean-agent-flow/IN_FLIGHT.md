@@ -211,8 +211,6 @@ every expert-parallel dense plane to a 16-byte base (numerics identical, address
 ```
 
 ```
-
-```
 ## agent: qwen38-gdn-split   since: 2026-12-03T07:1xZ (updated 08:4xZ — reviews IN, rulings asked)
 landed:  P-20261203-01 portfolio + 3 deepseek-flash adversarial reviews (tg/pp/inkling+fleet), all
          load-bearing rows parent-verified in code (incl. llama.cpp INKLING2 support + the 2x hop
@@ -392,31 +390,4 @@ aware:   sticky gr_read invalid-argument after a second Decoder init/destroy - l
          native/model/, native/README.md appeared in the turbo tree - NOT mine, left alone.
 ```
 
-```
-## agent: qwen35moe-unsloth-native   since: 2026-12-06T~now (updated 2026-12-07T02:3xZ — coherent + spec-clean)
-writing: native/src/kernels/quant/gemv.{h,cu} (Fp8GemvArgs.row_scales, fp8_gemv + cpu ref)
-         native/src/arch/qwen35moe/kernels/batch/batch_gemv.{h,cu} (batch/group row_scales, LAST field)
-         native/src/arch/qwen35moe/model/{decoder.cu,decoder.h} (row_scales_for, fp8_form per family,
-         chunk view row_scales wiring, batch expert fp8 branches, SplitRowsArgs ids/weights fix)
-         knowledge/lean-agent-flow/{IN_FLIGHT,PROGRESS,TODO}.md
-why:     Operator ruling: oblinfer must natively load unsloth/Qwen3.6-35B-A3B-NVFP4 (safetensors on
-         /DATA/llm/huggingface/hub, both hosts). The export is a mixed dialect: FP8 e4m3 + BF16 per-row
-         scales for dense/lm_head/layers 32-39 experts+shared; NVFP4 for layers 0-31 experts+shared;
-         BF16 for everything in the config `ignore` list (embed, norms, conv, a/b, ALL of mtp).
-landed:  Root causes found and fixed, each verified by boot on turbo (262144, no-vision):
-         (1) fp8_form judged the whole layer from gate_proj and threw/missed on the mixed families —
-             now per-family plane-width detection; (2) every chunk view() dropped ChunkDense.row_scales —
-             chunked prefill ran ALL dense planes at scale 1.0 (the soup); (3) row_scales_for resolved
-             span 1's vector through weight_on -> ptr() -> span 0 (cross-device read = the nondeterministic
-             "meg attn combine" illegal access; planes_ + span_base(use_span) now, plane-local indexing);
-             (4) tp_batch_gate_up_kernel/tp_batch_down_rows_kernel had no fp8 branch — spec verify read
-             FP8 expert bytes as nibbles (the spec soup); (5) the chunk expert loop left da.ids/da.weights
-             null (illegal access at chunk head d2h 0).
-gates:   boot greedy 17x23 -> "391" with and without --spec at 262144 ✓; haiku coherent ✓; ctest -R
-         qwen35moe running now (ssh-turbo-19) — NVFP4 arms must stay byte-identical (every new branch
-         is gated on a.fp8 / row_scales != nullptr, both false for the nvidia export).
-aware:   qwen4-slice5-engine is LIVE on qwen4 files — path-selective commits. kernels/quant/gemv is
-         shared: additive field only, default null = today's behavior.
-gpu-window: turbo per-run boots; no lock held.
-```
 
