@@ -30,9 +30,10 @@ writing: native/src/arch/inkling/kernels/seal/{seal.h,seal_ref.h,seal_kernels.cu
 landed:  S1 DONE + verified - seal area, codebook (paper-derived, 127/std-2.000764/±6.75 asserted),
          reference codec with the deterministic fixed-point contract; kernels_seal PASS via ctest
          (b4 24/24, b3 24/24, b2 23/24 fixed points - T-20261207-13); eff-bits 3.72/2.70/1.82,
-         block rel-rms 4.7%; oblinfer links; sm_120a compiles here.
-next:    S2 build on supra (ob-seal mirror, per-run /tmp/supra-gpu.lock): symbol-step BACKWARD warp
-         DP per plan S2-design notes (64 states, ~6 KB smem history); local tree stays S1-clean.
+         block rel-rms 4.7%; oblinfer links; FULL GATE PASS ON SUPRA sm_120a (device halves ran:
+         codebook constant == host, geometry mirror == header; mirror tree ~/work/ob-seal/native).
+next:    S2 build on supra (same mirror, per-run flock; a held window cost one 1400 s queue timeout
+         - queue long, never poll): symbol-step BACKWARD warp DP per plan S2-design notes.
          S3 (attn/state integration) claims after S2's bit-identity gate.
 gpu-window: none held; S2 needs short supra windows for the ctest only (no model load).
 ```

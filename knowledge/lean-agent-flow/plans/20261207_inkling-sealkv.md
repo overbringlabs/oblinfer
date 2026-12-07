@@ -35,6 +35,10 @@ only) steps further; circle back.
 ## Status notes
 
 - 2026-12-07: plan opened, S1 started (this session).
+- 2026-12-07 S1 CLOSED on both ISAs: kernels_seal PASS locally (host halves) AND on supra
+  (sm_120a, device halves executed: codebook constant read-back == host, geometry mirror ==
+  header). Mirror lives at supra `~/work/ob-seal/native` (rsync'd trees, CUDA 13.3, reconfigure
+  needs `CMAKE_CUDA_COMPILER=/usr/local/cuda/bin/nvcc` in non-login shells).
 - 2026-12-07 S1 verified: kernels_seal PASS - fixed point reached b=4 24/24, b=3 24/24, b=2 23/24
   (oscillation filed T-20261207-13, does not affect seal4); eff-bits 3.72/2.70/1.82; block rel-rms
   4.7%. encode_row returns a NEGATIVE cost to signal non-convergence - the device-vs-reference
@@ -51,5 +55,6 @@ only) steps further; circle back.
     either pack the reference costs as fp32 (seal_ref, ORACLE flags) or gate bit-identity per
     boundary-tie tolerance. Decide during the first supra compile-run, do not guess.
   * Dev loop: no sm_120 here (workstation is sm_89, cubin won't run) - S2 iterate happens on supra
-    via an ob-seal mirror tree, per-run /tmp/supra-gpu.lock; card0 measured ~236 MiB used today,
-    the gate is small (no model load) so windows between other agents' runs are usable.
+    via the ob-seal mirror tree, per-run flock /tmp/supra-gpu.lock; measured: the lock CAN be held
+    23+ min by other agents' windows (one queue timeout at -w 1400), so gate runs go in the lock
+    as a single short `-c` command with a long `-w`, never poll.

@@ -313,7 +313,9 @@ get here".
   geometry invariants (block-aligned boundary, ring wrap, seal lead); encoder determinism +
   circular==DP fixed point + tail/body distortion ratio (no boundary cliff); Gaussian effective
   bits **3.72 @b=4** (paper 3.79; scalar INT4 = 3.15), 2.70 @b=3, 1.82 @b=2; block round-trip
-  rel-rms **4.7%** on outlier-channel fixtures; `oblinfer` links the new area, sm_120a compiles.
+  rel-rms **4.7%** on outlier-channel fixtures; `oblinfer` links the new area, sm_120a compiles;
+  **and the full gate now PASSES on supra (sm_120a, `/tmp/supra-gpu.lock`, mirror
+  `~/work/ob-seal/native`, RC=0)** - the device constant-memory and geometry halves ran for real.
   Design finding (S2-relevant): for FORWARD windows (Eq. 1) the initial state is irrelevant -
   tail-biting is a head-anchored padded DP iterated to a fixed point, so the device encoder needs
   no per-boundary-state enumeration. A defect class caught pre-green: a bit-step DP whose windows
