@@ -57,6 +57,24 @@ get here".
   `dense::gemv_bf16_batch` (one warp, one weight row, N token dots; template on N) is EXACTLY bit-identical to N
   single gemvs (test PASS), and at lm_head shape gives 2.0×/4.0×/6.0× at N=2/4/8. Next gate: measure the qwen4
   MTP drafter's acceptance rate before building the batched target forward. `qwen4-on-lancer` is the trunk.
+- `qwen4` **qwen4_fast studied — copy map R-20261207-05, tally done, 6 copyables + a banked
+  graveyard** (agent qwen4fast-study, 2026-12-07). Third external engine for our exact model/checkpoint
+  (Apache-2.0, RTX 5090 single-card, one-day agent-built). Already-have: QSA decode chain incl. the same
+  radix/tie rule, DFlash drafter machinery, PDL + pre-wait prefetch, chunked WY GDN, zero-atomic
+  deterministic split-K, batched-verify amortization, full-step graph capture, host-PLE, adaptive-width
+  4-gram drafting, ids/PPL/KL gating, sm_120a build rules. New: **C1** measured per-plane quality budget
+  for the dense stack (GR/HC FP8 + GDN/QSA MXFP6 = 0.00% HE/GSM8K loss on this model; shared expert NOT
+  per-row FP8; MoE FP16-TC beats BF16 accumulate) — the prior for PR-5e against our 61.7% gemv wall;
+  **C2** jmeans-MXFP6 exact-argmax lm_head (Cauchy-Schwarz prunes 99.991% of 248,320 rows, ~22 exact
+  survivors; source-verified in kernels_tc.cuh §16) — proposed PR-5f, anchor-safe B=1 lever;
+  **C3** wave-fit grids (1.00/2.00-wave CTAs; supra 70 / turbo 45 SMs) + STACK:0 spill audits — free;
+  **C4** TC QSA scorer + head-major KV + select early-out; **C5** their shipped routing-profile bin
+  ("Q4EP" = 40x256 u32 hits, top-75% = 98.76%) for PR-5e EP split balance; **C6** df_vocab 32768, TC
+  split-KV draft-context attention (2.2->0.365 ms @2k — long-ctx spec's make-or-break), commit+rb hidden
+  on aux stream. §3 lesson: their Gate A (0-diff) PASSED a silent OOB both arms shared — Gate B caught
+  it; our ids anchor has the same blind spot, quality battery per quantization change, not slice end.
+  C10 graveyard (L2-pin regression, output-stationary MoE-down, NVFP4-bound lm_head, W4A4-vs-FP16-TC)
+  banked to skip experiments. Awaiting funding call: T-20261207-14.
 - `qwen35moe` **chunk pipeline: PR-2b BUILDING — 2b-1 (ring depth 3 + slot rotation) and 2b-2-i
   (second act set 199 MiB/card, headroom gate, streams+events, dormant) landed bitwise-clean;
   2b-2-ii (the trunk split + feed events) is next** (agent qwen35moe-chunkpipe, P-20261207-03).
