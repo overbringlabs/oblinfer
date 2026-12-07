@@ -746,9 +746,12 @@ int main() {
               qwen::EXPERTS - arena.experts_on_first, arena.split_policy.ideal, arena.split_policy.fit_low,
               arena.split_policy.fit_high);
   for (const auto& span : arena.spans) std::printf(" dev%d=%.2f GiB", span.cuda_device, span.bytes / 1073741824.0);
-  std::printf("\nplacement %s\n", arena.mode == qwen::PlacementMode::ExpertParallel ? "ep"
-                              : arena.mode == qwen::PlacementMode::TensorParallelInput ? "tp"
-                                                                                      : "tp-output");
+  std::printf("placement %s\n", arena.mode == qwen::PlacementMode::ExpertParallel
+                                      ? "ep"
+                                      : arena.mode == qwen::PlacementMode::TensorParallelInput
+                                            ? "tp"
+                                            : arena.mode == qwen::PlacementMode::TensorParallelMegatron ? "tp-megatron"
+                                                                                                       : "tp-output");
   std::printf("dense mirror: %s, %.0f MiB on span 1, chunk rows split %.2f/%.2f\n",
               arena.dense_mirrored ? "on" : "off", double(arena.dense_mirror_bytes) / 1048576.0,
               std::getenv("QWEN35MOE_CHUNK_SPLIT") ? std::atof(std::getenv("QWEN35MOE_CHUNK_SPLIT")) : 0.5,

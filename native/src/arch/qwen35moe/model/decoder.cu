@@ -4673,7 +4673,10 @@ void Decoder::ensure_chunk() {
   }
   prof_on_ = std::getenv("QWEN35MOE_CHUNK_PROF") != nullptr && !tp_ && !layer_split_;
   if (std::getenv("QWEN35MOE_CHUNK_PROF") && tp_) {
-    std::fprintf(stderr, "[chunk] profile: one card's stream only, so the tp chunk is not instrumented\n");
+    // The tp path instruments through tp_moe_prof_ (below): the marks land on card 0's stream and the flush
+    // prints the chunk's stage split. The refusal this line used to print was the pre-tp truth; PR-0 of
+    // P-20261207-02 replaced it with the megatron chunk marks.
+    std::fprintf(stderr, "[chunk] profile: the tp path reports through [tp-moe]/[tp-chunk] lines\n");
   }
   if (std::getenv("QWEN35MOE_CHUNK_PROF") && layer_split_) {
     // The stage events are one card's objects and a layer-split chunk records on both cards' streams.
@@ -4764,6 +4767,7 @@ void Decoder::ensure_chunk() {
       if (enough && cudaMalloc(&kf, f16_bytes) == cudaSuccess && cudaMalloc(&vf, f16_bytes) == cudaSuccess) {
         chunk_kv_f16_[d][0] = kf;
         chunk_kv_f16_[d][1] = vf;
+        chunk_kv_f16_bytes_ = f16_bytes;
       } else {
         if (kf) cudaFree(kf);
         if (vf) cudaFree(vf);
@@ -4786,6 +4790,7 @@ void Decoder::ensure_chunk() {
         if (cudaMalloc(&kf, f16_bytes) == cudaSuccess && cudaMalloc(&vf, f16_bytes) == cudaSuccess) {
           chunk_kv_f16_[1][0] = kf;
           chunk_kv_f16_[1][1] = vf;
+          chunk_kv_f16_bytes_ = f16_bytes;  // startup config line's witness
         } else {
           if (kf) cudaFree(kf);
           if (vf) cudaFree(vf);
@@ -4902,6 +4907,27 @@ void Decoder::ensure_chunk() {
     }
   }
   if (tp_megatron_) megatron_ensure_experts();
+  // The startup config line (P-20261207-02 PR-0): what the chunk will actually run, so an arm that silently
+  // fell back is on the record instead of inferred from a perf row. One line per process, after the last
+  // decision point (ensure_chunk) and before the first chunk.
+  {
+    const char* gdn_form = chunk_gdn_scan_ ? "WY" : "scan-pin";
+    std::fprintf(stderr, "[qwen35moe] prefill config: chunk=%d rows/card=%d dense=%s experts=%s attn=%s",
+                 kPrefillRows, tp_megatron_ ? kPrefillRows / 2 : kPrefillRows,
+                 chunk_fp8mma_ ? "fp8-QMMA" : (chunk_mma_ ? "mma-f16" : "ffma"),
+                 chunk_fp4_ ? "nvfp4" : "mma-f16", chunk_attn_flash_ ? "flash" : "tile");
+    if (!chunk_attn_flash_)
+      std::fprintf(stderr, " (FFMA tiles)");
+    else if (attn_mma_v2_ == 0)
+      std::fprintf(stderr, " +mma-v1(staged)");
+    else if (chunk_kv_f16_bytes_)
+      std::fprintf(stderr, " +mma-v2(%sf16 scratch %zu MiB/side%s)", attn_mma_v2_ == 2 ? "" : "kv-",
+                   chunk_kv_f16_bytes_ >> 20, attn_mma_v2_ == 2 ? ", f32 scores" : "");
+    else
+      std::fprintf(stderr, " +mma-v2 REQUESTED, scratch NOT allocated -> v1 fallback");
+    std::fprintf(stderr, " gdn=%s\n", gdn_form);
+    std::fflush(stderr);
+  }
   chunk_ready_ = true;
 }
 
@@ -6471,6 +6497,7 @@ void Decoder::tp_chunk_trunk(const int* ids, int n, int pos) {
 
   for (int l = 0; l < LAYERS; ++l) {
     const TpLayer& t = tp_layers_[l];
+    tp_moe_prof_mark(0);  // chunk stage: opens the layer (PR-0 attribution; the flush names the intervals)
     for (int d = 0; d < 2; ++d) {
       check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "tp chunk device");
       chunk_rms_norm_kernel<<<n, kChunkThreads, 0, d == 0 ? s_ : s1_>>>(ca_[d].x, t.input_norm[d], ca_[d].h,
@@ -6487,6 +6514,7 @@ void Decoder::tp_chunk_trunk(const int* ids, int n, int pos) {
     } else {
       tp_chunk_linear_layer(l, n);
     }
+    tp_moe_prof_mark(1);  // chunk stage: mixer done
     for (int d = 0; d < 2; ++d) {
       check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "tp chunk device");
       const cudaStream_t st = d == 0 ? s_ : s1_;
@@ -6504,6 +6532,7 @@ void Decoder::tp_chunk_trunk(const int* ids, int n, int pos) {
         check(cudaMemsetAsync(ca_[d].shared, 0, rows, st), "tp chunk skip shared");
       }
     }
+    tp_moe_prof_mark(2);  // chunk stage: moe done; the interval to the next opening mark is the glue
     for (int d = 0; d < 2; ++d) {
       check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "tp chunk device");
       const cudaStream_t st = d == 0 ? s_ : s1_;
@@ -6527,6 +6556,7 @@ void Decoder::tp_chunk_trunk(const int* ids, int n, int pos) {
     chunk_rms_norm_kernel<<<n, kChunkThreads, 0, s_>>>(ca_[0].x, tp_final_norm_[0], ca_[0].h, HIDDEN, EPS);
     check(cudaGetLastError(), "tp chunk final norm");
   }
+  chunk_prof_flush();  // PR-0 attribution: one [tp-chunk] line per chunk block when CHUNK_PROF is set
 }
 
 void Decoder::chunk_head_rows(const float* x, const int* rows, int count, float* logits) {
@@ -9306,7 +9336,7 @@ void Decoder::ensure_tp_batch() {
                         std::size_t(2 * n) * sizeof(float), cudaHostAllocDefault),
           "meg batch val pin");
   }
-  tp_moe_prof_ = std::getenv("QWEN35MOE_TP_MOE_PROF") != nullptr;
+  tp_moe_prof_ = std::getenv("QWEN35MOE_TP_MOE_PROF") != nullptr || std::getenv("QWEN35MOE_CHUNK_PROF") != nullptr;
   if (tp_moe_prof_) {
     tp_moe_ev_.resize(std::size_t(kTpMoeStages + 1) * LAYERS);
     tp_moe_stage_.resize(tp_moe_ev_.size());
@@ -9420,6 +9450,29 @@ void Decoder::tp_moe_prof_flush() {
   std::fprintf(stderr, "\n");
   std::fflush(stderr);
   for (double& v : tp_moe_acc_) v = 0.0;
+  tp_moe_marks_ = 0;
+}
+
+// The chunk's read of the same ring: three marks a layer, accumulated over the block, printed once. The names
+// carry what each interval holds: mixer = input norm + the GDN/full-attn stage; moe = post norm + the expert
+// stage; glue = the two residuals up to the next layer's opening mark.
+void Decoder::chunk_prof_flush() {
+  if (!tp_moe_prof_ || tp_moe_marks_ < 4) {
+    tp_moe_marks_ = 0;
+    return;
+  }
+  check(cudaSetDevice(dev0_), "chunk prof device");
+  check(cudaEventSynchronize(tp_moe_ev_[std::size_t(tp_moe_marks_ - 1)]), "chunk prof sync");
+  double acc[3] = {0.0, 0.0, 0.0};
+  for (int j = 1; j < tp_moe_marks_; ++j) {
+    float ms = 0.0f;
+    check(cudaEventElapsedTime(&ms, tp_moe_ev_[std::size_t(j - 1)], tp_moe_ev_[std::size_t(j)]), "chunk prof elapsed");
+    const int from = tp_moe_stage_[std::size_t(j - 1)];
+    if (from > 2) continue;  // the batch path's stage codes never reach here; a mixed ring is not ours
+    acc[from] += double(ms);  // 0 -> mixer, 1 -> moe, 2 -> glue (the interval ending at the next 0)
+  }
+  std::fprintf(stderr, "[tp-chunk] ms/blocks: mixer=%.2f moe=%.2f glue=%.2f\n", acc[0], acc[1], acc[2]);
+  std::fflush(stderr);
   tp_moe_marks_ = 0;
 }
 

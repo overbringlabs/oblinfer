@@ -1028,6 +1028,7 @@ class Decoder {
   bool chunk_last_ = false;
   bool chunk_mma_ = false;
   bool chunk_fp4_ = false;  // QWEN35MOE_PREFILL_MMA=1: the fp16 tensor-core form instead of the fp32 one
+  std::size_t chunk_kv_f16_bytes_ = 0;  // ensure_chunk: the v2 scratch's per-side bytes, 0 = not allocated
   // QWEN35MOE_PREFILL_FP8MMA=1: the FP8 dense linears on the native e4m3 tensor core instead of mma-f16.
   bool chunk_fp8mma_ = false;
   // The serial stages at chunk width. QWEN35MOE_PREFILL_ATTN=0 and QWEN35MOE_GDN_CHUNK=0 pin the BATCH_MAX-row
@@ -1200,6 +1201,9 @@ class Decoder {
   int tp_moe_marks_ = 0;
   void tp_moe_prof_mark(int stage);
   void tp_moe_prof_flush();
+  // P-20261207-02 PR-0: the same event ring read with the chunk's stage names. Marks inside tp_chunk_trunk:
+  // 0 opens a layer (input norm + mixer), 1 closes the mixer, 2 closes the MoE stage; [2,0next) is the glue.
+  void chunk_prof_flush();
 };
 
 }  // namespace oblinfer::arch::qwen35moe
