@@ -614,13 +614,13 @@ bool ExchangeRing::init(int device0, int device1, int cols, int slots, std::stri
       if (cudaSetDevice(current) != cudaSuccess) { /* nothing better to do */ }
       return fail(error, "ring: cannot select device " + std::to_string(device_[d]));
     }
-    if (cudaMalloc(reinterpret_cast<void**>(&arrived_[d]), std::size_t(slots) * sizeof(unsigned int)) !=
+    if (cudaMalloc(reinterpret_cast<void**>(&arrived_[d]), 2 * std::size_t(slots) * sizeof(unsigned int)) !=
         cudaSuccess) {
       release();
       if (cudaSetDevice(current) != cudaSuccess) { /* nothing better to do */ }
       return fail(error, "ring: device " + std::to_string(device_[d]) + " counter allocation failed");
     }
-    if (cudaMemset(arrived_[d], 0, std::size_t(slots) * sizeof(unsigned int)) != cudaSuccess) {
+    if (cudaMemset(arrived_[d], 0, 2 * std::size_t(slots) * sizeof(unsigned int)) != cudaSuccess) {
       release();
       if (cudaSetDevice(current) != cudaSuccess) { /* nothing better to do */ }
       return fail(error, "ring: counter reset failed");
@@ -698,7 +698,8 @@ ExchangeSlot ExchangeRing::view(int card, int slot) const noexcept {
   view.taken = flags_at(flags_dev_, card, slot, slots_, 1);
   view.peer_posted = flags_at(flags_dev_, peer, slot, slots_, 0);
   view.peer_taken = flags_at(flags_dev_, peer, slot, slots_, 1);
-  view.arrived = arrived_[card] + slot;
+  view.arrived_pub = arrived_[card] + slot;
+  view.arrived_rel = arrived_[card] + slots_ + slot;
   return view;
 }
 
