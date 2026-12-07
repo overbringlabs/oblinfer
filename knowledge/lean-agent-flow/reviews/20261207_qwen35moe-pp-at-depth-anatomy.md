@@ -68,14 +68,40 @@ Corrected lever list:
   the nvfp4 tile's ~72 ms; the exchange spin's share of what remains is a balance question, not a
   wire question. Measure on the supra row before funding.
 
-## 3. What the gap actually is (post-correction)
+## 3. What the gap actually is — CLOSED at every depth (supra measured, 2026-12-07)
 
-llama.cpp @105k: ~110 ms/block-equivalent on supra's cards (pp 4,645, ub 512, TP2). Ours on turbo's
-45-SM cards: 274 with the SIMT arm, 177 with the tile. On supra's 70-SM cards the tile projects
-~115-125 ms/block — at or past llama's rate. The remaining kernel mix under the tile (flash v2 46,
-nvfp4+fp8 grouped tiles ~85, dense QMMA 20, gdn 5, glue) is a per-card balance question against the
-exchange rounds, not a missing-form question. The earlier "fixing the two unsloth arms is worth more
-than the plan" claim was right about the direction and wrong about the magnitude's source — the SIMT
-arm's cost was real (the stale-binary A/B hid it), and the GDN half of the claim was dead from the
-start. Supra's measured tile row is the next fact; until it lands, treat the supra projection as
-inference.
+Supra's tile rows (bench DEPTHS, GEN=256, RC=0 both; serve --spec row; logs `~/keep/q35-depth-unsloth/`):
+
+| depth | engine pp | engine tg plain | engine tg spec | llama pp @~same | llama tg |
+|---|---:|---:|---:|---:|---:|
+| 105k | 5,716.7 (89.56 ms/block) | 200.5 | **214.45** (acc 117/166) | 4,645 (spec-loaded) | 207.3 spec-on, acceptance-inflated; ~90-110 prose |
+| 258k | 4,146.4 (123.48 ms/block) | 157.7 | (serve row above covers 105k) | 3,131 spec-loaded / 4,039 plain | 89.9 prose spec / 41.0 plain-ish |
+
+- **pp at depth: engine 1.23x llama @105k, 1.03-1.30x @258k.** The verdict that stood since the
+  2026-12-03 truth table (-27% vs their plain) is REVERSED by PR-1'. The whole deficit was the SIMT
+  sub-block fallback the compatibility work had left in the chunk path.
+- **tg at depth: 214.5 spec-on @105k beats even their acceptance-inflated 207.3; plain 157.7 @258k
+  is 1.75x their honest prose.** The engine now wins both metrics on both columns.
+- Stage profile under the tile (supra @105k): mixer 73 ms / moe 37.6 / glue 0.5. PR-2' (staged bf16)
+  remains the only open lever and its bar is now 89.56 ms/block, not a deficit.
+
+The kernel table in §1 is retired as a cost statement: it measured the SIMT arm on a stale bench
+binary (L-20261204-06 rule 6). The wall rows above are the truth.
+
+## 4. Ids discipline under the tile default (recorded, not re-banked)
+
+Three numbers, three metrics — kept apart deliberately:
+
+- **rows gate @4096 (requested-row logits vs bound 3e-1):** tile 7.9e-02 PASS, SIMT 4.7e-01 FAIL.
+  The tile is the first fp8-expert chunk arm to pass this at all.
+- **chunk-vs-token last-prompt-row delta:** 4.7e-01 @4096 / 9.0e-02 @16384 — and the 4096 figure is
+  unchanged from the SIMT arm (4.4e-01 pre-PR): it is dominated by the NVFP4 layers' e2m1 activation
+  arm (P5a recorded 3.8e-01 at 4096 as the ruled default class, D-20261204-02). The tile adds no new
+  class of error at 4096.
+- **depth ids anchor @16384:** flips at generated token 5 with a per-token margin of 1.56e-02 — a
+  true near-tie by D-20261203-01 (flip only where the model is undecided), flip-distance and rate
+  tracked, NOT re-banked (T-20261204-06's rejection of FP8MMA-produced references stands).
+
+Serve rows remain coherent end to end (391 at 262144 with spec, haiku, essay). QWEN35MOE_CHUNK_FP8SIMT=1
+is the A/B column; its fp32 activations are "lossless" per matmul but it fails the rows gate at the
+same bound — the bound governs the shipped arm class, and the tile is the shipped arm.

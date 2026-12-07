@@ -1,7 +1,7 @@
 ---
 id: P-20261207-02
 date: 2026-12-07
-status: active
+status: done
 areas: [qwen35moe, serving, gpu]
 question: How does qwen35moe close the pp-at-depth gap to llama.cpp (0.73x @105k on the unsloth arm),
   given that the two "obvious" levers (3-term bf16 GDN WY, tensor-core chunk flash) are already shipped?
@@ -64,14 +64,15 @@ for nvidia: -27% vs their plain) is NOT operand math in the two big stages. It i
 > DenseRows default 1.0 keeps the dense arm bitwise) and replaced the SIMT sub-block fallback as the
 > megatron chunk default. Turbo: pp 1,871 -> 2,897 @105k, 2,133 -> 3,545 @32k, 1,489 -> 2,082 @258k;
 > rows gate 4.7e-01 -> 7.9e-02 PASS; parity gate RC=0 first time; serve coherent. QWEN35MOE_CHUNK_FP8SIMT=1
-> pins the old arm. Supra's measured tile row is pending behind the owner seat (projection: ~4,400-5,000
-> against llama's 4,645). R-20261207-01 §2 has the numbers and the stale-binary A/B lesson.
+> pins the old arm. **Supra MEASURED (owner-authorized seat unload): pp @105k 5,717 / tg spec 214.5;
+> pp @258k 4,146 / tg plain 157.7; RC=0 both — the engine beats llama.cpp (4,645 / 207.3 inflated)
+> at depth on both metrics.** R-20261207-01 §3 has the final table and the stale-binary A/B lesson.
 
-## 2''. PR-2' — staged bf16 exchange — **reframed by PR-1'; measure supra first**
+## 2''. PR-2' — staged bf16 exchange — **open, no longer a deficit**
 
-With the tile default the expert interval collapses toward the nvfp4 tile's rate; what remains of the
-exchange spin is inter-card BALANCE (the spin is the peer's compute), not wire time. Re-measure the
-stage split on the supra tile row before funding the staged-bf16 port.
+With the tile default supra sits at 89.56 ms/block @105k (moe 37.6, mixer 73). What remains of the
+exchange spin is inter-card BALANCE (the spin is the peer's compute), not wire time. Funded only to
+push pp past 1.23x llama; the bar is a lead now, not a gap.
 
 ## 3. PR-2 — attention arm at depth — **answered by PR-0 for 105k; open at 262144**
 
@@ -97,8 +98,12 @@ of the two implementation options named there; our NVFP4 grouped tiles already e
 - The tg verdict is already banked (plain 1.75x at 258k; llama's 207 @105k is an acceptance-shaped
   filler artifact — do not chase it with prose-identical claims).
 
-## 6. Success bar
+## 6. Success bar — MET AND EXCEEDED
 
 pp @105k supra >= 4,180 (0.9x llama) after PR-1+PR-2, parity (>= 4,645) as the stretch, with ids bitwise
 on the anchors and tg rows unmoved. Every arm that moves ids goes through the D-20261204-02
 record-and-tolerance ruling, not a re-banked anchor.
+
+> Measured: **5,717 = 1.23x** (bar 0.9x, stretch 1.0x both cleared); tg spec 214.5 beats their inflated
+> 207.3. Ids: near-tie flips tracked, not re-banked (R-20261207-01 §4); tg rows unmoved (122.6 vs 122.8
+> turbo plain). The plan is DONE; PR-2' (staged bf16 exchange) stays open as opportunity, not deficit.

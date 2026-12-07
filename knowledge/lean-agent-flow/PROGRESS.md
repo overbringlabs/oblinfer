@@ -241,8 +241,12 @@ get here".
   tile's byte-rate class); rows gate 7.9e-02 PASS; bench parity RC=0 (first ever on this checkpoint);
   serve coherent 391 at 262144 with spec; gemv_group/quant_gemv/moe/shared_expert oracles ALL PASS.
   The A/B itself taught L-20261204-06 rule 6: the first "equal wall" pair was a stale bench binary
-  (both columns SIMT) — relink every artifact in a gate. Supra's tile row pending behind the owner's
-  Qwen4 seat (projection ~4,400-5,000 @105k vs llama's 4,645 — inference until measured).
+  (both columns SIMT) — relink every artifact in a gate. **Supra measured (05:3x, owner-authorized
+  seat unload): pp @105k 5,716.7 / tg plain 200.5 / tg spec 214.45 (acc 117/166); pp @258k 4,146.4 /
+  tg plain 157.7; both bench rows RC=0.** The engine now BEATS llama.cpp at depth on both metrics
+  (their 4,645 pp / 207.3 acceptance-inflated tg on the same cards) — the 2026-12-03 truth-table
+  verdict (-27% pp) is reversed; the whole deficit was the SIMT sub-block fallback. R-20261207-01 §3
+  has the final table; logs `~/keep/q35-depth-unsloth/` both hosts.
 
 - 2026-12-07: `qwen35moe` **P-20261207-02 PR-0 landed — the pp-at-depth anatomy KILLS the GDN lever
   and funds two better ones** (agent qwen35moe-pp-anatomy, R-20261207-01). Startup config line prints
