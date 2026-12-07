@@ -5,6 +5,7 @@
 
 #include "kernels/quant/gemv.h"
 
+#include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
 #include <cmath>
@@ -102,6 +103,55 @@ bool fp8_case(bool cuda) {
   return close("cuda fp8 gemv", got, ref, 1e-3);
 }
 
+// The unsloth NVFP4 export's FP8 form: a BF16 scale per output row instead of the per-tensor scalar.
+// The same bytes through both paths must agree row by row, each row scaled by its own factor.
+bool fp8_row_scales_case(bool cuda) {
+  const int rows = 64, cols = 2048;
+  Rng rng(23);
+  std::vector<std::uint8_t> w(std::size_t(rows) * cols);
+  for (auto& b : w) b = std::uint8_t(rng.uniform() * 255.0);
+  std::vector<float> x(cols), ref(rows), got(rows);
+  for (auto& v : x) v = float(rng.normal());
+  std::vector<__nv_bfloat16> rs(rows);
+  for (auto& v : rs) v = __float2bfloat16(0.002f + 0.02f * rng.uniform());
+
+  quant::Fp8GemvArgs a;
+  a.w = w.data();
+  a.scale = 1.0f;  // ignored when row_scales is set
+  a.row_scales = rs.data();
+  a.x = x.data();
+  a.y = ref.data();
+  a.rows = rows;
+  a.cols = cols;
+  quant::fp8_gemv_cpu(a);
+  if (!cuda) return true;
+
+  DeviceArray<std::uint8_t> dw(w);
+  DeviceArray<__nv_bfloat16> drs(rs);
+  DeviceArray<float> dx(x), dy(rows);
+  quant::Fp8GemvArgs d;
+  d.w = dw.get();
+  d.scale = 1.0f;
+  d.row_scales = drs.get();
+  d.x = dx.get();
+  d.y = dy.get();
+  d.rows = rows;
+  d.cols = cols;
+  if (quant::fp8_gemv(d, nullptr) != cudaSuccess) {
+    std::printf("FAIL fp8 row-scales launch\n");
+    return false;
+  }
+  OBLINFER_TEST_CUDA(cudaStreamSynchronize(nullptr));
+  std::vector<__nv_bfloat16> back = drs.download();
+  for (int r = 0; r < rows; ++r)
+    if (__bfloat162float(back[r]) != __bfloat162float(rs[r])) {
+      std::printf("FAIL fp8 row-scales upload row %d\n", r);
+      return false;
+    }
+  got = dy.download();
+  return close("cuda fp8 gemv row scales", got, ref, 1e-3);
+}
+
 bool nvfp4_case(bool cuda) {
   const int rows = 512, cols = 2048;  // one expert's gate_proj
   Rng rng(22);
@@ -150,6 +200,7 @@ int main() {
   const bool cuda = have_matching_gpu();
   if (!cuda) std::printf("skip CUDA comparison: needs sm_120\n");
   ok &= fp8_case(cuda);
+  ok &= fp8_row_scales_case(cuda);
   ok &= nvfp4_case(cuda);
   if (ok) std::printf("ALL PASS\n");
   return ok ? 0 : 1;

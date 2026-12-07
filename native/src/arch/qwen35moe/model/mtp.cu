@@ -505,6 +505,9 @@ void MtpDrafter::release() {
     peer_argmax_chunks_ = 0;
     if (device_ >= 0) cudaSetDevice(device_);
   }
+  if (head_logits_) cudaFree(head_logits_);
+  head_logits_ = nullptr;
+  head_fp8_ = false;
   head_rows_ = VOCAB;
   partial_ = nullptr;
   if (fill_.ids) cudaFree(fill_.ids);
@@ -725,6 +728,7 @@ bool MtpDrafter::init(const std::filesystem::path& snapshot_dir, const MtpTrunkH
     head_w_ = trunk.head_w;
     head_scales_ = trunk.head_scales;
     head_scale_ = trunk.head_scale;
+    head_fp8_ = trunk.head_fp8;
     if (trunk.peer_head_w && trunk.peer_head_scales && trunk.peer_head_rows > 0 && trunk.head_rows > 0 &&
         trunk.peer_device >= 0) {
       head_rows_ = trunk.head_rows;
@@ -732,11 +736,13 @@ bool MtpDrafter::init(const std::filesystem::path& snapshot_dir, const MtpTrunkH
       peer_head_w_ = trunk.peer_head_w;
       peer_head_scales_ = trunk.peer_head_scales;
       peer_head_rows_ = trunk.peer_head_rows;
-      argmax_chunks_ = quant::nvfp4_argmax_chunks(head_rows_);
-      peer_argmax_chunks_ = quant::nvfp4_argmax_chunks(peer_head_rows_);
-      if (argmax_chunks_ <= 0 || peer_argmax_chunks_ <= 0) {
-        *error = "vocab-split lm_head does not align to argmax chunks";
-        return false;
+      if (!head_fp8_) {
+        argmax_chunks_ = quant::nvfp4_argmax_chunks(head_rows_);
+        peer_argmax_chunks_ = quant::nvfp4_argmax_chunks(peer_head_rows_);
+        if (argmax_chunks_ <= 0 || peer_argmax_chunks_ <= 0) {
+          *error = "vocab-split lm_head does not align to argmax chunks";
+          return false;
+        }
       }
       check(cudaEventCreateWithFlags(&head_x_ready_, cudaEventDisableTiming), "head x event");
       head_token_vals_ = static_cast<float*>(alloc(std::size_t(kMtpChainMax) * sizeof(float)));
@@ -752,15 +758,23 @@ bool MtpDrafter::init(const std::filesystem::path& snapshot_dir, const MtpTrunkH
       check(cudaSetDevice(peer_device_), "peer head device");
       check(cudaStreamCreateWithFlags(&peer_stream_, cudaStreamNonBlocking), "peer head stream");
       peer_x_ = static_cast<float*>(alloc(std::size_t(kMtpChainMax) * HIDDEN * sizeof(float)));
-      peer_part_val_ =
-          static_cast<float*>(alloc(std::size_t(peer_argmax_chunks_) * kMtpChainMax * sizeof(float)));
-      peer_part_idx_ =
-          static_cast<int*>(alloc(std::size_t(peer_argmax_chunks_) * kMtpChainMax * sizeof(int)));
+      if (!head_fp8_) {
+        peer_part_val_ =
+            static_cast<float*>(alloc(std::size_t(peer_argmax_chunks_) * kMtpChainMax * sizeof(float)));
+        peer_part_idx_ =
+            static_cast<int*>(alloc(std::size_t(peer_argmax_chunks_) * kMtpChainMax * sizeof(int)));
+      }
       peer_tokens_ = static_cast<int*>(alloc(std::size_t(kMtpChainMax) * sizeof(int)));
       peer_token_vals_ = static_cast<float*>(alloc(std::size_t(kMtpChainMax) * sizeof(float)));
+      if (head_fp8_)
+        peer_logits_ = static_cast<float*>(alloc(std::size_t(kMtpChainMax) * peer_head_rows_ * sizeof(float)));
       check(cudaSetDevice(device_), "restore head device");
+      if (head_fp8_)
+        head_logits_ = static_cast<float*>(alloc(std::size_t(kMtpChainMax) * head_rows_ * sizeof(float)));
     } else {
       head_rows_ = VOCAB;
+      if (head_fp8_)
+        head_logits_ = static_cast<float*>(alloc(std::size_t(kMtpChainMax) * VOCAB * sizeof(float)));
     }
     check(cudaStreamSynchronize(stream_), "init");
     return true;
@@ -877,6 +891,9 @@ bool MtpDrafter::init_from_arena(const TextArena& arena, const MtpTrunkHead& tru
     head_w_ = trunk.head_w;
     head_scales_ = trunk.head_scales;
     head_scale_ = trunk.head_scale;
+    head_fp8_ = trunk.head_fp8;
+    if (head_fp8_)
+      head_logits_ = static_cast<float*>(alloc(std::size_t(kMtpChainMax) * head_rows_ * sizeof(float)));
     check(cudaStreamSynchronize(stream_), "init");
     return true;
   } catch (const std::exception& e) {
@@ -1078,6 +1095,17 @@ bool MtpDrafter::run_head_argmax(const float* x_dev, int n, float* logits_out, i
   const cudaStream_t s = stream_;
   try {
     if (!peer_head_w_) {
+      if (head_fp8_) {
+        float* dst = logits_out ? logits_out : head_logits_;
+        check(kernels::fp8_gemv_batch({head_w_, 1.0f, x_dev, dst, head_rows_, HIDDEN, n, 0, 0,
+                                       reinterpret_cast<const __nv_bfloat16*>(head_scales_)},
+                                      s),
+              "lm_head");
+        for (int t = 0; t < n; ++t)
+          check(dense::argmax(dst + std::size_t(t) * head_rows_, head_rows_, tokens_dev_out + t, nullptr, s),
+                "lm_head argmax");
+        return true;
+      }
       quant::Nvfp4ArgmaxArgs head;
       head.w = head_w_;
       head.scales = head_scales_;
@@ -1109,20 +1137,32 @@ bool MtpDrafter::run_head_argmax(const float* x_dev, int n, float* logits_out, i
       dev0_logits = logits_out;
     }
     quant::Nvfp4ArgmaxArgs h0;
-    h0.w = head_w_;
-    h0.scales = head_scales_;
-    h0.scale = head_scale_;
-    h0.x = x_dev;
-    h0.rows = head_rows_;
-    h0.cols = HIDDEN;
-    h0.n = n;
-    h0.chunks = argmax_chunks_;
-    h0.logits = dev0_logits;
-    h0.part_val = argmax_part_val_;
-    h0.part_idx = argmax_part_idx_;
-    h0.tokens = tokens_dev_out;
-    h0.token_vals = head_token_vals_;
-    check(quant::nvfp4_gemv_argmax(h0, s), "lm_head0 argmax");
+    if (head_fp8_) {
+      float* dst0 = logits_out ? logits_out : head_logits_;
+      check(kernels::fp8_gemv_batch({head_w_, 1.0f, x_dev, dst0, head_rows_, HIDDEN, n, 0, 0,
+                                     reinterpret_cast<const __nv_bfloat16*>(head_scales_)},
+                                    s),
+              "lm_head0");
+      for (int t = 0; t < n; ++t)
+        check(dense::argmax(dst0 + std::size_t(t) * head_rows_, head_rows_, tokens_dev_out + t,
+                            head_token_vals_ + t, s),
+              "lm_head0 argmax");
+    } else {
+      h0.w = head_w_;
+      h0.scales = head_scales_;
+      h0.scale = head_scale_;
+      h0.x = x_dev;
+      h0.rows = head_rows_;
+      h0.cols = HIDDEN;
+      h0.n = n;
+      h0.chunks = argmax_chunks_;
+      h0.logits = dev0_logits;
+      h0.part_val = argmax_part_val_;
+      h0.part_idx = argmax_part_idx_;
+      h0.tokens = tokens_dev_out;
+      h0.token_vals = head_token_vals_;
+      check(quant::nvfp4_gemv_argmax(h0, s), "lm_head0 argmax");
+    }
     check(cudaMemcpyAsync(head_idx_pin_, tokens_dev_out, std::size_t(n) * sizeof(int), cudaMemcpyDeviceToHost, s),
           "head0 idx d2h");
     check(cudaMemcpyAsync(head_val_pin_, head_token_vals_, std::size_t(n) * sizeof(float), cudaMemcpyDeviceToHost, s),
@@ -1132,20 +1172,31 @@ bool MtpDrafter::run_head_argmax(const float* x_dev, int n, float* logits_out, i
     check(cudaSetDevice(peer_device_), "head dev1");
     check(cudaMemcpyAsync(peer_x_, head_x_pin_, x_bytes, cudaMemcpyHostToDevice, peer_stream_), "head x h2d");
     quant::Nvfp4ArgmaxArgs h1;
-    h1.w = peer_head_w_;
-    h1.scales = peer_head_scales_;
-    h1.scale = head_scale_;
-    h1.x = peer_x_;
-    h1.rows = peer_head_rows_;
-    h1.cols = HIDDEN;
-    h1.n = n;
-    h1.chunks = peer_argmax_chunks_;
-    h1.logits = logits_out ? peer_logits_ : nullptr;
-    h1.part_val = peer_part_val_;
-    h1.part_idx = peer_part_idx_;
-    h1.tokens = peer_tokens_;
-    h1.token_vals = peer_token_vals_;
-    check(quant::nvfp4_gemv_argmax(h1, peer_stream_), "lm_head1 argmax");
+    if (head_fp8_) {
+      check(kernels::fp8_gemv_batch({peer_head_w_, 1.0f, peer_x_, peer_logits_, peer_head_rows_, HIDDEN, n, 0, 0,
+                                     reinterpret_cast<const __nv_bfloat16*>(peer_head_scales_)},
+                                    peer_stream_),
+              "lm_head1");
+      for (int t = 0; t < n; ++t)
+        check(dense::argmax(peer_logits_ + std::size_t(t) * peer_head_rows_, peer_head_rows_, peer_tokens_ + t,
+                            peer_token_vals_ + t, peer_stream_),
+              "lm_head1 argmax");
+    } else {
+      h1.w = peer_head_w_;
+      h1.scales = peer_head_scales_;
+      h1.scale = head_scale_;
+      h1.x = peer_x_;
+      h1.rows = peer_head_rows_;
+      h1.cols = HIDDEN;
+      h1.n = n;
+      h1.chunks = peer_argmax_chunks_;
+      h1.logits = logits_out ? peer_logits_ : nullptr;
+      h1.part_val = peer_part_val_;
+      h1.part_idx = peer_part_idx_;
+      h1.tokens = peer_tokens_;
+      h1.token_vals = peer_token_vals_;
+      check(quant::nvfp4_gemv_argmax(h1, peer_stream_), "lm_head1 argmax");
+    }
     check(cudaMemcpyAsync(head_idx_pin_ + kMtpChainMax, peer_tokens_, std::size_t(n) * sizeof(int),
                           cudaMemcpyDeviceToHost, peer_stream_),
           "head1 idx d2h");

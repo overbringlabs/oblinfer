@@ -44,6 +44,9 @@ struct Fp8GemvBatchArgs {
   // column slice out of a wider row, and a fused group writes its projection into a wider per-row block.
   int x_stride = 0;
   int y_stride = 0;
+  // Per-output-row BF16 weight scales (the unsloth NVFP4 export); when set they replace `scale`. LAST so
+  // the positional brace inits keep their meaning.
+  const __nv_bfloat16* row_scales = nullptr;
 };
 
 // FP8 e4m3 weights: the GDN and attention projections.
@@ -88,6 +91,7 @@ struct Fp8GemvGroupEntry {
   int rows = 0;                     // MUST be a multiple of kGemvRowsPerBlock
   float* y = nullptr;               // [n, rows] at y_stride
   int y_stride = 0;                 // 0 means rows
+  const __nv_bfloat16* row_scales = nullptr;  // per-output-row scales; when set they replace `scale`
 };
 
 struct Fp8GemvGroupArgs {

@@ -62,6 +62,9 @@ struct MtpTrunkHead {
   const std::uint8_t* head_w = nullptr;         // lm_head NVFP4 weight, [VOCAB, HIDDEN / 2] e2m1 pairs
   const std::uint8_t* head_scales = nullptr;    // lm_head NVFP4 block scales, [VOCAB, HIDDEN / 16] e4m3
   float head_scale = 1.0f;                      // lm_head weight_scale_2
+  // The unsloth NVFP4 export ships lm_head as FP8 E4M3 [VOCAB, HIDDEN] with per-output-row BF16 scales:
+  // head_w is then the e4m3 bytes and head_scales the row vector (same tensor name, different reading).
+  bool head_fp8 = false;
   // Optional second-card vocab split (used by tp-megatron): card 0 owns rows [0, head_rows),
   // peer_device owns rows [head_rows, head_rows + peer_head_rows). Zero means full VOCAB on card 0.
   int head_rows = 0;
@@ -280,6 +283,8 @@ class MtpDrafter {
   const std::uint8_t* head_w_ = nullptr;
   const std::uint8_t* head_scales_ = nullptr;
   float head_scale_ = 1.0f;
+  bool head_fp8_ = false;            // the FP8 head form (unsloth): gemv to logits, then dense::argmax
+  float* head_logits_ = nullptr;     // [kMtpChainMax, head_rows_] scratch, allocated only for head_fp8_
   int head_rows_ = VOCAB;
   int peer_device_ = -1;
   const std::uint8_t* peer_head_w_ = nullptr;

@@ -14,6 +14,7 @@
 
 #include <cstdint>
 
+#include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
 namespace oblinfer::kernels::quant {
@@ -25,6 +26,11 @@ struct Fp8GemvArgs {
   float* y = nullptr;               // [rows]
   int rows = 0;
   int cols = 0;
+  // The unsloth NVFP4 export carries a per-output-row weight scale (BF16 [rows]) instead of the per-tensor
+  // F32 scalar. When set it replaces `scale`; the tensor-parallel exchange stays exact because the same
+  // row factor distributes over the partial sums (s*p0 + s*p1 == s*(p0+p1) is what the per-tensor path
+  // already does). LAST so the positional brace inits all over the tests keep their meaning.
+  const __nv_bfloat16* row_scales = nullptr;
 };
 
 struct Nvfp4GemvArgs {

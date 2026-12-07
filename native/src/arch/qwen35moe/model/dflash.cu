@@ -366,6 +366,10 @@ bool DFlashDrafter::init(const std::filesystem::path& snapshot_dir, const DFlash
     *error = "the trunk's embedding table and lm_head are required";
     return false;
   }
+  if (trunk.head_fp8) {
+    *error = "the DFlash drafter reads the lm_head through the NVFP4 kernels; the FP8 head form is unsupported";
+    return false;
+  }
   if (max_pos <= 0) {
     *error = "max_pos must be positive";
     return false;

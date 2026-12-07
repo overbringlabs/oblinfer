@@ -76,10 +76,18 @@ qwen::MtpTrunkHead build_trunk_head(const qwen::TextArena& arena) {
   head.head_w = static_cast<const std::uint8_t*>(arena_tensor_on(arena, "lm_head.weight", 0));
   head.head_scales = static_cast<const std::uint8_t*>(arena_tensor_on(arena, "lm_head.weight_scale", 0));
   head.head_scale = arena_scalar_on(arena, "lm_head.weight_scale_2", 0);
+  // The unsloth export ships lm_head as FP8 E4M3 [VOCAB, HIDDEN] with per-output-row BF16 scales: same
+  // tensor names, and the weight's byte count summed over spans separates the forms exactly
+  // (VOCAB * HIDDEN for FP8, half for packed — the megatron layout vocab-splits the rows).
+  // head_scales then reads as the row vector, not block scales.
+  std::uint64_t head_bytes = 0;
+  for (const qwen::PlacedTensor& t : arena.placed)
+    if (t.name == "lm_head.weight") head_bytes += t.bytes;
+  head.head_fp8 = head_bytes == std::uint64_t(qwen::VOCAB) * qwen::HIDDEN;
   if (arena.mode == qwen::PlacementMode::TensorParallelMegatron && arena.spans.size() >= 2) {
     for (const qwen::PlacedTensor& t : arena.placed) {
       if (t.name == "lm_head.weight") {
-        const int rows = int(t.bytes / (qwen::HIDDEN / 2));
+        const int rows = int(head.head_fp8 ? t.bytes / qwen::HIDDEN : t.bytes / (qwen::HIDDEN / 2));
         if (t.span == 0) {
           head.head_rows = rows;
         } else if (t.span == 1) {

@@ -264,6 +264,10 @@ class Decoder {
     const std::uint8_t* w[2] = {nullptr, nullptr};
     const std::uint8_t* s[2] = {nullptr, nullptr};  // block scales (NVFP4 only)
     float scale = 1.0f;                             // per-tensor weight scale
+    // Per-output-row BF16 weight scales (the unsloth NVFP4 export's [rows, 1] weight_scale tensors),
+    // resolved per span at init: replicated for an Input-split matrix, this span's row half for an
+    // Output-split one. Null on the per-tensor checkpoints, where `scale` rules as before.
+    const __nv_bfloat16* row_scales[2] = {nullptr, nullptr};
     int rows = 0;                                   // output rows, both spans alike
     int cols = 0;                                   // input width of the whole tensor
     int span_cols[2] = {0, 0};                      // this span's logical input columns
@@ -294,6 +298,10 @@ class Decoder {
     const std::uint8_t* in_b[2] = {nullptr, nullptr};
     TpMatmul q_proj, k_proj, v_proj, o_proj;
     TpMatmul shared_gate, shared_up, shared_down;
+    // The unsloth export's mixed dialect: layers 0-31 ship NVFP4 experts, layers 32-39 ship FP8
+    // experts with per-row BF16 scales. Detected from the plane byte counts at table build.
+    bool experts_fp8 = false;
+    bool shared_fp8 = false;
     const std::uint8_t* router[2] = {nullptr, nullptr};
     const __nv_bfloat16* shared_gate_w[2] = {nullptr, nullptr};
     TpExpertBlock experts[2];
@@ -450,6 +458,14 @@ class Decoder {
   // `plus_one` applies the Qwen3_5MoeRMSNorm convention y = x/rms * (1 + w); the GDN gated norm uses w.
   const float* f32(const std::string& name, bool plus_one = false);
   float scalar(const std::string& name, float fallback) const;
+  // The unsloth NVFP4 export carries per-output-row BF16 weight scales: a `<base>.weight_scale` tensor of
+  // `rows * 2` bytes instead of the 4-byte per-tensor F32 scalar. Returns the placed vector for one span,
+  // or null when the base uses the scalar form (every other checkpoint). The span's copy must hold exactly
+  // `rows` BF16 values: the replication of an Input-split matrix's scales, or this span's row half of an
+  // Output-split one — anything else is not the row form and reads as null.
+  const __nv_bfloat16* row_scales_for(const std::string& base, int span, int rows) const;
+  bool head_fp8_ = false;  // lm_head is FP8 E4M3 (unsloth) rather than NVFP4 (nvidia)
+  int row_scaled_planes_ = 0;  // init diagnostic: FP8 planes that resolved a per-row scale vector
   void fp8_gemv(const std::string& base, const float* x, float* y, int rows, int cols);
   void nvfp4_gemv(const std::string& base, const float* x, float* y, int rows, int cols);
 
@@ -501,6 +517,8 @@ class Decoder {
     const void* w = nullptr;
     const std::uint8_t* s = nullptr;  // block scales, NVFP4 only
     float scale = 1.0f;
+    const __nv_bfloat16* row_scales = nullptr;  // per-output-row FP8 scales (unsloth); chunk_gemm applies
+                                                // them in one pass over the tile's output after the GEMM
     int rows = 0;
     int cols = 0;   // this card's columns of the weight
     int begin = 0;  // first column of this card's slice inside the activation row
@@ -1163,6 +1181,7 @@ class Decoder {
   int* meg_head_part_idx_[2] = {nullptr, nullptr};
   int* meg_head_tok_[2] = {nullptr, nullptr};
   float* meg_head_val_[2] = {nullptr, nullptr};
+  float* meg_head_logits_[2] = {nullptr, nullptr};  // [BATCH_MAX, out_rows] FP8-head form (unsloth)
   int meg_head_chunks_[2] = {0, 0};
   std::unordered_map<int, std::array<DecodeGraph, 2>> meg_batch_graphs_;
   int* meg_batch_ids_pin_ = nullptr;   // [BATCH_MAX] pinned host ids

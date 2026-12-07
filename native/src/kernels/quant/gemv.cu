@@ -74,7 +74,8 @@ __global__ __launch_bounds__(kThreads) void fp8_gemv_kernel(Fp8GemvArgs args) {
     acc += v.x * args.x[2 * j] + v.y * args.x[2 * j + 1];
   }
   acc = warp_sum(acc);
-  if (lane == 0) args.y[row] = acc * args.scale;
+  if (lane == 0)
+    args.y[row] = acc * (args.row_scales ? __bfloat162float(args.row_scales[row]) : args.scale);
 }
 
 __global__ __launch_bounds__(kThreads) void nvfp4_gemv_kernel(Nvfp4GemvArgs args) {
@@ -274,7 +275,8 @@ void fp8_gemv_cpu(const Fp8GemvArgs& args) {
     double acc = 0.0;
     const std::uint8_t* w = args.w + std::size_t(r) * args.cols;
     for (int c = 0; c < args.cols; ++c) acc += double(e4m3_to_float(w[c])) * double(args.x[c]);
-    args.y[r] = float(acc * double(args.scale));
+    const double s = args.row_scales ? double(__bfloat162float(args.row_scales[r])) : double(args.scale);
+    args.y[r] = float(acc * s);
   }
 }
 

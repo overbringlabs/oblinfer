@@ -102,6 +102,9 @@ struct SplitExpertArgs {
   int down_count = HIDDEN;
   int h_stride = MOE_INTER;
   bool fuse_silu = false;
+  // The unsloth export's later layers (32-39) ship experts as FP8 E4M3 with a BF16 scale per output
+  // row; the `*_s` offsets then address that row-scale vector instead of the NVFP4 block scales.
+  bool fp8 = false;
 };
 
 constexpr int kExpertThreads = 128;
@@ -143,6 +146,28 @@ __global__ __launch_bounds__(kExpertThreads, 6) void split_gate_up_kernel(SplitE
       if (row >= a.row_begin + a.row_count) continue;
       // The plane holds this span's rows only, so its row index is local to `row_begin`.
       const int lrow = row - a.row_begin;
+      if (a.fp8) {
+        // e4m3 bytes, one BF16 scale per output row: the lane's eight columns are one uint2.
+        const std::uint8_t* g8 = gw + std::int64_t(lrow) * a.cols + c;
+        const std::uint8_t* u8 = uw + std::int64_t(lrow) * a.cols + c;
+        const uint2 gword = *reinterpret_cast<const uint2*>(g8);
+        const uint2 uword = *reinterpret_cast<const uint2*>(u8);
+        const std::uint16_t gp[4] = {std::uint16_t(gword.x & 0xFFFFu), std::uint16_t(gword.x >> 16),
+                                     std::uint16_t(gword.y & 0xFFFFu), std::uint16_t(gword.y >> 16)};
+        const std::uint16_t up_[4] = {std::uint16_t(uword.x & 0xFFFFu), std::uint16_t(uword.x >> 16),
+                                      std::uint16_t(uword.y & 0xFFFFu), std::uint16_t(uword.y >> 16)};
+        float pg = 0.0f, pu = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          const float2 gvv = bd::e4m3x2_decode(gp[i]);
+          const float2 uvv = bd::e4m3x2_decode(up_[i]);
+          pg += gvv.x * x[i].x + gvv.y * x[i].y;
+          pu += uvv.x * x[i].x + uvv.y * x[i].y;
+        }
+        part_g[r] += pg;
+        part_u[r] += pu;
+        continue;
+      }
       const std::uint32_t gc =
           *reinterpret_cast<const std::uint32_t*>(gw + std::int64_t(lrow) * (a.cols / 2) + c / 2);
       const std::uint32_t uc =
@@ -168,9 +193,14 @@ __global__ __launch_bounds__(kExpertThreads, 6) void split_gate_up_kernel(SplitE
   }
 #pragma unroll
   for (int r = 0; r < kGateUpRowsPerWarp; ++r) {
-    const float ag = bd::warp_sum(part_g[r]) * s2g;
-    const float au = bd::warp_sum(part_u[r]) * s2u;
+    float ag = bd::warp_sum(part_g[r]) * s2g;
+    float au = bd::warp_sum(part_u[r]) * s2u;
     const int row = rowg + r;
+    if (a.fp8 && row < a.row_begin + a.row_count) {
+      // One BF16 scale per output row, applied to the finished dot (the row is computed whole on this span).
+      ag *= __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(gs)[row - a.row_begin]);
+      au *= __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(us)[row - a.row_begin]);
+    }
     if (row < a.row_begin + a.row_count && lane == 0) {
       const std::size_t at = std::size_t(k) * std::size_t(a.row_count) + std::size_t(row - a.row_begin);
       if (a.fuse_silu) {
@@ -197,7 +227,28 @@ __global__ __launch_bounds__(kExpertThreads) void split_down_kernel(SplitExpertA
     const std::uint8_t* w = a.w_base + std::int64_t(eid) * a.stride + a.down_w;
     const std::uint8_t* s = a.w_base + std::int64_t(eid) * a.stride + a.down_s;
     const float* h = a.h + std::size_t(k) * a.h_stride + a.h_begin;
-    const float scale = a.scale2[eid * 3 + 2] * a.weights[k];
+    const float scale = a.fp8
+                            ? a.weights[k] * __bfloat162float(
+                                  reinterpret_cast<const __nv_bfloat16*>(s)[row])
+                            : a.scale2[eid * 3 + 2] * a.weights[k];
+    if (a.fp8) {
+      for (int base = 0; base < a.cols; base += kExpertWarpCols) {
+        const int c = base + lane * kExpertColChunk;
+        if (c >= a.cols) continue;
+        const uint2 word = *reinterpret_cast<const uint2*>(w + std::int64_t(row) * a.cols + c);
+        const std::uint16_t pairs[4] = {std::uint16_t(word.x & 0xFFFFu), std::uint16_t(word.x >> 16),
+                                        std::uint16_t(word.y & 0xFFFFu), std::uint16_t(word.y >> 16)};
+        const float2* hp = reinterpret_cast<const float2*>(h + c);
+        float acc = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          const float2 d = bd::e4m3x2_decode(pairs[i]);
+          acc += d.x * hp[i].x + d.y * hp[i].y;
+        }
+        total += scale * acc;
+      }
+      continue;
+    }
     for (int base = 0; base < a.cols; base += kExpertWarpCols) {
       const int c = base + lane * kExpertColChunk;
       if (c >= a.cols) continue;
@@ -250,6 +301,7 @@ struct SplitRowsArgs {
   int down_count = HIDDEN;
   int h_stride = MOE_INTER;
   bool fuse_silu = false;
+  bool fp8 = false;  // the unsloth layers 32+ expert form: e4m3 bytes, one BF16 scale per output row
   int n = 0;
 };
 
@@ -287,41 +339,66 @@ __global__ __launch_bounds__(kExpertThreads, 6) void split_gate_up_rows_kernel(S
       for (int r = 0; r < kGateUpRowsPerWarp; ++r) {
         const int row = rowg + r;
         if (row >= a.row_begin + a.row_count) continue;
-        const int lrow = row - a.row_begin;
-        const std::uint32_t gc =
-            *reinterpret_cast<const std::uint32_t*>(gw + std::int64_t(lrow) * (a.cols / 2) + c / 2);
-        const std::uint32_t uc =
-            *reinterpret_cast<const std::uint32_t*>(uw + std::int64_t(lrow) * (a.cols / 2) + c / 2);
-        const float2 gsc = bd::e4m3x2_decode(
-            reinterpret_cast<const std::uint16_t*>(gs + std::int64_t(lrow) * (a.cols / 16))[c / 32]);
-        const float2 usc = bd::e4m3x2_decode(
-            reinterpret_cast<const std::uint16_t*>(us + std::int64_t(lrow) * (a.cols / 16))[c / 32]);
-        std::uint32_t gv[4], uv[4];
-        bd::deq4w(gc, lut, gv);
-        bd::deq4w(uc, lut, uv);
+      const int lrow = row - a.row_begin;
+      if (a.fp8) {
+        const std::uint8_t* g8 = gw + std::int64_t(lrow) * a.cols + c;
+        const std::uint8_t* u8 = uw + std::int64_t(lrow) * a.cols + c;
+        const uint2 gword = *reinterpret_cast<const uint2*>(g8);
+        const uint2 uword = *reinterpret_cast<const uint2*>(u8);
+        const std::uint16_t gp[4] = {std::uint16_t(gword.x & 0xFFFFu), std::uint16_t(gword.x >> 16),
+                                     std::uint16_t(gword.y & 0xFFFFu), std::uint16_t(gword.y >> 16)};
+        const std::uint16_t up_[4] = {std::uint16_t(uword.x & 0xFFFFu), std::uint16_t(uword.x >> 16),
+                                      std::uint16_t(uword.y & 0xFFFFu), std::uint16_t(uword.y >> 16)};
         float pg = 0.0f, pu = 0.0f;
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
-          const float2 gvv = bd::halves(gv[i]);
-          const float2 uvv = bd::halves(uv[i]);
+          const float2 gvv = bd::e4m3x2_decode(gp[i]);
+          const float2 uvv = bd::e4m3x2_decode(up_[i]);
           pg += gvv.x * xf[i].x + gvv.y * xf[i].y;
           pu += uvv.x * xf[i].x + uvv.y * xf[i].y;
         }
-        part_g[r] += pg * ((c / 16) & 1 ? gsc.y : gsc.x);
-        part_u[r] += pu * ((c / 16) & 1 ? usc.y : usc.x);
+        part_g[r] += pg;
+        part_u[r] += pu;
+        continue;
       }
-    }
+      const std::uint32_t gc =
+          *reinterpret_cast<const std::uint32_t*>(gw + std::int64_t(lrow) * (a.cols / 2) + c / 2);
+      const std::uint32_t uc =
+          *reinterpret_cast<const std::uint32_t*>(uw + std::int64_t(lrow) * (a.cols / 2) + c / 2);
+      const float2 gsc = bd::e4m3x2_decode(
+          reinterpret_cast<const std::uint16_t*>(gs + std::int64_t(lrow) * (a.cols / 16))[c / 32]);
+      const float2 usc = bd::e4m3x2_decode(
+          reinterpret_cast<const std::uint16_t*>(us + std::int64_t(lrow) * (a.cols / 16))[c / 32]);
+      std::uint32_t gv[4], uv[4];
+      bd::deq4w(gc, lut, gv);
+      bd::deq4w(uc, lut, uv);
+      float pg = 0.0f, pu = 0.0f;
 #pragma unroll
-    for (int r = 0; r < kGateUpRowsPerWarp; ++r) {
-      const float ag = bd::warp_sum(part_g[r]) * s2g;
-      const float au = bd::warp_sum(part_u[r]) * s2u;
-      const int row = rowg + r;
-      if (row < a.row_begin + a.row_count && lane == 0) {
-        const std::size_t at = std::size_t(k) * std::size_t(a.row_count) + std::size_t(row - a.row_begin);
-        gate[at] = ag;
-        up[at] = au;
+      for (int i = 0; i < 4; ++i) {
+        const float2 gvv = bd::halves(gv[i]);
+        const float2 uvv = bd::halves(uv[i]);
+        pg += gvv.x * xf[i].x + gvv.y * xf[i].y;
+        pu += uvv.x * xf[i].x + uvv.y * xf[i].y;
       }
+      part_g[r] += pg * ((c / 16) & 1 ? gsc.y : gsc.x);
+      part_u[r] += pu * ((c / 16) & 1 ? usc.y : usc.x);
     }
+  }
+#pragma unroll
+  for (int r = 0; r < kGateUpRowsPerWarp; ++r) {
+    float ag = bd::warp_sum(part_g[r]) * s2g;
+    float au = bd::warp_sum(part_u[r]) * s2u;
+    const int row = rowg + r;
+    if (a.fp8 && row < a.row_begin + a.row_count) {
+      ag *= __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(gs)[row - a.row_begin]);
+      au *= __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(us)[row - a.row_begin]);
+    }
+    if (row < a.row_begin + a.row_count && lane == 0) {
+      const std::size_t at = std::size_t(k) * std::size_t(a.row_count) + std::size_t(row - a.row_begin);
+      gate[at] = ag;
+      up[at] = au;
+    }
+  }
   }
 }
 
@@ -338,7 +415,28 @@ __global__ __launch_bounds__(kExpertThreads) void split_down_rows_kernel(SplitRo
       const int eid = a.ids[std::size_t(t) * TOP_K + k];
       const std::uint8_t* w = a.w_base + std::int64_t(eid) * a.stride + a.down_w;
       const std::uint8_t* s = a.w_base + std::int64_t(eid) * a.stride + a.down_s;
-      const float* h = hrow + std::size_t(k) * MOE_INTER + a.h_begin;
+      const float* h = hrow + std::size_t(k) * a.h_stride + a.h_begin;
+      if (a.fp8) {
+        const float scale =
+            a.weights[std::size_t(t) * TOP_K + k] *
+            __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(s)[row]);
+        for (int base = 0; base < a.cols; base += kExpertWarpCols) {
+          const int c = base + lane * kExpertColChunk;
+          if (c >= a.cols) continue;
+          const uint2 word = *reinterpret_cast<const uint2*>(w + std::int64_t(row) * a.cols + c);
+          const std::uint16_t pairs[4] = {std::uint16_t(word.x & 0xFFFFu), std::uint16_t(word.x >> 16),
+                                          std::uint16_t(word.y & 0xFFFFu), std::uint16_t(word.y >> 16)};
+          const float2* hp = reinterpret_cast<const float2*>(h + c);
+          float acc = 0.0f;
+#pragma unroll
+          for (int i = 0; i < 4; ++i) {
+            const float2 d = bd::e4m3x2_decode(pairs[i]);
+            acc += d.x * hp[i].x + d.y * hp[i].y;
+          }
+          total += scale * acc;
+        }
+        continue;
+      }
       const float scale = a.scale2[eid * 3 + 2] * a.weights[std::size_t(t) * TOP_K + k];
       for (int base = 0; base < a.cols; base += kExpertWarpCols) {
         const int c = base + lane * kExpertColChunk;
@@ -463,6 +561,37 @@ __global__ __launch_bounds__(kExpertThreads, 8) void tp_batch_gate_up_kernel(Spl
         const int row = rowg + r;
         if (row >= a.row_begin + a.row_count) continue;
         const int lrow = row - a.row_begin;
+        if (a.fp8) {
+          // The unsloth layers 32+ form: e4m3 bytes and one BF16 scale per output row. The row is computed
+          // whole on this span, so the finished dot takes the row factor and `s2g`/`s2u` stay 1.0.
+          const std::uint8_t* g8 = gw + std::int64_t(lrow) * a.cols + c;
+          const std::uint8_t* u8 = uw + std::int64_t(lrow) * a.cols + c;
+          const uint2 gword = *reinterpret_cast<const uint2*>(g8);
+          const uint2 uword = *reinterpret_cast<const uint2*>(u8);
+          const std::uint16_t gp[4] = {std::uint16_t(gword.x & 0xFFFFu), std::uint16_t(gword.x >> 16),
+                                       std::uint16_t(gword.y & 0xFFFFu), std::uint16_t(gword.y >> 16)};
+          const std::uint16_t up_[4] = {std::uint16_t(uword.x & 0xFFFFu), std::uint16_t(uword.x >> 16),
+                                        std::uint16_t(uword.y & 0xFFFFu), std::uint16_t(uword.y >> 16)};
+          float pg[QG], pu[QG];
+#pragma unroll
+          for (int q = 0; q < QG; ++q) pg[q] = pu[q] = 0.0f;
+#pragma unroll
+          for (int i = 0; i < 4; ++i) {
+            const float2 gvv = bd::e4m3x2_decode(gp[i]);
+            const float2 uvv = bd::e4m3x2_decode(up_[i]);
+#pragma unroll
+            for (int q = 0; q < QG; ++q) {
+              pg[q] += gvv.x * xv[q][i].x + gvv.y * xv[q][i].y;
+              pu[q] += uvv.x * xv[q][i].x + uvv.y * xv[q][i].y;
+            }
+          }
+#pragma unroll
+          for (int q = 0; q < QG; ++q) {
+            part_g[r][q] += pg[q];
+            part_u[r][q] += pu[q];
+          }
+          continue;
+        }
         const std::uint32_t gc =
             *reinterpret_cast<const std::uint32_t*>(gw + std::int64_t(lrow) * (a.cols / 2) + c / 2);
         const std::uint32_t uc =
@@ -504,8 +633,12 @@ __global__ __launch_bounds__(kExpertThreads, 8) void tp_batch_gate_up_kernel(Spl
         const int pair = plan.pair_of[u * kernels::BATCH_MAX + j0 + q];
         const int t = pair / TOP_K;
         const int k = pair - t * TOP_K;
-        const float ag = bd::warp_sum(part_g[r][q]) * s2g;
-        const float au = bd::warp_sum(part_u[r][q]) * s2u;
+        const float ag = bd::warp_sum(part_g[r][q]) * s2g *
+                         (a.fp8 ? __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(gs)[row - a.row_begin])
+                                 : 1.0f);
+        const float au = bd::warp_sum(part_u[r][q]) * s2u *
+                         (a.fp8 ? __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(us)[row - a.row_begin])
+                                 : 1.0f);
         if (lane == 0) {
           float* gate = a.gate + std::size_t(t) * a.gate_stride;
           const std::size_t at = std::size_t(k) * std::size_t(a.row_count) + std::size_t(row - a.row_begin);
@@ -563,6 +696,31 @@ __global__ __launch_bounds__(kExpertThreads, 8) void tp_batch_down_rows_kernel(S
     for (int base = 0; base < a.cols; base += kExpertWarpCols) {
       const int c = base + lane * kExpertColChunk;
       if (c >= a.cols) continue;
+      if (a.fp8) {
+        // The unsloth layers 32+ form: e4m3 bytes, one BF16 scale per output row, no global scale. The row
+        // factor is uniform over `j`, so it folds into the same product the NVFP4 arm builds per pair.
+        const uint2 word = *reinterpret_cast<const uint2*>(w + std::int64_t(row) * a.cols + c);
+        const std::uint16_t cp[4] = {std::uint16_t(word.x & 0xFFFFu), std::uint16_t(word.x >> 16),
+                                     std::uint16_t(word.y & 0xFFFFu), std::uint16_t(word.y >> 16)};
+        const float rs = __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(s)[row]) * s2;
+#pragma unroll
+        for (int j = 0; j < kN; ++j) {
+          if (j >= rows) break;
+          const int pair = plan.pair_of[u * kN + j];
+          const int t = pair / TOP_K;
+          const int k = pair - t * TOP_K;
+          const float2* hp = reinterpret_cast<const float2*>(
+              a.h + std::size_t(t) * a.gate_stride + std::size_t(k) * a.h_stride + a.h_begin + c);
+          float d = 0.0f;
+#pragma unroll
+          for (int i = 0; i < 4; ++i) {
+            const float2 g = bd::e4m3x2_decode(cp[i]);
+            d += g.x * hp[i].x + g.y * hp[i].y;
+          }
+          total[t] += rs * a.weights[pair] * d;
+        }
+        continue;
+      }
       const std::uint32_t code =
           *reinterpret_cast<const std::uint32_t*>(w + std::int64_t(row) * (a.cols / 2) + c / 2);
       const float2 sc =
@@ -1150,6 +1308,79 @@ __global__ __launch_bounds__(128) void meg_shared_down_add_kernel(
   if (lane == 0) moe[row] += acc * gate_scalar[0];
 }
 
+// The unsloth layers 32+ ship the shared expert as FP8 E4M3 with one BF16 scale per output row. Same
+// decomposition as the NVFP4 pair above: gate/up rows are split across spans (each span computes whole
+// rows), down runs over this span's half of the intermediate and its row scale is the full replicated
+// vector. `gs`/`us`/`ds` address the row-scale vectors, not block scales.
+__global__ __launch_bounds__(128) void meg_shared_gate_up_fp8_kernel(
+    const std::uint8_t* __restrict__ gw, const __nv_bfloat16* __restrict__ gs,
+    const std::uint8_t* __restrict__ uw, const __nv_bfloat16* __restrict__ us,
+    const __nv_bfloat16* __restrict__ gate_w, const float* __restrict__ x, float* __restrict__ sh,
+    float* __restrict__ gate_scalar_out) {
+  const int lane = threadIdx.x & 31;
+  if (blockIdx.x == 64) {
+    float acc = 0.0f;
+    for (int i = threadIdx.x; i < HIDDEN; i += 128) acc += __bfloat162float(gate_w[i]) * x[i];
+    acc = bd::warp_sum(acc);
+    __shared__ float sp[4];
+    if (lane == 0) sp[threadIdx.x >> 5] = acc;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+      const float tot = sp[0] + sp[1] + sp[2] + sp[3];
+      gate_scalar_out[0] = 1.0f / (1.0f + __expf(-tot));
+    }
+    return;
+  }
+  const int row = blockIdx.x * 4 + (threadIdx.x >> 5);
+  const std::uint8_t* gwr = gw + std::size_t(row) * HIDDEN;
+  const std::uint8_t* uwr = uw + std::size_t(row) * HIDDEN;
+  float ag = 0.0f, au = 0.0f;
+#pragma unroll
+  for (int step = 0; step < HIDDEN / 256; ++step) {
+    const int c = step * 256 + lane * 8;
+    const float2* xp = reinterpret_cast<const float2*>(x + c);
+    const uint2 gword = *reinterpret_cast<const uint2*>(gwr + c);
+    const uint2 uword = *reinterpret_cast<const uint2*>(uwr + c);
+    const std::uint16_t gp[4] = {std::uint16_t(gword.x & 0xFFFFu), std::uint16_t(gword.x >> 16),
+                                 std::uint16_t(gword.y & 0xFFFFu), std::uint16_t(gword.y >> 16)};
+    const std::uint16_t up_[4] = {std::uint16_t(uword.x & 0xFFFFu), std::uint16_t(uword.x >> 16),
+                                  std::uint16_t(uword.y & 0xFFFFu), std::uint16_t(uword.y >> 16)};
+    float pg = 0.0f, pu = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const float2 gvv = bd::e4m3x2_decode(gp[i]);
+      const float2 uvv = bd::e4m3x2_decode(up_[i]);
+      pg += gvv.x * xp[i].x + gvv.y * xp[i].y;
+      pu += uvv.x * xp[i].x + uvv.y * xp[i].y;
+    }
+    ag += pg;
+    au += pu;
+  }
+  ag = bd::warp_sum(ag) * __bfloat162float(gs[row]);
+  au = bd::warp_sum(au) * __bfloat162float(us[row]);
+  if (lane == 0) sh[row] = (ag / (1.0f + __expf(-ag))) * au;
+}
+
+__global__ __launch_bounds__(128) void meg_shared_down_add_fp8_kernel(
+    const std::uint8_t* __restrict__ dw, const __nv_bfloat16* __restrict__ ds,
+    const float* __restrict__ sh, const float* __restrict__ gate_scalar, float* __restrict__ moe) {
+  const int lane = threadIdx.x & 31;
+  const int row = blockIdx.x * 4 + (threadIdx.x >> 5);
+  const int c = lane * 8;
+  const uint2 word = *reinterpret_cast<const uint2*>(dw + std::size_t(row) * 256 + c);
+  const std::uint16_t pairs[4] = {std::uint16_t(word.x & 0xFFFFu), std::uint16_t(word.x >> 16),
+                                  std::uint16_t(word.y & 0xFFFFu), std::uint16_t(word.y >> 16)};
+  const float2* hp = reinterpret_cast<const float2*>(sh + c);
+  float p = 0.0f;
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const float2 d = bd::e4m3x2_decode(pairs[i]);
+    p += d.x * hp[i].x + d.y * hp[i].y;
+  }
+  const float acc = bd::warp_sum(p) * __bfloat162float(ds[row]);
+  if (lane == 0) moe[row] += acc * gate_scalar[0];
+}
+
 // The router over a chunk. The first version gave one warp one expert and one block eight experts over an
 // eight-row tile; every warp in the block re-read the same eight activation rows, and every expert-group block
 // re-read them again, so a layer moved ~512 MB of activation traffic (L2 bound at ~2.6 TB/s) for a 1 MB matrix:
@@ -1253,6 +1484,17 @@ __global__ __launch_bounds__(kernels::ROUTER_EXPERTS) void chunk_router_select_k
   float sum = 0.0f;
   for (int r = 0; r < kernels::ROUTER_TOP_K; ++r) sum += expf(s_pick[r] - m);
   for (int r = 0; r < kernels::ROUTER_TOP_K; ++r) weights[std::size_t(t) * kernels::ROUTER_TOP_K + r] = expf(s_pick[r] - m) / sum;
+}
+
+// The unsloth NVFP4 export's FP8 dense weights carry a per-output-row BF16 scale. The prefill tile GEMM
+// runs with the scalar 1.0 and this pass folds the row scale into the tile's output: one block per token
+// row of the chunk, walking the matrix's rows. Exact against the exchange's partial sums the same way the
+// batch GEMV's fold is: the factor distributes over the K-split fixup's sum.
+__global__ __launch_bounds__(256) void chunk_row_scale_kernel(float* y, int ys, int rows,
+                                                              const __nv_bfloat16* scales) {
+  const int t = blockIdx.x;
+  float* yt = y + std::size_t(t) * ys;
+  for (int r = threadIdx.x; r < rows; r += blockDim.x) yt[r] *= __bfloat162float(scales[r]);
 }
 
 // The shared expert's scalar gate, one block per row.
@@ -1523,6 +1765,8 @@ Decoder::~Decoder() {
       if (meg_head_part_idx_[d]) cudaFree(meg_head_part_idx_[d]);
       if (meg_head_tok_[d]) cudaFree(meg_head_tok_[d]);
       if (meg_head_val_[d]) cudaFree(meg_head_val_[d]);
+      if (meg_head_logits_[d]) cudaFree(meg_head_logits_[d]);
+      meg_head_logits_[d] = nullptr;
       meg_head_part_val_[d] = nullptr;
       meg_head_part_idx_[d] = nullptr;
       meg_head_tok_[d] = nullptr;
@@ -1786,6 +2030,20 @@ float Decoder::scalar(const std::string& name, float fallback) const {
   return it == scalars_.end() ? fallback : it->second;
 }
 
+const __nv_bfloat16* Decoder::row_scales_for(const std::string& base, int span, int rows) const {
+  // The row-scaled form is a BF16 [rows, 1] vector: one entry per output row of the whole tensor, placed on
+  // the same axis as its weight, so a span's plane holds exactly that plane's rows and the kernel's plane-
+  // local row index addresses it from the plane's head. The 4-byte per-tensor scalar and the e4m3 block
+  // scales of NVFP4 are other widths and stay unaddressed here.
+  const auto it = planes_.find(base + ".weight_scale");
+  if (it == planes_.end()) return nullptr;
+  const int use_span = it->second[std::size_t(span)] ? span : 0;  // dense-on-span-0 plans (expert parallel)
+  const PlacedTensor* sp = it->second[std::size_t(use_span)];    // still want the vector
+  if (!sp || sp->bytes != std::uint64_t(rows) * 2) return nullptr;
+  return static_cast<const __nv_bfloat16*>(
+      static_cast<const void*>(static_cast<const std::byte*>(span_base(use_span)) + sp->offset));
+}
+
 bool Decoder::init(const TextArena& arena, int max_pos, std::string* error) {
   try {
     arena_ = &arena;
@@ -1846,21 +2104,48 @@ bool Decoder::init(const TextArena& arena, int max_pos, std::string* error) {
       }
     }
 
-    // Every 4-byte F32 tensor ending in a scale name is a per-tensor scalar.
+    // Every 4-byte F32 tensor ending in a scale name is a per-tensor scalar. The unsloth spellings register
+    // under their canonical key too: `weight_global_scale` must resolve as `weight_scale_2`, or every NVFP4
+    // expert silently runs with scale 1.0 (the garbage first-token boot of 2026-12-07). And unsloth stores
+    // that global scale INVERTED — it is the quantization multiplier (448*6/amax), where the engine's
+    // `weight_scale_2` is the dequantization multiplier (amax/(448*6)) — so it is reciprocated at
+    // registration. Measured: unsloth expert scale2 reads as 3.1e+04 where the dequant value is 3.2e-05.
     for (const PlacedTensor& p : arena.placed) {
       if (p.bytes != 4) continue;
       // A mirrored dense tensor has one entry per span; the value is the same and the copy below resolves the
       // name to its first placement, so one entry per name is read.
       if (placed_.at(p.name) != &p) continue;
-      if (p.name.ends_with(".weight_scale") || p.name.ends_with(".weight_scale_2") ||
-          p.name.ends_with(".input_scale")) {
+      const bool inverted = p.name.ends_with(".weight_global_scale");
+      const std::string scalar_key = canonical(p.name);
+      if (scalar_key.ends_with(".weight_scale") || scalar_key.ends_with(".weight_scale_2") ||
+          scalar_key.ends_with(".input_scale")) {
         float value = 0.0f;
         check(cudaSetDevice(arena.spans[std::size_t(p.span)].cuda_device), "scale device");
         check(cudaMemcpy(&value, ptr(p.name), 4, cudaMemcpyDeviceToHost), "scale read");
-        scalars_[p.name] = value;
+        if (inverted && value != 0.0f) value = 1.0f / value;
+        scalars_[scalar_key] = value;
       }
     }
     check(cudaSetDevice(dev0_), "set device 0");
+
+    // The head's format decides the argmax structure: the nvidia export ships lm_head as NVFP4 (packed
+    // weights, block scales), the unsloth export as FP8 E4M3 with per-output-row BF16 scales. Byte count
+    // separates them exactly — summed over spans, because the megatron layout vocab-splits the rows:
+    // VOCAB * HIDDEN total for FP8, half that for the packed form.
+    {
+      std::uint64_t head_bytes = plane("lm_head.weight", 0)->bytes;
+      if (arena.spans.size() > 1) head_bytes += plane("lm_head.weight", 1)->bytes;
+      head_fp8_ = head_bytes == std::uint64_t(VOCAB) * HIDDEN;
+    }
+    // The expert-parallel and layer layouts decode experts through the NVFP4 fused tables only; the
+    // unsloth export's FP8 expert layers (32-39) would read nibble-packed garbage there. Refuse loudly.
+    if (arena.mode == PlacementMode::ExpertParallel || arena.mode == PlacementMode::LayerParallel)
+      for (int l = 0; l < LAYERS; ++l)
+        if (placed_.at(layer_name(l, "mlp.experts.0.gate_proj.weight"))->bytes ==
+            std::uint64_t(MOE_INTER) * HIDDEN)
+          throw std::runtime_error(
+              "qwen35moe: FP8 experts (the unsloth export's layers 32+) are supported only in the "
+              "tp-megatron layout; do not run this checkpoint with QWEN35MOE_MODE=ep/layer");
 
     x_ = static_cast<float*>(alloc(HIDDEN * 4));
     h_ = static_cast<float*>(alloc(HIDDEN * 4));
@@ -2335,6 +2620,7 @@ void Decoder::fp8_gemv(const std::string& base, const float* x, float* y, int ro
   quant::Fp8GemvArgs args;
   args.w = static_cast<const std::uint8_t*>(ptr(base + ".weight"));
   args.scale = scalar(base + ".weight_scale", 1.0f);
+  args.row_scales = row_scales_for(base, 0, rows);
   args.x = x;
   args.y = y;
   args.rows = rows;
@@ -3629,12 +3915,12 @@ void Decoder::batch_linear_layer(int l, int n) {
   // batch GEMV's block shape (eight rows, 256 columns).
   check(kernels::fp8_gemv_batch({static_cast<const std::uint8_t*>(ptr(p + "in_proj_qkv.weight")),
                                  scalar(p + "in_proj_qkv.weight_scale", 1.0f), ba_.h, ba_.qkv, LIN_CONV_DIM,
-                                 HIDDEN, n},
+                                 HIDDEN, n, 0, 0, row_scales_for(p + "in_proj_qkv", 0, LIN_CONV_DIM)},
                                 s_),
         "batch in_proj_qkv");
   check(kernels::fp8_gemv_batch({static_cast<const std::uint8_t*>(ptr(p + "in_proj_z.weight")),
                                  scalar(p + "in_proj_z.weight_scale", 1.0f), ba_.h, ba_.z, LIN_VALUE_DIM_TOT,
-                                 HIDDEN, n},
+                                 HIDDEN, n, 0, 0, row_scales_for(p + "in_proj_z", 0, LIN_VALUE_DIM_TOT)},
                                 s_),
         "batch in_proj_z");
   check(kernels::bf16_gemv_batch(
@@ -3715,7 +4001,7 @@ void Decoder::batch_linear_layer(int l, int n) {
 
   check(kernels::fp8_gemv_batch({static_cast<const std::uint8_t*>(ptr(p + "out_proj.weight")),
                                  scalar(p + "out_proj.weight_scale", 1.0f), ba_.gout, ba_.y, HIDDEN,
-                                 LIN_VALUE_DIM_TOT, n},
+                                 LIN_VALUE_DIM_TOT, n, 0, 0, row_scales_for(p + "out_proj", 0, HIDDEN)},
                                 s_),
         "batch out_proj");
 }
@@ -3725,14 +4011,17 @@ void Decoder::batch_full_layer(int l, int pos, int n) {
   const int slot = l / FULL_ATTENTION_INTERVAL;
 
   check(kernels::fp8_gemv_batch({static_cast<const std::uint8_t*>(ptr(p + "q_proj.weight")),
-                                 scalar(p + "q_proj.weight_scale", 1.0f), ba_.h, ba_.qgate, Q_PROJ_ROWS, HIDDEN, n},
+                                 scalar(p + "q_proj.weight_scale", 1.0f), ba_.h, ba_.qgate, Q_PROJ_ROWS, HIDDEN,
+                                 n, 0, 0, row_scales_for(p + "q_proj", 0, Q_PROJ_ROWS)},
                                 s_),
         "batch q_proj");
   check(kernels::fp8_gemv_batch({static_cast<const std::uint8_t*>(ptr(p + "k_proj.weight")),
-                                 scalar(p + "k_proj.weight_scale", 1.0f), ba_.h, ba_.k, KV_DIM, HIDDEN, n}, s_),
+                                 scalar(p + "k_proj.weight_scale", 1.0f), ba_.h, ba_.k, KV_DIM, HIDDEN, n, 0, 0,
+                                 row_scales_for(p + "k_proj", 0, KV_DIM)}, s_),
         "batch k_proj");
   check(kernels::fp8_gemv_batch({static_cast<const std::uint8_t*>(ptr(p + "v_proj.weight")),
-                                 scalar(p + "v_proj.weight_scale", 1.0f), ba_.h, ba_.v, KV_DIM, HIDDEN, n}, s_),
+                                 scalar(p + "v_proj.weight_scale", 1.0f), ba_.h, ba_.v, KV_DIM, HIDDEN, n, 0, 0,
+                                 row_scales_for(p + "v_proj", 0, KV_DIM)}, s_),
         "batch v_proj");
 
   // The per-head [query | gate] interleave splits the same way for a block: the rows are contiguous, so the
@@ -3771,7 +4060,8 @@ void Decoder::batch_full_layer(int l, int pos, int n) {
   check(attn::output_gate(gate, s_), "batch output gate");
 
   check(kernels::fp8_gemv_batch({static_cast<const std::uint8_t*>(ptr(p + "o_proj.weight")),
-                                 scalar(p + "o_proj.weight_scale", 1.0f), ba_.attn, ba_.y, HIDDEN, Q_DIM, n},
+                                 scalar(p + "o_proj.weight_scale", 1.0f), ba_.attn, ba_.y, HIDDEN, Q_DIM, n, 0, 0,
+                                 row_scales_for(p + "o_proj", 0, HIDDEN)},
                                 s_),
         "batch o_proj");
 }
@@ -4225,11 +4515,17 @@ void Decoder::batch_trunk(const int* ids, int n, int pos, bool captured) {
 
 void Decoder::batch_body(const int* ids, int n, int pos, bool captured) {
   batch_trunk(ids, n, pos, captured);
-  check(kernels::nvfp4_gemv_batch({static_cast<const std::uint8_t*>(ptr("lm_head.weight")),
-                                   static_cast<const std::uint8_t*>(ptr("lm_head.weight_scale")),
-                                   scalar("lm_head.weight_scale_2", 1.0f), ba_.h, ba_.logits, VOCAB, HIDDEN, n},
+  if (head_fp8_)
+    check(kernels::fp8_gemv_batch({static_cast<const std::uint8_t*>(ptr("lm_head.weight")), 1.0f, ba_.h,
+                                   ba_.logits, VOCAB, HIDDEN, n, 0, 0, row_scales_for("lm_head", 0, VOCAB)},
                                   s_),
-        "batch lm_head");
+          "batch lm_head");
+  else
+    check(kernels::nvfp4_gemv_batch({static_cast<const std::uint8_t*>(ptr("lm_head.weight")),
+                                     static_cast<const std::uint8_t*>(ptr("lm_head.weight_scale")),
+                                     scalar("lm_head.weight_scale_2", 1.0f), ba_.h, ba_.logits, VOCAB, HIDDEN, n},
+                                    s_),
+          "batch lm_head");
 }
 
 void Decoder::batch_head_rows(const int* rows, int count) {
@@ -4240,8 +4536,25 @@ void Decoder::batch_head_rows(const int* rows, int count) {
   const std::uint8_t* w = tp_ ? tp_lm_head_.w[0] : static_cast<const std::uint8_t*>(ptr("lm_head.weight"));
   const std::uint8_t* s = tp_ ? tp_lm_head_.s[0] : static_cast<const std::uint8_t*>(ptr("lm_head.weight_scale"));
   const float scale = tp_ ? tp_lm_head_.scale : scalar("lm_head.weight_scale_2", 1.0f);
+  const __nv_bfloat16* head_rs =
+      head_fp8_ ? (tp_ ? tp_lm_head_.row_scales[0] : row_scales_for("lm_head", 0, VOCAB)) : nullptr;
   if (tp_) check(cudaSetDevice(dev0_), "head row device");
   for (int j = 0; j < count; ++j) {
+    if (head_fp8_) {
+      kernels::Fp8GemvBatchArgs a;
+      a.w = w;
+      a.scale = 1.0f;
+      a.row_scales = head_rs;
+      a.x = x + std::size_t(rows[j]) * HIDDEN;
+      a.y = y + std::size_t(rows[j]) * VOCAB;
+      a.rows = VOCAB;
+      a.cols = HIDDEN;
+      a.n = 1;
+      a.x_stride = HIDDEN;
+      a.y_stride = VOCAB;
+      check(kernels::fp8_gemv_batch(a, s_), "head row");
+      continue;
+    }
     kernels::Nvfp4GemvBatchArgs a;
     a.w = w;
     a.scales = s;
@@ -4600,6 +4913,7 @@ Decoder::ChunkDense Decoder::chunk_dense(int card, const std::string& base, int 
     d.s = static_cast<const std::uint8_t*>(weight_on(card, base + ".weight_scale"));
   }
   d.scale = scalar(base + (type == kernels::PrefillWeight::Nvfp4 ? ".weight_scale_2" : ".weight_scale"), 1.0f);
+  if (type == kernels::PrefillWeight::Fp8) d.row_scales = row_scales_for(base, card, rows);
   d.rows = rows;
   d.cols = cols;
   d.type = type;
@@ -4634,6 +4948,10 @@ void Decoder::chunk_gemm(int card, const ChunkDense& m, const float* x, int x_st
   check(cudaGetDevice(&current), "chunk gemm device");
   check(cudaSetDevice(card == 0 ? dev0_ : dev1_), "chunk gemm device");
   check(kernels::prefill_gemm(a, card == 0 ? s_ : s1_), "chunk gemm");
+  if (m.row_scales) {
+    chunk_row_scale_kernel<<<a.m, 256, 0, card == 0 ? s_ : s1_>>>(a.y, ys, m.rows, m.row_scales);
+    check(cudaGetLastError(), "chunk row scale");
+  }
   check(cudaSetDevice(current), "chunk gemm device");
 }
 
@@ -5549,6 +5867,7 @@ void Decoder::tp_chunk_linear_layer(int l, int n) {
     c.w = m.w[d];
     c.s = m.s[d];
     c.scale = m.scale;
+    c.row_scales = m.row_scales[d];
     c.rows = m.output ? m.out_rows[d] : m.rows;
     c.cols = m.span_cols[d];
     c.begin = local_x ? 0 : m.span_begin[d];
@@ -5677,6 +5996,7 @@ void Decoder::tp_chunk_full_layer(int l, int pos, int n) {
       c.w = m.w[d];
       c.s = m.s[d];
       c.scale = m.scale;
+      c.row_scales = m.row_scales[d];
       c.rows = m.output ? m.out_rows[d] : m.rows;
       c.cols = m.span_cols[d];
       c.begin = local_x ? 0 : m.span_begin[d];
@@ -5744,6 +6064,7 @@ void Decoder::tp_chunk_full_layer(int l, int pos, int n) {
     c.w = m.w[d];
     c.s = m.s[d];
     c.scale = m.scale;
+    c.row_scales = m.row_scales[d];
     c.rows = m.rows;
     c.cols = m.span_cols[d];
     c.begin = m.span_begin[d];
@@ -5893,6 +6214,7 @@ void Decoder::tp_chunk_moe(int l, int n) {
       c.w = m.w[d];
       c.s = m.s[d];
       c.scale = m.scale;
+      c.row_scales = m.row_scales[d];
       c.rows = m.output ? m.out_rows[d] : m.rows;
       c.cols = m.span_cols[d];
       c.begin = local_x ? 0 : m.span_begin[d];
@@ -5912,6 +6234,62 @@ void Decoder::tp_chunk_moe(int l, int n) {
       check(cudaGetLastError(), "meg chunk router");
       if (d == 0) log_route(l, last_pos_ - n + 1, n, a.ids, a.router_logits);
 
+      if (t.experts_fp8) {
+        // FP8 experts (the unsloth export's layers 32+): the prefill MoE tiles decode NVFP4 only. Run the
+        // verify-width split kernels in sub-blocks of eight rows — same arithmetic as the batch graph, more
+        // launches, correct bytes.
+        const TpExpertBlock& b = t.experts[d];
+        constexpr int kSub = 8;
+        const int groups = (b.row_count + kGateUpRowsPerBlock - 1) / kGateUpRowsPerBlock;
+        for (int t0 = 0; t0 < n; t0 += kSub) {
+          const int ns = std::min(kSub, n - t0);
+          SplitRowsArgs ea;
+          ea.w_base = b.base;
+          ea.stride = b.stride;
+          ea.gate_w = b.gate_w;
+          ea.up_w = b.up_w;
+          ea.gate_s = b.gate_s;
+          ea.up_s = b.up_s;
+          ea.scale2 = acts_[d].scale2 + std::size_t(l) * EXPERTS * 3;
+          ea.fp8 = true;
+          ea.x = a.h2 + std::size_t(t0) * HIDDEN;
+          ea.ids = a.ids + std::size_t(t0) * TOP_K;
+          ea.weights = a.weights + std::size_t(t0) * TOP_K;
+          ea.gate = cm.gate;
+          ea.x_stride = HIDDEN;
+          ea.gate_stride = 2 * TOP_K * b.row_count;
+          ea.cols = b.gate_cols;
+          ea.row_begin = b.row_begin;
+          ea.row_count = b.row_count;
+          ea.fuse_silu = false;
+          ea.n = ns;
+          split_gate_up_rows_kernel<<<TOP_K * groups, kExpertThreads, 0, st>>>(ea);
+          check(cudaGetLastError(), "meg chunk fp8 gate/up");
+          check(kernels::silu_mul_batch(cm.gate, cm.gate + TOP_K * b.row_count, ns * TOP_K * b.row_count, st),
+                "meg chunk fp8 silu");
+          SplitRowsArgs da;
+          da.w_base = b.base;
+          da.stride = b.stride;
+          da.down_w = b.down_w;
+          da.down_s = b.down_s;
+          da.scale2 = acts_[d].scale2 + std::size_t(l) * EXPERTS * 3;
+          da.fp8 = true;
+          da.ids = a.ids + std::size_t(t0) * TOP_K;
+          da.weights = a.weights + std::size_t(t0) * TOP_K;
+          da.h = cm.gate;
+          da.gate_stride = 2 * TOP_K * b.row_count;
+          da.h_stride = b.row_count;
+          da.h_begin = 0;  // the products above are span-local: this card's inter columns start at 0
+          da.down = a.moe + std::size_t(t0) * HIDDEN;
+          da.down_stride = HIDDEN;
+          da.down_begin = 0;
+          da.down_count = HIDDEN;
+          da.cols = b.down_cols;
+          da.n = ns;
+          split_down_rows_kernel<<<HIDDEN / kDownRowsPerBlock, kExpertThreads, 0, st>>>(da);
+          check(cudaGetLastError(), "meg chunk fp8 down");
+        }
+      } else {
       kernels::PrefillMoeArgs ma;
       ma.layers = meg_experts_[d] + std::size_t(l) * EXPERTS;
       ma.x = a.h2;
@@ -5928,6 +6306,7 @@ void Decoder::tp_chunk_moe(int l, int n) {
                             : kernels::PrefillGemm::MmaF16;
       ma.inter_dim = kHalfInter;
       check(kernels::prefill_moe_apply(ma, st), "meg chunk prefill moe");
+      }
 
       chunk_gemm(d, view(t.shared_gate, d, true), a.h2, HIDDEN, a.sh, kHalfShared, 0, n);
       chunk_gemm(d, view(t.shared_up, d, true), a.h2, HIDDEN, a.su, kHalfShared, 0, n);
@@ -5947,6 +6326,7 @@ void Decoder::tp_chunk_moe(int l, int n) {
     c.w = m.w[d];
     c.s = m.s[d];
     c.scale = m.scale;
+    c.row_scales = m.row_scales[d];
     c.rows = m.rows;
     c.cols = m.span_cols[d];
     c.begin = m.span_begin[d];
@@ -5982,6 +6362,7 @@ void Decoder::tp_chunk_moe(int l, int n) {
     ea.gate_s = b.gate_s;
     ea.up_s = b.up_s;
     ea.scale2 = acts_[d].scale2 + std::size_t(l) * EXPERTS * 3;
+    ea.fp8 = tp_layers_[l].experts_fp8;
     ea.x = a.h2 + b.gate_begin;
     ea.ids = a.ids;
     ea.weights = a.weights;
@@ -6029,6 +6410,7 @@ void Decoder::tp_chunk_moe(int l, int n) {
     da.down_w = b.down_w;
     da.down_s = b.down_s;
     da.scale2 = acts_[d].scale2 + std::size_t(l) * EXPERTS * 3;
+    da.fp8 = tp_layers_[l].experts_fp8;
     da.x = a.h2;
     da.ids = a.ids;
     da.weights = a.weights;
@@ -6170,6 +6552,21 @@ void Decoder::chunk_head_rows(const float* x, const int* rows, int count, float*
       float* dst = d == 0 ? chunk_head_ : chunk_head_1_;
       const float* hx = d == 0 ? x : ca_[1].h;
       for (int j = 0; j < count; ++j) {
+        if (head_fp8_) {
+          kernels::Fp8GemvBatchArgs a;
+          a.w = tp_lm_head_.w[d];
+          a.scale = 1.0f;
+          a.row_scales = tp_lm_head_.row_scales[d];
+          a.x = hx + std::size_t(rows[j]) * HIDDEN;
+          a.y = dst + std::size_t(j) * nr;
+          a.rows = nr;
+          a.cols = HIDDEN;
+          a.n = 1;
+          a.x_stride = HIDDEN;
+          a.y_stride = nr;
+          check(kernels::fp8_gemv_batch(a, st), "meg chunk head row");
+          continue;
+        }
         kernels::Nvfp4GemvBatchArgs a;
         a.w = tp_lm_head_.w[d];
         a.scales = tp_lm_head_.s[d];
@@ -6210,8 +6607,25 @@ void Decoder::chunk_head_rows(const float* x, const int* rows, int count, float*
   const std::uint8_t* w = tp_ ? tp_lm_head_.w[0] : static_cast<const std::uint8_t*>(ptr("lm_head.weight"));
   const std::uint8_t* s = tp_ ? tp_lm_head_.s[0] : static_cast<const std::uint8_t*>(ptr("lm_head.weight_scale"));
   const float scale = tp_ ? tp_lm_head_.scale : scalar("lm_head.weight_scale_2", 1.0f);
+  const __nv_bfloat16* head_rs =
+      head_fp8_ ? (tp_ ? tp_lm_head_.row_scales[0] : row_scales_for("lm_head", 0, VOCAB)) : nullptr;
   check(cudaSetDevice(dev0_), "chunk head device");
   for (int j = 0; j < count; ++j) {
+    if (head_fp8_) {
+      kernels::Fp8GemvBatchArgs a;
+      a.w = w;
+      a.scale = 1.0f;
+      a.row_scales = head_rs;
+      a.x = x + std::size_t(rows[j]) * HIDDEN;
+      a.y = chunk_head_ + std::size_t(j) * VOCAB;
+      a.rows = VOCAB;
+      a.cols = HIDDEN;
+      a.n = 1;
+      a.x_stride = HIDDEN;
+      a.y_stride = VOCAB;
+      check(kernels::fp8_gemv_batch(a, s_), "chunk head row");
+      continue;
+    }
     kernels::Nvfp4GemvBatchArgs a;
     a.w = w;
     a.scales = s;
@@ -6936,11 +7350,17 @@ void Decoder::body(int token, int pos, bool captured) {
   }
   // The batched kernel beats the single-row one at n = 1 (0.370 against 0.608 ms for the same 286 MB, 773 against
   // 470 GB/s), so the trunk's own head goes through it. Same weights, same arithmetic, different row blocking.
-  check(kernels::nvfp4_gemv_batch({static_cast<const std::uint8_t*>(ptr("lm_head.weight")),
-                                   static_cast<const std::uint8_t*>(ptr("lm_head.weight_scale")),
-                                   scalar("lm_head.weight_scale_2", 1.0f), h_, logits_, VOCAB, HIDDEN, 1},
+  if (head_fp8_)
+    check(kernels::fp8_gemv_batch({static_cast<const std::uint8_t*>(ptr("lm_head.weight")), 1.0f, h_, logits_,
+                                   VOCAB, HIDDEN, 1, 0, 0, row_scales_for("lm_head", 0, VOCAB)},
                                   s_),
-        "lm_head");
+          "lm_head");
+  else
+    check(kernels::nvfp4_gemv_batch({static_cast<const std::uint8_t*>(ptr("lm_head.weight")),
+                                     static_cast<const std::uint8_t*>(ptr("lm_head.weight_scale")),
+                                     scalar("lm_head.weight_scale_2", 1.0f), h_, logits_, VOCAB, HIDDEN, 1},
+                                    s_),
+          "lm_head");
 }
 
 bool Decoder::step(int token, int pos, int* next_token, std::string* error) {
@@ -7271,6 +7691,11 @@ Decoder::TpMatmul Decoder::tp_matmul(const std::string& base, int rows, int cols
     m.span_cols[d] = int(own.count * std::uint64_t(cols) / own.total);
     m.span_begin[d] = int(own.begin * std::uint64_t(cols) / own.total);
   }
+  if (!nvfp4)
+    for (int d = 0; d < 2; ++d)
+      m.row_scales[d] = row_scales_for(base, d, m.output ? m.out_rows[d] : rows);
+  for (int d = 0; d < 2; ++d)
+    if (m.row_scales[d]) ++row_scaled_planes_;
   return m;
 }
 
@@ -7303,9 +7728,25 @@ void Decoder::build_tp_tables() {
         t.k_norm[d] = f32_on(p + "self_attn.k_norm.weight", true, d);
       }
     }
-    t.shared_gate = tp_matmul(layer_name(l, "mlp.shared_expert.gate_proj"), SHARED_INTER, HIDDEN, true);
-    t.shared_up = tp_matmul(layer_name(l, "mlp.shared_expert.up_proj"), SHARED_INTER, HIDDEN, true);
-    t.shared_down = tp_matmul(layer_name(l, "mlp.shared_expert.down_proj"), HIDDEN, SHARED_INTER, true);
+    // The unsloth export's mixed dialect: routed and shared experts are NVFP4 in layers 0-31 and FP8 e4m3
+    // with BF16 row scales in layers 32-39. Detect from the scale tensor's width, which is split-proof and
+    // needs no weight tensor (NVFP4 ships weight_packed instead): FP8 pairs carry one BF16 per row.
+    auto fp8_form = [&](const std::string& base) {
+      const auto it = planes_.find(base + ".weight_scale");
+      if (it == planes_.end()) return false;  // NVFP4: block scales live under the same name...
+      const PlacedTensor* p = it->second[0];
+      const PlacedTensor* w = nullptr;
+      const auto wit = planes_.find(base + ".weight");
+      if (wit != planes_.end()) w = wit->second[0];
+      // ...but only the FP8 form has a BF16 [rows,1] scale AND a plain .weight tensor; the NVFP4 block
+      // scale is e4m3 [rows, cols/16] and its weights are weight_packed.
+      return w && p && p->bytes == w->bytes / 1024;
+    };
+    t.experts_fp8 = fp8_form(layer_name(l, "mlp.experts.0.gate_proj"));
+    t.shared_fp8 = fp8_form(layer_name(l, "mlp.shared_expert.gate_proj"));
+    t.shared_gate = tp_matmul(layer_name(l, "mlp.shared_expert.gate_proj"), SHARED_INTER, HIDDEN, !t.shared_fp8);
+    t.shared_up = tp_matmul(layer_name(l, "mlp.shared_expert.up_proj"), SHARED_INTER, HIDDEN, !t.shared_fp8);
+    t.shared_down = tp_matmul(layer_name(l, "mlp.shared_expert.down_proj"), HIDDEN, SHARED_INTER, !t.shared_fp8);
     for (int d = 0; d < 2; ++d) {
       t.input_norm[d] = f32_on(p + "input_layernorm.weight", true, d);
       t.post_norm[d] = f32_on(p + "post_attention_layernorm.weight", true, d);
@@ -7424,7 +7865,12 @@ void Decoder::build_tp_tables() {
   }
   // The head is 286 MB per token and is replicated on both spans: one card runs it, so the other's bandwidth
   // is not spent on a second copy of the same argmax.
-  tp_lm_head_ = tp_matmul("lm_head", VOCAB, HIDDEN, true);
+  tp_lm_head_ = tp_matmul("lm_head", VOCAB, HIDDEN, !head_fp8_);
+  if (row_scaled_planes_ || head_fp8_) {
+    std::printf("[qwen35moe] unsloth FP8 form: %d row-scaled planes, lm_head %s\n", row_scaled_planes_,
+                head_fp8_ ? "FP8 + row scales" : "NVFP4");
+    std::fflush(stdout);
+  }
 
   for (int b = 0; b < 4; ++b) {
     for (int d = 0; d < 2; ++d) {
@@ -7501,6 +7947,7 @@ void Decoder::tp_gemv(int card, const TpMatmul& m, const float* x, float* y, int
   quant::Fp8GemvArgs g;
   g.w = m.w[card];
   g.scale = m.scale;
+  g.row_scales = m.row_scales[card];
   g.x = x + m.span_begin[card];
   g.y = y;
   g.rows = rows;
@@ -7528,12 +7975,14 @@ void Decoder::tp_gemv_local(int card, const TpMatmul& m, const float* x, float* 
     return;
   }
   if (rows % 8 == 0 && cols % 256 == 0) {
-    check(kernels::fp8_gemv_batch({m.w[card], m.scale, x, y, rows, cols, 1}, st), "meg fp8");
+    check(kernels::fp8_gemv_batch({m.w[card], m.scale, x, y, rows, cols, 1, 0, 0, m.row_scales[card]}, st),
+          "meg fp8");
     return;
   }
   quant::Fp8GemvArgs g;
   g.w = m.w[card];
   g.scale = m.scale;
+  g.row_scales = m.row_scales[card];
   g.x = x;
   g.y = y;
   g.rows = rows;
@@ -7578,6 +8027,7 @@ void Decoder::tp_gemv_group(int card, const TpMatmul* const* m, float* const* y,
     g.e[i].scale = mm.scale;
     g.e[i].rows = rows;
     g.e[i].y = y[i];
+    g.e[i].row_scales = mm.row_scales[card];
   }
   if (!groupable) {
     for (int i = 0; i < count; ++i) tp_gemv_local(card, *m[i], x, y[i], st);
@@ -8092,6 +8542,7 @@ void Decoder::tp_moe(int l) {
       ea.up_s = b.up_s;
       ea.down_s = b.down_s;
       ea.scale2 = a.scale2 + std::size_t(l) * EXPERTS * 3;
+      ea.fp8 = t.experts_fp8;
       ea.x = a.h2;
       ea.ids = a.ids;
       ea.weights = a.weights;
@@ -8159,6 +8610,7 @@ void Decoder::tp_moe(int l) {
     ea.up_s = b.up_s;
     ea.down_s = b.down_s;
     ea.scale2 = a.scale2 + std::size_t(l) * EXPERTS * 3;
+    ea.fp8 = t.experts_fp8;
     ea.x = a.h2 + b.gate_begin;
     ea.ids = a.ids;
     ea.weights = a.weights;
@@ -8219,6 +8671,7 @@ void Decoder::tp_moe(int l) {
     ea.down_w = b.down_w;
     ea.down_s = b.down_s;
     ea.scale2 = a.scale2 + std::size_t(l) * EXPERTS * 3;
+    ea.fp8 = t.experts_fp8;
     ea.ids = a.ids;
     ea.weights = a.weights;
     ea.h = stage;
@@ -8362,20 +8815,32 @@ void Decoder::tp_body(int token, int pos) {
       check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "meg head");
       const cudaStream_t st = d == 0 ? s_ : s1_;
       check(dense::rms_norm(acts_[d].x, tp_final_norm_[d], acts_[d].h, HIDDEN, EPS, st), "meg final norm");
-      check(kernels::nvfp4_gemv_batch({tp_lm_head_.w[d], tp_lm_head_.s[d], tp_lm_head_.scale, acts_[d].h,
-                                       acts_[d].logits, tp_lm_head_.out_rows[d], HIDDEN, 1},
+      if (head_fp8_)
+        check(kernels::fp8_gemv_batch({tp_lm_head_.w[d], 1.0f, acts_[d].h, acts_[d].logits,
+                                       tp_lm_head_.out_rows[d], HIDDEN, 1, 0, 0, tp_lm_head_.row_scales[d]},
                                       st),
-            "meg lm_head");
+              "meg lm_head");
+      else
+        check(kernels::nvfp4_gemv_batch({tp_lm_head_.w[d], tp_lm_head_.s[d], tp_lm_head_.scale, acts_[d].h,
+                                         acts_[d].logits, tp_lm_head_.out_rows[d], HIDDEN, 1},
+                                        st),
+              "meg lm_head");
     }
     check(cudaSetDevice(dev0_), "meg head restore");
   } else {
     check(cudaSetDevice(dev0_), "set device 0");
     check(dense::rms_norm(x_, tp_final_norm_[0], h_, HIDDEN, EPS, s_), "tp final norm");
     // The head is replicated and 286 MB per token, so one card runs it and the other stays out of its bandwidth.
-    check(kernels::nvfp4_gemv_batch({tp_lm_head_.w[0], tp_lm_head_.s[0], tp_lm_head_.scale, h_, logits_, VOCAB,
-                                     HIDDEN, 1},
+    if (head_fp8_)
+      check(kernels::fp8_gemv_batch({tp_lm_head_.w[0], 1.0f, h_, logits_, VOCAB, HIDDEN, 1, 0, 0,
+                                     tp_lm_head_.row_scales[0]},
                                     s_),
-          "tp lm_head");
+            "tp lm_head");
+    else
+      check(kernels::nvfp4_gemv_batch({tp_lm_head_.w[0], tp_lm_head_.s[0], tp_lm_head_.scale, h_, logits_, VOCAB,
+                                       HIDDEN, 1},
+                                      s_),
+            "tp lm_head");
   }
   // before the timings that follow.
   if (pos == 0 && std::getenv("QWEN35MOE_TP_REPORT")) {
@@ -8572,6 +9037,7 @@ void Decoder::meg_enqueue_card(int d, int pos, cudaStream_t st, DecodeGraphCaptu
       ea.up_s = b.up_s;
       ea.down_s = b.down_s;
       ea.scale2 = a.scale2 + std::size_t(l) * EXPERTS * 3;
+      ea.fp8 = t.experts_fp8;
       ea.x = a.h2;
       ea.ids = a.ids;
       ea.weights = a.weights;
@@ -8594,11 +9060,19 @@ void Decoder::meg_enqueue_card(int d, int pos, cudaStream_t st, DecodeGraphCaptu
       split_down_kernel<<<HIDDEN / kDownRowsPerBlock, kExpertThreads, 0, st>>>(ea);
       check(cudaGetLastError(), "meg graph expert down");
 
-      meg_shared_gate_up_kernel<<<65, 128, 0, st>>>(t.shared_gate.w[d], t.shared_gate.s[d], t.shared_gate.scale,
-                                                    t.shared_up.w[d], t.shared_up.s[d], t.shared_up.scale,
-                                                    t.shared_gate_w[d], a.h2, a.sh, a.su);
-      meg_shared_down_add_kernel<<<512, 128, 0, st>>>(t.shared_down.w[d], t.shared_down.s[d], t.shared_down.scale,
-                                                      a.sh, a.su, a.moe);
+      if (t.shared_fp8) {
+        meg_shared_gate_up_fp8_kernel<<<65, 128, 0, st>>>(
+            t.shared_gate.w[d], t.shared_gate.row_scales[d], t.shared_up.w[d], t.shared_up.row_scales[d],
+            t.shared_gate_w[d], a.h2, a.sh, a.su);
+        meg_shared_down_add_fp8_kernel<<<512, 128, 0, st>>>(t.shared_down.w[d], t.shared_down.row_scales[d],
+                                                            a.sh, a.su, a.moe);
+      } else {
+        meg_shared_gate_up_kernel<<<65, 128, 0, st>>>(t.shared_gate.w[d], t.shared_gate.s[d], t.shared_gate.scale,
+                                                      t.shared_up.w[d], t.shared_up.s[d], t.shared_up.scale,
+                                                      t.shared_gate_w[d], a.h2, a.sh, a.su);
+        meg_shared_down_add_kernel<<<512, 128, 0, st>>>(t.shared_down.w[d], t.shared_down.s[d],
+                                                        t.shared_down.scale, a.sh, a.su, a.moe);
+      }
       check(cudaGetLastError(), "meg graph shared fused");
       if (fused_ring) {
         const float* next_nw = (l + 1 < LAYERS) ? tp_layers_[l + 1].input_norm[d] : tp_final_norm_[d];
@@ -8617,10 +9091,16 @@ void Decoder::meg_enqueue_card(int d, int pos, cudaStream_t st, DecodeGraphCaptu
   if (!fused_ring) {
     check(dense::rms_norm(a.x, tp_final_norm_[d], a.h, HIDDEN, EPS, st), "meg graph final norm");
   }
-  check(kernels::nvfp4_gemv_batch({tp_lm_head_.w[d], tp_lm_head_.s[d], tp_lm_head_.scale, a.h, a.logits,
-                                   tp_lm_head_.out_rows[d], HIDDEN, 1},
+  if (head_fp8_)
+    check(kernels::fp8_gemv_batch({tp_lm_head_.w[d], 1.0f, a.h, a.logits, tp_lm_head_.out_rows[d], HIDDEN, 1, 0, 0,
+                                   tp_lm_head_.row_scales[d]},
                                   st),
-        "meg graph lm_head");
+          "meg graph lm_head");
+  else
+    check(kernels::nvfp4_gemv_batch({tp_lm_head_.w[d], tp_lm_head_.s[d], tp_lm_head_.scale, a.h, a.logits,
+                                     tp_lm_head_.out_rows[d], HIDDEN, 1},
+                                    st),
+          "meg graph lm_head");
   check(dense::argmax(a.logits, tp_lm_head_.out_rows[d], a.argmax, a.argmax_val, st), "meg graph argmax");
 }
 
@@ -8802,12 +9282,16 @@ void Decoder::ensure_tp_batch() {
   if (tp_megatron_) {
     for (int d = 0; d < 2; ++d) {
       check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "meg head scratch dev");
-      meg_head_chunks_[d] = quant::nvfp4_argmax_chunks(tp_lm_head_.out_rows[d]);
-      if (meg_head_chunks_[d] <= 0) throw std::runtime_error("meg batch lm_head chunk alignment");
-      meg_head_part_val_[d] =
-          static_cast<float*>(alloc(std::size_t(meg_head_chunks_[d]) * n * sizeof(float)));
-      meg_head_part_idx_[d] =
-          static_cast<int*>(alloc(std::size_t(meg_head_chunks_[d]) * n * sizeof(int)));
+      // The fused argmax's chunk scratch belongs to the NVFP4 head form; the FP8 form reads logits buffers
+      // instead (meg_head_logits_, allocated in meg_batch_graph_for before any capture).
+      if (!head_fp8_) {
+        meg_head_chunks_[d] = quant::nvfp4_argmax_chunks(tp_lm_head_.out_rows[d]);
+        if (meg_head_chunks_[d] <= 0) throw std::runtime_error("meg batch lm_head chunk alignment");
+        meg_head_part_val_[d] =
+            static_cast<float*>(alloc(std::size_t(meg_head_chunks_[d]) * n * sizeof(float)));
+        meg_head_part_idx_[d] =
+            static_cast<int*>(alloc(std::size_t(meg_head_chunks_[d]) * n * sizeof(int)));
+      }
       meg_head_tok_[d] = static_cast<int*>(alloc(std::size_t(n) * sizeof(int)));
       meg_head_val_[d] = static_cast<float*>(alloc(std::size_t(n) * sizeof(float)));
     }
@@ -8852,6 +9336,7 @@ void Decoder::tp_batch_gemv(int card, const TpMatmul& m, const float* x, int x_s
   kernels::Fp8GemvBatchArgs a;
   a.w = m.w[card];
   a.scale = m.scale;
+  a.row_scales = m.row_scales[card];
   a.x = x + m.span_begin[card];
   a.y = y;
   a.rows = m.rows;
@@ -8884,6 +9369,7 @@ void Decoder::tp_batch_gemv_local(int card, const TpMatmul& m, const float* x, i
   kernels::Fp8GemvBatchArgs a;
   a.w = m.w[card];
   a.scale = m.scale;
+  a.row_scales = m.row_scales[card];
   a.x = x;
   a.y = y;
   a.rows = rows;
@@ -9308,6 +9794,7 @@ void Decoder::tp_batch_moe(int l, int n) {
     ea.gate_s = b.gate_s;
     ea.up_s = b.up_s;
     ea.scale2 = acts_[d].scale2 + std::size_t(l) * EXPERTS * 3;
+    ea.fp8 = tp_layers_[l].experts_fp8;
     ea.x = a.h2 + b.gate_begin;  // this span's slice of the input columns
     ea.ids = a.ids;
     ea.weights = a.weights;
@@ -9371,6 +9858,7 @@ void Decoder::tp_batch_moe(int l, int n) {
     da.down_w = b.down_w;
     da.down_s = b.down_s;
     da.scale2 = acts_[d].scale2 + std::size_t(l) * EXPERTS * 3;
+    da.fp8 = tp_layers_[l].experts_fp8;
     da.x = a.h2;
     da.ids = a.ids;
     da.weights = a.weights;
@@ -9495,18 +9983,33 @@ void Decoder::tp_batch_body(const int* ids, int n, int pos, int* next_tokens) {
   tp_batch_trunk(ids, n, pos);
   // The head is replicated and 286 MB a token, so one card runs the block's n rows and the other stays out of
   // its bandwidth.
-  kernels::Nvfp4GemvBatchArgs head;
-  head.w = tp_lm_head_.w[0];
-  head.scales = tp_lm_head_.s[0];
-  head.scale = tp_lm_head_.scale;
-  head.x = tb_[0].h;
-  head.y = tp_batch_logits_;
-  head.rows = VOCAB;
-  head.cols = HIDDEN;
-  head.n = n;
-  head.x_stride = HIDDEN;
-  head.y_stride = VOCAB;
-  check(kernels::nvfp4_gemv_batch(head, s_), "tp batch lm_head");
+  if (head_fp8_) {
+    kernels::Fp8GemvBatchArgs head;
+    head.w = tp_lm_head_.w[0];
+    head.scale = 1.0f;
+    head.row_scales = tp_lm_head_.row_scales[0];
+    head.x = tb_[0].h;
+    head.y = tp_batch_logits_;
+    head.rows = VOCAB;
+    head.cols = HIDDEN;
+    head.n = n;
+    head.x_stride = HIDDEN;
+    head.y_stride = VOCAB;
+    check(kernels::fp8_gemv_batch(head, s_), "tp batch lm_head");
+  } else {
+    kernels::Nvfp4GemvBatchArgs head;
+    head.w = tp_lm_head_.w[0];
+    head.scales = tp_lm_head_.s[0];
+    head.scale = tp_lm_head_.scale;
+    head.x = tb_[0].h;
+    head.y = tp_batch_logits_;
+    head.rows = VOCAB;
+    head.cols = HIDDEN;
+    head.n = n;
+    head.x_stride = HIDDEN;
+    head.y_stride = VOCAB;
+    check(kernels::nvfp4_gemv_batch(head, s_), "tp batch lm_head");
+  }
   check(kernels::argmax_rows(tp_batch_logits_, n, VOCAB, tp_batch_argmax_, s_), "tp batch argmax");
   read_back(next_tokens, tp_batch_argmax_, std::size_t(n) * 4);
   if (batch_logits_kept_) {
@@ -9701,6 +10204,7 @@ void Decoder::meg_batch_moe(int l, int n) {
     ea.gate_s = b.gate_s;
     ea.up_s = b.up_s;
     ea.scale2 = acts_[d].scale2 + std::size_t(l) * EXPERTS * 3;
+    ea.fp8 = tp_layers_[l].experts_fp8;
     ea.x = a.h2;
     ea.ids = a.ids;
     ea.weights = a.weights;
@@ -9722,6 +10226,7 @@ void Decoder::meg_batch_moe(int l, int n) {
     da.down_w = b.down_w;
     da.down_s = b.down_s;
     da.scale2 = acts_[d].scale2 + std::size_t(l) * EXPERTS * 3;
+    da.fp8 = tp_layers_[l].experts_fp8;
     da.x = a.h2;
     da.ids = a.ids;
     da.weights = a.weights;
@@ -10001,6 +10506,7 @@ void Decoder::meg_batch_enqueue_card(int d, int n, int pos, cudaStream_t st, Dec
       ea.gate_s = b.gate_s;
       ea.up_s = b.up_s;
       ea.scale2 = acts_[d].scale2 + std::size_t(l) * EXPERTS * 3;
+      ea.fp8 = tp_layers_[l].experts_fp8;
       ea.x = a.h2;
       ea.ids = a.ids;
       ea.weights = a.weights;
@@ -10021,6 +10527,7 @@ void Decoder::meg_batch_enqueue_card(int d, int n, int pos, cudaStream_t st, Dec
       da.down_w = b.down_w;
       da.down_s = b.down_s;
       da.scale2 = acts_[d].scale2 + std::size_t(l) * EXPERTS * 3;
+      da.fp8 = tp_layers_[l].experts_fp8;
       da.x = a.h2;
       da.ids = a.ids;
       da.weights = a.weights;
@@ -10062,20 +10569,33 @@ void Decoder::meg_batch_enqueue_card(int d, int n, int pos, cudaStream_t st, Dec
   if (!fused_ring) {
     check(kernels::rms_norm_rows(a.x, tp_final_norm_[d], a.h, n, HIDDEN, EPS, st), "meg bgraph final norm");
   }
-  quant::Nvfp4ArgmaxArgs head;
-  head.w = tp_lm_head_.w[d];
-  head.scales = tp_lm_head_.s[d];
-  head.scale = tp_lm_head_.scale;
-  head.x = a.h;
-  head.rows = tp_lm_head_.out_rows[d];
-  head.cols = HIDDEN;
-  head.n = n;
-  head.chunks = meg_head_chunks_[d];
-  head.part_val = meg_head_part_val_[d];
-  head.part_idx = meg_head_part_idx_[d];
-  head.tokens = meg_head_tok_[d];
-  head.token_vals = meg_head_val_[d];
-  check(quant::nvfp4_gemv_argmax(head, st), "meg bgraph lm_head");
+  if (head_fp8_) {
+    // The FP8 head form has no fused argmax kernel: logits into the per-card scratch, then the same
+    // dense::argmax the megatron graph path uses, one launch per position.
+    check(kernels::fp8_gemv_batch({tp_lm_head_.w[d], 1.0f, a.h, meg_head_logits_[d], tp_lm_head_.out_rows[d],
+                                   HIDDEN, n, 0, 0, tp_lm_head_.row_scales[d]},
+                                  st),
+          "meg bgraph lm_head");
+    for (int t = 0; t < n; ++t)
+      check(dense::argmax(meg_head_logits_[d] + std::size_t(t) * tp_lm_head_.out_rows[d],
+                          tp_lm_head_.out_rows[d], meg_head_tok_[d] + t, meg_head_val_[d] + t, st),
+            "meg bgraph head argmax");
+  } else {
+    quant::Nvfp4ArgmaxArgs head;
+    head.w = tp_lm_head_.w[d];
+    head.scales = tp_lm_head_.s[d];
+    head.scale = tp_lm_head_.scale;
+    head.x = a.h;
+    head.rows = tp_lm_head_.out_rows[d];
+    head.cols = HIDDEN;
+    head.n = n;
+    head.chunks = meg_head_chunks_[d];
+    head.part_val = meg_head_part_val_[d];
+    head.part_idx = meg_head_part_idx_[d];
+    head.tokens = meg_head_tok_[d];
+    head.token_vals = meg_head_val_[d];
+    check(quant::nvfp4_gemv_argmax(head, st), "meg bgraph lm_head");
+  }
   check(cudaMemcpyAsync(meg_batch_tok_pin_ + d * kernels::BATCH_MAX, meg_head_tok_[d],
                         std::size_t(n) * sizeof(int), cudaMemcpyDeviceToHost, st),
         "meg bgraph tok d2h");
@@ -10098,6 +10618,9 @@ std::array<DecodeGraph, 2>* Decoder::meg_batch_graph_for(int n, int pos) {
     for (int d = 0; d < 2; ++d) {
       check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "meg bgraph init dev");
       if (!meg_cap_[d]) check(cudaStreamCreateWithFlags(&meg_cap_[d], cudaStreamNonBlocking), "meg bgraph stream");
+      if (head_fp8_ && !meg_head_logits_[d])
+        meg_head_logits_[d] =
+            static_cast<float*>(alloc(std::size_t(kernels::BATCH_MAX) * tp_lm_head_.out_rows[d] * sizeof(float)));
     }
     std::array<DecodeGraph, 2>& pair = meg_batch_graphs_[key];
     for (int d = 0; d < 2; ++d) {
@@ -10191,6 +10714,20 @@ void Decoder::meg_batch_body(const int* ids, int n, int pos, int* next_tokens) {
     for (int d = 0; d < 2; ++d) {
       check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "meg batch head dev");
       const cudaStream_t st = d == 0 ? s_ : s1_;
+      if (head_fp8_) {
+        if (!meg_head_logits_[d])
+          meg_head_logits_[d] = static_cast<float*>(
+              alloc(std::size_t(kernels::BATCH_MAX) * tp_lm_head_.out_rows[d] * sizeof(float)));
+        check(kernels::fp8_gemv_batch({tp_lm_head_.w[d], 1.0f, tb_[d].h, meg_head_logits_[d],
+                                       tp_lm_head_.out_rows[d], HIDDEN, n, 0, 0, tp_lm_head_.row_scales[d]},
+                                      st),
+              "meg batch lm_head");
+        for (int t = 0; t < n; ++t)
+          check(dense::argmax(meg_head_logits_[d] + std::size_t(t) * tp_lm_head_.out_rows[d],
+                              tp_lm_head_.out_rows[d], meg_head_tok_[d] + t, meg_head_val_[d] + t, st),
+                "meg batch head argmax");
+        continue;
+      }
       quant::Nvfp4ArgmaxArgs head;
       head.w = tp_lm_head_.w[d];
       head.scales = tp_lm_head_.s[d];
@@ -10243,6 +10780,21 @@ void Decoder::meg_batch_body(const int* ids, int n, int pos, int* next_tokens) {
     check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "meg batch full head dev");
     const cudaStream_t st = d == 0 ? s_ : s1_;
     const int nr = d == 0 ? r0 : r1;
+    if (head_fp8_) {
+      kernels::Fp8GemvBatchArgs head;
+      head.w = tp_lm_head_.w[d];
+      head.scale = 1.0f;
+      head.row_scales = tp_lm_head_.row_scales[d];
+      head.x = tb_[d].h;
+      head.y = d == 0 ? chunk_head_ : chunk_head_1_;
+      head.rows = nr;
+      head.cols = HIDDEN;
+      head.n = n;
+      head.x_stride = HIDDEN;
+      head.y_stride = nr;
+      check(kernels::fp8_gemv_batch(head, st), "meg batch full head");
+      continue;
+    }
     kernels::Nvfp4GemvBatchArgs head;
     head.w = tp_lm_head_.w[d];
     head.scales = tp_lm_head_.s[d];

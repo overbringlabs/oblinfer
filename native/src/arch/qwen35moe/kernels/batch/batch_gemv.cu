@@ -39,7 +39,8 @@ static_assert(kRowsPerBlock == kGemvRowsPerBlock, "kGemvRowsPerBlock must track 
 // the row, column and stride arithmetic is passed in fully resolved.
 template <int N, bool ALIGNED>
 __device__ __forceinline__ void fp8_gemv_block_rows(const float* x, float* y, const std::uint8_t* wbase,
-                                                    float scale, int cols, int xs, int ys, int row0) {
+                                                    float scale, const __nv_bfloat16* row_scales, int cols,
+                                                    int xs, int ys, int row0) {
   const int lane = threadIdx.x & 31;
   const int c0 = lane * bd::kColsPerLane;
   const std::uint8_t* w[kRowsPerWarp];
@@ -86,17 +87,18 @@ __device__ __forceinline__ void fp8_gemv_block_rows(const float* x, float* y, co
   }
 #pragma unroll
   for (int r = 0; r < kRowsPerWarp; ++r) {
+    const float s = row_scales ? __bfloat162float(row_scales[row0 + r]) : scale;
 #pragma unroll
     for (int t = 0; t < N; ++t) {
       const float total = bd::warp_sum(acc[r][t]);
-      if (lane == 0) y[std::size_t(t) * ys + row0 + r] = total * scale;
+      if (lane == 0) y[std::size_t(t) * ys + row0 + r] = total * s;
     }
   }
 }
 
 template <int N, bool ALIGNED>
 __global__ __launch_bounds__(kThreads) void fp8_gemv_batch_kernel(const Fp8GemvBatchArgs args) {
-  fp8_gemv_block_rows<N, ALIGNED>(args.x, args.y, args.w, args.scale, args.cols,
+  fp8_gemv_block_rows<N, ALIGNED>(args.x, args.y, args.w, args.scale, args.row_scales, args.cols,
                                   args.x_stride ? args.x_stride : args.cols,
                                   args.y_stride ? args.y_stride : args.rows,
                                   blockIdx.x * kRowsPerBlock + (threadIdx.x >> 5) * kRowsPerWarp);
@@ -121,6 +123,7 @@ __global__ __launch_bounds__(kThreads) void fp8_gemv_group_kernel(const Fp8GemvG
   const std::uint8_t* w = nullptr;
   float* y = nullptr;
   float scale = 1.0f;
+  const __nv_bfloat16* row_scales = nullptr;
   int ys = 0;
   int covered = 0;  // rows of the entries ahead of the selected one
 #pragma unroll
@@ -131,6 +134,7 @@ __global__ __launch_bounds__(kThreads) void fp8_gemv_group_kernel(const Fp8GemvG
       w = en.w;
       y = en.y;
       scale = en.scale;
+      row_scales = en.row_scales;
       ys = en.y_stride ? en.y_stride : en.rows;
       break;
     }
@@ -140,9 +144,9 @@ __global__ __launch_bounds__(kThreads) void fp8_gemv_group_kernel(const Fp8GemvG
   const int xs = args.x_stride ? args.x_stride : args.cols;
   const int row0 = row_lo - covered + (threadIdx.x >> 5) * kRowsPerWarp;
   if ((reinterpret_cast<std::uintptr_t>(w) & 7u) == 0)
-    fp8_gemv_block_rows<N, true>(args.x, y, w, scale, args.cols, xs, ys, row0);
+    fp8_gemv_block_rows<N, true>(args.x, y, w, scale, row_scales, args.cols, xs, ys, row0);
   else
-    fp8_gemv_block_rows<N, false>(args.x, y, w, scale, args.cols, xs, ys, row0);
+    fp8_gemv_block_rows<N, false>(args.x, y, w, scale, row_scales, args.cols, xs, ys, row0);
 }
 
 template <int N, bool ALIGNED>
@@ -537,7 +541,8 @@ void fp8_gemv_batch_cpu(const Fp8GemvBatchArgs& args) {
       const std::uint8_t* w = args.w + std::size_t(r) * args.cols;
       double acc = 0.0;
       for (int c = 0; c < args.cols; ++c) acc += double(quant::fp8_e4m3_to_float(w[c])) * double(x[c]);
-      args.y[std::size_t(t) * ys + r] = float(acc * double(args.scale));
+      const double s = args.row_scales ? double(__bfloat162float(args.row_scales[r])) : double(args.scale);
+      args.y[std::size_t(t) * ys + r] = float(acc * s);
     }
   }
 }

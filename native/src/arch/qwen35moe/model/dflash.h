@@ -85,6 +85,7 @@ struct DFlashTrunkHead {
   const std::uint8_t* head_w = nullptr;         // lm_head NVFP4 weight, [VOCAB, HIDDEN / 2] e2m1 pairs
   const std::uint8_t* head_scales = nullptr;    // lm_head NVFP4 block scales, [VOCAB, HIDDEN / 16] e4m3
   float head_scale = 1.0f;                      // lm_head weight_scale_2
+  bool head_fp8 = false;  // the FP8 head form (unsloth) is not supported here; init refuses it
 };
 
 // One tensor of the drafter as loaded: enough for a test to check every shape and sample any byte of the upload.
