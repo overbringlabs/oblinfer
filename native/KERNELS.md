@@ -137,6 +137,33 @@ log_scaling, workspace, out)`
 * Target: close to DRAM bandwidth on the K/V bytes read for long contexts; small fixed overhead for the
   1024-key sliding layers.
 
+## Area `seal` (SealKV codec, P-20261207-05)
+
+SealKV (arXiv 2612.02036, implemented from the paper - clean room, D-20261207-09): a trellis-coded
+full-cache format. Per KV head the cache is a BF16 sink (128 tokens) + sealed 16-token blocks
+(`seal4` = 141 B/token/head) + a rotated BF16 ring (256 slots, logical tail 240, seal distance 208:
+a block is sealed only once >= 193 positions behind the frontier, so m<=8 rollback never rewrites a
+sealed byte). Constants and region math: `kernels/seal/seal.h`; the normative codec semantics:
+`kernels/seal/seal_ref.h` (host reference, also the test oracle).
+
+* Per block/side: `2 * b * D / 8 * 16 + 32` code+scale bytes (b=4: 1056) plus one shared 144 B aux
+  record (K/V 4-bit mean vectors + 2 BF16 scales, 12 B pad). Mean of the ROTATED bf16 rows, summed
+  with the fixed pairwise FP32 tree (`block_mean`) so prefill/extend/decode recomputes are
+  bit-identical; `m = bf16(amax/7)`, `u = clip(round(mu/m)+8)`, residual subtracts the STORED
+  `muhat`, rho = population std floor 1e-12, `a = bf16(rho/2)`, coded row = `f16(2 e / rho)`.
+* CPTC L=10 codebook: `a0=0x39C0`, `a1=0x4E00`, 64 magnitudes from the paper's published
+  construction (`seal.h`), value per Eq. (1): `w_d = bits [b*d .. b*d+L-1]`, LSB at bit b*d,
+  circular over the b*T-bit row. Tail-biting = padded forward-window DP iterated to a fixed point
+  (`encode_row`; the initial state is irrelevant for forward windows - see seal_ref.h comment).
+* Launchers (S2+): `upload_codebook(stream)` / `verify_codebook` - init-path constant memory only;
+  pack and step kernels take raw block/aux/ring pointers + device `pos`, never allocate, never sync,
+  fixed grid per call width (`seal_step` seals exactly one position per side/visit/head per step).
+* Qualification: `tests/kernels/test_seal.cpp` - codebook properties (127 distinct, std
+  2.000764, range ±6.75, E2M5/BF16-exact, mirroring), geometry invariants, encoder determinism +
+  circular-cost fixed point + no boundary cliff, Gaussian effective bits b4 >= 3.55 (measured
+  3.72; paper 3.79), b3 >= 2.55, b2 >= 1.55, block rel-rms < 10% on outlier-channel fixtures.
+  Default path is unchanged until a format flag selects seal (the fp8 cache stays the default).
+
 ## Area `dense` (projections, mixing, router, head)
 
 `proj(xin, w, w_scale, segments, out)` — multi-segment GEMV.

@@ -6,15 +6,16 @@ A claim older than ~15 minutes with no matching fresh write is stale — delete 
 This file is a whiteboard, not a ledger.
 
 ```
-## agent: inkling-sealkv   since: 2026-12-07T~now (P-20261207-05 S1)
-writing: native/src/arch/inkling/seal/** (NEW area), native/tests/kernels/test_inkling_seal.cpp +
-         native/tests/kernels/CMakeLists.txt, native/src/arch/inkling/CMakeLists.txt,
-         native/KERNELS.md (seal area section),
-         knowledge/lean-agent-flow/{IN_FLIGHT,PROGRESS,DECISIONS,TODO}.md + decisions/* + plans/20261207_inkling-sealkv.md
-next:    S1 host codec + oracle green locally; S2 device kernels (needs a supra window per-run);
-         S3 touches model/{state,runtime,decoder,prefill}.cpp + kernels/attn/attn.cu - recheck this
-         board before S3 starts.
-gpu-window: none held. per-run flock only; seats outrank.
+## agent: inkling-sealkv   since: 2026-12-07T~now (P-20261207-05 S2)
+writing: native/src/arch/inkling/kernels/seal/{seal.h,seal_ref.h,seal_kernels.cu,seal_kernels.h},
+         native/tests/kernels/test_seal.cpp (device halves), native/KERNELS.md;
+         S2 then S3 re-checks this board BEFORE touching model/*.{cpp,h} + kernels/attn/attn.cu.
+landed:  S1 DONE - seal area + codebook (paper-derived, properties asserted) + FP32/FP64 reference
+         codec + gates: kernels_seal PASS via ctest; oblinfer links it; sm_120a compiles here.
+         eff-bits b4 3.72 (paper 3.79), b3 2.70, b2 1.82; block rel-rms 4.7%.
+next:    S2 device pack/seal_step (warp Viterbi) - compile-verified here, RUN needs a supra window
+         (per-run flock /tmp/supra-gpu.lock, seats outrank). S3 (attn/state integration) claims after.
+gpu-window: none held.
 ```
 
 ```

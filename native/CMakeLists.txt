@@ -95,7 +95,7 @@ foreach(pack ${OBLINFER_HEADER_ONLY_PACKS})
   endif()
 endforeach()
 
-set(OBLINFER_KERNEL_AREAS common dense moe attn head prefill draft vision)
+set(OBLINFER_KERNEL_AREAS common dense moe attn head prefill draft vision seal)
 foreach(area ${OBLINFER_KERNEL_AREAS})
   oblinfer_add_component(src/arch/${OBLINFER_ARCH_PACK}/kernels/${area})
 endforeach()

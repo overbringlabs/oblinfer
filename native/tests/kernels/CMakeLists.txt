@@ -3,6 +3,14 @@ oblinfer_add_test(NAME kernels_dense SOURCES test_dense.cpp LIBS oblinfer_kernel
 oblinfer_add_test(NAME kernels_moe SOURCES test_moe.cpp LIBS oblinfer_kernels_moe GPU ORACLE TIMEOUT 600)
 oblinfer_add_test(NAME kernels_attn SOURCES test_attn.cpp LIBS oblinfer_kernels_attn GPU ORACLE TIMEOUT 900)
 oblinfer_add_test(NAME kernels_head SOURCES test_head.cpp LIBS oblinfer_kernels_head GPU ORACLE TIMEOUT 600)
+
+# SealKV codec reference (P-20261207-05 S1): FP64/FP32 host gates run everywhere; the constant-
+# memory codebook and geometry mirror are compared only on an sm_120 device (S2 extends this file
+# with the device codec halves).
+if(TARGET oblinfer_kernels_seal)
+  oblinfer_add_test(NAME kernels_seal SOURCES test_seal.cpp
+    LIBS oblinfer_kernels_seal CUDA::cudart ORACLE TIMEOUT 300)
+endif()
 # every output bit of the M-wide weight-streaming and sliding-attention kernels (~1 GB of GPU memory)
 oblinfer_add_test(NAME kernels_bitlock SOURCES test_bitlock.cpp
   LIBS oblinfer_kernels_dense oblinfer_kernels_moe oblinfer_kernels_attn GPU TIMEOUT 600)

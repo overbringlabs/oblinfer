@@ -1,0 +1,330 @@
+// SealKV codec reference gates (P-20261207-05 S1): published codebook properties, frame geometry,
+// tail-biting fixed point, rate-distortion bands, and end-to-end block seal/unseal on model-like
+// rows. Host gates run everywhere; the constant-memory / geometry mirror compares only on an
+// sm_120 device (the device codec halves arrive with S2).
+#include "arch/inkling/kernels/seal/seal.h"
+#include "arch/inkling/kernels/seal/seal_ref.h"
+#include "arch/inkling/kernels/seal/seal_kernels.h"
+
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <vector>
+
+using namespace oblinfer::arch::inkling::kernels::seal;
+using namespace oblinfer::arch::inkling::kernels::seal::ref;
+
+namespace {
+
+bool ok = true;
+void expect(bool c, const std::string& what) {
+  if (!c) {
+    std::printf("FAIL %s\n", what.c_str());
+    ok = false;
+  }
+}
+
+struct Rng {
+  std::uint64_t x = 0x243f6a8885a308d3ull;
+  std::uint32_t next() {
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    return static_cast<std::uint32_t>((x * 0x2545F4914F6CDD1Dull) >> 32);
+  }
+  double normal() {  // Box-Muller
+    double u1 = (next() + 1.0) / 4294967297.0;
+    double u2 = next() / 4294967296.0;
+    return std::sqrt(-2.0 * std::log(u1)) * std::cos(2.0 * 3.14159265358979310 * u2);
+  }
+};
+
+// --- 1. format math (R-20261207-04 §3 published table) --------------------------------------------
+
+void test_spec() {
+  const Spec s4 = spec(4, 4), s42 = spec(4, 2), s3 = spec(3, 3), s2 = spec(2, 2);
+  expect(s4.k_bytes == 1056 && s4.v_bytes == 1056 && s4.aux_bytes == 144, "seal4 block sizes");
+  expect(s42.v_bytes == 544 && s2.k_bytes == 544, "seal42/seal2 block sizes");
+  expect(bytes_per_tok(s4) == 141, "seal4 bytes/token/head == 141");
+  expect(bytes_per_tok(s42) == 109, "seal42 == 109");
+  expect(bytes_per_tok(s3) == 109, "seal3 == 109");
+  expect(bytes_per_tok(s2) == 77, "seal2 == 77");
+  const double b4 = 8.0 * bytes_per_tok(s4) / (2.0 * kHeadDim);
+  expect(std::fabs(b4 - 4.40625) < 1e-9, "seal4 bits/value == 4.40625");
+  const double b2 = 8.0 * bytes_per_tok(s2) / (2.0 * kHeadDim);
+  expect(std::fabs(b2 - 2.40625) < 1e-9, "seal2 bits/value == 2.40625");
+}
+
+// --- 2. frame geometry ---------------------------------------------------------------------------
+
+void test_geometry() {
+  expect(seal_boundary(0) == 0 && seal_boundary(1) == 1 && seal_boundary(127) == 127, "boundary small N");
+  expect(seal_boundary(128) == 128 && seal_boundary(367) == 128 && seal_boundary(368) == 128 &&
+             seal_boundary(383) == 144,
+         "boundary staged from 368");
+  expect(seal_boundary(400) == 160 && seal_boundary(1000) == 768, "boundary staged");
+  int prev = 0;
+  for (int N = 1; N <= 4000; ++N) {
+    const int b = seal_boundary(N);
+    expect(b >= prev, "boundary monotone");
+    prev = b;
+    expect(b <= N, "boundary <= N");
+    if (b > kSink) expect((b - kSink) % kBlock == 0, "boundary block-aligned");
+    if (N >= kSink + kTail) expect(N - b <= kRing, "reader window fits the ring");
+    if (b - kBlock >= kSink) expect(block_sealable(b - kBlock, N), "last exposed block sealable");
+    if (N >= kSink + kDelta + 8 && b > kSink) expect(N - b >= kDelta - kRing + kTail, "seal lead time");
+  }
+  expect(ring_slot(128) == 0 && ring_slot(128 + kRing) == 0 && ring_slot(300) == 172, "ring slot wrap");
+  expect(sealed_block(128) == 0 && sealed_block(128 + kBlock) == 1, "block index");
+  expect(sealed_blocks_at(1000) == 40, "sealed blocks @1000 == (768-128)/16");
+}
+
+// --- 3. codebook properties (paper App. H) -------------------------------------------------------
+
+void test_codebook() {
+  const std::vector<double>& C = codebook1024();
+  double sum = 0.0, sq = 0.0, mx = 0.0;
+  bool signed_pair = true, mirror = true;
+  for (int w = 0; w < 1024; ++w) {
+    sum += C[w];
+    sq += C[w] * C[w];
+    mx = std::fabs(C[w]) > mx ? std::fabs(C[w]) : mx;
+  }
+  for (uint32_t w = 0; w < 1024; ++w) {
+    const int h = cptc_h(w);
+    const double v = C[w];
+    const double t = half_decode(h < 64 ? kCptc10Tab64[h] : kCptc10Tab64[126 - h]);
+    if (std::fabs(std::fabs(v) - t) > 0.0) signed_pair = false;
+    if (v != 0.0 && !std::isfinite(v)) mirror = false;
+  }
+  std::vector<double> vs = C;
+  std::sort(vs.begin(), vs.end());
+  vs.erase(std::unique(vs.begin(), vs.end()), vs.end());
+  const int distinct = static_cast<int>(vs.size());
+  expect(distinct == 127, "127 distinct codebook values");
+  expect(std::fabs(sum) < 1e-9, "codebook zero mean");
+  expect(std::fabs(std::sqrt(sq / 1024.0) - 2.000764) < 2e-4, "codebook std == 2.000764");
+  expect(std::fabs(mx - 6.75) < 1e-12, "codebook range +/- 6.75");
+  expect(signed_pair && mirror, "table mirroring (h>=64 negates 126-h)");
+  expect(half_decode(kCptc10Tab64[63]) == 0.0, "table tail is +0");
+  bool e2m5 = true, bf16 = true;
+  for (int i = 0; i < 64; ++i) {
+    const double v = half_decode(kCptc10Tab64[i]);
+    const double e = std::fabs(v);
+    bool in_grid = false;
+    for (int ee = 0; ee < 4 && !in_grid; ++ee)
+      for (int mm = 0; mm < 32 && !in_grid; ++mm) {
+        const double g = ee ? std::ldexp(1.0 + mm / 32.0, ee - 1) : mm / 32.0;
+        if (g == e) in_grid = true;
+      }
+    if (!in_grid) e2m5 = false;
+    if (static_cast<double>(bf16r(static_cast<float>(v))) != e) bf16 = false;
+  }
+  expect(e2m5, "every entry E2M5-representable");
+  expect(bf16, "every entry exact in BF16");
+}
+
+// --- 4. rotation -----------------------------------------------------------------------------------
+
+void test_rotate() {
+  Rng r;
+  const SignVec S = make_signs();
+  int pos = 0;
+  for (int c = 0; c < kHeadDim; ++c) pos += S.pos[c] ? 1 : 0;
+  expect(pos == kHeadDim / 2, "sign vector balanced (64/64)");
+  double worst_rt = 0.0, worst_nr = 0.0;
+  for (int t = 0; t < 64; ++t) {
+    float x[kHeadDim], xr[kHeadDim], xb[kHeadDim], back[kHeadDim];
+    for (int c = 0; c < kHeadDim; ++c) x[c] = static_cast<float>(r.normal() * 2.0);
+    for (int c = 0; c < kHeadDim; ++c) xb[c] = bf16r(x[c]);  // ring holds bf16
+    rotate_row(xb, xr);
+    double n0 = 0.0, n1 = 0.0, de = 0.0;
+    for (int c = 0; c < kHeadDim; ++c) {
+      n0 += double(xb[c]) * xb[c];
+      n1 += double(xr[c]) * xr[c];
+    }
+    worst_nr = std::max(worst_nr, std::fabs(std::sqrt(n1 / (n0 + 1e-12)) - 1.0));
+    unrotate_row(xr, back);
+    for (int c = 0; c < kHeadDim; ++c) de = std::max(de, double(std::fabs(back[c] - xb[c])));
+    worst_rt = std::max(worst_rt, de);
+  }
+  expect(worst_nr < 3e-3, "rotation preserves norm");
+  expect(worst_rt < 3e-2, "unrotate inverts rotate (bf16 inputs)");
+}
+
+// --- 5. tail-biting fixed point + determinism -------------------------------------------------------
+
+void test_viterbi() {
+  Rng r;
+  for (int b : {4, 3, 2}) {
+    double tail_sum = 0.0, body_sum = 0.0;
+    int tail_n = 0, body_n = 0;
+    for (int t = 0; t < 24; ++t) {
+      float z[kHeadDim];
+      for (int c = 0; c < kHeadDim; ++c) z[c] = f16r(static_cast<float>(2.0 * r.normal()));
+      std::vector<uint8_t> bits(code_bytes(b)), bits2(code_bytes(b));
+      const double fc = encode_row(z, b, bits.data());
+      const double cc = row_cost_circular(z, b, bits.data()) * kHeadDim;
+      expect(std::fabs(cc - fc) < 1e-6 * (fc + 1.0), "encode returns its circular cost");
+      encode_row(z, b, bits2.data());
+      expect(bits == bits2, "encoder deterministic");
+      // per-value errors: the last three values ride the wrap boundary - no cliff allowed
+      const std::vector<double>& C = codebook1024();
+      const int bits_n = b * kHeadDim;
+      auto werr = [&](int d) {
+        uint32_t w = 0;
+        for (int j = 0; j < kTrellisL; ++j)
+          w |= static_cast<uint32_t>((bits[((b * d + j) % bits_n) >> 3] >> ((b * d + j) & 7)) & 1u) << j;
+        const double e = z[d] - C[w];
+        return e * e;
+      };
+      for (int d = 0; d < 3; ++d) { tail_sum += werr(kHeadDim - 1 - d); ++tail_n; }
+      for (int d = 40; d < 60; ++d) { body_sum += werr(d); ++body_n; }
+    }
+    const double tr = tail_sum / tail_n, br = body_sum / body_n;
+    char msg[96];
+    std::snprintf(msg, sizeof msg, "b=%d tail/body distortion ratio %.2f < 4 (no boundary cliff)", b, tr / br);
+    expect(tr < 4.0 * br, msg);
+  }
+}
+
+// --- 6. rate-distortion bands (paper Table 1 discipline) --------------------------------------------
+
+void test_rate() {
+  Rng r;
+  double prev_be = 0.0;
+  for (int b : {2, 3, 4}) {
+    double dsum = 0.0;
+    const int rows = 192;
+    for (int t = 0; t < rows; ++t) {
+      float z[kHeadDim];
+      for (int c = 0; c < kHeadDim; ++c) z[c] = f16r(static_cast<float>(2.0 * r.normal()));
+      std::vector<uint8_t> bits(code_bytes(b));
+      encode_row(z, b, bits.data());
+      dsum += row_cost_circular(z, b, bits.data());
+    }
+    const double mse = dsum / rows;                       // source var = 4 (sigma_C)
+    const double be = -0.5 * std::log2(mse / 4.0);
+    char msg[96];
+    std::snprintf(msg, sizeof msg, "b=%d effective bits %.4f", b, be);
+    std::printf("INFO %s\n", msg);
+    expect(be > prev_be, "effective bits monotone in b");
+    prev_be = be;
+    if (b == 4) expect(be >= 3.55 && be <= 4.001, "b4 eff-bits band [3.55, 4.0] (paper 3.79)");
+    if (b == 3) expect(be >= 2.55 && be <= 3.10, "b3 eff-bits band [2.55, 3.1]");
+    if (b == 2) expect(be >= 1.55 && be <= 2.15, "b2 eff-bits band [1.55, 2.15]");
+  }
+}
+
+// --- 7. block seal/unseal on model-like rows ---------------------------------------------------------
+
+void test_block() {
+  Rng r;
+  float mu_true[kHeadDim];
+  float sig[kHeadDim];
+  for (int c = 0; c < kHeadDim; ++c) {
+    mu_true[c] = static_cast<float>(2.0 * r.normal());   // per-channel offsets survive rotation poorly
+    sig[c] = static_cast<float>(0.2 + 0.8 * std::fabs(r.normal()));
+  }
+  sig[77] *= 8.0f;  // one spike channel (keys have outliers; RHT exists for exactly this)
+
+  float rows[kBlock][kHeadDim], rows_rot[kBlock][kHeadDim];
+  const float* rp[kBlock];
+  for (int t = 0; t < kBlock; ++t) {
+    float raw[kHeadDim];
+    for (int c = 0; c < kHeadDim; ++c) raw[c] = bf16r(mu_true[c] + sig[c] * static_cast<float>(r.normal()));
+    rotate_row(raw, rows_rot[t]);
+    for (int c = 0; c < kHeadDim; ++c) rows_rot[t][c] = bf16r(rows_rot[t][c]);  // ring is rotated BF16
+    rp[t] = rows_rot[t];
+  }
+
+  SideCodes codes;
+  MeanRecord rec;
+  float muhat[kHeadDim];
+  seal_side(rp, 4, &codes, &rec, muhat);
+
+  // mean record: within its own INT4 grid, and a quantization fixed point (re-quantizing the
+  // STORED mean reproduces the record bit-exactly - the paper's idempotence requirement)
+  double mse_mu = 0.0, var_mu = 0.0;
+  for (int c = 0; c < kHeadDim; ++c) {
+    double tm = 0.0;
+    for (int t = 0; t < kBlock; ++t) tm += rows_rot[t][c];
+    tm /= kBlock;
+    mse_mu += (tm - muhat[c]) * (tm - muhat[c]);
+    var_mu += tm * tm;
+  }
+  expect(std::sqrt(mse_mu / (var_mu + 1e-12)) < 0.35, "muhat within INT4-grid fidelity");
+  MeanRecord rec_again;
+  float muhat2[kHeadDim];
+  quantize_mean(muhat, &rec_again, muhat2);
+  expect(rec_again.m == rec.m && std::memcmp(rec_again.u, rec.u, sizeof rec.u) == 0 &&
+             std::memcmp(muhat2, muhat, sizeof muhat2) == 0,
+         "mean requantization is a bit-exact fixed point");
+
+  float back[kBlock][kHeadDim];
+  unseal_side(codes, 4, rec, back);
+  double se = 0.0, sx = 0.0, worst = 0.0;
+  for (int t = 0; t < kBlock; ++t)
+    for (int c = 0; c < kHeadDim; ++c) {
+      const double d = back[t][c] - rows_rot[t][c];
+      se += d * d;
+      sx += double(rows_rot[t][c]) * rows_rot[t][c];
+      worst = std::max(worst, std::fabs(d));
+    }
+  const double rel = std::sqrt(se / (sx + 1e-12));
+  std::printf("INFO seal4 block rel-rms %.4f (max abs %.3f)\n", rel, worst);
+  expect(rel < 0.10, "seal4 block rel-rms < 10%");
+
+  // idempotence: re-seal from the same rows -> bit-identical codes, record, and scales
+  SideCodes codes2;
+  MeanRecord rec2;
+  seal_side(rp, 4, &codes2, &rec2, nullptr);
+  expect(codes2.codes == codes.codes, "re-seal bit-identical codes");
+  expect(rec2.m == rec.m && std::memcmp(rec2.u, rec.u, sizeof rec.u) == 0, "re-seal identical record");
+  expect(std::memcmp(codes2.a, codes.a, sizeof codes.a) == 0, "re-seal identical scales");
+}
+
+void test_device_mirror() {
+  int dev = -1;
+  if (cudaGetDevice(&dev) != cudaSuccess) {
+    std::printf("INFO no CUDA device: constant-memory gate skipped\n");
+    return;
+  }
+  cudaDeviceProp p{};
+  if (cudaGetDeviceProperties(&p, dev) != cudaSuccess || p.major != 12) {
+    std::printf("INFO device is sm_%d%d, not sm_120: constant-memory gate skipped\n", p.major, p.minor);
+    return;
+  }
+  upload_codebook(0);
+  double back[kTab64N];
+  expect(verify_codebook(back, 0), "codebook readback succeeds");
+  bool same = true;
+  for (int i = 0; i < kTab64N; ++i) same = same && back[i] == kCptcTab64[i];
+  expect(same, "device constant memory == host codebook");
+  SealDeviceConsts c{};
+  fill_device_consts(&c, 0);
+  expect(c.block == kBlock && c.sink == kSink && c.ring == kRing && c.tail == kTail &&
+             c.delta == kDelta && c.head_dim == kHeadDim && c.aux_bytes == kAuxBytes &&
+             c.sigma_c == kSigmaC && c.a0 == kCptcA0 && c.a1 == kCptcA1,
+         "device geometry mirror == header");
+}
+
+}  // namespace
+
+int main() {
+  test_spec();
+  test_geometry();
+  test_codebook();
+  test_rotate();
+  test_viterbi();
+  test_rate();
+  test_block();
+  test_device_mirror();
+  std::printf(ok ? "kernels_seal PASS\n" : "kernels_seal FAIL\n");
+  return ok ? 0 : 1;
+}

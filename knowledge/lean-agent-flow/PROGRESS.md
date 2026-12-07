@@ -281,6 +281,19 @@ get here".
 
 ## Last completed
 
+- 2026-12-07: `inkling` **SealKV S1 lands: the seal area exists - codebook derived from the paper
+  and property-verified, FP32/FP64 reference codec with an exact tail-biting Viterbi, host gate
+  green through the house build.** P-20261207-05 step S1 (D-20261207-09 funding). `kernels_seal`
+  PASS via ctest: codebook 127-distinct / std 2.000764 / ±6.75 / E2M5+BF16-exact / mirroring;
+  geometry invariants (block-aligned boundary, ring wrap, seal lead); encoder determinism +
+  circular==DP fixed point + tail/body distortion ratio (no boundary cliff); Gaussian effective
+  bits **3.72 @b=4** (paper 3.79; scalar INT4 = 3.15), 2.70 @b=3, 1.82 @b=2; block round-trip
+  rel-rms **4.7%** on outlier-channel fixtures; `oblinfer` links the new area, sm_120a compiles.
+  Design finding (S2-relevant): for FORWARD windows (Eq. 1) the initial state is irrelevant -
+  tail-biting is a head-anchored padded DP iterated to a fixed point, so the device encoder needs
+  no per-boundary-state enumeration. A defect class caught pre-green: a bit-step DP whose windows
+  assume L mod b == 0 silently mis-pairs values at b=4 (L=10) - seal_ref.h now states the exact
+  semantics the device must match, and the test's tail-band check would catch it regressing.
 - 2026-12-07: **G0 closed - the chunked-prefill gate was red from amplification, not a defect, and the gate is now
   distribution-based.** `d5f14fa`, D-20261207-08. `model_nemotron_h_prefill` had never run (env-gated skip);
   first execution read max |Δlogit| 0.18 against a 5e-2 bar. Decomposition instead of retuning: (1) new
