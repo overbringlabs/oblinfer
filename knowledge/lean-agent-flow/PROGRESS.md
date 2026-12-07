@@ -52,15 +52,12 @@ get here".
   machinery is correct and kept (regression probes + byte-identical guarantee), but wiring the graph into step()
   for serving is the wrong lever; the real decode win is reducing GPU-side execution (kernel fusion, hop-latency
   overlap, or the MTP verify path) — a different slice. `qwen4-on-lancer` is the trunk.
-- `qwen35moe` **chunk pipeline: campaign DONE - engine beats llama.cpp pp on BOTH topologies; PR-2b
-  is the funded next build** (agent qwen35moe-chunkpipe, P-20261207-03, R-20261207-03, D-20261207-03).
-  Rows (engine pp | llama pp @~105-112k): turbo 3,118 vs 2,881 (+8.2%), supra 6,309 vs 4,339
-  (+45.4%); tg turbo engine-plain 122.9 vs llama-spec 69.1, supra 199.9 vs 202.0 parity (engine
-  spec 214.5 wins). Phase probe both hosts: turbo wait 50 ms/block (x4 chipset slot,
-  C-20261207-01), supra 4 ms (Gen5 x8/x8) - PR-2b is a turbo-class product feature (+15% ceiling,
-  A-window 8-13%), must not regress supra (+1%). Ring fixes landed (f9b1eb8, b0a5412 owes qwen4
-  gates T-20261207-05). FAKE_DEPTH diagnostic broken both hosts (T-20261207-06).
-  NEXT: PR-2b build (staged rounds + A(k+1) overlap), gated on both hosts.
+- `qwen35moe` **chunk pipeline: PR-2b BUILDING — 2b-1 (ring depth 3 + slot rotation) landed
+  bitwise-clean; 2b-2 (the overlap) is next, capacity-gated** (agent qwen35moe-chunkpipe,
+  P-20261207-03). Campaign closed first (R-20261207-03: engine beats llama pp BOTH topologies,
+  turbo +8.2% / supra +45.4%). 2b-2 design fact: the whole ChunkActs set doubles (~+280 MB/card
+  at n=1024) — overlap ships ON only where the capacity plan shows headroom; turbo@262144 runs
+  sequential. Gates: ids bitwise, pp x3 both hosts (win turbo, no-regress supra).
 - `qwen4` **slice 5 anchor live; bug #1 (router) fixed; engine still red** (agent qwen4-slice5-engine,
   2026-12-07). Anchor engine: llama.cpp is OUT (no safetensors loader; the GGUF repos are LFS pointers
   or lossy UD-Q4_K_XL requants) - BASALT converts the RadixArk checkpoint bit-exactly for the experts
@@ -367,6 +364,17 @@ get here".
   Decode is now 20x off its memory floor (1.05 GB of weights per token over 1.79 TB/s = 0.58 ms). The remaining
   gap is launch and sync latency: ~644 launches per token and 23 host `cudaStreamSynchronize` calls to read the
   router ids. N2 (device-side dispatch + grouped expert GEMM) is the biggest lever and is not started.
+- 2026-12-07: `qwen35moe` **PR-2b-1 landed: ring depth 3 + pair-granularity slot rotation** (agent
+  qwen35moe-chunkpipe, P-20261207-03). tp_round_seq_ advances once per PAIR (both cards' posts
+  inside one host call - the slot is trivially identical across cards); per-card decode posts stay
+  slot 0; graph-capture rounds bake slot 0 (monotonic per-slot counters make baked replays and
+  rotating eager rounds mix safely). Gate: rows bitwise-identical (2.7e-07/5.3e-02/7.9e-02), first
+  cache block PASS, RC=0 on turbo. Design pass for 2b-2 found the VRAM constraint BEFORE building:
+  the intermediate ChunkActs set doubles (~+150-200 MB/card at n=1024 — NOT the whole set:
+  logits, 508 MB, is host-consumed at the block boundary and stays single-buffered), which does
+  not fit turbo's ~109 MB margin at 262144 but fits at 131k -> 2b-2 ships capacity-gated
+  (overlap ON only when headroom allows).
+
 - 2026-12-07: `qwen35moe` **topology campaign CLOSED: engine beats llama.cpp pp on BOTH classes**
   (agent qwen35moe-chunkpipe, R-20261207-03, per D-20261207-03). Rows (engine | llama seat,
   ~105-112k): turbo 3,118 | 2,881 (+8.2%), supra 6,309 | 4,339 (+45.4%); tg: turbo engine-plain

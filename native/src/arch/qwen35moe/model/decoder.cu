@@ -6556,7 +6556,8 @@ void Decoder::tp_chunk_trunk(const int* ids, int n, int pos) {
     check(cudaGetLastError(), "tp chunk embedding");
   }
   if (embed_split_) {
-    for (int d = 0; d < 2; ++d) tp_embed_round(d, ca_[d].x, n, d == 0 ? s_ : s1_);
+    const int eslot = tp_round_seq_++ % tp_ring_.slots();
+    for (int d = 0; d < 2; ++d) tp_embed_round(d, ca_[d].x, n, eslot, d == 0 ? s_ : s1_);
   }
   chunk_inject_vision();  // no-op on text chunks
 
@@ -7997,7 +7998,7 @@ void Decoder::tp_exchange_init() {
   const int chunk_payload = (tp_megatron_ ? HIDDEN : kChunkMoeWidth) * kPrefillRows;
   const int cols = tp_megatron_ ? std::max(HIDDEN * kernels::BATCH_MAX, chunk_payload)
                                 : std::max(kTpRingCols * kernels::BATCH_MAX, chunk_payload);
-  if (!tp_ring_.init(dev0_, dev1_, cols, 1, &why)) {
+  if (!tp_ring_.init(dev0_, dev1_, cols, 3, &why)) {
     throw std::runtime_error("tp exchange ring (" + std::to_string(cols) + " floats): " + why);
   }
   // QWEN35MOE_TP_SPIN=1 (PR-2b PR-0): the round-phase histogram, armed on both cards' rings.
@@ -8189,9 +8190,10 @@ void Decoder::tp_broadcast(int bucket) {
   shape.count[0] = n;
   shape.begin[1] = 0;
   shape.count[1] = 0;
+  const int slot = tp_round_seq_++ % tp_ring_.slots();
   for (int d = 0; d < 2; ++d) {
     check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "broadcast device");
-    check(tp_ring_.post_gather(d, 0, tp_stage_[d][bucket], shape, tp_stage_[d][bucket], d == 0 ? s_ : s1_),
+    check(tp_ring_.post_gather(d, slot, tp_stage_[d][bucket], shape, tp_stage_[d][bucket], d == 0 ? s_ : s1_),
           "broadcast gather");
   }
   check(cudaSetDevice(dev0_), "broadcast device");
@@ -8615,9 +8617,10 @@ void Decoder::tp_expert_gather(int rows, int groups, int stride, int group, cons
   }
   shape.sum_begin = sum_begin;
   shape.sum_count = sum_count;
+  const int slot = tp_round_seq_++ % tp_ring_.slots();
   for (int d = 0; d < 2; ++d) {
     check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "tp expert gather device");
-    check(tp_ring_.post_gather_sum_rows(d, 0, payload[d], shape, out[d], d == 0 ? s_ : s1_), "tp expert gather");
+    check(tp_ring_.post_gather_sum_rows(d, slot, payload[d], shape, out[d], d == 0 ? s_ : s1_), "tp expert gather");
   }
   check(cudaSetDevice(dev0_), "tp expert gather device");
   ++tp_collectives_;
@@ -8826,7 +8829,7 @@ void Decoder::tp_moe(int l) {
 // the whole row: x + 0.0f == x, bitwise. Slot 0 is the same slot the layer rounds use; a round is sequential,
 // so the reuse is safe (and the captured graph pairs the two cards' calls by order). A round moves at most
 // `cols()` floats, so a multi-row chunk goes in `cols() / HIDDEN`-row blocks.
-void Decoder::tp_embed_round(int d, float* x, int rows, cudaStream_t st) {
+void Decoder::tp_embed_round(int d, float* x, int rows, int slot, cudaStream_t st) {
   if (!embed_split_ || tp_nocoll_) return;
   // post_sum refuses to run unless this card's device is current (collective.cu check_target).
   check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "tp embed device");
@@ -8834,7 +8837,9 @@ void Decoder::tp_embed_round(int d, float* x, int rows, cudaStream_t st) {
   for (int r = 0; r < rows; r += per) {
     const int n = std::min(per, rows - r);
     float* block = x + std::size_t(r) * HIDDEN;
-    check(tp_ring_.post_sum(d, 0, block, block, n * HIDDEN, st), "tp embed round");
+    check(tp_ring_.post_sum(d, slot, block, block, n * HIDDEN, st), "tp embed round");
+    ++slot;
+    if (slot == tp_ring_.slots()) slot = 0;  // a multi-block embed round stays paired across cards
   }
   // Card 0 keeps row 0 for the drafter, which runs on that card and cannot look the id up in a half table.
   if (d == 0 && embed_row_) {
@@ -8866,7 +8871,8 @@ void Decoder::tp_body(int token, int pos) {
     }
   }
   if (embed_split_) {
-    for (int d = 0; d < 2; ++d) tp_embed_round(d, acts_[d].x, 1, d == 0 ? s_ : s1_);
+    const int eslot = tp_round_seq_++ % tp_ring_.slots();
+    for (int d = 0; d < 2; ++d) tp_embed_round(d, acts_[d].x, 1, eslot, d == 0 ? s_ : s1_);
   }
   if (dump) save("/tmp/qwen_tp_embed.bin", x_, HIDDEN);
   const bool skip_attn = std::getenv("QWEN35MOE_SKIP_ATTN") != nullptr;
@@ -8970,7 +8976,7 @@ void Decoder::meg_enqueue_card(int d, int pos, cudaStream_t st, DecodeGraphCaptu
     check(kernels::embedding_row_vocab_dev(tp_embed_[d], meg_token_dev_[d], a.x, HIDDEN, embed_lo_[d],
                                           embed_hi_[d], st),
           "meg graph embed (vocab)");
-    tp_embed_round(d, a.x, 1, st);
+    tp_embed_round(d, a.x, 1, 0, st);  // capture path: slot 0 baked identically in both cards' graphs
   } else {
     check(embedding_row_dev(tp_embed_[d], meg_token_dev_[d], a.x, HIDDEN, st), "meg graph embed");
   }
@@ -9671,12 +9677,13 @@ void Decoder::tp_batch_round(float* const block[2], int floats, int bucket) {
                              std::to_string(tp_ring_.cols()));
   }
   ExchangeRing::set_spin_bucket(bucket);  // only read when the QWEN35MOE_TP_SPIN probe is armed
+  const int slot = tp_round_seq_++ % tp_ring_.slots();
   const bool bf16 = tp_megatron_ && tp_bf16_wire_ && floats >= 32 * HIDDEN;
   for (int d = 0; d < 2; ++d) {
     check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "tp batch round device");
     const cudaStream_t st = d == 0 ? s_ : s1_;
-    check(bf16 ? tp_ring_.post_sum_bf16(d, 0, block[d], block[d], floats, st)
-               : tp_ring_.post_sum(d, 0, block[d], block[d], floats, st),
+    check(bf16 ? tp_ring_.post_sum_bf16(d, slot, block[d], block[d], floats, st)
+               : tp_ring_.post_sum(d, slot, block[d], block[d], floats, st),
           "tp batch sum");
   }
   check(cudaSetDevice(dev0_), "tp batch round device");
@@ -9695,9 +9702,10 @@ void Decoder::tp_batch_broadcast(float* const block[2], int floats) {
   shape.count[0] = floats;
   shape.begin[1] = 0;
   shape.count[1] = 0;
+  const int slot = tp_round_seq_++ % tp_ring_.slots();
   for (int d = 0; d < 2; ++d) {
     check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "tp batch broadcast device");
-    check(tp_ring_.post_gather(d, 0, block[d], shape, block[d], d == 0 ? s_ : s1_), "tp batch broadcast");
+    check(tp_ring_.post_gather(d, slot, block[d], shape, block[d], d == 0 ? s_ : s1_), "tp batch broadcast");
   }
   check(cudaSetDevice(dev0_), "tp batch broadcast device");
   ++tp_collectives_;
@@ -10168,7 +10176,8 @@ void Decoder::tp_batch_trunk(const int* ids, int n, int pos) {
     }
   }
   if (embed_split_) {
-    for (int d = 0; d < 2; ++d) tp_embed_round(d, tb_[d].x, n, d == 0 ? s_ : s1_);
+    const int eslot = tp_round_seq_++ % tp_ring_.slots();
+    for (int d = 0; d < 2; ++d) tp_embed_round(d, tb_[d].x, n, eslot, d == 0 ? s_ : s1_);
   }
   const bool skip_attn = std::getenv("QWEN35MOE_SKIP_ATTN") != nullptr;
   const bool skip_moe = std::getenv("QWEN35MOE_SKIP_MOE") != nullptr;
@@ -10513,7 +10522,8 @@ void Decoder::meg_batch_trunk(const int* ids, int n, int pos) {
     }
   }
   if (embed_split_) {
-    for (int d = 0; d < 2; ++d) tp_embed_round(d, tb_[d].x, n, d == 0 ? s_ : s1_);
+    const int eslot = tp_round_seq_++ % tp_ring_.slots();
+    for (int d = 0; d < 2; ++d) tp_embed_round(d, tb_[d].x, n, eslot, d == 0 ? s_ : s1_);
   }
   const bool skip_attn = std::getenv("QWEN35MOE_SKIP_ATTN") != nullptr;
   const bool skip_moe = std::getenv("QWEN35MOE_SKIP_MOE") != nullptr;
@@ -10590,7 +10600,7 @@ void Decoder::meg_batch_enqueue_card(int d, int n, int pos, cudaStream_t st, Dec
   if (embed_split_) {
     check(kernels::embedding_rows_vocab(tp_embed_[d], a.dev_ids, a.x, n, HIDDEN, embed_lo_[d], embed_hi_[d], st),
           "meg bgraph emb (vocab)");
-    tp_embed_round(d, a.x, n, st);
+    tp_embed_round(d, a.x, n, 0, st);  // capture path: slot 0 baked identically in both cards' graphs
   } else {
     check(kernels::embedding_rows(tp_embed_[d], a.dev_ids, a.x, n, HIDDEN, st), "meg bgraph emb");
   }

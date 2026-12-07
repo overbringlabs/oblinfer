@@ -181,13 +181,34 @@ H2D memcpyAsync -> staged add). Then:
 
 ## PRs
 
-- **PR-2a (S, enabling, zero behavior change):** staged bf16 rounds — pack/unpack kernels +
-  memcpyAsync halves, mirroring the f32 staged path (collective.cu:717-746). Bitwise identical by
-  construction (same bf16 rounding at the same point, same add order). Gate: ids bitwise vs the
-  poked arm + parity + one pp row (expect NEUTRAL alone — this buys the copy engine, nothing else).
-- **PR-2b (L, the schedule):** split tp_chunk_trunk's per-layer loop at the A/B boundary; issue
-  A(k+1) between k's round-C post and consume; ring depth 3. Gate: ids bitwise (the schedule moves
-  no arithmetic), pp x3 both hosts, capacity boot at 262144.
+- **PR-2a (S, LANDED default-OFF, see verdict above):** staged bf16 rounds — pack/unpack kernels +
+  memcpyAsync halves. Bitwise-clean; measured -2%/-4% standalone; kept compiled as 2b's
+  copy-engine prerequisite and the A/B column.
+- **PR-2b-1 (S, LANDED this commit): ring depth 3 + pair-granularity slot rotation.** Chunk-side
+  rounds (tp_batch_round, tp_embed_round, tp_expert_gather, tp_broadcast, tp_batch_broadcast) take
+  `slot = tp_round_seq_++ % slots` once per PAIR (both cards' posts inside one host call - the slot
+  is trivially identical across cards). Per-card decode posts (tp_mm/tp_sum_round/tp_gather_rows)
+  stay slot 0 (stream-sequential). Graph-capture rounds bake slot 0 (both cards capture the same
+  literal sequence; replay pairs by order; monotonic per-slot counters make mixing baked-slot
+  replays and rotating eager rounds safe). Gate: rows bitwise-identical, cache block PASS, RC=0.
+- **PR-2b-2 (L, next): the overlap.** Chunk scratch must double-buffer (block k+1's A writes x/h/
+  qkv/z while block k still reads them in its residual chain): a second ChunkActs set per card
+  (~64 MB at n=1024 - inside the 512 MiB workspace reserve, verify accounting). A second stream
+  pair per card (s2_/s3_) runs block k+1 while s_/s1_ drain block k; the host ping-pongs blocks
+  across the pair; B(k+1) waits one event on k's layer-39 y round (all state carries - gdn_state,
+  conv_hist, KV - are written by then; k+1's chain never reads k's x). A(k+1) = embed+round+norm+
+  layer-0 in_proj+its rounds, issued with NO dependency on k. Gain model (measured): round kernels
+  occupy 8 SMs of 45 spinning/wiring per card; A's GEMMs fill the rest - hide min(A, round-time)
+  ~= 25-40 ms/block turbo, ~0 supra (no idle SMs there; must measure no-regress).
+  VRAM CONSTRAINT FOUND AT DESIGN TIME (2b-1 pass, corrected same turn): the double-buffer is not
+  6 buffers - k's tail layers keep writing gout/y/moe/attn in the SAME set while k+1's A runs, so
+  the intermediate ChunkActs set doubles - BUT logits (n*VOCAB*4 = 508 MB at n=1024) does NOT:
+  the final logits are host-consumed at the block boundary, so the pipeline syncs before reuse.
+  Net: ~150-200 MB/card extra (sum of the mid buffers at n=1024, 32-bit floats). Turbo's margin
+  at 262144 (~109 MB) does NOT cover it; at 131072 the KV frees ~700 MB/card and it does. Design:
+  capacity-gated (PLAN_ACCOUNT knows headroom) - overlap ON when headroom > ~200 MB/card, OFF
+  otherwise; serve at 250k sequential, shorter ctx pipelined. Exact byte count: sum the alloc()
+  lines at :3242-3266 once, then pin it in the plan-account.
 - **PR-2c (S, only if 2b lands):** extend the window to the shared-expert GEMMs (also input-free
   w.r.t. the carry).
 

@@ -408,7 +408,7 @@ class Decoder {
   void tp_full_layer(int l, int pos);
   void tp_moe(int l);
   // One exchange round that turns the vocab-split lookup's zero-filled rows into the whole row on both spans.
-  void tp_embed_round(int d, float* x, int rows, cudaStream_t st);
+  void tp_embed_round(int d, float* x, int rows, int slot, cudaStream_t st);
   void tp_step_batch(const int* ids, int n, int pos, int* next_tokens);
   // QWEN35MOE_TP_COLLTEST=N: prices one round at every payload width the call sites use, N rounds each.
   // Measurement only.
@@ -1086,6 +1086,11 @@ class Decoder {
   // where every dense plane still sums. The expert passes and their round branch on this, not on `tp_output_`.
   bool tp_experts_output_ = false;
   bool tp_megatron_ = false;
+  // PR-2b-1: pair-granularity rounds take slots from this counter (both cards' posts happen inside one host
+  // call, so the slot is trivially identical across cards). Per-card-granularity decode posts (tp_mm,
+  // tp_sum_round, tp_gather_rows) stay on slot 0: they are stream-sequential and pairing them through a
+  // shared counter would need the d==0-first assumption to hold forever.
+  int tp_round_seq_ = 0;
   float* argmax_val_dev_ = nullptr;
   void megatron_ensure_experts();
   bool tp_bf16_wire_ = true;  // QWEN35MOE_TP_BF16_WIRE=0 keeps fp32 wire on prefill chunks
