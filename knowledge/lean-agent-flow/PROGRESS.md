@@ -306,6 +306,18 @@ get here".
 
 ## Last completed
 
+- 2026-12-07: **B0 correction - EP is +10 %/+26 % over the shipping span split, not a regression.** B0's first
+  read (in `7009a1f`) compared EP + 251 us of rounds against EP's *own* round-free 0.81 ms floor and cancelled
+  B7. The baseline is what ships: span bills the weight stream at one card's bandwidth, 1.17 ms supra /
+  2.78 ms turbo. EP = 1.06 ms (943 tok/s) / 2.09 ms (478), so EP stays the depth lever on both hosts and TP
+  stays prefill-only (104 x 10.9 us > the whole 0.81 ms floor). The number to carry into review is the
+  round's own threshold, (span - EP floor)/23 = **15.6 us supra / 50 us turbo**; measured 10.9 / 20.7 us.
+  B7's first step is a zero-copy ring round on the target host - the staged arm clears the threshold, the
+  in-tree serialized hop (27.1 us) does not. New L-20261207-05.
+- 2026-12-07: **T0a first row: llama.cpp holds 146.9 tok/s decode at 258048**, not the ~48 the plan assumed
+  (48 was the 524288 row). Prefill 6139 tok/s, TTFT 42.0 s, peak 21.5 GB, prompt 258016. The "2x llama"
+  bar at this depth is therefore **>= 294 tok/s**, and our own split-K row at 32768 is 67.6 - the gap is
+  real and it is B3 (MMA attention) + B7 (EP), not kernel polish.
 - 2026-12-07: `inkling` **SealKV S1 lands: the seal area exists - codebook derived from the paper
   and property-verified, FP32/FP64 reference codec with an exact tail-biting Viterbi, host gate
   green through the house build.** P-20261207-05 step S1 (D-20261207-09 funding). `kernels_seal`

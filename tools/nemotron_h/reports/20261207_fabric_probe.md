@@ -35,10 +35,13 @@ CSV (p50/p99 µs, GB/s of the payload per round):
 
 1. **The 32 KB round misses the plan's 10 µs gate on both hosts**: 10.9 µs supra idle (9.8 under a
    busy neighbour), 20.7 µs turbo. The gate was set before anyone priced this link; it is not met.
-2. **Even at the measured 10.9 µs, EP does not fit.** Expert-parallel MoE is 23 exchanges per token
-   on the critical path: 23 x 10.9 = **251 µs**, i.e. **+31 %** on supra's 0.81 ms depth floor and
-   +16 % on turbo's 1.61 ms. The floor is what the topology is for, so a lever that raises it cannot
-   be the lever.
+2. **Against the design it has to beat — the shipping span split — EP still wins, by less.** The
+   first draft of this report compared EP+rounds to the *round-free* 0.81 ms floor and read the round
+   as a regression. Wrong baseline: span bills the whole weight stream at one card's bandwidth,
+   1.17 ms on supra (854 tok/s) and 2.78 ms on turbo (360 tok/s: 2.34 weight + 0.44 KV). Adding the
+   rounds, EP is **1.06 ms (943 tok/s) on supra** and **2.09 ms (478) on turbo** — still +10 % and
+   +26 %. The round's own threshold is (span − EP floor)/23 = **15.6 µs supra / 50 µs turbo**;
+   measured 10.9 / 20.7 µs, i.e. 30 % / 59 % of it.
 3. **Round cost is flat against a busy neighbour** (9.8 vs 10.9 µs, p99 15.9 vs 14.0). The copy
    engine is not the SM budget, so a loaded card does not make the exchange more expensive — useful
    for prefill pipelining, irrelevant for the decode decision.
@@ -50,10 +53,12 @@ CSV (p50/p99 µs, GB/s of the payload per round):
 
 ## Ruling applied
 
-EP stays **off the decode critical path** on both hosts; the span split (`placement.cpp: one cut`)
-stays the serving profile. EP remains available as a *prefill-only* placement where the per-token
-budget is milliseconds, and TP remains prefill-only. Any future EP-on-decode proposal must first
-price a ring round on the target host and show 23 rounds leaving the floor intact.
+EP is the depth lever on **both** hosts and stays on the decode roadmap (B7), whose first step is a
+zero-copy ring round measurement on the target host: the staged arm priced here clears the threshold
+on both, and the in-tree serialized hop (27.1 µs) would not. TP stays prefill-only — 104 rounds ×
+10.9 µs is 1.13 ms on supra, more than the entire 0.81 ms floor. Span split remains the serving
+profile until B7 lands, because both cards are 16 GB and the split is mandatory either way; EP is a
+placement over that split, not a replacement for it.
 
 Reproduce:
 

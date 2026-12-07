@@ -99,18 +99,26 @@ Budget check against the two floors:
 | floor to beat | — | 0.81 ms | 1.61 ms |
 
 Ruling (B0 has now measured it, `tools/nemotron_h/reports/20261207_fabric_probe.md`):
-1. **EP does not fit the decode path on either host.** The 32 KB staged round prices at 10.9 us on
-   supra (p99 14.0) and 20.7 us on turbo (p99 33.2); 23 MoE exchanges per token therefore cost
-   +251 us against a 0.81 ms supra floor (+31%) and +466 us against turbo's 1.61 ms (+29%). The
-   10 us gate is missed on both. **Span split stays the serving profile.**
-2. **EP and TP stay available as prefill-only placements**, where the per-token budget is
-   milliseconds and the exchange can pipeline behind chunks. Re-opening EP for decode requires
-   pricing a zero-copy ring round on the same host (the ring measured 5.4 us at 8 KB on lancer,
-   ~2-3x under this staged arm) and showing 23 rounds leave the floor intact.
+
+1. **The baseline is the shipping span split, not the idealized floor.** B0's first draft compared
+   EP+rounds against the 0.81 ms round-free floor and read the round as a regression; the design it
+   has to beat is span at **1.17 ms** (supra) and **2.78 ms** (turbo: 2.34 weight + 0.44 KV, one card
+   streaming). Against that baseline:
+   - supra: EP = 0.81 + 23 x 10.9 us = **1.06 ms** (943 tok/s) vs span 1.17 ms (854) -> **EP +10 %**.
+   - turbo: EP = 1.61 + 23 x 20.7 us = **2.09 ms** (478) vs span 2.78 ms (360) -> **EP +26 %**.
+2. **The round only has to clear its own threshold**, which is (span - EP floor) / 23: **15.6 us** on
+   supra and **50 us** on turbo. Measured staged rounds are 10.9 / 20.7 us, i.e. 30 % / 59 % of the
+   threshold. What would flip it is the in-tree serialized hop (27.1 us), which is why B7 must use the
+   ring, not the staged arm: a zero-copy ring round priced 5.4 us at 8 KB on lancer and has not been
+   run on these two hosts - that is B7's first step.
+3. **EP is the depth lever on both hosts; TP stays prefill-only** (104 rounds x 10.9 us = 1.13 ms on
+   supra is over the whole 0.81 ms floor, and 2.15 ms on turbo).
+4. **Both cards are 16 GB, so span split is mandatory either way** - EP is a placement over the same
+   split, not a replacement for it.
 3. Topology is chosen by a probe of the actual link (`pcie.link.width` + a staged 32 KB round), never
    by hostname, and every arm is a **placement flag over one kernel set** (C2), never a second copy
    of the kernels.
-4. No design may put more than ~24 serialized rounds on the decode critical path.
+5. No design may put more than ~24 serialized rounds on the decode critical path.
 
 ## 2. Bars
 
@@ -119,7 +127,7 @@ Both hosts run the same ratio targets, and each row is compared to llama.cpp **o
 
 | row | supra target | turbo target | what must be true | ceiling check |
 |---|---|---|---|---|
-| tg spec0 @258048 | >= 2.0x llama-supra (~48), >= 6x today (~2) | >= 2.0x llama-turbo (T0b) | split-K decode (B1) + EP or grouped GEMV (C2/B7) | supra 1230, turbo 620 tok/s |
+| tg spec0 @258048 | >= 2.0x llama-supra (**146.9 measured by T0a**, not the assumed 48) | >= 2.0x llama-turbo (T0b) | split-K decode (B1) + EP or grouped GEMV (C2/B7) | supra 1230, turbo 620 tok/s |
 | tg spec1 @258048 | >= 2.0x llama-supra, and >= 1.3x our spec0 | same, vs turbo | batched verify (C4), which needs C2 | as above |
 | pp @258048 | >= 1.5x llama-supra (~1900) | >= 1.5x llama-turbo (T0b) | MMA attention (B3) + batched projections (C1/C2) + both cards busy (B6 or B7-TP) | 3-8k tok/s [D] |
 | no regression | 1024 pp and tg both up | same | C3 + B4 | — |
@@ -268,7 +276,7 @@ Status table — rewrite the row when a task's state changes; the body below car
 | G0 | **CLOSED** `d5f14fa` | not a defect: kernel seed 1.6e-6, x10/attention-layer amplification; gate is now relrms+top-8+argmax |
 | B1 | **LANDED** `a9455ff` | 1024 82.2->96.3, 8192 39.2->88.0, 32768 14.0->67.6 tok/s; split==fused <= 3.6e-7 |
 | B2, B3, B6 | open | G0 closed, so B3 may use the chunked==step gate |
-| B7 | **CLOSED by B0** | 23 rounds x 10.9 us = +31% on the floor; EP is prefill-only |
+| B7 | **OPEN, re-priced by B0** | EP = 1.06 ms vs span 1.17 ms on supra (+10 %); first step is a ring round measurement, not the staged arm |
 | C1, C2, C3, B4, B5, C4 | open | — |
 
 Each task ends in a commit with its gate output in the message. Times are agent-hours on supra with
@@ -685,7 +693,7 @@ task in the plan.**
 | 2 | B2, B3, B6 | depth pp on two cards -> far past | the pp bar |
 | 3 | C1, C2, C3 | shallow pp/tg, MoE 62% -> digestible | C4, B4, B7 |
 | 4 | B4, B5, C4 | launch gap gone, spec flips positive | the spec bar |
-| 5 | ~~B7~~ | **cancelled by B0**: 23 x 10.9 us = +251 us on a 0.81 ms floor | nothing; EP stays prefill-only |
+| 5 | B7 | EP beats the shipping span split by 10 % (supra) / 26 % (turbo) once the round is 10.9 / 20.7 us; ring first | the supra-only edge over llama, kept alive by B0 |
 
 Waves 0-2 are the answer to "far surpass llama at depth", on both hosts. Waves 3-4 stop the shallow
 regression and flip spec positive. Wave 5 is the only item that beats llama's topology rather than
