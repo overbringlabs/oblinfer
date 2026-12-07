@@ -84,4 +84,12 @@ cudaError_t nvfp4_gemv_argmax(const Nvfp4ArgmaxArgs& args, cudaStream_t stream);
 float fp8_e4m3_to_float(std::uint8_t code);
 float e2m1_to_float(std::uint8_t code);
 
+// BF16 [rows, cols] -> FP8 e4m3 codes [rows, cols] + per-row scales [rows] (BF16), scale = amax_row / 448
+// (1.0 for an all-zero row). Pair with fp8_gemv's row_scales: fp8_gemv(quantize_bf16_to_fp8_rows(W)) @ x
+// approximates W @ x at e4m3's ~2-3 decimal digits - the dense-FP8 quality rung that halves the weight read
+// on the memory-bound decode GEMVs. Round-to-nearest-saturate on encode; the row scale is stored BF16 to match
+// Fp8GemvArgs::row_scales.
+cudaError_t quantize_bf16_to_fp8_rows(const __nv_bfloat16* w, std::uint8_t* codes, __nv_bfloat16* row_scales,
+                                      int rows, int cols, cudaStream_t stream);
+
 }  // namespace oblinfer::kernels::quant

@@ -1,6 +1,7 @@
 #include "kernels/quant/gemv.h"
 
 #include <cuda_fp16.h>
+#include <cuda_fp8.h>
 
 #include <climits>
 #include <cmath>
@@ -278,6 +279,38 @@ void fp8_gemv_cpu(const Fp8GemvArgs& args) {
     const double s = args.row_scales ? double(__bfloat162float(args.row_scales[r])) : double(args.scale);
     args.y[r] = float(acc * s);
   }
+}
+
+namespace {
+// One warp per weight row: reduce the row's amax, fold it into the per-row scale, and encode each element to
+// e4m3 by the reciprocal of the STORED (BF16) scale so the encoder and fp8_gemv's decoder use the same factor.
+__global__ void quantize_bf16_to_fp8_rows_kernel(const __nv_bfloat16* w, std::uint8_t* codes,
+                                                 __nv_bfloat16* row_scales, int rows, int cols) {
+  const int row = blockIdx.x * kRowsPerBlock + (threadIdx.x >> 5);
+  if (row >= rows) return;
+  const int lane = threadIdx.x & 31;
+  const __nv_bfloat16* wrow = w + std::size_t(row) * cols;
+  float amax = 0.f;
+  for (int c = lane; c < cols; c += 32) amax = fmaxf(amax, fabsf(__bfloat162float(wrow[c])));
+  for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+  const float scale = amax > 0.f ? amax / 448.f : 1.f;
+  const __nv_bfloat16 sb = __float2bfloat16(scale);
+  if (lane == 0) row_scales[row] = sb;
+  const float inv = 1.f / __bfloat162float(sb);
+  std::uint8_t* crow = codes + std::size_t(row) * cols;
+  for (int c = lane; c < cols; c += 32) {
+    const float v = __bfloat162float(wrow[c]) * inv;
+    crow[c] = std::uint8_t(__nv_cvt_float_to_fp8(v, __NV_SATFINITE, __NV_E4M3));
+  }
+}
+}  // namespace
+
+cudaError_t quantize_bf16_to_fp8_rows(const __nv_bfloat16* w, std::uint8_t* codes, __nv_bfloat16* row_scales,
+                                      int rows, int cols, cudaStream_t stream) {
+  if (!w || !codes || !row_scales || rows <= 0 || cols <= 0) return cudaErrorInvalidValue;
+  quantize_bf16_to_fp8_rows_kernel<<<(rows + kRowsPerBlock - 1) / kRowsPerBlock, kThreads, 0, stream>>>(
+      w, codes, row_scales, rows, cols);
+  return cudaGetLastError();
 }
 
 cudaError_t nvfp4_gemv(const Nvfp4GemvArgs& args, cudaStream_t stream) {

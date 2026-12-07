@@ -6,20 +6,20 @@ A claim older than ~15 minutes with no matching fresh write is stale — delete 
 This file is a whiteboard, not a ledger.
 
 ```
-## agent: qwen4-mtp   since: 2026-12-07T~now (PR-5d MTP batched verify - BLOCKED on drafter gate)
-writing: knowledge/lean-agent-flow/{IN_FLIGHT,PROGRESS}.md + plans/20261207_qwen4-slice5-engine.md (gate finding)
-landed:  increment 1 - dense::gemv_bf16_batch (bit-identical to N single gemvs; lm_head 2.0x/4.0x/6.0x at
-         N=2/4/8) committed 28f7e47. Decode-graph machinery committed 94e527c (byte-correct, ~5% only).
-gate:    model_qwen4_spec_depth FAILED - teacher-forced 10/16 (floor 12), self-fed depth 1/16, residual cosine
-         0.54. MTP block forward subtly wrong (matches 5 then drifts = per-row error in the drafter's own QSA
-         cache). NOT a regression (mtp.cu untouched today); confirms the plan's "gate RED by design."
-next:    AWAITING ISAAC: the batched target forward is blocked on fixing the drafter block forward first
-         (stage-by-stage vs basalt mtp/forward.cpp / vLLM qwen4_exp/mtp.py - fc_input norms, GR, QSA cache row,
-         packed-BF16 MoE, head). That is a distinct deep debug task; do NOT build batched verify on a red drafter.
-         Alternatives if the drafter is deprioritized: kernel fusion of the 61.7% GEMV + 18.4% gr_proj.
+## agent: qwen4-mtp   since: 2026-12-07T~now (PR-5e FP8 dense - increment 1: quantizer + quality proof)
+writing: native/src/kernels/quant/gemv.{h,cu} (quantize_bf16_to_fp8_rows - NEW, additive),
+         native/tests/kernels/test_quant_gemv.cpp (FP8-vs-BF16 error/KL profile at lm_head scale),
+         knowledge/lean-agent-flow/{IN_FLIGHT,PROGRESS}.md + plans/20261207_qwen4-slice5-engine.md
+next:    increment 1: shared BF16->FP8-e4m3 per-row quantizer + a kernel test measuring the FP8 error profile
+         (rel error, logit KL, top-1) at lm_head shape - answers "does FP8 preserve the head?" before wiring.
+         increment 2: wire dense_gemv (fp8_gemv) into the ~20 qwen4 dense sites behind QWEN4_DENSE_FP8, then the
+         full-model PPL/KL/top1/top5 gate (port model_qwen38_prefill_quality to qwen4). Default stays BF16
+         (byte-identical tests green); FP8 is opt-in + quality-gated.
+why:     profile - gemv_bf16 is 61.7% of decode GPU time, memory-bound; FP8 halves the weight read (~30% win).
+         MTP-verify (the other lever) is blocked on the red drafter gate (f86f6db). ISAAK chose FP8 dense.
 gpu-window: turbo per-run; honor /tmp/turbo-gpu.lock; never touch foreign llama-swap seats.
-aware:   turbo ob-q4 had a stray untracked model/CMakeLists.txt double-defining qwen4_mtp (broke `cmake .`);
-         nothing referenced it (flat arch/qwen4/CMakeLists.txt is authoritative) -> moved to .stray-bak.
+aware:   quant::fp8_gemv already exists (per-tensor scale or BF16 row_scales). inkling has dense_fp8 machinery
+         to mirror. 28f7e47 batched GEMV + 94e527c decode-graph are committed. I am the active decoder.cu editor.
 ```
 
 ```

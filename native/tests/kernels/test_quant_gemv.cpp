@@ -193,6 +193,80 @@ bool nvfp4_case(bool cuda) {
   return close("cuda nvfp4 gemv", got, ref, 1e-3);
 }
 
+// FP8 dense quality at the lm_head shape: quantize a BF16 weight to e4m3 per-row, run fp8_gemv, compare to the
+// BF16 golden (the exact dot over the stored BF16). Reports the relative RMS error, the max relative error, the
+// softmax KL, and top-1/top-5 agreement. On synthetic Gaussian weights the logits are near-uniform so top-1 is
+// a luck floor and KL is small by construction; the meaningful bar here is the arithmetic error (relrms), which
+// e4m3 should hold to ~1-2% per row-scaled dot. The real argmax-quality gate is the full model (increment 2).
+bool fp8_quality_case(bool cuda) {
+  if (!cuda) { std::printf("skip fp8_quality_case: needs sm_120\n"); return true; }
+  Rng rng(21);
+  const int rows = 32768, cols = 2048;
+  std::vector<__nv_bfloat16> w(std::size_t(rows) * cols);
+  for (auto& v : w) v = __float2bfloat16(float(rng.normal()));
+  std::vector<float> x(cols);
+  for (auto& v : x) v = float(rng.normal());
+  std::vector<float> y_ref(rows);
+  for (int r = 0; r < rows; ++r) {
+    double acc = 0.0;
+    const __nv_bfloat16* wr = w.data() + std::size_t(r) * cols;
+    for (int c = 0; c < cols; ++c) acc += double(__bfloat162float(wr[c])) * double(x[c]);
+    y_ref[r] = float(acc);
+  }
+  DeviceArray<__nv_bfloat16> dw(w);
+  DeviceArray<float> dx(x);
+  DeviceArray<std::uint8_t> codes(std::size_t(rows) * cols);
+  DeviceArray<__nv_bfloat16> scales(rows);
+  DeviceArray<float> dy(rows);
+  if (quant::quantize_bf16_to_fp8_rows(dw.get(), codes.get(), scales.get(), rows, cols, nullptr) != cudaSuccess) {
+    std::printf("FAIL quantize launch\n");
+    return false;
+  }
+  quant::Fp8GemvArgs a;
+  a.w = codes.get();
+  a.row_scales = scales.get();
+  a.x = dx.get();
+  a.y = dy.get();
+  a.rows = rows;
+  a.cols = cols;
+  if (quant::fp8_gemv(a, nullptr) != cudaSuccess) { std::printf("FAIL fp8 gemv launch\n"); return false; }
+  OBLINFER_TEST_CUDA(cudaStreamSynchronize(nullptr));
+  const std::vector<float> y_fp8 = dy.download();
+
+  double maxrel = 0.0, sumsq_err = 0.0, sumsq_ref = 0.0;
+  for (int r = 0; r < rows; ++r) {
+    const double e = double(y_fp8[r]) - y_ref[r];
+    sumsq_err += e * e;
+    sumsq_ref += double(y_ref[r]) * y_ref[r];
+    if (std::fabs(y_ref[r]) > 1e-3) maxrel = std::max(maxrel, std::fabs(e) / std::fabs(double(y_ref[r])));
+  }
+  const double relrms = std::sqrt(sumsq_err / sumsq_ref);
+  auto softmax = [](const std::vector<float>& v) {
+    std::vector<float> p(v.size());
+    double m = -1e30;
+    for (float z : v) m = std::max(m, double(z));
+    double s = 0;
+    for (size_t i = 0; i < v.size(); ++i) { p[i] = float(std::exp(double(v[i]) - m)); s += p[i]; }
+    for (auto& z : p) z = float(z / s);
+    return p;
+  };
+  const std::vector<float> pr = softmax(y_ref), pf = softmax(y_fp8);
+  double kl = 0.0;
+  for (int r = 0; r < rows; ++r)
+    if (pr[r] > 1e-12) kl += double(pr[r]) * std::log(double(pr[r]) / std::max(double(pf[r]), 1e-30));
+  auto argmax = [](const std::vector<float>& v) {
+    int b = 0;
+    for (int i = 1; i < int(v.size()); ++i) if (v[i] > v[b]) b = i;
+    return b;
+  };
+  const bool top1 = argmax(y_ref) == argmax(y_fp8);
+  std::printf("fp8 dense quality (lm_head-like %dx%d): relrms=%.3e maxrel=%.3e KL(ref||fp8)=%.3e top1=%s\n", rows,
+              cols, relrms, maxrel, kl, top1 ? "match" : "differ(synthetic floor)");
+  const bool ok = relrms < 0.05 && kl < 0.05;
+  std::printf("%s fp8 dense quality bar (relrms<0.05, KL<0.05)\n", ok ? "PASS" : "FAIL");
+  return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -202,6 +276,7 @@ int main() {
   ok &= fp8_case(cuda);
   ok &= fp8_row_scales_case(cuda);
   ok &= nvfp4_case(cuda);
+  ok &= fp8_quality_case(cuda);
   if (ok) std::printf("ALL PASS\n");
   return ok ? 0 : 1;
 }
