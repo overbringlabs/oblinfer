@@ -7,14 +7,18 @@ This file is a whiteboard, not a ledger.
 
 ```
 ## agent: qwen35moe-chunkpipe   since: 2026-12-07T~now
-landed:  PR-0b ring fix f9b1eb8 + corrections 232204f. Qwen4 ring fix b0a5412 (T-20261207-05 owes
-         its gates). PR-0c sub-stage marks (this commit): work EQUAL c0/c1 every section -
-         rebalancing dead; only PR-2b touches the ~50 ms wait.
-next:    STOP - PR-2b funding call is Isaak's (L-scale; ceiling +17% pp, A-window caps 8-13%;
-         map P-20261207-03 carries the full evidence chain).
-gpu-window: none held. turbo ob-mm tree = this checkout's files, built.
+landed:  PR-0b ring fix f9b1eb8 + 232204f. Qwen4 ring fix b0a5412 (T-20261207-05 owes gates).
+         PR-0c marks 188c4bd (work EQUAL). PHASE PROBE (this commit): the wait is card0's x4-slot
+         PCIe writes - C-20261207-01; pack 0.70 vs 0.33 ms/round, width measured Gen4 x4 vs x8
+         under load; GPU0 sits behind the X570 Promontory-21 chipset bridge.
+next:    PR-2b design pass against the asymmetric-link reality; AND one operator question: moving
+         GPU0 to a CPU-direct slot may capture the ~50 ms/block with zero code (verify with the
+         same probe). Awaiting Isaak: hardware first or schedule first.
+gpu-window: none held. turbo ob-mm tree = this checkout's files, built. Lock /tmp/turbo-gpu.lock
+            honored per-run (foreign seats seen).
 released: native/src/arch/qwen4/model/collective.{h,cu} (committed b0a5412).
-aware:   qwen4-slice5-engine holds qwen4/model/decoder.cu + bisection tooling (disjoint).
+aware:   qwen4-mtp ACTIVE on turbo cards (PR-5c-ii landed 3a6db6e +20.4% tg); qwen4-slice5-engine
+         holds qwen4/model/decoder.cu.
 ```
 
 

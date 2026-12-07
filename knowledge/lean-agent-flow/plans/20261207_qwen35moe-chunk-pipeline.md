@@ -114,6 +114,39 @@ NOT settled - but rebalancing is dead as an option: there is nothing to rebalanc
 equal. PR-2b (staged rounds on the copy engine + A(k+1) overlap) is the only lever that touches
 the ~50 ms/block wait, and its ceiling stands.
 
+## PR-2b design probe (post-PR-0c): the wait is a PHYSICAL x4-slot wire asymmetry
+
+The upgraded phase probe (`QWEN35MOE_TP_SPIN=1`, per round type, per card: pack | wait | total,
+%globaltimer ns, block 0) @105k per 1024-row block, mixer-y (40 rounds) and moe-out (40):
+
+| phase (ms/block) | card0 | card1 |
+|---|---:|---:|
+| pack = acquire + own 4 MB write-through | **27.9 (0.70/round)** | 13.3 (0.33) |
+| wait = peer's fill visible | 1.9 | 25.5 |
+| total = wait + peer-fill read | 21.4+wait | 38.2 |
+
+Card0's WRITES are 2.1x slower and card1's READS of card0's fill are correspondingly slow - the
+mirror pattern of unequal PCIe paths. Cause, measured: `nvidia-smi pcie.link.width.current` shows
+**GPU0 trained at x4, GPU1 at x8** (both cards x16-capable; the board slots differ - AGENTS.md's
+"x8/x8" describes supra, not turbo). The wait is card1 blocked on card0's slow writes: the
+critical path is card0's pack, and card1's SM sits idle behind it. Reproduced identical on an
+idle machine and with a foreign llama-swap seat loading (pack 27.77/27.91).
+
+Consequences for PR-2b:
+1. The prize is REAL but the rebalance/schedule framing shifts: no schedule change makes card0's
+   4 MB leave over a x4 link faster. The schedule's job is to overlap card0's slow wire with the
+   NEXT stage's compute on BOTH cards (the staged copy-engine path), not to chase a phantom skew.
+2. A physical fix may capture much of the 50 ms for free: GPU0's slot trains x4 (reseat, BIOS
+   bifurcation, or move the card to the x8 slot - the x16-capable cards say width.max 16). Role
+   swapping spans is USELESS: both cards write equal 4 MB fills and read equal 4 MB back, so the
+   slow link is the critical path whichever way the roles go. Operator question for the hardware;
+   verify with the same probe.
+3. Wire budget per round-pair: writes 4 MB over x4 (~8 GB/s) = 0.5 ms; the measured 0.70 includes
+   the write-through + fence + flag RTT. Reads of the peer fill: card1 reads card0's fill over
+   ITS x8 link from host RAM - fast; card0 reads card1's fill over x4 - slow (21.4 vs 38.2-25.5).
+   Staging the READS through the copy engine with larger, async transfers is where the staged
+   path (PR-2a, kept compiled) finally pays.
+
 ## The constraint that shapes the design
 
 Blocks are sequential through: (a) the GDN WY state (registers-per-launch, carried by stream order),

@@ -38,13 +38,13 @@ get here".
   Phase B is mechanical-but-large: device token (embedding_row_dev), the logits/argmax as graph memcpy nodes,
   and the child-graph splice for the cross-device hop. Reconciled trunk status lives on branch
   `qwen4-on-lancer`; main is the squash + these increments.
-- `qwen35moe` **chunk pipeline: PR-0b/0c CLOSED — ring bug fixed, work proven balanced; PR-2b is
-  the decision** (agent qwen35moe-chunkpipe, P-20261207-03). Ring: shared arrived counter split
-  (f9b1eb8), deadlock+flip class gone (20/20 hunt clean), qwen4 copy fixed too (b0a5412,
-  T-20261207-05 owes its gates). Skew: sub-stage marks show every section equal c0/c1 (≤0.7 ms) —
-  rebalancing is dead; the ~50 ms/block wait is the rounds' wire+rendezvous serialization and only
-  PR-2b (staged rounds on the copy engine + A(k+1) overlap) hides it. Ceiling +17% pp, A-window
-  caps 8-13%. AWAITING: Isaak's PR-2b funding call (L-scale chunk-engine refactor).
+- `qwen35moe` **chunk pipeline: the ~50 ms wait has a CAUSE — turbo GPU0 is in a chipset x4 slot**
+  (agent qwen35moe-chunkpipe, P-20261207-03, C-20261207-01). Phase probe: card0 pack 0.70 ms/round
+  vs card1 0.33 — exactly the Gen4 x4-vs-x8 link ratio, measured under load, reproduced idle and
+  with foreign seats. Ring bug fixed (f9b1eb8, 20/20 hunt clean), qwen4 copy fixed (b0a5412,
+  T-20261207-05 owes gates), work proven balanced (188c4bd). AWAITING ISAAK: hardware first (move
+  GPU0 to a CPU-direct slot — may capture the ~50 ms for zero code) or PR-2b schedule first
+  (overlap the slow link with compute; +8-13% pp on top of whatever the link is).
 - `qwen4` **slice 5 anchor live; bug #1 (router) fixed; engine still red** (agent qwen4-slice5-engine,
   2026-12-07). Anchor engine: llama.cpp is OUT (no safetensors loader; the GGUF repos are LFS pointers
   or lossy UD-Q4_K_XL requants) - BASALT converts the RadixArk checkpoint bit-exactly for the experts
@@ -287,6 +287,21 @@ get here".
   Decode is now 20x off its memory floor (1.05 GB of weights per token over 1.79 TB/s = 0.58 ms). The remaining
   gap is launch and sync latency: ~644 launches per token and 23 host `cudaStreamSynchronize` calls to read the
   router ids. N2 (device-side dispatch + grouped expert GEMM) is the biggest lever and is not started.
+- 2026-12-07: `qwen35moe` **the round-wait finally has a cause: turbo GPU0 sits in a chipset x4
+  slot** (agent qwen35moe-chunkpipe, C-20261207-01, P-20261207-03). The phase probe (pack|wait|read
+  per round per card, %globaltimer, block 0) shows card0's 4 MB pack at 0.70 ms/round against
+  card1's 0.33 - the exact Gen4 x4-vs-x8 ratio measured under load (nvidia-smi pcie.link.width,
+  GPU0 behind 1022:57ad Promontory-21 = the X570 chipset, GPU1 direct on CPU GPP 00:03.1). The
+  wait is card1 blocked on card0's slow writes; the mirror-slow READ side confirms it. Reproduced
+  identical on idle machine and with foreign seats loading (27.77/27.91 pack) - the earlier
+  "contention" and "link power state" readings were sampling artifacts: those runs had died at the
+  fit check against a partially-occupied card (llama-swap seat loading), so the cards were idle
+  while I probed. Consequences: PR-2b's schedule must overlap an asymmetric link, and a physical
+  fix (move GPU0 to a CPU-direct slot) may capture the ~50 ms/block with zero code. AGENTS.md's
+  "x8/x8" is SUPRA's config; turbo was never verified until now. Method: the probe's first cut
+  mixed per-round absolute timestamps across GPUs - globaltimer is NOT synchronized across cards;
+  only per-card durations are meaningful (caught before publishing).
+
 - 2026-12-07: `qwen35moe` **PR-0c sub-stage marks: the work is BALANCED — rebalancing is dead, the
   schedule is the only lever** (agent qwen35moe-chunkpipe, P-20261207-03). Codes 7>0>1>2>3 mixer +
   4>5>6 moe, recorded per card inside the megatron d loops ([tp-sub] under CHUNK_PROF). @105k ms/block

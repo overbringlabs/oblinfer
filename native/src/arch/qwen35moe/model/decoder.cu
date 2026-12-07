@@ -8000,12 +8000,12 @@ void Decoder::tp_exchange_init() {
   if (!tp_ring_.init(dev0_, dev1_, cols, 1, &why)) {
     throw std::runtime_error("tp exchange ring (" + std::to_string(cols) + " floats): " + why);
   }
-  // QWEN35MOE_TP_SPIN=1 (PR-2b PR-0): the round-wait histogram, armed on both cards' rings.
+  // QWEN35MOE_TP_SPIN=1 (PR-2b PR-0): the round-phase histogram, armed on both cards' rings.
   if (std::getenv("QWEN35MOE_TP_SPIN")) {
     for (int d = 0; d < 2; ++d) {
       check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "spin probe alloc device");
-      spin_probe_[d] = static_cast<unsigned long long*>(alloc(9 * sizeof(unsigned long long)));
-      check(cudaMemset(spin_probe_[d], 0, 9 * sizeof(unsigned long long)), "spin probe zero");
+      spin_probe_[d] = static_cast<unsigned long long*>(alloc(24 * sizeof(unsigned long long)));
+      check(cudaMemset(spin_probe_[d], 0, 24 * sizeof(unsigned long long)), "spin probe zero");
       tp_ring_.set_spin_probe(d, spin_probe_[d]);
     }
     check(cudaSetDevice(dev0_), "spin probe alloc restore");
@@ -9635,23 +9635,27 @@ void Decoder::chunk_prof_flush() {
   // the 103.6 ms the NOCOLL probe attributed to rounds: wait -> overlapable by a two-stream schedule,
   // (round total - wait) -> wire + kernel, not winnable by scheduling.
   if (spin_probe_[0]) {
-    unsigned long long h[2][9];
+    unsigned long long h[2][24];
     for (int d = 0; d < 2; ++d) {
       check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "spin probe device");
       check(cudaMemcpy(h[d], spin_probe_[d], sizeof(h[d]), cudaMemcpyDeviceToHost), "spin probe read");
     }
-    // %globaltimer nanoseconds: fixed-rate wall time, no clock attribute involved.
+    // %globaltimer nanoseconds: fixed-rate wall time, no clock attribute involved. Per round type:
+    // pack (acquire+own write), wait (peer's fill visible), total (wait+peer-fill read) per card.
     static const char* const kRound[6] = {"mixer-y", "gdn-in", "attn-qkv", "moe-out", "shared", "gate/up"};
-    std::fprintf(stderr, "[tp-spin] wait ms (card0/card1):");
+    std::fprintf(stderr, "[tp-spin] ms c0/c1 (pack|wait|total):");
     for (int b = 0; b < 6; ++b) {
-      std::fprintf(stderr, " %s=%.1f/%.1f", kRound[b], double(h[0][b]) / 1e6, double(h[1][b]) / 1e6);
+      std::fprintf(stderr, " %s=%.2f/%.2f|%.2f/%.2f|%.2f/%.2f", kRound[b],
+                   double(h[0][b + 16]) / 1e6, double(h[1][b + 16]) / 1e6,
+                   double(h[0][b]) / 1e6, double(h[1][b]) / 1e6,
+                   double(h[0][b + 8]) / 1e6, double(h[1][b + 8]) / 1e6);
     }
-    std::fprintf(stderr, " | rounds=%llu\n", h[0][8]);
+    std::fprintf(stderr, " | rounds=%llu\n", h[0][22]);
     for (int d = 0; d < 2; ++d) {
       // The D2H loop above leaves the current device on card 1; a memset of card 0's probe must run under
       // card 0's context or it fails with invalid argument (measured: it poisoned every later check).
       check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "spin probe reset device");
-      check(cudaMemsetAsync(spin_probe_[d], 0, 9 * sizeof(unsigned long long), d == 0 ? s_ : s1_),
+      check(cudaMemsetAsync(spin_probe_[d], 0, 24 * sizeof(unsigned long long), d == 0 ? s_ : s1_),
             "spin probe reset");
     }
     check(cudaSetDevice(dev0_), "spin probe restore");

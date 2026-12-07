@@ -377,11 +377,19 @@ __global__ __launch_bounds__(kRingThreads) void sum_staged_bf16_kernel(ExchangeS
 // `spin` (nullable, PR-2b PR-0): block 0 thread 0 times the peer wait in SM cycles into spin[bucket] and
 // counts rounds in spin[8]; the bucket (0..7) is the round type + stage parity the caller tagged, so the
 // 103.6 ms the NOCOLL probe attributed to "rounds" splits into wire (kernel time outside the wait) AND,
-// per round type, into which rounds' skew a two-stream schedule can actually overlap with useful work.
+// per round type, into which skew a two-stream schedule can actually overlap with useful work.
+// PR-2b design probe (all nanoseconds of %globaltimer, block 0 thread 0; globaltimer is NOT
+// synchronized ACROSS GPUs, so only per-card durations are meaningful, never cross-card absolutes):
+//   [bucket]      own publish -> peer's fill visible (the wait)
+//   [bucket+8]    own publish -> own add+release complete (wait + the wire READ of the peer's fill)
+//   [bucket+16]   kernel start -> own publish complete (acquire spin + pack; the WRITE side)
+//   spin[22]      rounds counted.
 __global__ __launch_bounds__(kRingThreads) void exchange_sum_bf16_kernel(ExchangeSlot slot,
                                                                          const float* __restrict__ partial,
                                                                          float* __restrict__ acc, int n,
                                                                          unsigned long long* spin, int bucket) {
+  unsigned long long t_start = 0ull;
+  if (spin && threadIdx.x == 0 && blockIdx.x == 0) asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t_start));
   exchange_acquire(slot);
   auto* const own_bf = reinterpret_cast<__nv_bfloat16*>(slot.own);
   const auto* const peer_bf = reinterpret_cast<const __nv_bfloat16*>(slot.peer);
@@ -405,18 +413,17 @@ __global__ __launch_bounds__(kRingThreads) void exchange_sum_bf16_kernel(Exchang
     __stwt(reinterpret_cast<unsigned short*>(own_bf + i), bits);
   }
   exchange_publish(slot);
-  const bool probe = spin && threadIdx.x == 0 && blockIdx.x == 0;
-  // %globaltimer, not clock64(): wall nanoseconds at a fixed rate. SM cycles at the reported ClockRate are
-  // the idle clock (measured: 75 MHz reported against ~2.5 GHz boost) and drift per card, making the
-  // cycles->ms conversion garbage exactly where the comparison matters.
   unsigned long long t0 = 0ull;
-  if (probe) asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t0));
+  if (spin && threadIdx.x == 0 && blockIdx.x == 0) {
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t0));
+    atomicAdd(spin + bucket + 16, t0 - t_start);  // acquire + own pack (the WRITE side)
+  }
   exchange_wait_peer(slot);
-  if (probe) {
+  if (spin && threadIdx.x == 0 && blockIdx.x == 0) {
     unsigned long long t1 = 0ull;
     asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t1));
     atomicAdd(spin + bucket, t1 - t0);  // nanoseconds
-    atomicAdd(spin + 8, 1ull);
+    atomicAdd(spin + 22, 1ull);
   }
   for (int i = (blockIdx.x * blockDim.x + threadIdx.x) * 8; i < vec8; i += stride8) {
     const uint4 pkt = __ldcv(reinterpret_cast<const uint4*>(peer_bf + i));
@@ -434,6 +441,11 @@ __global__ __launch_bounds__(kRingThreads) void exchange_sum_bf16_kernel(Exchang
     acc[i] += __bfloat162float(__ushort_as_bfloat16(bits));
   }
   exchange_release_peer(slot);
+  if (spin && threadIdx.x == 0 && blockIdx.x == 0) {
+    unsigned long long t2 = 0ull;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t2));
+    atomicAdd(spin + bucket + 8, t2 - t0);
+  }
 }
 
 // Fused allreduce + residual add + RMSNorm for HIDDEN=2048 (1 block of 1024 threads, 2 floats per thread).
