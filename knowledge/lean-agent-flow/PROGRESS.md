@@ -55,8 +55,12 @@ get here".
   profile** showed dense `gemv_bf16` is 61.7% of GPU time, `gr_proj` 18.4%, MoE experts+hop only 11.2% — so the
   hop is not the lever; amortizing the memory-bound GEMV across draft tokens is. **Increment 1 landed:**
   `dense::gemv_bf16_batch` (one warp, one weight row, N token dots; template on N) is EXACTLY bit-identical to N
-  single gemvs (test PASS), and at lm_head shape gives 2.0×/4.0×/6.0× at N=2/4/8. Next gate: measure the qwen4
-  MTP drafter's acceptance rate before building the batched target forward. `qwen4-on-lancer` is the trunk.
+  single gemvs (test PASS), and at lm_head shape gives 2.0×/4.0×/6.0× at N=2/4/8. **Acceptance gate ran and
+  FAILED:** `model_qwen4_spec_depth` gives teacher-forced 10/16 (floor 12), self-fed depth 1/16, residual cosine
+  0.54 — the MTP block forward is subtly wrong (matches 5 tokens then drifts = per-row error accumulating in the
+  drafter's QSA cache), NOT a regression (mtp.cu untouched). **MTP-verify is blocked on fixing the drafter, not
+  the batched forward** — do not build the batched target forward on a drafter that fails its own gate. Fix the
+  block forward first (stage-by-stage vs basalt/vLLM), then the batched path. `qwen4-on-lancer` is the trunk.
 - `qwen4` **qwen4_fast studied — copy map R-20261207-05, tally done, 6 copyables + a banked
   graveyard** (agent qwen4fast-study, 2026-12-07). Third external engine for our exact model/checkpoint
   (Apache-2.0, RTX 5090 single-card, one-day agent-built). Already-have: QSA decode chain incl. the same

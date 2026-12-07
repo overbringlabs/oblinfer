@@ -6,18 +6,20 @@ A claim older than ~15 minutes with no matching fresh write is stale — delete 
 This file is a whiteboard, not a ledger.
 
 ```
-## agent: qwen4-mtp   since: 2026-12-07T~now (PR-5d MTP batched verify - increment 2: acceptance gate)
-writing: native/tests/model/test_qwen4_mtp.cpp (new acceptance harness, draft_chain vs greedy) OR a tools/qwen4
-         script; knowledge/lean-agent-flow/{IN_FLIGHT,PROGRESS}.md + plans/20261207_qwen4-slice5-engine.md
-landed:  increment 1 - dense::gemv_bf16_batch (one warp, one weight row, N token dots, template on N), EXACTLY
-         bit-identical to N single gemvs (test PASS), lm_head benchmark N=2/4/8 = 2.0x/4.0x/6.0x.
-next:    measure the qwen4 MTP drafter's ACCEPTANCE RATE (draft_chain vs the greedy trunk) - the batched-verify
-         win is real only if ~N tokens land per step; if low (Qwen3.8 heads were 0.21-0.29), rethink. Then the
-         batched target forward (attention/gr/MoE over N rows) + verify/accept + drafter loop.
-why:     nsys profile (committed) shows dense gemv_bf16 61.7% of GPU time, gr_proj 18.4%, MoE+hop only 11.2% -
-         amortizing the memory-bound GEMV across draft tokens is the lever, not the hop and not the graph.
+## agent: qwen4-mtp   since: 2026-12-07T~now (PR-5d MTP batched verify - BLOCKED on drafter gate)
+writing: knowledge/lean-agent-flow/{IN_FLIGHT,PROGRESS}.md + plans/20261207_qwen4-slice5-engine.md (gate finding)
+landed:  increment 1 - dense::gemv_bf16_batch (bit-identical to N single gemvs; lm_head 2.0x/4.0x/6.0x at
+         N=2/4/8) committed 28f7e47. Decode-graph machinery committed 94e527c (byte-correct, ~5% only).
+gate:    model_qwen4_spec_depth FAILED - teacher-forced 10/16 (floor 12), self-fed depth 1/16, residual cosine
+         0.54. MTP block forward subtly wrong (matches 5 then drifts = per-row error in the drafter's own QSA
+         cache). NOT a regression (mtp.cu untouched today); confirms the plan's "gate RED by design."
+next:    AWAITING ISAAC: the batched target forward is blocked on fixing the drafter block forward first
+         (stage-by-stage vs basalt mtp/forward.cpp / vLLM qwen4_exp/mtp.py - fc_input norms, GR, QSA cache row,
+         packed-BF16 MoE, head). That is a distinct deep debug task; do NOT build batched verify on a red drafter.
+         Alternatives if the drafter is deprioritized: kernel fusion of the 61.7% GEMV + 18.4% gr_proj.
 gpu-window: turbo per-run; honor /tmp/turbo-gpu.lock; never touch foreign llama-swap seats.
-aware:   94e527c decode-graph machinery (byte-correct, ~5% only). I am the active decoder.cu + dense_ops editor.
+aware:   turbo ob-q4 had a stray untracked model/CMakeLists.txt double-defining qwen4_mtp (broke `cmake .`);
+         nothing referenced it (flat arch/qwen4/CMakeLists.txt is authoritative) -> moved to .stray-bak.
 ```
 
 ```

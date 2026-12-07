@@ -129,6 +129,20 @@ post-slice).
    vs greedy) - the win is real only if ~N tokens are accepted per verify step; a low-acceptance drafter
    (Qwen3.8 MTP heads measured 0.21-0.29 and were left off) would shrink it. Then: batched target forward
    (attention/gr/MoE over N rows) + verify/accept + the drafter loop.
+ - **Acceptance gate (PR-5d prerequisite) FAILED - MTP-verify is BLOCKED on the drafter, not the batched
+   forward (2026-12-07).** Ran the existing `model_qwen4_spec_depth` on turbo (QWEN4_MTP_GEN=16): teacher-forced
+   one-step hits 10/16 (floor 12), self-fed acceptance depth 1/16 (chain diverges after token 0), per-position
+   hits 1/16, drafter-vs-trunk residual cosine 0.5380. tf[0..7] 760 220 17 15 16 23 12 328 vs reftf 760 220 17
+   15 16 24 4383 11 - matches 5 then drifts. Determinism PASS, chain-completes PASS, first-draft PASS, so the
+   plumbing works but the block forward is subtly wrong (the first-5-then-drift signature = a per-row error
+   accumulating in the drafter's own QSA cache, not a gross pairing bug). NOT a regression - mtp.cu untouched
+   today; this confirms the plan's "gate RED by design" note. **Discipline: do NOT build the batched target
+   forward on a drafter that fails its own gate** - fix the MTP block forward first (stage-by-stage vs
+   basalt mtp/forward.cpp / vLLM qwen4_exp/mtp.py: fc_input norms, GR, QSA cache row, packed-BF16 MoE, head).
+   The committed batched GEMV (increment 1) stays valid as a building block for when the drafter is green.
+   NOTE: turbo ob-q4 had a stray untracked src/arch/qwen4/model/CMakeLists.txt double-defining qwen4_mtp and
+   breaking `cmake .`; nothing referenced it (the flat arch/qwen4/CMakeLists.txt is authoritative), moved to
+   .stray-bak.
 - **Anchor engine decision (2026-12-07)**: llama.cpp is OUT as the qwen4 anchor source - it has no
   safetensors loader (GGUF only), and the GGUF repos on the hosts are LFS pointers / UD-Q4_K_XL
   lossy requants, not the RadixArk codes. BASALT is the anchor: `convert.py --checkpoint` keeps the
