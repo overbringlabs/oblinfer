@@ -86,10 +86,13 @@ post-slice).
     obstacles beyond the machinery: (1) **PLE host gather** — `ple_->gather_tokens` reads the 20 GB
     mmap'd n-gram table on the CPU at layer 1, which cannot be inside a CUDA graph; the graph must
     exclude it (gather+stage eagerly per replay, capture the rest) or the PLE path restructured.
-    (2) **cross-device hop** — capture refused → per-layer child-graph splice (qwen35moe's pattern).
-    Plus multi-field position patching (qsa_attend carries tail_start AND n_kv). This is a focused,
-    multi-session build; the step is now ready to capture (Phase A removed every stream/host-sync
-    blocker except the PLE gather, which needs a structural decision).
+    (2) **cross-device hop** — RESOLVED by `hop_probe` (2026-12-07): the inline hop DOES capture.
+    `cudaStreamWaitEvent(s1_, ev_x_)` where `ev_x_` is recorded on the capture stream pulls `s1_` into
+    the ThreadLocal capture's dependency graph, so the peer experts are captured, not dropped — capture
+    moe(l), perturb h2_ x2, replay, and moe_out_ matches eager-B to 0.0. No child-graph splice needed.
+    Remaining Phase B: the PLE split-capture decision + multi-field position patching (qsa_attend
+    carries tail_start AND n_kv). This is now a smaller, tractable build than first feared; the step is
+    ready to capture (Phase A removed every stream/host-sync blocker except the PLE gather).
 - **Anchor engine decision (2026-12-07)**: llama.cpp is OUT as the qwen4 anchor source - it has no
   safetensors loader (GGUF only), and the GGUF repos on the hosts are LFS pointers / UD-Q4_K_XL
   lossy requants, not the RadixArk codes. BASALT is the anchor: `convert.py --checkpoint` keeps the

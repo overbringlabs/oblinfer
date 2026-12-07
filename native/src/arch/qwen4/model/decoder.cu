@@ -516,6 +516,76 @@ bool Decoder::graph_probe(int pos, std::string* error) {
   }
 }
 
+bool Decoder::hop_probe(std::string* error) {
+  try {
+    check(cudaSetDevice(dev0_), "hop probe device");
+    const int l = LAYERS - 1;
+    // Capture moe(l) with the current h2_ (call it A). The peer half rides s1_/dev1_.
+    cudaStream_t cs = nullptr;
+    check(cudaStreamCreateWithFlags(&cs, cudaStreamNonBlocking), "hop stream");
+    const cudaError_t berr = cudaStreamBeginCapture(cs, cudaStreamCaptureModeThreadLocal);
+    if (berr != cudaSuccess) {
+      cudaStreamDestroy(cs);
+      if (error) *error = std::string("begin capture: ") + cudaGetErrorString(berr);
+      return false;
+    }
+    st_ = cs;
+    moe(l);
+    st_ = nullptr;
+    cudaGraph_t graph = nullptr;
+    const cudaError_t enderr = cudaStreamEndCapture(cs, &graph);
+    if (enderr != cudaSuccess || !graph) {
+      cudaStreamDestroy(cs);
+      if (error) *error = std::string("end capture: ") + cudaGetErrorString(enderr);
+      return false;
+    }
+    cudaGraphExec_t exec = nullptr;
+    const cudaError_t ierr = cudaGraphInstantiate(&exec, graph, 0);
+    if (ierr != cudaSuccess) {
+      cudaGraphDestroy(graph); cudaStreamDestroy(cs);
+      if (error) *error = std::string("instantiate: ") + cudaGetErrorString(ierr);
+      return false;
+    }
+
+    // Perturb h2_ A -> B. A correctly-captured peer recomputes from B on replay; a peer dropped at capture
+    // keeps the stale capture-time slot.y (A), so the replay diverges from an eager run at B.
+    std::vector<float> h2(HIDDEN);
+    check(cudaMemcpy(h2.data(), h2_, HIDDEN * 4, cudaMemcpyDeviceToHost), "hop read h2");
+    for (float& x : h2) x *= 2.0f;
+    check(cudaMemcpy(h2_, h2.data(), HIDDEN * 4, cudaMemcpyHostToDevice), "hop write h2");
+
+    check(cudaMemset(moe_out_, 0, HIDDEN * 4), "hop reset");
+    const cudaError_t lerr = cudaGraphLaunch(exec, cs);
+    if (lerr != cudaSuccess) {
+      cudaGraphExecDestroy(exec); cudaGraphDestroy(graph); cudaStreamDestroy(cs);
+      if (error) *error = std::string("launch: ") + cudaGetErrorString(lerr);
+      return false;
+    }
+    check(cudaStreamSynchronize(cs), "hop sync");
+    std::vector<float> got(HIDDEN);
+    check(cudaMemcpy(got.data(), moe_out_, HIDDEN * 4, cudaMemcpyDeviceToHost), "hop read got");
+
+    // Eager moe(l) at the same perturbed h2_ -> reference.
+    moe(l);
+    std::vector<float> ref(HIDDEN);
+    check(cudaMemcpy(ref.data(), moe_out_, HIDDEN * 4, cudaMemcpyDeviceToHost), "hop read ref");
+
+    cudaGraphExecDestroy(exec); cudaGraphDestroy(graph); cudaStreamDestroy(cs);
+    double maxdiff = 0.0;
+    for (int i = 0; i < HIDDEN; ++i) maxdiff = std::max(maxdiff, std::fabs(double(got[i]) - ref[i]));
+    std::fprintf(stderr, "[qwen4] hop_probe: max |replay-eager| after h2_ x2 = %.6f\n", maxdiff);
+    if (maxdiff > 1e-3) {
+      if (error) *error = "peer hop dropped at capture -> child-graph splice is mandatory";
+      return false;
+    }
+    return true;
+  } catch (const std::exception& e) {
+    st_ = nullptr;
+    if (error) *error = e.what();
+    return false;
+  }
+}
+
 // ------------------------------------------------------------------ the step's stages
 
 void Decoder::gr_read(const std::string& base, bool with_inject, float* mixed, float* inject) {

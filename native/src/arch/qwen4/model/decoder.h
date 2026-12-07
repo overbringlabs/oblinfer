@@ -59,6 +59,11 @@ class Decoder {
   // the harder splice/patch problems. Returns false with the reason if capture/instantiate/replay fails.
   bool graph_probe(int pos, std::string* error);
 
+  // PR-5c-ii hop de-risk: capture one MoE layer's moe() (which contains the cross-device hop) inline on a
+  // named stream, replay, and compare moe_out_ to the eager result. If the peer half (launched on s1_/dev1_)
+  // is dropped at capture, the replay loses it and differs - proving the child-graph splice is mandatory.
+  bool hop_probe(std::string* error);
+
   // The last step's logits (host, VOCAB).
   const std::vector<float>& logits() const { return logits_host_; }
   int max_pos() const { return max_pos_; }

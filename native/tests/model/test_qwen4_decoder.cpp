@@ -80,8 +80,12 @@ int main() {
     std::string gerr;
     const bool ok = dec.graph_probe(2, &gerr);
     std::printf("graph_probe %s%s\n", ok ? "PASS" : "FAIL", ok ? "" : (": " + gerr).c_str());
+    { int nx = -1; CHECK(dec.step(tok, 3, &nx, &error)); tok = nx; }  // repopulate h2_/moe_out_ cleanly
+    std::string herr;
+    const bool hop = dec.hop_probe(&herr);
+    std::printf("hop_probe %s%s\n", hop ? "PASS" : "FAIL", hop ? "" : (": " + herr).c_str());
     q4::free_text_arena(&arena);
-    return ok ? 0 : 1;
+    return (ok && hop) ? 0 : 1;
   }
 
   // tg bench (PR-5c-ii): time N eager decode steps on a fresh sequence. Warm up 16 steps first so the
