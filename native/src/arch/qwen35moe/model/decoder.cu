@@ -6641,9 +6641,8 @@ void Decoder::tp_chunk_A(const int* ids, int n, int set, bool l0_pre) {
     check(cudaGetLastError(), "tp chunk embedding");
   }
   if (embed_split_) {
-    const int eslot = tp_round_seq_++ % tp_ring_.slots();
-    for (int d = 0; d < 2; ++d)
-      tp_embed_round(d, chunk_acts(d, set).x, n, eslot, d == 0 ? (l0_pre ? s2_ : s_) : (l0_pre ? s3_ : s1_));
+    // PR-2b-5: the chunk embed round owns slot 2 - the only A-side round, concurrent with B's 0/1 pair.
+    for (int d = 0; d < 2; ++d) tp_embed_round(d, chunk_acts(d, set).x, n, 2, d == 0 ? (l0_pre ? s2_ : s_) : (l0_pre ? s3_ : s1_));
   }
   chunk_inject_vision();  // no-op on text chunks (the overlap path admits only text blocks)
   if (l0_pre) {
@@ -6752,9 +6751,14 @@ void Decoder::tp_chunk_trunk(const int* ids, int n, int pos) {
     const char* v = std::getenv("QWEN35MOE_TP_BF16_STAGED");
     return v && std::string(v) != "0";
   }();
+  // Audit override: QWEN35MOE_CHUNK_OVERLAP=force keeps the split on with staged rounds (2b-5 testing).
+  static const bool force_overlap = [] {
+    const char* v = std::getenv("QWEN35MOE_CHUNK_OVERLAP");
+    return v && std::string(v) == "force";
+  }();
   // The overlap admits full text blocks only: partial blocks end prefill (the host syncs for the head anyway),
   // vision blocks keep set 0's pos_* buffers, and the skip-attn/skip-moe diagnostic arms run sequential.
-  const bool overlap = chunk_overlap_ && !staged_bf16 && !chunk_mrope_ && n == kPrefillRows &&
+  const bool overlap = chunk_overlap_ && (!staged_bf16 || force_overlap) && !chunk_mrope_ && n == kPrefillRows &&
                        !std::getenv("QWEN35MOE_SKIP_ATTN") && !std::getenv("QWEN35MOE_SKIP_MOE");
   if (!overlap) {
     chunk_feed_armed_ = false;
@@ -8357,7 +8361,7 @@ void Decoder::tp_broadcast(int bucket) {
   shape.count[0] = n;
   shape.begin[1] = 0;
   shape.count[1] = 0;
-  const int slot = tp_round_seq_++ % tp_ring_.slots();
+  const int slot = tp_round_seq_++ & 1;  // PR-2b-5: B-side alternation (see tp_batch_round)
   for (int d = 0; d < 2; ++d) {
     check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "broadcast device");
     check(tp_ring_.post_gather(d, slot, tp_stage_[d][bucket], shape, tp_stage_[d][bucket], d == 0 ? s_ : s1_),
@@ -8784,7 +8788,7 @@ void Decoder::tp_expert_gather(int rows, int groups, int stride, int group, cons
   }
   shape.sum_begin = sum_begin;
   shape.sum_count = sum_count;
-  const int slot = tp_round_seq_++ % tp_ring_.slots();
+  const int slot = tp_round_seq_++ & 1;  // PR-2b-5: B-side alternation (see tp_batch_round)
   for (int d = 0; d < 2; ++d) {
     check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "tp expert gather device");
     check(tp_ring_.post_gather_sum_rows(d, slot, payload[d], shape, out[d], d == 0 ? s_ : s1_), "tp expert gather");
@@ -9844,7 +9848,13 @@ void Decoder::tp_batch_round(float* const block[2], int floats, int bucket) {
                              std::to_string(tp_ring_.cols()));
   }
   ExchangeRing::set_spin_bucket(bucket);  // only read when the QWEN35MOE_TP_SPIN probe is armed
-  const int slot = tp_round_seq_++ % tp_ring_.slots();
+  // PR-2b-5: role-based slots. B-side rounds (this function) alternate 0/1 - they are stream-sequential on
+  // s_/s1_ so never concurrent with each other; the A-side embed round owns slot 2 (it runs on s2_/s3_ and
+  // IS concurrent with B rounds). The old seq%3 rotation put embed and every third B round on the SAME
+  // slot across the two streams - scratch/flags/arrived shared by two in-flight rounds - which is the
+  // staged x split deadlock (map P-20261207-03, counters convicted it: a publish count consumed by the
+  // other stream's same-slot round).
+  const int slot = tp_round_seq_++ & 1;
   const bool bf16 = tp_megatron_ && tp_bf16_wire_ && floats >= 32 * HIDDEN;
   for (int d = 0; d < 2; ++d) {
     check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "tp batch round device");
@@ -9869,7 +9879,7 @@ void Decoder::tp_batch_broadcast(float* const block[2], int floats) {
   shape.count[0] = floats;
   shape.begin[1] = 0;
   shape.count[1] = 0;
-  const int slot = tp_round_seq_++ % tp_ring_.slots();
+  const int slot = tp_round_seq_++ & 1;  // PR-2b-5: B-side alternation (see tp_batch_round)
   for (int d = 0; d < 2; ++d) {
     check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "tp batch broadcast device");
     check(tp_ring_.post_gather(d, slot, block[d], shape, block[d], d == 0 ? s_ : s1_), "tp batch broadcast");

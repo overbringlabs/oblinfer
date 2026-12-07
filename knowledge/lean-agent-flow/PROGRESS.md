@@ -87,13 +87,13 @@ get here".
   banked to skip experiments. Funded the same day: **D-20261207-11 — C2 = PR-5f (building now,
   agent qwen4fast-study); C1/C5->PR-5e, C3/C4->PR-5c-ii, C6->PR-5d folds in the plan;
   T-20261207-14 closed.**
-- `qwen35moe` **chunk pipeline: PR-2b-2/3a landed (trunk split + feed events, measured NEUTRAL);
-  the re-aimed real lever is PR-2b-4 — staged rounds with deferred consume** (agent
-  qwen35moe-chunkpipe, P-20261207-03). Stream-level A-overlap cannot win (same-SM competition,
-  +0.6% noise @105k turbo, ids bitwise both arms); the wire must flow during compute via the
-  staged path (PR-2a, kept compiled) with consume deferred across the split — the split is now
-  the structure that makes that expressible. Campaign rows stand (engine beats llama pp both
-  topologies). NEXT: PR-2b-4 (target +8-13% turbo, ~0 supra no-regress, no extra VRAM).
+- `qwen35moe` **chunk pipeline: PR-2b-5 LANDED — staged x split deadlock convicted (seq%3 shared
+  slots across streams) and fixed structurally with role-based slots; staged x force 5/5 clean**
+  (agent qwen35moe-chunkpipe, P-20261207-03, L-20261208-01). Campaign rows stand: engine beats
+  llama pp BOTH topologies (+8.2% turbo / +45.4% supra). NEXT buildable: the deferred-consume
+  schedule (2b-4 proper) on provably disjoint slots — staged rounds are deadlock-free but still
+  -3.5% standalone; the schedule is what makes them win. Turbo wire floor: ~50 ms/block of
+  x4-link DMA to overlap.
 - `qwen4` **slice 5 anchor live; bug #1 (router) fixed; engine still red** (agent qwen4-slice5-engine,
   2026-12-07). Anchor engine: llama.cpp is OUT (no safetensors loader; the GGUF repos are LFS pointers
   or lossy UD-Q4_K_XL requants) - BASALT converts the RadixArk checkpoint bit-exactly for the experts
@@ -414,6 +414,18 @@ get here".
   Decode is now 20x off its memory floor (1.05 GB of weights per token over 1.79 TB/s = 0.58 ms). The remaining
   gap is launch and sync latency: ~644 launches per token and 23 host `cudaStreamSynchronize` calls to read the
   router ids. N2 (device-side dispatch + grouped expert GEMM) is the biggest lever and is not started.
+- 2026-12-08: `qwen35moe` **PR-2b-5 CONVICTS and fixes the staged x split deadlock: role-based slots**
+  (agent qwen35moe-chunkpipe, P-20261207-03, L-20261208-01). The seq%3 rotation put the A-side embed
+  round (s2_/s3_) and every third B round (s_/s1_) on the SAME slot CONCURRENTLY - shared scratch/
+  flags/arrived across streams. Poked survived by atomic-kernel luck + narrow window; staged's six-op
+  form made it fatal (2/2 hangs). Fix is structural: B pair-rounds alternate slots 0/1 (sequential on
+  their stream), the chunk embed round owns slot 2 (the only A-side round); one in-flight round per
+  slot per direction, provable from stream topology. QWEN35MOE_CHUNK_OVERLAP=force keeps the
+  staged+split combination testable; the shipped guard (staged -> sequential) stays until the
+  deferred-consume schedule gives staging a default-mode reason. Gates: poked control RC=0 rows
+  bitwise 3,125 pp; staged x force 5/5 RC=0 rows bitwise each (pre-fix 2/2 hang). The
+  deferred-consume schedule (2b-4 proper) is now buildable on disjoint slots.
+
 - 2026-12-08: `qwen35moe` **PR-2b-4 stops at a HARD staged x split deadlock - guarded, audited to
   the counter level, one wrong theory tried and reverted** (agent qwen35moe-chunkpipe, P-20261207-03).
   Three-arm matrix @105k turbo: staged x no-split PASS (-3.5% as known), staged x split HANG 2/2

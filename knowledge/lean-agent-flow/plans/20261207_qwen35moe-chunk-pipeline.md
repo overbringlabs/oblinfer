@@ -1,10 +1,11 @@
 ---
 id: P-20261207-03
 date: 2026-12-07
-status: partial — PR-2a landed default-OFF (measured negative standalone); PR-0 measured; PR-0b found
-  and FIXED a ring protocol bug (shared arrived counter); PR-0c proved work balanced; PR-2b
-  re-motivated by D-20261207-03 (product feature for the x4-chipset topology class); topology
-  campaign rows landed (R-20261207-03: engine beats llama pp on BOTH hosts, +8.2% turbo / +45.4% supra)
+status: partial — PR-2a landed default-OFF; PR-0/0b/0c/2b-1/2/3a landed (split NEUTRAL, ring bug fixed,
+  work balanced); PR-2b-4 deadlock convicted by counters; PR-2b-5 LANDED (role-based slots: B rounds
+  0/1, embed owns 2 - staged x split force 5/5 clean vs 2/2 hang pre-fix); deferred-consume schedule
+  (2b-4 proper) now buildable; campaign rows landed (R-20261207-03: engine beats llama pp on BOTH
+  hosts, +8.2% turbo / +45.4% supra)
 areas: [qwen35moe, serving, gpu]
 question: How to recover the 103.6 ms of rounds per 1024-row chunk block (31.5% of wall) given that
   the GDN/conv state carry and the KV window make chunk blocks strictly sequential?
@@ -149,6 +150,30 @@ mainstream dual-GPU topology; supra's symmetric Gen5 x8/x8 is the other required
    path (PR-2a, kept compiled) finally pays.
 4. VERIFY FIRST: the same phase probe on supra (symmetric expectation: pack ~equal, wait small).
    If supra shows asymmetry, the x8/x8 bifurcation claim on that board gets re-checked.
+
+## PR-2b-5 VERDICT: the deadlock mechanism is CONVICTED and fixed - role-based slots
+
+Derivation from the counter state (a slot's publish count consumed while its own round was still
+in flight elsewhere): the seq%3 rotation put the A-side embed round (stream s2_/s3_) and every
+third B round (stream s_/s1_, y/moe at seq ≡ embed mod 3) on the SAME slot at the same time. Two
+in-flight rounds sharing scratch, host slot region, flags, and arrived counters is a protocol
+violation regardless of form - poked survived it only because its atomic acquire..release kernel
+self-balances the counts and the overlap window is narrow; staged's six-op sequence made the
+interleave fatal and near-deterministic. The fix is structural, not timing:
+
+- B-side pair-granular rounds alternate slots 0/1 (they are stream-sequential on s_/s1_ - never
+  concurrent with each other).
+- The chunk embed round owns slot 2 (the only A-side round).
+- Per direction, at most one in-flight round per slot - provable from stream topology, not luck.
+- `QWEN35MOE_CHUNK_OVERLAP=force` keeps the split on with staged rounds for testing; the shipped
+  guard (staged -> sequential) stays until the deferred-consume schedule gives staging a reason
+  to exist at default.
+
+Gates: poked x split control RC=0, rows bitwise-identical (2.7e-07/5.3e-02/7.9e-02), cache PASS,
+3,125 pp. Staged x split x force: **5/5 attempts RC=0, rows bitwise PASS each** (pre-fix rate: 2/2
+hangs). The six-op form is deadlock-free on disjoint role-slots; 2b-4's deferred-consume schedule
+is buildable. Staged remains -3.5% standalone - its value is the schedule it enables, not itself;
+the shipped guard stays until that schedule exists.
 
 ## PR-2b-4 VERDICT: staged x split is a HARD protocol deadlock - guarded to sequential, audit open
 

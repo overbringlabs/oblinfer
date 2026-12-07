@@ -57,15 +57,15 @@ gpu-window: none held; S2 needs short supra windows for the ctest only (no model
 ```
 
 ```
-## agent: qwen35moe-chunkpipe   since: 2026-12-08T~now (PR-2b-4 closed at guard)
-landed:  Ring fixes, campaign, PR-2b-1/2-i/2/3a (f493ab2..ef50239). PR-2b-4 (this commit): staged x
-         split = HARD deadlock (2/2, Heisenbug under probe); forensics to slot counters via
-         /proc/mem; cooperative-launch theory tried + REVERTED (wrong by reasoning); shipped guard:
-         staged_bf16 forces sequential. Both arms RC=0, poked rows bitwise, pp unchanged.
-next:    2b-5 protocol audit (derive the exact interleaving from counters; fix shape = release
-         writes the consumed count). No deferred-consume schedule until it lands. Repro pinned in
-         the map. Alternatively: kill staging for good if the audit can't convict the mechanism.
-gpu-window: none held; turbo ob-mm = this checkout, built, guarded arms green.
+## agent: qwen35moe-chunkpipe   since: 2026-12-08T~now (PR-2b-5 landed)
+landed:  Ring fixes, campaign, PR-2b-1/2-i/2/3a/4-guard (f493ab2..35e8d40). PR-2b-5 (this commit):
+         deadlock mechanism CONVICTED (seq%3 put A-embed and every third B round on the same slot
+         across streams) and fixed with role-based slots (B alternates 0/1, embed owns 2);
+         staged x force 5/5 clean vs 2/2 hang pre-fix; poked control bitwise 3,125 pp; L-20261208-01.
+next:    2b-4 proper: the deferred-consume schedule on the now-disjoint slots (staged post at block
+         end, consume after A(k+1) enqueue). Write-set: decoder.{cu,h} trunk/B + collective staged
+         entry. Target: +8-13% turbo pp, supra no-regress, ids bitwise.
+gpu-window: none held; turbo ob-mm = this checkout, built, all arms green.
 released: qwen4 collective, mtp/prefill feed contract (committed).
 aware:   qwen4-mtp + qwen4-slice5-engine active on qwen4; nemotron_h active; FAKE_DEPTH T-20261207-06.
 ```
