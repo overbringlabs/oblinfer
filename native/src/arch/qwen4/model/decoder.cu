@@ -464,7 +464,7 @@ void Decoder::gr_read(const std::string& base, bool with_inject, float* mixed, f
   a.ws = &gr_ws_;
   a.mixed = mixed;
   a.inject = inject;
-  check(ple_k::gr_read(a, nullptr), "gr_read");
+  check(ple_k::gr_read(a, st_), "gr_read");
 }
 
 void Decoder::gr_write(const float* block_out, const float* inject) {
@@ -474,7 +474,7 @@ void Decoder::gr_write(const float* block_out, const float* inject) {
   a.inject = inject;
   a.shapes = {HIDDEN, HC_COUNT, HC_LOWRANK};
   a.R_out = s_;
-  check(ple_k::gr_write(a, nullptr), "gr_write");
+  check(ple_k::gr_write(a, st_), "gr_write");
 }
 
 void Decoder::ple_stage(int token) {
@@ -482,20 +482,20 @@ void Decoder::ple_stage(int token) {
   ple_->gather_tokens(&token, 1, ple_hist_, static_cast<std::uint8_t*>(ple_staging_host_));
   check(cudaMemcpyAsync(ple_staging_dev_, ple_staging_host_, PLE_EMBED_DIM, cudaMemcpyHostToDevice,
                         nullptr), "ple staging up");
-  check(ple_k::ple_dequant(ple_staging_dev_, 1, ple_->weight_scale(), ple_e_, nullptr), "ple dequant");
-  bf16_to_f32_kernel<<<1, 256>>>(ple_e_, ple_e32_, PLE_EMBED_DIM);
+  check(ple_k::ple_dequant(ple_staging_dev_, 1, ple_->weight_scale(), ple_e_, st_), "ple dequant");
+  bf16_to_f32_kernel<<<1, 256, 0, st_>>>(ple_e_, ple_e32_, PLE_EMBED_DIM);
   const std::string p = kPle;
   check(dense::gemv_bf16(static_cast<const __nv_bfloat16*>(ptr(p + "key_proj.weight")), ple_e32_,
-                         ple_k32_, ple_k::PLE_STREAM_HIDDEN, PLE_EMBED_DIM, nullptr), "ple key_proj");
+                         ple_k32_, ple_k::PLE_STREAM_HIDDEN, PLE_EMBED_DIM, st_), "ple key_proj");
   check(dense::gemv_bf16(static_cast<const __nv_bfloat16*>(ptr(p + "value_proj.weight")), ple_e32_,
-                         ple_v32_, PLE_EMBED_DIM, PLE_EMBED_DIM, nullptr), "ple value_proj");
-  f32_to_bf16_kernel<<<8, 256>>>(ple_k32_, ple_k_, ple_k::PLE_STREAM_HIDDEN);
-  f32_to_bf16_kernel<<<2, 256>>>(ple_v32_, ple_v_, PLE_EMBED_DIM);
+                         ple_v32_, PLE_EMBED_DIM, PLE_EMBED_DIM, st_), "ple value_proj");
+  f32_to_bf16_kernel<<<8, 256, 0, st_>>>(ple_k32_, ple_k_, ple_k::PLE_STREAM_HIDDEN);
+  f32_to_bf16_kernel<<<2, 256, 0, st_>>>(ple_v32_, ple_v_, PLE_EMBED_DIM);
   const ple_k::PleMixWeights mw{
       f32(p + "norm_key.weight", true), f32(p + "norm_query.weight", true),
       f32(p + "norm_conv.weight", true), f32(p + "conv1d.weight", false)};
   check(ple_k::ple_mix(s_, ple_k_, ple_v_, mw, ple_conv_state_, ple_c_record_, 1, /*commit=*/true,
-                       ple_ws_, ple_ws_bytes_, nullptr), "ple_mix");
+                       ple_ws_, ple_ws_bytes_, st_), "ple_mix");
   ple_hist_ = ple_hist_.advanced(&token, 1);
 }
 
@@ -503,13 +503,13 @@ void Decoder::linear_layer(int l) {
   const std::string p = kLayer + std::to_string(l) + ".linear_attn.";
   const int slot = LINEAR_INDEX[l];
   check(dense::gemv_bf16(static_cast<const __nv_bfloat16*>(ptr(p + "in_proj_qkv.weight")), h_, qkv_,
-                         LIN_CONV_DIM, HIDDEN, nullptr), "gdn qkv");
+                         LIN_CONV_DIM, HIDDEN, st_), "gdn qkv");
   check(dense::gemv_bf16(static_cast<const __nv_bfloat16*>(ptr(p + "in_proj_z.weight")), h_, z_,
-                         LIN_VALUE_DIM_TOT, HIDDEN, nullptr), "gdn z");
+                         LIN_VALUE_DIM_TOT, HIDDEN, st_), "gdn z");
   check(dense::gemv_bf16(static_cast<const __nv_bfloat16*>(ptr(p + "in_proj_a.weight")), h_, a_,
-                         LIN_VALUE_HEADS, HIDDEN, nullptr), "gdn a");
+                         LIN_VALUE_HEADS, HIDDEN, st_), "gdn a");
   check(dense::gemv_bf16(static_cast<const __nv_bfloat16*>(ptr(p + "in_proj_b.weight")), h_, b_,
-                         LIN_VALUE_HEADS, HIDDEN, nullptr), "gdn b");
+                         LIN_VALUE_HEADS, HIDDEN, st_), "gdn b");
 
   gdn::ConvStepArgs conv;
   conv.x = qkv_;
@@ -517,7 +517,7 @@ void Decoder::linear_layer(int l) {
   conv.history = conv_state_ + std::size_t(slot) * (CONV_K - 1) * LIN_CONV_DIM;
   conv.y = qkv2_;
   conv.conv_dim = LIN_CONV_DIM;
-  check(gdn::conv_silu_step(conv, nullptr), "gdn conv");
+  check(gdn::conv_silu_step(conv, st_), "gdn conv");
 
   gdn::GdnGateArgs gates;
   gates.a = a_;
@@ -527,7 +527,7 @@ void Decoder::linear_layer(int l) {
   gates.beta = beta_;
   gates.g = g_;
   gates.heads = LIN_VALUE_HEADS;
-  check(gdn::gdn_gates(gates, nullptr), "gdn gates");
+  check(gdn::gdn_gates(gates, st_), "gdn gates");
 
   gdn::GdnStepArgs step;
   step.q = qkv2_;
@@ -538,7 +538,7 @@ void Decoder::linear_layer(int l) {
   step.state = gdn_state_ + std::size_t(slot) * LIN_VALUE_HEADS * LIN_KEY_DIM * LIN_VALUE_DIM;
   step.out = gout_;
   step.v_heads = LIN_VALUE_HEADS;
-  check(gdn::gdn_recurrent_step(step, nullptr), "gdn step");
+  check(gdn::gdn_recurrent_step(step, st_), "gdn step");
   if (l == 0 && dump_step0_) dump_bin("l0_gout_pre.bin", gout_, LIN_VALUE_DIM_TOT * 4);
 
   gdn::GatedNormArgs norm;
@@ -549,22 +549,22 @@ void Decoder::linear_layer(int l) {
   norm.v_dim = LIN_VALUE_DIM;
   norm.eps = EPS;
   norm.gate_sigmoid = true;  // qwen4exp output_gate_type = "sigmoid" (not silu as in Qwen3.x)
-  check(gdn::gated_norm(norm, nullptr), "gdn norm");
+  check(gdn::gated_norm(norm, st_), "gdn norm");
   if (l == 0 && dump_step0_) { dump_bin("l0_gout_post.bin", gout_, LIN_VALUE_DIM_TOT * 4); dump_bin("l0_z.bin", z_, LIN_VALUE_DIM_TOT * 4); }
 
   check(dense::gemv_bf16(static_cast<const __nv_bfloat16*>(ptr(p + "out_proj.weight")), gout_, y_,
-                         HIDDEN, LIN_VALUE_DIM_TOT, nullptr), "gdn out_proj");
+                         HIDDEN, LIN_VALUE_DIM_TOT, st_), "gdn out_proj");
 }
 
 void Decoder::full_layer(int l, int pos) {
   const std::string p = kLayer + std::to_string(l) + ".self_attn.";
   const int slot = FULL_INDEX[l];
   check(dense::gemv_bf16(static_cast<const __nv_bfloat16*>(ptr(p + "q_proj.weight")), h_, qgate_,
-                         Q_PROJ_ROWS, HIDDEN, nullptr), "q_proj");
+                         Q_PROJ_ROWS, HIDDEN, st_), "q_proj");
   check(dense::gemv_bf16(static_cast<const __nv_bfloat16*>(ptr(p + "k_proj.weight")), h_, k_,
-                         KV_DIM, HIDDEN, nullptr), "k_proj");
+                         KV_DIM, HIDDEN, st_), "k_proj");
   check(dense::gemv_bf16(static_cast<const __nv_bfloat16*>(ptr(p + "v_proj.weight")), h_, v_,
-                         KV_DIM, HIDDEN, nullptr), "v_proj");
+                         KV_DIM, HIDDEN, st_), "v_proj");
 
   xattn::SplitQGateArgs split;
   split.qgate = qgate_;
@@ -572,7 +572,7 @@ void Decoder::full_layer(int l, int pos) {
   split.gate = gate_attn_;
   split.heads = HEADS;
   split.head_dim = HEAD_DIM;
-  check(xattn::split_q_gate(split, nullptr), "split q gate");
+  check(xattn::split_q_gate(split, st_), "split q gate");
 
   xattn::NormRopeArgs rope;
   rope.q = q_attn_;
@@ -581,24 +581,24 @@ void Decoder::full_layer(int l, int pos) {
   rope.k_weight = f32(p + "k_norm.weight", true);
   rope.pos = pos;
   rope.eps = EPS;
-  check(xattn::qk_norm_rope(rope, nullptr), "qk norm rope");
+  check(xattn::qk_norm_rope(rope, st_), "qk norm rope");
 
   __nv_bfloat16* k_row = k_cache_ + std::size_t(slot) * max_pos_ * KV_DIM + std::size_t(pos) * KV_DIM;
   __nv_bfloat16* v_row = v_cache_ + std::size_t(slot) * max_pos_ * KV_DIM + std::size_t(pos) * KV_DIM;
-  append_kv_kernel<<<1, 256>>>(k_, v_, k_row, v_row);
+  append_kv_kernel<<<1, 256, 0, st_>>>(k_, v_, k_row, v_row);
 
   // The indexer: one fused projection, the query half normed + rotated, the key row cached raw.
   check(dense::gemv_bf16(
             static_cast<const __nv_bfloat16*>(ptr(p + "indexer.index_qk_proj.weight")), h_, idxqk_,
-            ple_k::IDX_HEADS * ple_k::IDX_DIM + ple_k::IDX_DIM, HIDDEN, nullptr), "indexer proj");
+            ple_k::IDX_HEADS * ple_k::IDX_DIM + ple_k::IDX_DIM, HIDDEN, st_), "indexer proj");
   ple_k::QsaQNormRopeArgs qa;
   qa.q = idxqk_;
   qa.q_weight = static_cast<const __nv_bfloat16*>(ptr(p + "indexer.q_layernorm.weight"));
   qa.pos = pos;
-  check(ple_k::qsa_q_norm_rope(qa, nullptr), "indexer q rope");
+  check(ple_k::qsa_q_norm_rope(qa, st_), "indexer q rope");
   __nv_bfloat16* idx_row = idx_cache_ + std::size_t(slot) * max_pos_ * ple_k::IDX_DIM +
                            std::size_t(pos) * ple_k::IDX_DIM;
-  append_idxk_kernel<<<1, 128>>>(idxqk_ + ple_k::IDX_HEADS * ple_k::IDX_DIM, idx_row);
+  append_idxk_kernel<<<1, 128, 0, st_>>>(idxqk_ + ple_k::IDX_HEADS * ple_k::IDX_DIM, idx_row);
 
   float* scores = scores_ + std::size_t(slot) * (max_pos_ / ple_k::IDX_R);
   ple_k::QsaScoreArgs sa;
@@ -607,7 +607,7 @@ void Decoder::full_layer(int l, int pos) {
   sa.k_weight = static_cast<const __nv_bfloat16*>(ptr(p + "indexer.k_layernorm.weight"));
   sa.n_kv = pos + 1;
   sa.scores = scores;
-  check(ple_k::qsa_score(sa, nullptr), "indexer score");
+  check(ple_k::qsa_score(sa, st_), "indexer score");
 
   int* sel = sel_ + std::size_t(slot) * ple_k::IDX_TOPK_BLOCKS;
   int* n_sel = n_sel_ + slot;
@@ -616,7 +616,7 @@ void Decoder::full_layer(int l, int pos) {
   se.n_complete = (pos + 1) / ple_k::IDX_R;
   se.sel_blocks = sel;
   se.n_sel = n_sel;
-  check(ple_k::qsa_select(se, nullptr), "indexer select");
+  check(ple_k::qsa_select(se, st_), "indexer select");
 
   ple_k::QsaAttendArgs at;
   at.q = q_attn_;
@@ -628,7 +628,7 @@ void Decoder::full_layer(int l, int pos) {
   at.tail_start = se.n_complete * ple_k::IDX_R;
   at.n_kv = pos + 1;
   at.out = attn_out_;
-  check(ple_k::qsa_attend(at, nullptr), "qsa attend");
+  check(ple_k::qsa_attend(at, st_), "qsa attend");
   if (l == 3 && dump_step0_) {
     dump_bin("l3_q.bin", q_attn_, Q_DIM * 4);
     dump_bin("l3_gate.bin", gate_attn_, Q_DIM * 4);
@@ -642,7 +642,7 @@ void Decoder::full_layer(int l, int pos) {
   }
 
   check(dense::gemv_bf16(static_cast<const __nv_bfloat16*>(ptr(p + "o_proj.weight")), attn_out_, y_,
-                         HIDDEN, Q_DIM, nullptr), "o_proj");
+                         HIDDEN, Q_DIM, st_), "o_proj");
 }
 
 void Decoder::moe(int l) {
@@ -654,7 +654,7 @@ void Decoder::moe(int l) {
   router.ids = ids_dev_;
   router.weights = weights_dev_;
   router.logits = router_logits_;
-  check(ple_k::route(router, nullptr), "router");
+  check(ple_k::route(router, st_), "router");
 
   // The peer's expert pass, then this card's own. The hop bounces through pinned host memory: a
   // cross-device cudaMemcpy is ordered against the SOURCE device's streams only, so the peer kernel
@@ -667,12 +667,12 @@ void Decoder::moe(int l) {
   // slot.y waits ev_y_ (peer D2H done). Every copy is enqueued on the stream that reads its source device.
   Exchange& slot = pinned_[l & 1];
   if (hop) {
-    check(cudaMemcpyAsync(slot.x, h2_, HIDDEN * 4, cudaMemcpyDeviceToHost, nullptr), "hop x down");
-    check(cudaMemcpyAsync(slot.ids, ids_dev_, ple_k::ROUTER_TOP_K * 4, cudaMemcpyDeviceToHost, nullptr),
+    check(cudaMemcpyAsync(slot.x, h2_, HIDDEN * 4, cudaMemcpyDeviceToHost, st_), "hop x down");
+    check(cudaMemcpyAsync(slot.ids, ids_dev_, ple_k::ROUTER_TOP_K * 4, cudaMemcpyDeviceToHost, st_),
           "hop ids");
-    check(cudaMemcpyAsync(slot.weights, weights_dev_, ple_k::ROUTER_TOP_K * 4, cudaMemcpyDeviceToHost, nullptr),
+    check(cudaMemcpyAsync(slot.weights, weights_dev_, ple_k::ROUTER_TOP_K * 4, cudaMemcpyDeviceToHost, st_),
           "hop weights");
-    check(cudaEventRecord(ev_x_[l & 1], nullptr), "hop record x");
+    check(cudaEventRecord(ev_x_[l & 1], st_), "hop record x");
     check(cudaSetDevice(dev1_), "hop peer device");
     check(cudaStreamWaitEvent(s1_, ev_x_[l & 1], 0), "hop peer wait x");
     check(cudaMemcpyAsync(peer_x_, slot.x, HIDDEN * 4, cudaMemcpyHostToDevice, s1_), "hop x up");
@@ -704,7 +704,7 @@ void Decoder::moe(int l) {
   a0.scratch_gate = fscratch_gate_[0];
   a0.scratch_up = fscratch_up_[0];
   a0.scratch_down = fscratch_down_[0];
-  check(xattn::fused_moe_apply(a0, nullptr), "fused moe home");
+  check(xattn::fused_moe_apply(a0, st_), "fused moe home");
 
   // PR-5c-ii hop choreography: the shared expert's BF16 projections are independent of the peer's
   // routed pass, so compute them BEFORE joining s1_ - they then overlap the peer experts on the home
@@ -712,31 +712,31 @@ void Decoder::moe(int l) {
   // The shared partial is still folded LAST (moe_out_ = home, then +peer, then +w*shared), so the
   // addition order - and therefore the bits - are unchanged (the determinism gate proves it).
   check(dense::gemv_bf16(static_cast<const __nv_bfloat16*>(ptr(p + "shared_expert.gate_proj.weight")),
-                         h2_, shared_h_, SHARED_INTER, HIDDEN, nullptr), "shared gate");
+                         h2_, shared_h_, SHARED_INTER, HIDDEN, st_), "shared gate");
   check(dense::gemv_bf16(static_cast<const __nv_bfloat16*>(ptr(p + "shared_expert.up_proj.weight")),
-                         h2_, shared_up_, SHARED_INTER, HIDDEN, nullptr), "shared up");
-  silu_mul_kernel<<<4, 256>>>(shared_h_, shared_up_, SHARED_INTER);
+                         h2_, shared_up_, SHARED_INTER, HIDDEN, st_), "shared up");
+  silu_mul_kernel<<<4, 256, 0, st_>>>(shared_h_, shared_up_, SHARED_INTER);
   check(dense::gemv_bf16(static_cast<const __nv_bfloat16*>(ptr(p + "shared_expert.down_proj.weight")),
-                         shared_h_, shared_out_, HIDDEN, SHARED_INTER, nullptr), "shared down");
+                         shared_h_, shared_out_, HIDDEN, SHARED_INTER, st_), "shared down");
   check(dense::gemv_bf16(
             static_cast<const __nv_bfloat16*>(ptr(p + "shared_expert_gate.weight")), h2_, gate_scalar_,
-            1, HIDDEN, nullptr), "shared gate scalar");
+            1, HIDDEN, st_), "shared gate scalar");
   // The gate scalar stays on the device (PR-5c-ii): shared_merge_kernel below folds the sigmoid in, so there
   // is no host read to stall the step or block graph capture.
 
   if (hop) {
     if (dump_moe) dump_bin("l0_moe_home.bin", moe_out_, HIDDEN * 4);
     // Device-side wait on the peer result (ev_y_ recorded on s1_): the home stream blocks, the host does not.
-    check(cudaStreamWaitEvent(nullptr, ev_y_[l & 1], 0), "hop home wait y");
-    check(cudaMemcpyAsync(y_, slot.y, HIDDEN * 4, cudaMemcpyHostToDevice, nullptr), "hop y up");
-    check(xattn::axpy(moe_out_, y_, 1.0f, HIDDEN, nullptr), "merge expert partials");
+    check(cudaStreamWaitEvent(st_, ev_y_[l & 1], 0), "hop home wait y");
+    check(cudaMemcpyAsync(y_, slot.y, HIDDEN * 4, cudaMemcpyHostToDevice, st_), "hop y up");
+    check(xattn::axpy(moe_out_, y_, 1.0f, HIDDEN, st_), "merge expert partials");
     if (dump_moe) dump_bin("l0_moe_merged.bin", moe_out_, HIDDEN * 4);
   } else if (dump_moe) {
     dump_bin("l0_moe_home.bin", moe_out_, HIDDEN * 4);
     dump_bin("l0_moe_merged.bin", moe_out_, HIDDEN * 4);
   }
 
-  shared_merge_kernel<<<1, 256>>>(moe_out_, shared_out_, gate_scalar_);
+  shared_merge_kernel<<<1, 256, 0, st_>>>(moe_out_, shared_out_, gate_scalar_);
   check(cudaGetLastError(), "shared merge");
 }
 
@@ -773,7 +773,7 @@ bool Decoder::step(int token, int pos, int* next_token, std::string* error) {
   dump_pos_ = pos;
   dump_tok_ = token;
     check(cudaMemcpy(token_dev_, &token, sizeof(int), cudaMemcpyHostToDevice), "token dev");
-    embed_to_stack_kernel<<<1, 256>>>(
+    embed_to_stack_kernel<<<1, 256, 0, st_>>>(
         static_cast<const __nv_bfloat16*>(ptr("model.language_model.embed_tokens.weight")), token_dev_, s_);
     check(cudaGetLastError(), "embed launch");
     for (int l = 0; l < LAYERS; ++l) {
@@ -815,10 +815,10 @@ bool Decoder::step(int token, int pos, int* next_token, std::string* error) {
     gr_read("model.language_model.hyper_connection_mixer", false, h_, nullptr);
     if (dumping) dump_bin("head_in.bin", h_, HIDDEN * 4);
     check(dense::gemv_bf16(static_cast<const __nv_bfloat16*>(ptr("lm_head.weight")), h_, logits_dev_,
-                           VOCAB, HIDDEN, nullptr), "lm_head");
+                           VOCAB, HIDDEN, st_), "lm_head");
     // Device argmax (PR-5c-ii): the greedy index is computed on the card - lower index on ties, matching
     // std::max_element - so the token is a 4-byte read, not a 248k host scan. This is graph-capturable.
-    check(dense::argmax(logits_dev_, VOCAB, argmax_dev_, nullptr, nullptr), "argmax");
+    check(dense::argmax(logits_dev_, VOCAB, argmax_dev_, nullptr, st_), "argmax");
     check(cudaMemcpy(logits_host_.data(), logits_dev_, std::size_t(VOCAB) * 4,
                      cudaMemcpyDeviceToHost), "logits read");
     if (dumping) {

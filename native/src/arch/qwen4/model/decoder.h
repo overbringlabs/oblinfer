@@ -156,6 +156,10 @@ class Decoder {
   // same parity as the pinned slots, so a slot is never reused before its peer read has been waited on.
   cudaEvent_t ev_x_[2] = {nullptr, nullptr};
   cudaEvent_t ev_y_[2] = {nullptr, nullptr};
+  // PR-5c-ii capture: st_ is the stream every step kernel is enqueued on. Eager uses the legacy stream
+  // (nullptr); enqueue_graph sets it to the capture stream so the whole step lands in one graph.
+  cudaStream_t st_ = nullptr;
+  cudaStream_t graph_stream_ = nullptr;
   float* peer_x_ = nullptr, *peer_h_ = nullptr, *peer_up_ = nullptr, *peer_out_ = nullptr;
   int* peer_ids_ = nullptr;
   float* peer_weights_ = nullptr;

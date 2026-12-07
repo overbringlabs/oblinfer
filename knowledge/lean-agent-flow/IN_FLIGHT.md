@@ -6,6 +6,33 @@ A claim older than ~15 minutes with no matching fresh write is stale — delete 
 This file is a whiteboard, not a ledger.
 
 ```
+## agent: qwen4-mtp   since: 2026-12-07T~now (Phase B - capture)
+writing: native/src/arch/qwen4/model/decode_graph.{h,cu} (new), native/src/arch/qwen4/model/decoder.{h,cu}
+         (enqueue_graph + graph integration), native/src/arch/qwen4/CMakeLists.txt,
+         knowledge/lean-agent-flow/{IN_FLIGHT,PROGRESS}.md + plans/20261207_qwen4-slice5-engine.md (status)
+next:    build the capture machinery; build+verify on turbo (sm_120); commit ONLY a hash-identical graph.
+gpu-window: turbo per-run (QWEN4_TG / spec_depth); honor /tmp/turbo-gpu.lock; never touch foreign seats.
+aware:   Phase A landed (9908285 etc., +20.4% tg, step fully capturable). "qwen4-slice5-engine holds
+         decoder.cu" (noted elsewhere) is STALE - that trunk is committed; I am the active decoder.cu editor.
+```
+
+```
+## agent: nemotron-depth   since: 2026-12-07T~now
+writing: native/src/arch/nemotron_h/kernels/attn/{decode_split.cu|.h (new),decode_attn.cu|.h}
+         native/src/arch/nemotron_h/model/decoder.cu
+         native/src/arch/nemotron_h/CMakeLists.txt
+         native/tests/kernels/test_nemotron_h_attn.cpp
+         tools/nemotron_h/fabric_probe.cu|.sh (new)
+         knowledge/lean-agent-flow/{IN_FLIGHT,PROGRESS}.md + plans/20261207_nemotron_h-ludicrous-b-c.md
+why:     P-20261207-04 wave 0-1. B1 = split-K decode attention (the depth slope is 100% attention:
+         1.91 us/position -> ~2 tok/s at 258048). B0 = fabric probe, written now, run when a free
+         window exists. C2/B6/B7 not started.
+gates:   kernels_nemotron_h_attn (split_matches_single: splits 1/3/7/16 x rows 1..4096, fp8+fp32),
+         model_nemotron_h_prefill, ref_layer l=5, bench 1024 (>=82 tok/s) and 32768.
+gpu-window: supra only, flock /tmp/supra-gpu.lock, unload llama-swap + free-VRAM wait per run.
+```
+
+```
 ## agent: qwen35moe-chunkpipe   since: 2026-12-07T~now
 landed:  PR-0b ring fix f9b1eb8 + 232204f. Qwen4 ring fix b0a5412 (T-20261207-05 owes gates).
          PR-0c marks 188c4bd (work EQUAL). PHASE PROBE (this commit): the wait is card0's x4-slot

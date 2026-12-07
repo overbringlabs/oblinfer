@@ -80,6 +80,16 @@ post-slice).
   turbo's cards.
 - **PR-5c-ii decoder (speed)**: verify width (step_batch), chunked prefill, decode graph, event
   choreography replacing the step drain, q8_0/q4_0 KV bands for the QSA caches.
+  - **Status (2026-12-07, qwen4-mtp)**: Phase A (capturable step) DONE + committed — device argmax,
+    event-driven hop, device gate merge, device token, stream threading; all bit-identical (seq-hash
+    `edca0a09…`), +20.4% tg (49.4→59.5 @65536 turbo). Phase B (the capture) BLOCKED on two hard
+    obstacles beyond the machinery: (1) **PLE host gather** — `ple_->gather_tokens` reads the 20 GB
+    mmap'd n-gram table on the CPU at layer 1, which cannot be inside a CUDA graph; the graph must
+    exclude it (gather+stage eagerly per replay, capture the rest) or the PLE path restructured.
+    (2) **cross-device hop** — capture refused → per-layer child-graph splice (qwen35moe's pattern).
+    Plus multi-field position patching (qsa_attend carries tail_start AND n_kv). This is a focused,
+    multi-session build; the step is now ready to capture (Phase A removed every stream/host-sync
+    blocker except the PLE gather, which needs a structural decision).
 - **Anchor engine decision (2026-12-07)**: llama.cpp is OUT as the qwen4 anchor source - it has no
   safetensors loader (GGUF only), and the GGUF repos on the hosts are LFS pointers / UD-Q4_K_XL
   lossy requants, not the RadixArk codes. BASALT is the anchor: `convert.py --checkpoint` keeps the
