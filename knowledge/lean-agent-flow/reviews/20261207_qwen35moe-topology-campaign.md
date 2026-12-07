@@ -70,27 +70,56 @@ number where the comparison came from the sweep.
 
 ## Verdicts
 
-1. **Engine beats llama.cpp at pp on turbo: 3,118 vs 2,881 (+8.2%)** at ~105k. PASS.
-2. **Engine beats llama.cpp at pp on supra: 6,309 vs 4,339 (+45.4%)** at ~105-112k. PASS. (The
-   prior campaign's 4,645 @105k and today's 4,339 @112k are the same seat on its pp-vs-depth slope.)
+1. **Engine beats llama.cpp at pp on turbo above ~45k ctx: 3,118 vs ~2,600 @105-109k (1.20x)** —
+   corrected against the DB cold rows (the earlier "+8.2% vs 2,881" cited a sweep row with cache
+   help). Below ~45k llama wins pp on turbo (verdict 4). PASS at target depths, LOSS at shallow.
+2. **Engine beats llama.cpp at pp on supra: 6,309 vs 4,645 @~105k (1.36x)** — DB-matched depth
+   (the +45.4% paired engine@105k against llama@112k; at matched ctx it is 1.36x). PASS.
 3. **tg - AXIS CORRECTION (Isaak, 2026-12-08): the metric that matters is SPEC-ON tg.** The
-   original row 3 paired engine-PLAIN against llama-SPEC - wrong axis. Spec-vs-spec, same prose
-   prompts, same hosts, measured 2026-12-08: **turbo engine 174.1 vs llama 138.3 @25k (1.26x),
-   155.4 vs 87.4 @81k (1.78x); supra engine 284.3 vs llama 272.3 @25k (1.04x), 256.3 vs 186.5
-   @81k (1.37x).** The engine wins spec-tg on both hosts at every matched depth; the turbo margin
-   widens with depth (llama's decode is hop-bound on the layer-split pair, the engine's TP split
-   degrades slower). PASS.
-4. **Retracted citation**: the earlier "llama tg 69.1 @112k turbo" was a 56-token short generation
-   (pred_ms 810 for 512 requested) - steady-state timing invalid; superseded by the sweep rows.
-   Acceptance counts (engine ~1.8 tok/round prose vs llama 95-99% on its MTP n=2 drafts) are NOT
-   directly comparable across drafters - compare end-to-end tg only.
-5. **PR-2b value is topology-specific and now priced**: ~50 ms/block hideable on the turbo class
+   original row 3 paired engine-PLAIN against llama-SPEC - wrong axis. Corrected AGAIN the same
+   day against the llama-swap activity DB (real agentic usage, the canonical reference - the
+   seat-sweep rows are biased by concurrent owner traffic and by the sweep's own prefix cache):
+   **turbo engine tg 174.1 vs llama ~124-136 @25k (1.3x), 155.4 vs ~85 @81-105k (1.8x), 112.2 vs
+   ~55 @191k (2.0x); supra engine 284.3 vs ~280 @25k (1.01x), 256.3 vs ~233 @81k (1.10x), 200.4
+   vs ~172 @191k (1.17x), ~175 vs 137.4 @250k (~1.27x).** The earlier supra "1.37x @81k" is
+   RETRACTED - the 186.5 llama row was concurrency-depressed; the DB's multi-turn curve (~233 at
+   matched ctx) is the honest number.
+4. **NEW WEAKNESS, recorded honestly (turbo DB, cold-prefill rows): llama's layer-split pp BEATS
+   our TP pp below ~45k ctx on turbo** - DB cold rows 4,147@26.9k / 4,082@23.9k / 4,164@20.8k vs
+   engine bench 3,834@32k. The TP allreduce wire is pure cost at small batch; the crossover to
+   engine-favor is ~45-50k (engine 3,118 vs llama ~2,600 @105-109k = 1.20x, widening with depth).
+   The 2b-4 deferred-consume schedule attacks exactly this: at depth it is worth +8-13%, at
+   shallow ctx it is the difference between winning and losing pp on the turbo class.
+5. **Retracted citations**: the "llama tg 69.1 @112k turbo" (56-token stub) and the supra seat-
+   sweep tg rows (concurrency-depressed) - superseded by the DB curve. The engine's 211.1 shallow
+   row (Dec 6) vs today's 170.9 is prompt-acceptance (2.5 vs 1.85 tok/round), NOT a regression -
+   no decode-path change landed between them; same-build serve row 164.2 @105k Dec 7 corroborates.
+6. **PR-2b value is topology-specific and now priced**: ~50 ms/block hideable on the turbo class
    (+~15% pp ceiling, A-window caps 8-13%); ~4 ms/block on supra (+~1%, do not regress). The
    schedule must be gated on BOTH hosts, and the asymmetric host is where it earns its keep.
    Seat-loading note: the supra row needed 9 serialized attempts - parallel retry attempts raced
    the seat's own load lifecycle; one retry loop at a time converges. Turbo's seat was released
    via GET /unload after its row (it had blocked the qwen4-mtp window; API lifecycle, never kill).
-6. FAKE_DEPTH diagnostic broken both hosts (T-20261207-06); serving path unaffected.
+7. FAKE_DEPTH diagnostic broken both hosts (T-20261207-06); serving path unaffected.
+
+## The canonical llama reference (activity DBs, both hosts, 2026-12-08)
+
+Isaak supplied the llama-swap activity tables (`llama-swap-logs.sqlite`, model_id = the Qwen3.6
+seat). These are real-usage rows - multi-turn agentic sessions with cache hits, thousands of
+generated tokens - and they are now the reference of record; sweep rows must be sanity-checked
+against them (concurrency and prefix-cache state bias ad-hoc sweeps). Extracted curves:
+
+- **supra tg@ctx (multi-turn, steady decode)**: 287.6@8.5k, 282.6@16k, 279.4@29k, 276.3@35k,
+  263.5@49k, 251.4@63k, 240.1@72k, 226.7@86k, 221.1@99k, 216.2@108k, 206.1@120k, 193.7@142k,
+  176.6@181k, 169.6@197k (cold pp 3,489), 163.5@211k, 157.4@227k, 137.4@251k.
+- **supra pp (cold, cache=0)**: 4,785@84k, 4,745@65k, 4,645@106k, 4,339@113k, 3,489@197k.
+- **turbo pp (cold)**: 4,164@21k, 4,082@24k, 4,147@27k, 3,626@47k, 2,637@109k, 2,581@109k,
+  2,699@109k, 2,528@113k - the sub-45k layer-split advantage over engine TP pp (verdict 4).
+- **turbo tg (cold-ish sessions)**: ~135@5k, ~128@10k, 124.1@30k, 106.7@49k, 90.5@85k, 85.1@96k,
+  82.1@104k, 71.4-54.2@109-113k, ~60@190-210k, 43.8@200k.
+- Caveat kept from Isaak: some turbo rows predate the 5060 Ti pair (4070 SUPER + 4060 Ti 16 GB
+  era); era attribution needs timestamps. The deep-ctx turbo rows used in verdicts match the
+  Nov 29 agentic JSONL (plans/20261129_llamacpp-turbo-turns.jsonl), which is Blackwell-era.
 
 ## Method notes
 

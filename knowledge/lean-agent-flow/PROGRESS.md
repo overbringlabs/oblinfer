@@ -431,6 +431,17 @@ get here".
   Decode is now 20x off its memory floor (1.05 GB of weights per token over 1.79 TB/s = 0.58 ms). The remaining
   gap is launch and sync latency: ~644 launches per token and 23 host `cudaStreamSynchronize` calls to read the
   router ids. N2 (device-side dispatch + grouped expert GEMM) is the biggest lever and is not started.
+- 2026-12-08: `qwen35moe` **campaign verdicts re-derived against the llama-swap ACTIVITY DBs
+  (Isaak) - the reference of record is now real-usage curves, not sweeps** (agent
+  qwen35moe-chunkpipe, R-20261207-03). Corrections: supra tg ratios were inflated by
+  concurrency-depressed llama sweep rows (1.37x @81k RETRACTED -> 1.10x honest; engine wins
+  1.01x @25k / 1.17x @191k / ~1.27x @250k); turbo tg 1.3x @25k / 1.8x @81-105k / 2.0x @191k;
+  turbo pp is 1.20x @105k but LOSES to llama layer-split below ~45k (DB cold 4,147@27k vs engine
+  3,834@32k - crossover ~45-50k, new weakness recorded honestly, and direct ammunition for 2b-4);
+  the 211.1-vs-170.9 shallow engine delta is prompt acceptance (2.5 vs 1.85 tok/round), not a
+  regression. DB curves extracted into the review's "canonical llama reference" section; turbo
+  rows carry the Ada-era caveat (needs timestamps; deep rows corroborated by the Nov 29 JSONL).
+
 - 2026-12-08: `qwen35moe` **campaign CORRECTED to the spec axis Isaak demanded - engine wins spec-tg
   on both hosts at every matched depth** (agent qwen35moe-chunkpipe, R-20261207-03). The original
   tg verdict had paired engine-PLAIN vs llama-SPEC (wrong axis) and cited a 56-token stub as the
