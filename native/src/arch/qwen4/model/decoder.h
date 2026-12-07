@@ -134,6 +134,11 @@ class Decoder {
   int max_pos() const { return max_pos_; }
   int primary_device() const { return dev0_; }
 
+  // PR-5e quality gate: toggle the MXFP6 dispatch at runtime (only meaningful when QWEN4_DENSE_MXFP6 built the
+  // planes; mxfp6_ready() reports that). Lets one decoder score BF16 vs MXFP6 on the same sequence.
+  bool mxfp6_ready() const { return mxfp6_ready_; }
+  void set_use_mxfp6(bool u) { use_mxfp6_ = u && mxfp6_ready_; }
+
   // The trunk's final hyper-connection stack after the last layer's mlp write, pre-final-mixer - exactly the
   // [HC_COUNT*HIDDEN] FP32 residual the MTP drafter feeds its fc_hidden. Valid until the next step() overwrites
   // it, so the MTP reads it right after the step that produced it.
@@ -143,6 +148,11 @@ class Decoder {
   void* ptr(const std::string& name) const;             // span-0-resolved placement
   float scalar(const std::string& name, float fallback) const;
   const float* f32(const std::string& name, bool plus_one);  // lazy fp32 view of a bf16 tensor
+
+  // PR-5e: quantize the GDN/QSA-indexer dense planes to MXFP6 at init (when QWEN4_DENSE_MXFP6 is set), and the
+  // dispatch used at those call sites - mxfp6_gemv when use_mxfp6_ && the plane is quantized, else gemv_bf16.
+  void build_mxfp6_planes();
+  cudaError_t dense_gemv(const std::string& name, const float* x, float* y, int rows, int cols, cudaStream_t s);
 
   void ple_gather_host(int token);                       // CPU n-gram gather + ple_hist_ advance (outside graph)
   void ple_stage_gpu();                                  // upload + dequant + projections + mix (capturable)
@@ -246,6 +256,14 @@ class Decoder {
   // PR-5c-ii: during a capture this points at the recorder so full_layer registers its position-bearing
   // nodes; eager and the fixed-position probes leave it null (the begin/end guards are skipped).
   Qwen4GraphCapture* cap_ = nullptr;
+
+  // PR-5e MXFP6 dense planes (GDN / QSA-indexer projections). When QWEN4_DENSE_MXFP6 is set, init quantizes
+  // those BF16 weights to e2m3 codes + block-32 UE8M0 scales (kept alongside the BF16, which stays for the
+  // reference path). use_mxfp6_ toggles the dispatch at runtime so one decoder can score BF16 vs MXFP6 for the
+  // quality gate. lm_head is NOT here - it stays BF16 for PR-5f's QWEN4_LM_JMEANS hook.
+  bool mxfp6_ready_ = false;
+  bool use_mxfp6_ = false;
+  std::map<std::string, std::pair<std::uint8_t*, std::uint8_t*>> mxfp6_w_;  // name -> {e2m3 codes, UE8M0 scales}
   float* peer_x_ = nullptr, *peer_h_ = nullptr, *peer_up_ = nullptr, *peer_out_ = nullptr;
   int* peer_ids_ = nullptr;
   float* peer_weights_ = nullptr;

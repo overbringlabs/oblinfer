@@ -60,7 +60,14 @@ get here".
   0.54 — the MTP block forward is subtly wrong (matches 5 tokens then drifts = per-row error accumulating in the
   drafter's QSA cache), NOT a regression (mtp.cu untouched). **MTP-verify is blocked on fixing the drafter, not
   the batched forward** — do not build the batched target forward on a drafter that fails its own gate. Fix the
-  block forward first (stage-by-stage vs basalt/vLLM), then the batched path. `qwen4-on-lancer` is the trunk.
+  block forward first (stage-by-stage vs basalt/vLLM), then the batched path. **Pivoted to FP8/MXFP6 dense
+  (PR-5e) per ISAAK** — C1's measured budget says which planes take which precision. Landed: increment 1
+  `quant::quantize_bf16_to_fp8_rows` (relrms 2.65%); increment 3 MXFP6 e2m3 codec + `mxfp6_gemv` (device==cpu);
+  increment 4 wired GDN/QSA MXFP6 at init behind `QWEN4_DENSE_MXFP6` (160 planes) + a quality gate
+  (`QWEN4_DENSE_QUALITY`): **top-1 96.9% vs BF16, mean KL 6.6e-03, ~9% tg (59.6→65.0 tok/s)** — that 9% is the
+  GDN/QSA share only; lm_head is PR-5f (agent 3859771, MXFP6 exact-argmax since FP8 lm_head is −1.22% HE),
+  shared_expert needs MXFP8 block-32, q/k/v/o need their own tier. Default path byte-identical (no flag).
+  `qwen4-on-lancer` is the trunk.
 - `qwen4` **qwen4_fast studied — copy map R-20261207-05, tally done, 6 copyables + a banked
   graveyard** (agent qwen4fast-study, 2026-12-07). Third external engine for our exact model/checkpoint
   (Apache-2.0, RTX 5090 single-card, one-day agent-built). Already-have: QSA decode chain incl. the same

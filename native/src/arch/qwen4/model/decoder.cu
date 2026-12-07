@@ -26,6 +26,7 @@
 #include "kernels/gdn/conv.h"
 #include "kernels/gdn/gates.h"
 #include "kernels/gdn/gdn.h"
+#include "kernels/quant/gemv.h"
 
 namespace oblinfer::arch::qwen4 {
 namespace {
@@ -33,6 +34,7 @@ namespace {
 namespace xattn = oblinfer::arch::qwen35moe::kernels;   // rope/split, router, fused MoE, axpy
 namespace gdn = oblinfer::kernels::gdn;
 namespace dense = oblinfer::kernels::dense;
+namespace quant = oblinfer::kernels::quant;
 namespace ple_k = oblinfer::arch::qwen4::kernels;
 
 constexpr const char* kLayer = "model.language_model.layers.";
@@ -437,6 +439,7 @@ bool Decoder::init(const TextArena& arena, int max_pos, std::string* error) {
       check(cudaDeviceSynchronize(), "init handoff card 1");
       check(cudaSetDevice(dev0_), "init handoff restore");
     }
+    build_mxfp6_planes();  // PR-5e: no-op unless QWEN4_DENSE_MXFP6 is set
     std::fprintf(stderr,
                  "[qwen4] decoder init: max_pos %d, kv caches %.2f GB + indexer %.2f GB, experts %d/%d, "
                  "ple table %llu MiB\n",
@@ -451,6 +454,70 @@ bool Decoder::init(const TextArena& arena, int max_pos, std::string* error) {
     if (error) *error = e.what();
     return false;
   }
+}
+
+// PR-5e: quantize the GDN (linear_attn) and QSA-indexer dense planes to MXFP6 at init. No-op unless
+// QWEN4_DENSE_MXFP6 is set, so the default BF16 path (and every byte-identical test) is untouched. The BF16
+// weights stay in the arena; the MXFP6 codes/scales are extra buffers (alloc_dev_ frees them), and the runtime
+// use_mxfp6_ flag picks the path per call - which lets one decoder score BF16 vs MXFP6 for the quality gate.
+// The lm_head and the main q/k/v/o are deliberately NOT here (lm_head is PR-5f's; q/k/v/o need their own tier
+// check). Any plane whose cols isn't a multiple of 32 is skipped (stays BF16) rather than silently mis-sized.
+void Decoder::build_mxfp6_planes() {
+  if (!std::getenv("QWEN4_DENSE_MXFP6")) return;
+  auto alloc_at = [this](std::size_t bytes) {
+    void* p = nullptr;
+    check(cudaMalloc(&p, std::max<std::size_t>(bytes, 1)), "mxfp6 alloc");
+    int dev = -1;
+    check(cudaGetDevice(&dev), "mxfp6 alloc dev");
+    alloc_dev_.emplace_back(dev, p);
+    return p;
+  };
+  auto quantize_one = [&](const std::string& name, int rows, int cols) {
+    if (cols <= 0 || cols % 32) return;  // block-32 MXFP6 needs cols % 32 == 0; else stay BF16
+    const auto it = placed_.find(name);
+    if (it == placed_.end()) return;     // plane absent from this checkpoint - leave the site on BF16
+    const int dev = arena_->spans[std::size_t(it->second->span)].cuda_device;
+    check(cudaSetDevice(dev), "mxfp6 quant device");
+    const __nv_bfloat16* w = static_cast<const __nv_bfloat16*>(ptr(name));
+    std::uint8_t* codes = static_cast<std::uint8_t*>(alloc_at(std::size_t(rows) * cols));
+    std::uint8_t* scales = static_cast<std::uint8_t*>(alloc_at(std::size_t(rows) * (cols / 32)));
+    check(quant::quantize_bf16_to_mxfp6_rows(w, codes, scales, rows, cols, nullptr), "mxfp6 quantize");
+    mxfp6_w_[name] = {codes, scales};
+  };
+  for (int l = 0; l < LAYERS; ++l) {
+    if (is_full_layer(l)) {
+      quantize_one(kLayer + std::to_string(l) + ".self_attn.indexer.index_qk_proj.weight",
+                   ple_k::IDX_HEADS * ple_k::IDX_DIM + ple_k::IDX_DIM, HIDDEN);
+    } else {
+      const std::string lp = kLayer + std::to_string(l) + ".linear_attn.";
+      quantize_one(lp + "in_proj_qkv.weight", LIN_CONV_DIM, HIDDEN);
+      quantize_one(lp + "in_proj_z.weight", LIN_VALUE_DIM_TOT, HIDDEN);
+      quantize_one(lp + "in_proj_a.weight", LIN_VALUE_HEADS, HIDDEN);
+      quantize_one(lp + "in_proj_b.weight", LIN_VALUE_HEADS, HIDDEN);
+      quantize_one(lp + "out_proj.weight", HIDDEN, LIN_VALUE_DIM_TOT);
+    }
+  }
+  check(cudaSetDevice(dev0_), "mxfp6 restore device");
+  mxfp6_ready_ = !mxfp6_w_.empty();
+  std::fprintf(stderr, "[qwen4] MXFP6 dense planes built: %zu (QWEN4_DENSE_MXFP6)\n", mxfp6_w_.size());
+}
+
+cudaError_t Decoder::dense_gemv(const std::string& name, const float* x, float* y, int rows, int cols,
+                               cudaStream_t s) {
+  if (use_mxfp6_) {
+    const auto it = mxfp6_w_.find(name);
+    if (it != mxfp6_w_.end()) {
+      quant::Mxfp6GemvArgs a;
+      a.w = it->second.first;
+      a.scales = it->second.second;
+      a.x = x;
+      a.y = y;
+      a.rows = rows;
+      a.cols = cols;
+      return quant::mxfp6_gemv(a, s);
+    }
+  }
+  return dense::gemv_bf16(static_cast<const __nv_bfloat16*>(ptr(name)), x, y, rows, cols, s);
 }
 
 void Decoder::reset_state() {
@@ -1000,14 +1067,10 @@ void Decoder::ple_stage_gpu() {
 void Decoder::linear_layer(int l) {
   const std::string p = kLayer + std::to_string(l) + ".linear_attn.";
   const int slot = LINEAR_INDEX[l];
-  check(dense::gemv_bf16(static_cast<const __nv_bfloat16*>(ptr(p + "in_proj_qkv.weight")), h_, qkv_,
-                         LIN_CONV_DIM, HIDDEN, st_), "gdn qkv");
-  check(dense::gemv_bf16(static_cast<const __nv_bfloat16*>(ptr(p + "in_proj_z.weight")), h_, z_,
-                         LIN_VALUE_DIM_TOT, HIDDEN, st_), "gdn z");
-  check(dense::gemv_bf16(static_cast<const __nv_bfloat16*>(ptr(p + "in_proj_a.weight")), h_, a_,
-                         LIN_VALUE_HEADS, HIDDEN, st_), "gdn a");
-  check(dense::gemv_bf16(static_cast<const __nv_bfloat16*>(ptr(p + "in_proj_b.weight")), h_, b_,
-                         LIN_VALUE_HEADS, HIDDEN, st_), "gdn b");
+  check(dense_gemv(p + "in_proj_qkv.weight", h_, qkv_, LIN_CONV_DIM, HIDDEN, st_), "gdn qkv");
+  check(dense_gemv(p + "in_proj_z.weight", h_, z_, LIN_VALUE_DIM_TOT, HIDDEN, st_), "gdn z");
+  check(dense_gemv(p + "in_proj_a.weight", h_, a_, LIN_VALUE_HEADS, HIDDEN, st_), "gdn a");
+  check(dense_gemv(p + "in_proj_b.weight", h_, b_, LIN_VALUE_HEADS, HIDDEN, st_), "gdn b");
 
   gdn::ConvStepArgs conv;
   conv.x = qkv_;
@@ -1050,8 +1113,7 @@ void Decoder::linear_layer(int l) {
   check(gdn::gated_norm(norm, st_), "gdn norm");
   if (l == 0 && dump_step0_) { dump_bin("l0_gout_post.bin", gout_, LIN_VALUE_DIM_TOT * 4); dump_bin("l0_z.bin", z_, LIN_VALUE_DIM_TOT * 4); }
 
-  check(dense::gemv_bf16(static_cast<const __nv_bfloat16*>(ptr(p + "out_proj.weight")), gout_, y_,
-                         HIDDEN, LIN_VALUE_DIM_TOT, st_), "gdn out_proj");
+  check(dense_gemv(p + "out_proj.weight", gout_, y_, HIDDEN, LIN_VALUE_DIM_TOT, st_), "gdn out_proj");
 }
 
 void Decoder::full_layer(int l, int pos) {
@@ -1095,9 +1157,8 @@ void Decoder::full_layer(int l, int pos) {
   if (cap_) cap_->end(st_, &akv, sizeof(akv), std::vector<PosField>{{offsetof(AppendKvArgs, pos), PosField::POS}});
 
   // The indexer: one fused projection, the query half normed + rotated, the key row cached raw.
-  check(dense::gemv_bf16(
-            static_cast<const __nv_bfloat16*>(ptr(p + "indexer.index_qk_proj.weight")), h_, idxqk_,
-            ple_k::IDX_HEADS * ple_k::IDX_DIM + ple_k::IDX_DIM, HIDDEN, st_), "indexer proj");
+  check(dense_gemv(p + "indexer.index_qk_proj.weight", h_, idxqk_,
+                   ple_k::IDX_HEADS * ple_k::IDX_DIM + ple_k::IDX_DIM, HIDDEN, st_), "indexer proj");
   ple_k::QsaQNormRopeArgs qa;
   qa.q = idxqk_;
   qa.q_weight = static_cast<const __nv_bfloat16*>(ptr(p + "indexer.q_layernorm.weight"));

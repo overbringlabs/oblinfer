@@ -22,29 +22,21 @@ gpu-window: none held; one short supra ctest run (4096-row table ~16 MB; full-sc
 ```
 
 ```
-## agent: qwen4-mtp   since: 2026-12-07T~now (PR-5e FP8 dense - increment 2: upload-time, non-lm_head planes)
-writing: native/src/kernels/quant/gemv.{h,cu} (increment 1 DONE 0a58940), native/tests/kernels/test_quant_gemv.cpp;
-         increment 2: native/src/arch/qwen4/model/uploader.cpp + placement.cpp (FP8/MXFP6 dense dtype at upload),
-         native/src/arch/qwen4/model/decoder.cu (dense_gemv for the NON-lm_head sites only), quality harness.
-         knowledge/lean-agent-flow/{IN_FLIGHT,PROGRESS}.md + plans/20261207_qwen4-slice5-engine.md
-landed:  increment 1 - quant::quantize_bf16_to_fp8_rows + kernel quality proof (relrms 2.65%, KL 1.4e-11).
-         increment 3 - quant::quantize_bf16_to_mxfp6_rows + mxfp6_gemv + e2m3 codec (exact OCP, block-32 UE8M0,
-         mirrors PR-5f table); kernel test relrms 2.84%, KL 4.4e-05, device==cpu (3.4e-05). Synthetic MXFP6 ~=
-         FP8 error; block-32 advantage is model-level (C1 zero-loss on HE/GSM8K). GDN/QSA tier.
-coord:   qwen4fast-study (agent 3859771) owns PR-5f = jmeans-MXFP6 exact-argmax lm_head (new dir kernels/head/ +
-         test_qwen4_lmhead.cpp). C1 table: FP8/NVFP4 lm_head UNSAFE (-1.22% HE) -> that's why the head is MXFP6
-         exact-argmax (PR-5f), NOT my plain FP8. So I DO NOT touch the three lm_head sites (:573/:590/:1324) -
-         left as gemv_bf16 for their QWEN4_LM_JMEANS hook. I flag decoder.cu release on the board when my
-         non-lm_head wiring lands; they do the one-step head integration + ids-anchor gate. Append-only plan.
-next:    PR-5e = upload-time FP8/MXFP6 for the OTHER dense planes per C1's budget table (GR/HC + GDN/QSA proj +
-         shared expert; NOT lm_head). "at upload" (placement/uploader emits e4m3 rows + scales, no BF16 dup) -
-         this resolves the VRAM wall (measured 2441/3281 MiB free after load; load-time add-on doesn't fit,
-         in-place is racy). Quality gate = PPL/KL/top-1 per plane (port model_qwen38_prefill_quality; band
-         88-92% top-1 vs BF16 per R-20261206-01). C5 routing-profile data feeds plan_expert_split.
-pr5d:    drafter gate RED (f86f6db). DFlash2 priors (agent 3859771 §C6): K=8 avg_accept 3.2-7.2 by domain,
-         df_vocab 32768; resolved PR-5d mtp fc_input formula in the plan (per-T*4-row rms over flattened
-         [4x2048], width 8192) - diff mtp.cu against it if the drafter is picked up.
-gpu-window: turbo per-run; honor /tmp/turbo-gpu.lock; never touch foreign llama-swap seats.
+## agent: qwen4-mtp   since: 2026-12-08T~now (PR-5e FP8 dense - increment 5: bigger planes / packing)
+writing: native/src/arch/qwen4/model/decoder.{h,cu} (build_mxfp6_planes, dense_gemv), native/tests/model/test_qwen4_decoder.cpp
+         (QWEN4_DENSE_QUALITY gate); knowledge/lean-agent-flow/{IN_FLIGHT,PROGRESS}.md + plans/20261207_qwen4-slice5-engine.md
+landed:  increment 1 FP8 quantizer (0a58940); increment 3 MXFP6 codec+gemv (9269b9f); increment 4 GDN/QSA MXFP6
+         wiring + quality gate - top-1 96.9% vs BF16, mean KL 6.6e-03, ~9% tg (59.6->65.0 tok/s), default path
+         byte-identical (trunk ALL PASS). 160 planes built under QWEN4_DENSE_MXFP6.
+next:    increment 5 options - (a) MXFP8 block-32 for shared_expert (C1: per-row FP8 -1.50%, MXFP8 restores);
+         (b) q/k/v/o tier check; (c) true 6-bit packing of the MXFP6 codes (2.67x vs current 2x byte containers);
+         (d) upload-time conversion (drop BF16 dup) once a plane is proven. lm_head stays BF16 for PR-5f's hook
+         (agent 3859771) - do NOT touch :573/:590/:1324.
+coord:   PR-5f (agent 3859771) = jmeans-MXFP6 exact-argmax lm_head, fits VRAM with ~2GB margin; I flag decoder.cu
+         release when I'm done so they add QWEN4_LM_JMEANS. Append-only plan.
+pr5d:    drafter gate RED (f86f6db); DFlash2 priors avg_accept 3.2-7.2 (agent 3859771 §C6); resolved mtp fc_input
+         formula (width-8192 per-T*4-row rms) in the plan.
+gpu-window: turbo per-run; honor /tmp/turbo-gpu.lock; never touch foreign llama-swap seats or sibling benches.
 aware:   94e527c decode-graph + 28f7e47 batched GEMV committed. I am the active decoder.cu + dense_ops editor.
 ```
 

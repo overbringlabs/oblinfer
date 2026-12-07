@@ -165,6 +165,17 @@ post-slice).
    block-32 scale only beats per-row FP8 on real weights with local magnitude spread - a model-level effect,
    which is why C1 measured it zero-loss on HE/GSM8K, not on a random dot). This is the GDN/QSA tier; the next
    increment is upload-time wiring + the full PPL/KL/top-1 gate that shows the block-32 advantage.
+ - **MXFP6 GDN/QSA wiring + quality gate landed (increment 4, 2026-12-08).** Decoder.build_mxfp6_planes()
+   quantizes the GDN (in_proj_qkv/z/a/b, out_proj) + QSA-indexer (index_qk_proj) planes at init under
+   QWEN4_DENSE_MXFP6 (160 planes built); dense_gemv dispatches mxfp6_gemv when use_mxfp6_ and the plane is
+   quantized, else gemv_bf16. Default path (no flag) is byte-identical (trunk ALL PASS, TG hash unchanged).
+   Quality gate (QWEN4_DENSE_QUALITY=64): top-1 agreement 96.9% (62/64) vs BF16, mean KL 6.6e-03 - well inside
+   the 88%/0.05 band (lm_head and q/k/v/o stay BF16, so the head that picks the token is exact). Speed (TG=64):
+   BF16 59.6 tok/s -> MXFP6 65.0 tok/s steady = ~9%. That 9% is the GDN/QSA share of the 61.7% wall ONLY - the
+   big planes remain: lm_head (PR-5f, agent 3859771), shared_expert (needs MXFP8 block-32, C1 -1.50% under
+   per-row FP8), q/k/v/o (own tier check). Codes are 1-byte containers (2x over BF16); true 6-bit packing (2.67x)
+   and those planes are the follow-on increments. MXFP6 TG seq-hash dbfae3b6b54a8587 (differs from BF16 by
+   design; the quality gate, not the hash, is the correctness check for the quantized path).
 - **Anchor engine decision (2026-12-07)**: llama.cpp is OUT as the qwen4 anchor source - it has no
   safetensors loader (GGUF only), and the GGUF repos on the hosts are LFS pointers / UD-Q4_K_XL
   lossy requants, not the RadixArk codes. BASALT is the anchor: `convert.py --checkpoint` keeps the

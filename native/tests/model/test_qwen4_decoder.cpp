@@ -125,10 +125,77 @@ int main() {
     return seq ? 0 : 1;
   }
 
+  // PR-5e dense-quantization quality gate. Needs QWEN4_DENSE_MXFP6 (so init built the MXFP6 planes). Runs a
+  // greedy prefix under BF16, records the input tokens and per-position logits, then replays the IDENTICAL
+  // input sequence under MXFP6 (teacher-forced) and scores the two logit streams: per-position top-1 agreement
+  // and mean KL(BF16 || MXFP6). The lm_head and q/k/v/o stay BF16, so this isolates the GDN/QSA MXFP6 effect.
+  // Band: top-1 >= 88% and mean KL < 0.05 (R-20261206-01 §3.9). QWEN4_DENSE_QUALITY=<n>.
+  if (const char* qq = std::getenv("QWEN4_DENSE_QUALITY")) {
+    const int n = std::atoi(qq);
+    if (!dec.mxfp6_ready()) {
+      std::printf("FAIL: QWEN4_DENSE_QUALITY needs QWEN4_DENSE_MXFP6 (planes not built)\n");
+      q4::free_text_arena(&arena);
+      return 1;
+    }
+    dec.set_use_mxfp6(false);
+    dec.reset_state();
+    std::vector<int> inputs;
+    std::vector<std::vector<float>> la;
+    int tok = 760;
+    for (int i = 0; i < n; ++i) {
+      int nx = -1;
+      CHECK(dec.step(tok, i, &nx, &error));
+      inputs.push_back(tok);
+      la.push_back(dec.logits());
+      tok = nx;
+    }
+    dec.set_use_mxfp6(true);
+    dec.reset_state();
+    std::vector<std::vector<float>> lb;
+    for (int i = 0; i < n; ++i) {
+      int nx = -1;
+      CHECK(dec.step(inputs[i], i, &nx, &error));
+      lb.push_back(dec.logits());
+    }
+    auto argmax = [](const std::vector<float>& v) {
+      int b = 0;
+      for (int i = 1; i < int(v.size()); ++i) if (v[i] > v[b]) b = i;
+      return b;
+    };
+    int agree = 0;
+    double klsum = 0.0;
+    for (int i = 0; i < n; ++i) {
+      agree += (argmax(la[i]) == argmax(lb[i]));
+      double ma = -1e30, mb = -1e30;
+      for (float z : la[i]) ma = std::max(ma, double(z));
+      for (float z : lb[i]) mb = std::max(mb, double(z));
+      double sa = 0, sb = 0;
+      for (float z : la[i]) sa += std::exp(double(z) - ma);
+      for (float z : lb[i]) sb += std::exp(double(z) - mb);
+      double kl = 0.0;
+      for (size_t v = 0; v < la[i].size(); ++v) {
+        const double pa = std::exp(double(la[i][v]) - ma) / sa;
+        const double pb = std::exp(double(lb[i][v]) - mb) / sb;
+        if (pa > 1e-12) kl += pa * std::log(pa / std::max(pb, 1e-30));
+      }
+      klsum += kl;
+    }
+    const double top1 = double(agree) / n, klmean = klsum / n;
+    std::printf("dense MXFP6 quality vs BF16 (%d positions): top-1 agreement %.1f%% (%d/%d), mean KL %.3e\n", n,
+                100.0 * top1, agree, n, klmean);
+    const bool ok = top1 >= 0.88 && klmean < 0.05;
+    std::printf("%s dense MXFP6 quality gate (top-1>=88%%, mean KL<0.05)\n", ok ? "PASS" : "FAIL");
+    q4::free_text_arena(&arena);
+    return ok ? 0 : 1;
+  }
+
   // tg bench (PR-5c-ii): time N eager decode steps on a fresh sequence. Warm up 16 steps first so the
   // pos-0 PLE host-gather page faults and the CUDA context are outside the measurement. QWEN4_TG=<n>.
   if (const char* tg = std::getenv("QWEN4_TG")) {
     const int n = std::atoi(tg);
+    // QWEN4_DENSE_MXFP6=1 times the MXFP6 decode path (the seq-hash then differs from BF16 by design - the
+    // quality gate, not this hash, is the correctness check for the quantized path).
+    if (std::getenv("QWEN4_DENSE_MXFP6")) dec.set_use_mxfp6(true);
     int tok = 760;
     for (int i = 0; i < 16 && i < n; ++i) { int nx = -1; CHECK(dec.step(tok, i, &nx, &error)); tok = nx; }
     dec.reset_state();
