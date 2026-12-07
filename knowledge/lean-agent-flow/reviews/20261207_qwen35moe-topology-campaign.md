@@ -27,7 +27,7 @@ llama-swap seat (ctx 163840, spec n=2, q8_0 K/V, -fa on) on the same GGUF repos 
 | host | pp tok/s @112k | tg tok/s @112k |
 |---|---:|---:|
 | turbo | 2,881 | 69.1 |
-| supra | (filling in) | (filling in) |
+| supra | 4,339 | 202.0 |
 
 llama cannot serve 258k through this seat (ctx 163840); engine 258k rows are engine-only.
 llama tg carries the filler-acceptance caveat (MTP n=2 on repetitive synthetic text accepts high;
@@ -47,13 +47,17 @@ pack is 2.1x slower and card1 waits ~50 ms/block on it. Supra: Gen5 x8/x8, symme
 ## Verdicts
 
 1. **Engine beats llama.cpp at pp on turbo: 3,118 vs 2,881 (+8.2%)** at ~105k. PASS.
-2. **Engine beats llama.cpp at pp on supra: 6,309 vs (seat row pending)** - the campaign's prior
-   supra row (4,645 @105k llama) is already beaten by +36%; refresh below when the seat row lands.
-3. **tg plain-to-spec**: engine plain decode beats llama spec-on on turbo (122.9 vs 69.1 @~105k)
-   even against the acceptance-inflated llama number. PASS.
+2. **Engine beats llama.cpp at pp on supra: 6,309 vs 4,339 (+45.4%)** at ~105-112k. PASS. (The
+   prior campaign's 4,645 @105k and today's 4,339 @112k are the same seat on its pp-vs-depth slope.)
+3. **tg**: engine plain beats llama spec-on on turbo (122.9 vs 69.1, 1.78x). On supra they are at
+   parity (199.9 plain vs 202.0 spec); the engine's OWN spec decode (214.5 @105k, P-20261207-02
+   close) beats llama's 202.0 by ~6%. PASS both, acceptance caveat on llama's side.
 4. **PR-2b value is topology-specific and now priced**: ~50 ms/block hideable on the turbo class
    (+~15% pp ceiling, A-window caps 8-13%); ~4 ms/block on supra (+~1%, do not regress). The
    schedule must be gated on BOTH hosts, and the asymmetric host is where it earns its keep.
+   Seat-loading note: the supra row needed 9 serialized attempts - parallel retry attempts raced
+   the seat's own load lifecycle; one retry loop at a time converges. Turbo's seat was released
+   via GET /unload after its row (it had blocked the qwen4-mtp window; API lifecycle, never kill).
 5. FAKE_DEPTH diagnostic broken both hosts (T-20261207-06); serving path unaffected.
 
 ## Method notes

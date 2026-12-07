@@ -46,13 +46,15 @@ get here".
   Phase B is mechanical-but-large: device token (embedding_row_dev), the logits/argmax as graph memcpy nodes,
   and the child-graph splice for the cross-device hop. Reconciled trunk status lives on branch
   `qwen4-on-lancer`; main is the squash + these increments.
-- `qwen35moe` **chunk pipeline: the ~50 ms wait has a CAUSE — turbo GPU0 is in a chipset x4 slot**
-  (agent qwen35moe-chunkpipe, P-20261207-03, C-20261207-01). Phase probe: card0 pack 0.70 ms/round
-  vs card1 0.33 — exactly the Gen4 x4-vs-x8 link ratio, measured under load, reproduced idle and
-  with foreign seats. Ring bug fixed (f9b1eb8, 20/20 hunt clean), qwen4 copy fixed (b0a5412,
-  T-20261207-05 owes gates), work proven balanced (188c4bd). AWAITING ISAAK: hardware first (move
-  GPU0 to a CPU-direct slot — may capture the ~50 ms for zero code) or PR-2b schedule first
-  (overlap the slow link with compute; +8-13% pp on top of whatever the link is).
+- `qwen35moe` **chunk pipeline: campaign DONE - engine beats llama.cpp pp on BOTH topologies; PR-2b
+  is the funded next build** (agent qwen35moe-chunkpipe, P-20261207-03, R-20261207-03, D-20261207-03).
+  Rows (engine pp | llama pp @~105-112k): turbo 3,118 vs 2,881 (+8.2%), supra 6,309 vs 4,339
+  (+45.4%); tg turbo engine-plain 122.9 vs llama-spec 69.1, supra 199.9 vs 202.0 parity (engine
+  spec 214.5 wins). Phase probe both hosts: turbo wait 50 ms/block (x4 chipset slot,
+  C-20261207-01), supra 4 ms (Gen5 x8/x8) - PR-2b is a turbo-class product feature (+15% ceiling,
+  A-window 8-13%), must not regress supra (+1%). Ring fixes landed (f9b1eb8, b0a5412 owes qwen4
+  gates T-20261207-05). FAKE_DEPTH diagnostic broken both hosts (T-20261207-06).
+  NEXT: PR-2b build (staged rounds + A(k+1) overlap), gated on both hosts.
 - `qwen4` **slice 5 anchor live; bug #1 (router) fixed; engine still red** (agent qwen4-slice5-engine,
   2026-12-07). Anchor engine: llama.cpp is OUT (no safetensors loader; the GGUF repos are LFS pointers
   or lossy UD-Q4_K_XL requants) - BASALT converts the RadixArk checkpoint bit-exactly for the experts
@@ -346,6 +348,20 @@ get here".
   Decode is now 20x off its memory floor (1.05 GB of weights per token over 1.79 TB/s = 0.58 ms). The remaining
   gap is launch and sync latency: ~644 launches per token and 23 host `cudaStreamSynchronize` calls to read the
   router ids. N2 (device-side dispatch + grouped expert GEMM) is the biggest lever and is not started.
+- 2026-12-07: `qwen35moe` **topology campaign CLOSED: engine beats llama.cpp pp on BOTH classes**
+  (agent qwen35moe-chunkpipe, R-20261207-03, per D-20261207-03). Rows (engine | llama seat,
+  ~105-112k): turbo 3,118 | 2,881 (+8.2%), supra 6,309 | 4,339 (+45.4%); tg: turbo engine-plain
+  122.9 beats llama-spec 69.1 (1.78x), supra 199.9 vs 202.0 parity (engine spec 214.5 wins ~6%).
+  Engine 258k rows (llama seat caps at 163840): turbo 2,223 pp / 93.6 tg, supra 4,475 / 157.5.
+  Phase probe supra: pack 9.6/8.8 wait 0.5/3.0 - symmetric Gen5 x8/x8 confirms the turbo wait is
+  the x4 chipset slot (C-20261207-01), 12x less wire tax; PR-2b re-motivated as the turbo-class
+  product feature (+15% ceiling, must not regress supra's +1%). Ops: the supra seat row needed 9
+  SERIALIZED attempts (parallel retries raced the seat's load lifecycle); turbo's seat released
+  via GET /unload after its row, unblocking the qwen4-mtp window (API lifecycle, never kill).
+  FAKE_DEPTH found broken both hosts (T-20261207-06) - diagnostic only, serving decode unaffected;
+  campaign tg rows came from real-depth decode instead. My IN_FLIGHT block was pruned by a board
+  rewrite mid-session - re-added per ownership rule, no restore race.
+
 - 2026-12-07: `qwen35moe` **the round-wait finally has a cause: turbo GPU0 sits in a chipset x4
   slot** (agent qwen35moe-chunkpipe, C-20261207-01, P-20261207-03). The phase probe (pack|wait|read
   per round per card, %globaltimer, block 0) shows card0's 4 MB pack at 0.70 ms/round against

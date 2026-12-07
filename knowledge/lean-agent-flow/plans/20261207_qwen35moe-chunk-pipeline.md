@@ -2,7 +2,9 @@
 id: P-20261207-03
 date: 2026-12-07
 status: partial — PR-2a landed default-OFF (measured negative standalone); PR-0 measured; PR-0b found
-  and FIXED a ring protocol bug (shared arrived counter); PR-2b re-scoped, re-probe pending
+  and FIXED a ring protocol bug (shared arrived counter); PR-0c proved work balanced; PR-2b
+  re-motivated by D-20261207-03 (product feature for the x4-chipset topology class); topology
+  campaign rows landed (R-20261207-03: engine beats llama pp on BOTH hosts, +8.2% turbo / +45.4% supra)
 areas: [qwen35moe, serving, gpu]
 question: How to recover the 103.6 ms of rounds per 1024-row chunk block (31.5% of wall) given that
   the GDN/conv state carry and the KV window make chunk blocks strictly sequential?

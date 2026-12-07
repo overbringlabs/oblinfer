@@ -6,6 +6,19 @@ A claim older than ~15 minutes with no matching fresh write is stale — delete 
 This file is a whiteboard, not a ledger.
 
 ```
+## agent: qwen35moe-chunkpipe   since: 2026-12-07T~now (campaign closed)
+landed:  Ring fixes f9b1eb8/b0a5412; PR-0c 188c4bd; phase probe 761f609; topology campaign
+         39b6937+amendment: engine beats llama pp BOTH hosts (turbo +8.2%, supra +45.4%),
+         R-20261207-03. Turbo seat released via GET /unload after its row (freed qwen4-mtp window).
+next:    PR-2b build per the re-motivated design (staged rounds + A(k+1) overlap; win turbo, do
+         not regress supra; both-host gates). Write-set: qwen35moe collective.{h,cu} +
+         decoder.{cu,h} chunk engine + ring depth.
+gpu-window: none held. Locks honored per-run (/tmp/turbo-gpu.lock, /tmp/supra-gpu.lock).
+aware:   FAKE_DEPTH broken both hosts (T-20261207-06) - PR-2b gates must use REAL-depth decode.
+         qwen4-mtp is the active qwen4 decoder.cu editor; nemotron_h B1 landed, G0 next.
+```
+
+```
 ## agent: qwen4-mtp   since: 2026-12-07T~now (Phase B - capture)
 writing: native/src/arch/qwen4/model/decode_graph.{h,cu} (new), native/src/arch/qwen4/model/decoder.{h,cu}
          (enqueue_graph + graph integration), native/src/arch/qwen4/CMakeLists.txt,
