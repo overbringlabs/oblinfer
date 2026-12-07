@@ -225,10 +225,28 @@ get here".
   Verified on turbo: greedy 17x23 -> 391 with and without --spec, haiku coherent; gemv_group 140
   PASS, quant_gemv/shared_expert/moe/names/placement/moe_paths green; batch_attention stays the
   pre-existing T-20261204-08 RED. REMAINING: the nvidia byte-identity boot is blocked (its snapshot
-  is gone from both boxes — host tests + null-row_scales gating carry the argument); a tok/s row on
-  the unsloth arm at depth; Ornith-1.5-35B-A3B-NVFP4 when its safetensors land.
+  is gone from both boxes — host tests + null-row_scales gating carry the argument); Ornith-1.5-35B-A3B-NVFP4
+  when its safetensors land.
 
 ## Last completed
+
+- 2026-12-07: `qwen35moe` **deep pp/tg campaign on the unsloth arm, both boxes — tg plain WINS, pp
+  loses 0.73x, and both candidate levers were already shipped** (agent qwen35moe-unsloth-native;
+  P-20261207-02 opened). Rows (greedy, K8V8, megatron TP, logs `~/keep/q35-depth-unsloth/` both hosts):
+  supra 2x5070 Ti pp 4,135 @32k / 2,925 @258k, tg plain 230.2 @32k / 157.3 @258k; turbo 2x5060 Ti
+  pp 2,133 / 1,489, tg plain 144.8 / 93.6, tg spec 115.6 @105k (acc 55% on prose). llama.cpp seat
+  (LibertAIDAI Q8mix+MTP, spec always-on): pp 4,785 @84k / 4,645 @105k, tg 211.7 / 207.3 with 95-97%
+  acceptance — the tg rows are filler-loop acceptance artifacts (the 316.3 trap, again); plain-to-plain
+  the engine leads ~1.75x @258k. VERDICT vs the two "levers": GDN 3-term bf16-split WY is ALREADY the
+  shipped form (batch_gdn.cu:322-324, C=16, ldmatrix swizzles — the file's own comment credits llama's
+  gdn_single), and tensor-core chunk flash exists with three arms (prefill_flash.cu:650, attn_mma_
+  default ON). The real deltas found: (1) llama gates the GDN value-slice × blocks-per-SM on nsm
+  (gated-delta-net-mma.cu:478-499) where ours is fixed V=32 — a 1.83-wave tail at supra; (2) which
+  flash arm runs at 262144 is UNVERIFIED (kv_f16 scratch fits-or-falls silently, no qwen35moe startup
+  arm line); (3) MoE/dense shares unattributed. Plan `plans/20261207_qwen35moe-pp-at-depth.md`: PR-0
+  attribution (startup arm line + stage anatomy vs nsys'd llama) gates PR-1 GDN occupancy slicing /
+  PR-2 arm-at-depth / PR-3 MoE form. Also landed: ad39d19 — the unsloth tokenizer's \p{M}-free Split
+  variant f4af9be's write-set missed (supra's serve refused the checkpoint until it did).
 
 - 2026-12-06: `qwen4` **T-20261205-01 slice 1 landed — pack scaffold, verified against the live
   index** (agent qwen4-scaffold). `native/src/arch/qwen4/` now carries the constants + layer tables
