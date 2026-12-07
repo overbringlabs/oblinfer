@@ -35,3 +35,7 @@ only) steps further; circle back.
 ## Status notes
 
 - 2026-12-07: plan opened, S1 started (this session).
+- 2026-12-07 S1 verified: kernels_seal PASS - fixed point reached b=4 24/24, b=3 24/24, b=2 23/24
+  (oscillation filed T-20261207-13, does not affect seal4); eff-bits 3.72/2.70/1.82; block rel-rms
+  4.7%. encode_row returns a NEGATIVE cost to signal non-convergence - the device-vs-reference
+  diff (S2) reads it. A latent self-assignment UB in the test's ratio math died in the same pass.

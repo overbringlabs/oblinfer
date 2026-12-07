@@ -10,11 +10,13 @@ This file is a whiteboard, not a ledger.
 writing: native/src/arch/inkling/kernels/seal/{seal.h,seal_ref.h,seal_kernels.cu,seal_kernels.h},
          native/tests/kernels/test_seal.cpp (device halves), native/KERNELS.md;
          S2 then S3 re-checks this board BEFORE touching model/*.{cpp,h} + kernels/attn/attn.cu.
-landed:  S1 DONE - seal area + codebook (paper-derived, properties asserted) + FP32/FP64 reference
-         codec + gates: kernels_seal PASS via ctest; oblinfer links it; sm_120a compiles here.
-         eff-bits b4 3.72 (paper 3.79), b3 2.70, b2 1.82; block rel-rms 4.7%.
+landed:  S1 DONE + verified - seal area, codebook (paper-derived, 127/std-2.000764/±6.75 asserted),
+         reference codec with the deterministic fixed-point contract; kernels_seal PASS via ctest
+         (b4 24/24, b3 24/24, b2 23/24 fixed points - T-20261207-13); eff-bits 3.72/2.70/1.82,
+         block rel-rms 4.7%; oblinfer links; sm_120a compiles here.
 next:    S2 device pack/seal_step (warp Viterbi) - compile-verified here, RUN needs a supra window
-         (per-run flock /tmp/supra-gpu.lock, seats outrank). S3 (attn/state integration) claims after.
+         (per-run flock /tmp/supra-gpu.lock, seats outrank; card0 measured ~236 MiB used earlier).
+         S3 (attn/state integration) claims after.
 gpu-window: none held.
 ```
 

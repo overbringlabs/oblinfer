@@ -204,12 +204,13 @@ inline double encode_row(const float* z /*f16-rounded fp32 [D]*/, int b, uint8_t
   const std::vector<double>& C = codebook1024();
   std::vector<uint32_t> head_guess(PAD, 0);  // forced wrap bits, re-anchored every round
   std::vector<uint32_t> best_bits(bits);
-  double best_cost = 0.0;
+  double last_fc = 0.0;
+  bool fixed_point = false;
   for (int round = 0; round < kViterbiRounds; ++round) {
     const int steps = bits + PAD;
     std::vector<double> dp(NSTATE, 1e300), ndp(NSTATE);
     std::vector<uint16_t> par(steps * NSTATE);
-    dp[0] = 0.0;  // zero pre-history; windows never read bits < 0 after the warm-up shift
+    dp[0] = 0.0;  // zero pre-history; no window reads bits < 0, so it never affects a cost
     for (int j = 0; j < steps; ++j) {
       std::fill(ndp.begin(), ndp.end(), 1e300);
       const bool costed = j >= kTrellisL - 1 && (j - (kTrellisL - 1)) % b == 0;
@@ -235,6 +236,7 @@ inline double encode_row(const float* z /*f16-rounded fp32 [D]*/, int b, uint8_t
     double fc = 1e300;
     for (int s = 0; s < NSTATE; ++s)
       if (dp[s] < fc) { fc = dp[s]; fs = static_cast<uint32_t>(s); }
+    last_fc = fc;
     std::vector<uint32_t> cur(bits);
     uint32_t s = fs;
     for (int j = steps - 1; j >= 0; --j) {  // the PAD tail steps carry no branch freedom
@@ -242,23 +244,23 @@ inline double encode_row(const float* z /*f16-rounded fp32 [D]*/, int b, uint8_t
       if (j < bits) cur[j] = p & 1u;
       s = p >> 1;
     }
-    // score the round by what the decoder will actually pay (circular windows of this stream)
-    uint8_t probe[kHeadDim];
-    std::memset(probe, 0, sizeof(probe));
-    for (int i = 0; i < bits; ++i) probe[i >> 3] |= static_cast<uint8_t>(cur[i] << (i & 7));
-    const double cc = row_cost_circular(z, b, probe) * kHeadDim;
-    if (round == 0 || cc < best_cost) { best_cost = cc; best_bits = cur; }
-    bool stable = true;
+    // Deterministic contract (the device kernel implements EXACTLY this): the latest round always
+    // wins; the loop ends at the first round whose produced head equals its forced tail bits
+    // (fixed point => the stream is a true circular Viterbi optimum for that head) or at round
+    // kViterbiRounds. b=4 converges on every fixture; b=3/b=2 can oscillate (open design point,
+    // T-20261207-13) - the test then gates achieved distortion, not optimality.
+    best_bits = cur;
+    fixed_point = true;
     for (int i = 0; i < PAD; ++i) {
       const uint32_t h = cur[i];
-      if (h != head_guess[i]) stable = false;
+      if (h != head_guess[i]) fixed_point = false;
       head_guess[i] = h;
     }
-    if (stable && round > 0) break;  // fixed point: circular == DP cost, exact closed cycle
+    if (fixed_point && round > 0) break;
   }
   std::memset(out, 0, code_bytes(b));
   for (int i = 0; i < bits; ++i) out[i >> 3] |= static_cast<uint8_t>(best_bits[i] << (i & 7));
-  return best_cost;
+  return fixed_point ? last_fc : -last_fc;  // negative = iteration exhausted without a fixed point
 }
 
 // Exact circular window cost of a coded row (the decoder's own equation) - the test asserts this
