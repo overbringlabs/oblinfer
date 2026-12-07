@@ -1,11 +1,11 @@
 ---
 id: P-20261207-03
 date: 2026-12-07
-status: partial — PR-2a landed default-OFF; PR-0/0b/0c/2b-1/2/3a landed (split NEUTRAL, ring bug fixed,
-  work balanced); PR-2b-4 deadlock convicted by counters; PR-2b-5 LANDED (role-based slots: B rounds
-  0/1, embed owns 2 - staged x split force 5/5 clean vs 2/2 hang pre-fix); deferred-consume schedule
-  (2b-4 proper) now buildable; campaign rows landed (R-20261207-03: engine beats llama pp on BOTH
-  hosts, +8.2% turbo / +45.4% supra)
+status: DEMOTED by D-20261208-01 — TP is banned on the turbo-class topology, which was the only
+  place this plan's wire tax lived (supra-class x8/x8 waits ~4 ms/block, worth ~1%). All measured
+  steps landed and stay (ring fixes, trunk split, role-based slots - they are correct and reusable);
+  PR-2b-4 (deferred consume) and PR-2c are UNFUNDED unless a future x8/x8 machine shows a wire tax.
+  The turbo performance work moved to layer mode: T-20261208-01.
 areas: [qwen35moe, serving, gpu]
 question: How to recover the 103.6 ms of rounds per 1024-row chunk block (31.5% of wall) given that
   the GDN/conv state carry and the KV window make chunk blocks strictly sequential?

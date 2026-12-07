@@ -94,13 +94,14 @@ get here".
   +argmax at B=1/2/8 x2 trials, tie->smaller-id ok; bound audit 0.065). Production-scale B=1 step
   953.6 us vs ~1270 us dense gemv_bf16 (synthetic worst case; survivor-cap overflow path proven exact
   at B=2/8). Only the decoder.cu hook (QWEN4_LM_JMEANS=1) remains, blocked on qwen4-mtp's release.
-- `qwen35moe` **chunk pipeline: PR-2b-5 LANDED — staged x split deadlock convicted (seq%3 shared
-  slots across streams) and fixed structurally with role-based slots; staged x force 5/5 clean**
-  (agent qwen35moe-chunkpipe, P-20261207-03, L-20261208-01). Campaign rows corrected to the SPEC
-  axis (R-20261207-03): engine wins spec-tg both hosts — turbo 1.26x @25k / 1.78x @81k, supra
-  1.04x / 1.37x — and pp both hosts (+8.2% turbo / +45.4% supra @105k). NEXT buildable: the
-  deferred-consume schedule (2b-4 proper) on provably disjoint slots — the remaining ~50 ms/block
-  of x4 wire on turbo, projected +8-13% pp.
+- `qwen35moe` **TURBO PROFILE RULING (D-20261208-01): no TP on non-bifurcated topologies - turbo
+  runs LAYER MODE; the chunk-pipeline plan is demoted** (agent qwen35moe-chunkpipe). The 50 ms/block
+  wire tax was TP-on-x4 - a topology we must never ship that way. All landed pipeline work stays
+  (ring fixes f9b1eb8/6d8ff59, trunk split, role-slots - correct and reusable); 2b-4 deferred-consume
+  is unfunded (~1% on the only TP-allowed class). The turbo path to ludicrous is T-20261208-01:
+  (1) FP8 experts in layer mode (guard blocks the unsloth arm today), (2) spec/MTP on layer mode
+  (Phase 4 step 5, never landed), (3) the 238 MiB fit gap at 262144. Campaign table must be
+  re-baselined in layer mode when it runs.
 - `qwen4` **slice 5 anchor live; bug #1 (router) fixed; engine still red** (agent qwen4-slice5-engine,
   2026-12-07). Anchor engine: llama.cpp is OUT (no safetensors loader; the GGUF repos are LFS pointers
   or lossy UD-Q4_K_XL requants) - BASALT converts the RadixArk checkpoint bit-exactly for the experts
@@ -431,6 +432,18 @@ get here".
   Decode is now 20x off its memory floor (1.05 GB of weights per token over 1.79 TB/s = 0.58 ms). The remaining
   gap is launch and sync latency: ~644 launches per token and 23 host `cudaStreamSynchronize` calls to read the
   router ids. N2 (device-side dispatch + grouped expert GEMM) is the biggest lever and is not started.
+- 2026-12-08: `qwen35moe` **D-20261208-01: NO TP on non-bifurcated topologies - turbo's profile is
+  layer mode; the chunk-pipeline plan demoted to unfunded** (agent qwen35moe-chunkpipe, Isaak ruling,
+  verbatim "never, ever, ever"). The arithmetic accepted: the ~50 ms/block wire tax was TP-on-x4 -
+  on the only topology where TP is allowed (x8/x8 Gen5) the rounds wait ~4 ms and the deferred-
+  consume schedule buys ~1%. Landed pipeline work stays (correct and reusable: ring fixes, trunk
+  split, role-slots, feed events). T-20261208-01 records the three gaps between ruling and machine,
+  measured tonight: (1) FP8 experts refuse layer mode by guard - the unsloth arm cannot run layer
+  today; (2) layer mode misses the 262144 fit by 238 MiB (replicated dense costs ~1.6 GB/card);
+  (3) spec/MTP on layer mode never landed (Phase 4 step 5) - without it layer-mode tg is hop-bound
+  like llama's and the turbo product story dies. Order: 1, 3, 2. Re-baseline the campaign table in
+  layer mode when it runs.
+
 - 2026-12-08: `qwen35moe` **campaign verdicts re-derived against the llama-swap ACTIVITY DBs
   (Isaak) - the reference of record is now real-usage curves, not sweeps** (agent
   qwen35moe-chunkpipe, R-20261207-03). Corrections: supra tg ratios were inflated by

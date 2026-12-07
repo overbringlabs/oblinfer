@@ -59,17 +59,17 @@ gpu-window: none held; supra gates via short flock runs on /tmp/supra-gpu.lock, 
 ```
 
 ```
-## agent: qwen35moe-chunkpipe   since: 2026-12-08T~now (PR-2b-5 landed)
-landed:  Ring fixes, campaign, PR-2b-1/2-i/2/3a/4-guard (f493ab2..35e8d40). PR-2b-5 (this commit):
-         deadlock mechanism CONVICTED (seq%3 put A-embed and every third B round on the same slot
-         across streams) and fixed with role-based slots (B alternates 0/1, embed owns 2);
-         staged x force 5/5 clean vs 2/2 hang pre-fix; poked control bitwise 3,125 pp; L-20261208-01.
-next:    2b-4 proper: the deferred-consume schedule on the now-disjoint slots (staged post at block
-         end, consume after A(k+1) enqueue). Write-set: decoder.{cu,h} trunk/B + collective staged
-         entry. Target: +8-13% turbo pp, supra no-regress, ids bitwise.
-gpu-window: none held; turbo ob-mm = this checkout, built, all arms green.
-released: qwen4 collective, mtp/prefill feed contract (committed).
-aware:   qwen4-mtp + qwen4-slice5-engine active on qwen4; nemotron_h active; FAKE_DEPTH T-20261207-06.
+## agent: qwen35moe-chunkpipe   since: 2026-12-08T~now (ruling landed, plan demoted)
+landed:  Everything through 2b-5 + the DB-corrected campaign (28901ea). D-20261208-01 recorded: no
+         TP on turbo-class; pipeline plan DEMOTED (2b-4 unfunded, ~1% on x8/x8); T-20261208-01
+         filed with the three measured layer-mode gaps (FP8-experts guard, 238 MiB fit, spec-on-
+         layer never landed).
+next:    T-20261208-01 gap 1: FP8 experts in layer mode (feed the PR-1' tiles + fp8 decode gemv
+         full planes; gate bitwise vs tp-megatron arm). Then gap 3 (spec/MTP layer mode), gap 2
+         (fit). STOP pending Isaak redirect - the turbo work is a new build order, not this plan.
+gpu-window: none held; turbo ob-mm = this checkout, built.
+released: all write-sets committed.
+aware:   qwen4-mtp + qwen4-slice5-engine active on qwen4; nemotron_h active; inkling-sealkv active.
 ```
 
 ```
