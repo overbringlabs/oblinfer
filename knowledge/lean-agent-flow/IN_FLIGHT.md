@@ -11,10 +11,10 @@ landed:  DEVICE GATE GREEN on supra sm_120a 2026-12-08 (kernels_qwen4_lmhead ALL
          byte-identical, ids bit-exact vs host transcription AND device dense::gemv_bf16+argmax at
          B=1/2/8 x2 trials, tie->smaller-id, seed table ok). Code 8af76ef; host gates on lancer earlier.
 writing: knowledge/lean-agent-flow/{IN_FLIGHT,PROGRESS}.md + plans/20261207_qwen4-slice5-engine.md
-         (status rows) + supra:/tmp/q4f-gate-full.log (production-size timing run, detached queue);
-         supra:/home/tisaak/work/ob-q4f tree stays mine until the hook lands.
+         (status rows; this commit).
 next:    BLOCKED step: the QWEN4_LM_JMEANS=1 decoder.cu hook waits on qwen4-mtp releasing decoder.cu
-         (their PR-5e holds it, board claim live). Everything else of PR-5f is done. Circle back on
+         (their PR-5e holds it, board claim live). Everything else of PR-5f is done, production-scale
+         timing in (B=1 953.6 us vs ~1270 us dense; overflow full-scan proven exact). Circle back on
          release; if their block goes stale (>=15 min no write), ask before touching decoder.cu.
 released: native/src/arch/qwen4/kernels/head/**, arch/qwen4/CMakeLists.txt,
           native/tests/kernels/{test_qwen4_lmhead.cpp,CMakeLists.txt} (all committed).
