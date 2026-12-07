@@ -143,6 +143,19 @@ post-slice).
    NOTE: turbo ob-q4 had a stray untracked src/arch/qwen4/model/CMakeLists.txt double-defining qwen4_mtp and
    breaking `cmake .`; nothing referenced it (the flat arch/qwen4/CMakeLists.txt is authoritative), moved to
    .stray-bak.
+ - **FP8 dense (PR-5e) increment 1 landed (0a58940): `quant::quantize_bf16_to_fp8_rows` (per-row amax/448 ->
+   e4m3 + BF16 row scale), paired with the existing `quant::fp8_gemv`. Kernel quality test at a lm_head-like
+   32768x2048 BF16 matrix vs the exact BF16 dot: relrms 2.65%, softmax KL 1.4e-11, top-1 match (maxrel=403 is a
+   near-zero-denominator artifact, not a real error). Additive; other packs untouched.**
+ - **VRAM rules out naive load-time FP8 (2026-12-07).** Free VRAM after a full qwen4 load on turbo: only
+   2441 MiB (card0) / 3281 MiB (card1). Load-time quantization keeps the BF16 in the arena AND adds ~2.5 GB of
+   FP8 copies for all dense (shared_expert 40 layers + GDN + lm_head + q/k/v/o) - does not fit. In-place
+   overwrite is a subtle read-trails-write overlap hazard I won't ship without the full gate; lm_head-only fits
+   but is ~3.5% (not worth it). **The clean path is an offline dense-fp8 checkpoint** (BF16 dense replaced by
+   e4m3 rows + per-row scales, halving the dense footprint) + FP8-dense dtype in placement/uploader + wiring the
+   ~20 sites + porting model_qwen38_prefill_quality to qwen4 for the real PPL/KL/top1/top5 gate. No dense-fp8
+   qwen4 checkpoint exists yet. This is a distinct multi-increment slice; increment 1 is its foundation.
+   AWAITING ISAAC on the approach (offline conversion vs in-place) before the placement/uploader surgery.
 - **Anchor engine decision (2026-12-07)**: llama.cpp is OUT as the qwen4 anchor source - it has no
   safetensors loader (GGUF only), and the GGUF repos on the hosts are LFS pointers / UD-Q4_K_XL
   lossy requants, not the RadixArk codes. BASALT is the anchor: `convert.py --checkpoint` keeps the
