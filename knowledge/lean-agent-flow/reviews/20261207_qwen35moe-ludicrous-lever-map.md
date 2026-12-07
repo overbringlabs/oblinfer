@@ -52,23 +52,27 @@ reachable then ("prefill GEMM invalid argument at M=1024" — kernel cap, not VR
 default the same byte arithmetic applies. Cost: raise the GEMM M cap + workspace re-budget + flip the
 serving profile (an owner capacity call). Cheapest real pp win on this map.
 
-## 4. NVFP4 KV at depth — the tg ceiling mover, +20-25% @258k INFERRED, quality gate required
+## 4. NVFP4 main KV — PROHIBITED (owner ruling 2026-12-07)
 
-tg @258k is ~80% of DRAM with KV at 1.32 GB/card/token (q8_0, 10 full layers, 1 kv head/card).
-NVFP4 KV halves it (inkling's `cvt.rn.f16x2.e2m1x2` precedent; the tg-headroom survivor #2). Q4_0's
-inkling failure (+1.1%, nibble-ALU-bound at 327 GB/s) does NOT transfer: the hw cvt path is the
-point. Bound: 157.7 → ~190-200 @258k. Needs the quality-gate protocol (multi-slice PPL/KL/top-1)
-and a KV-format ids story (lossy KV moves decode ids — the D-20261203-01 tolerance regime).
+Main KV NEVER goes to 4 bits for this model. The +20-25% tg estimate stands arithmetically but the
+ruling closes it; the sanctioned variant is the drafter cache (§5').
 
-## 5. DFlash2 drafter — tg spec upside, +28% on code measured (QEngine), 0.23 GB
+## 5. DFlash2 drafter — RETIRED for qwen35moe (owner ruling + fact, 2026-12-07)
 
-MTP drafts k≈2 with prose acceptance 70%; DFlash2 drafts up to 7 (RadixArk file exists on both
-hosts, T-20261206-01). QEngine measured code 474.7→607.7 (+28%), narrative flat; per-conversation
-auto-switch. The pack's `dflash.cu:369` refuses the FP8 head form — the fix is small and concrete:
-`run_head_argmax` there reads `head_scales_` as NVFP4 block scales; the FP8 dialect needs the same
-`fp8_gemv_batch + dense::argmax` pairing the MTP drafter already ships (mtp.cu:1098-1106), fed by the
-row-scale pointer `build_trunk_head` can export the way `head_fp8` already is. Cost: S-M.
-Gate: acceptance + ids under the existing spec tolerance.
+No DFlash2 checkpoint exists for Qwen3.6-35B-A3B on either host (RadixArk's Dflash2 is Qwen4-only;
+the syvai W4A16 one is Qwen3.8-27B). And every past trial of MTP vs Dflash on this model and agentic
+coding showed MTP delivers better speedups. The qwen4 pack keeps its own DFlash2 item (T-20261206-01)
+— this retires only the qwen35moe line.
+
+## 5'. NVFP4 DRAFTER KV — the owner-blessed variant of #3
+
+Main KV NEVER goes to 4 bits for this model (owner ruling 2026-12-07, DECISIONS D-20261207-01). The
+MTP drafter's own cache is the 4-bit candidate — honest sizing: it is 1 layer × 2 kv heads × 256 ×
+1 byte = 512 B/position at q8_0 (~134 MB at 262144, ~67 MB/card under the split), so the DIRECT read
+saving is ~0.2 ms/token at full depth (single-digit % of tg). The real value is the freed ~67 MB/card
+feeding lever #1's workspace and #2's double-buffering, and the precedent that draft-side loss is
+absorbed by verify (a worse drafter costs acceptance, never output — ids-safe by construction).
+Cost S; fund as a companion to #1/#2, not as a headline.
 
 ## 6. PDL chain (qwengine's whole-chain pattern) — decode launch tax, small but free-ish
 
