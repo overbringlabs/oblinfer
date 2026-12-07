@@ -4701,39 +4701,80 @@ void Decoder::ensure_chunk() {
   }
   for (int d = 0; d < spans; ++d) {
     check(cudaSetDevice(layer_split_ ? phys_[d] : (d == 0 ? dev0_ : dev1_)), "chunk device");
+    std::size_t set_bytes = 0;
+    const auto allocate = [&](int width) {
+      auto* p = static_cast<float*>(alloc(std::size_t(rows) * width * 4));
+      set_bytes += std::size_t(rows) * width * 4;
+      return p;
+    };
+    const auto fill_acts = [&](ChunkActs& c) {
+      set_bytes = 0;  // per set: the lambda above accumulates while this fills
+      c.x = allocate(HIDDEN);
+      c.h = allocate(HIDDEN);
+      c.h2 = allocate(HIDDEN);
+      c.y = allocate(HIDDEN);
+      c.moe = allocate(HIDDEN);
+      c.shared = allocate(HIDDEN);
+      const int ch_div = tp_megatron_ ? 2 : 1;
+      c.sh = allocate(SHARED_INTER / ch_div);
+      c.su = allocate(SHARED_INTER / ch_div);
+      c.qkv = allocate(LIN_CONV_DIM / ch_div);
+      c.qkv2 = allocate(LIN_CONV_DIM / ch_div);
+      c.z = allocate(LIN_VALUE_DIM_TOT / ch_div);
+      c.a = allocate(LIN_VALUE_HEADS / ch_div);
+      c.b = allocate(LIN_VALUE_HEADS / ch_div);
+      c.beta = allocate(LIN_VALUE_HEADS / ch_div);
+      c.g = allocate(LIN_VALUE_HEADS / ch_div);
+      c.gout = allocate(LIN_VALUE_DIM_TOT / ch_div);
+      c.q_lin = allocate(LIN_KEY_DIM_TOT / ch_div);
+      c.k_lin = allocate(LIN_KEY_DIM_TOT / ch_div);
+      c.v_lin = allocate(LIN_VALUE_DIM_TOT / ch_div);
+      c.qgate = allocate(Q_PROJ_ROWS);
+      c.q = allocate(Q_DIM);
+      c.gate = allocate(Q_DIM);
+      c.attn = allocate(Q_DIM);
+      c.k = allocate(KV_DIM);
+      c.v = allocate(KV_DIM);
+      c.router_logits = allocate(attn::ROUTER_EXPERTS);
+      c.weights = allocate(attn::ROUTER_TOP_K);
+      c.ids = static_cast<int*>(alloc(std::size_t(rows) * attn::ROUTER_TOP_K * 4));
+      c.dev_ids = static_cast<int*>(alloc(std::size_t(rows) * 4));
+      set_bytes += std::size_t(rows) * attn::ROUTER_TOP_K * 8 + std::size_t(rows) * 4;
+      if (dense_mirror_) c.moe_peer = allocate(HIDDEN);
+    };
     ChunkActs& c = ca_[d];
-    const auto allocate = [&](int width) { return static_cast<float*>(alloc(std::size_t(rows) * width * 4)); };
-    c.x = allocate(HIDDEN);
-    c.h = allocate(HIDDEN);
-    c.h2 = allocate(HIDDEN);
-    c.y = allocate(HIDDEN);
-    c.moe = allocate(HIDDEN);
-    c.shared = allocate(HIDDEN);
-    const int ch_div = tp_megatron_ ? 2 : 1;
-    c.sh = allocate(SHARED_INTER / ch_div);
-    c.su = allocate(SHARED_INTER / ch_div);
-    c.qkv = allocate(LIN_CONV_DIM / ch_div);
-    c.qkv2 = allocate(LIN_CONV_DIM / ch_div);
-    c.z = allocate(LIN_VALUE_DIM_TOT / ch_div);
-    c.a = allocate(LIN_VALUE_HEADS / ch_div);
-    c.b = allocate(LIN_VALUE_HEADS / ch_div);
-    c.beta = allocate(LIN_VALUE_HEADS / ch_div);
-    c.g = allocate(LIN_VALUE_HEADS / ch_div);
-    c.gout = allocate(LIN_VALUE_DIM_TOT / ch_div);
-    c.q_lin = allocate(LIN_KEY_DIM_TOT / ch_div);
-    c.k_lin = allocate(LIN_KEY_DIM_TOT / ch_div);
-    c.v_lin = allocate(LIN_VALUE_DIM_TOT / ch_div);
-    c.qgate = allocate(Q_PROJ_ROWS);
-    c.q = allocate(Q_DIM);
-    c.gate = allocate(Q_DIM);
-    c.attn = allocate(Q_DIM);
-    c.k = allocate(KV_DIM);
-    c.v = allocate(KV_DIM);
-    c.router_logits = allocate(attn::ROUTER_EXPERTS);
-    c.weights = allocate(attn::ROUTER_TOP_K);
-    c.ids = static_cast<int*>(alloc(std::size_t(rows) * attn::ROUTER_TOP_K * 4));
-    c.dev_ids = static_cast<int*>(alloc(std::size_t(rows) * 4));
-    if (dense_mirror_) c.moe_peer = allocate(HIDDEN);
+    fill_acts(c);
+    const std::size_t first_set_bytes = set_bytes;
+    // PR-2b-2-i: arm the overlap only where the card can pay for a second set. QWEN35MOE_CHUNK_OVERLAP=0
+    // forces off; unset = auto (megatron TP only - the only path that will read the second set). The
+    // 256 MB slack keeps the f16 KV scratch and the plan's own reserve out of the comparison.
+    const char* ov_env = std::getenv("QWEN35MOE_CHUNK_OVERLAP");
+    const bool want_ov = tp_ && tp_megatron_ && !(ov_env && std::string(ov_env) == "0");
+    if (want_ov && !chunk_overlap_) {
+      std::size_t free_b = 0, total_b = 0;
+      if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess &&
+          free_b > first_set_bytes + (256ull << 20)) {
+        fill_acts(ca2_[d]);
+        if (d == 0) {
+          check(cudaStreamCreateWithFlags(&s2_, cudaStreamNonBlocking), "overlap stream 2");
+        } else {
+          check(cudaStreamCreateWithFlags(&s3_, cudaStreamNonBlocking), "overlap stream 3");
+        }
+        for (int s = 0; s < 2; ++s) {
+          check(cudaEventCreateWithFlags(&cev_a_[d][s], cudaEventDisableTiming), "overlap event a");
+          check(cudaEventCreateWithFlags(&cev_b_[d][s], cudaEventDisableTiming), "overlap event b");
+        }
+        check(cudaEventCreateWithFlags(&cev_feed_[d], cudaEventDisableTiming), "overlap event feed");
+        chunk_overlap_ = true;
+        std::fprintf(stderr, "[qwen35moe] chunk overlap: armed, second act set %zu MiB/card (headroom %zu MiB)\n",
+                     first_set_bytes >> 20, (free_b >> 20) - (first_set_bytes >> 20));
+        std::fflush(stderr);
+      } else if (d == 0) {
+        std::fprintf(stderr, "[qwen35moe] chunk overlap: off (set %.0f MiB, headroom insufficient)\n",
+                     double(first_set_bytes) / (1024.0 * 1024.0));
+        std::fflush(stderr);
+      }
+    }
     // The chunk mixer's split states: a span runs at most its own half of the query heads under a KV-head
     // cache plan, all of them otherwise.
     const int attn_heads = tp_head_split_ ? HEADS / 2 : HEADS;

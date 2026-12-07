@@ -191,24 +191,31 @@ H2D memcpyAsync -> staged add). Then:
   stay slot 0 (stream-sequential). Graph-capture rounds bake slot 0 (both cards capture the same
   literal sequence; replay pairs by order; monotonic per-slot counters make mixing baked-slot
   replays and rotating eager rounds safe). Gate: rows bitwise-identical, cache block PASS, RC=0.
-- **PR-2b-2 (L, next): the overlap.** Chunk scratch must double-buffer (block k+1's A writes x/h/
-  qkv/z while block k still reads them in its residual chain): a second ChunkActs set per card
-  (~64 MB at n=1024 - inside the 512 MiB workspace reserve, verify accounting). A second stream
-  pair per card (s2_/s3_) runs block k+1 while s_/s1_ drain block k; the host ping-pongs blocks
-  across the pair; B(k+1) waits one event on k's layer-39 y round (all state carries - gdn_state,
-  conv_hist, KV - are written by then; k+1's chain never reads k's x). A(k+1) = embed+round+norm+
-  layer-0 in_proj+its rounds, issued with NO dependency on k. Gain model (measured): round kernels
-  occupy 8 SMs of 45 spinning/wiring per card; A's GEMMs fill the rest - hide min(A, round-time)
-  ~= 25-40 ms/block turbo, ~0 supra (no idle SMs there; must measure no-regress).
-  VRAM CONSTRAINT FOUND AT DESIGN TIME (2b-1 pass, corrected same turn): the double-buffer is not
-  6 buffers - k's tail layers keep writing gout/y/moe/attn in the SAME set while k+1's A runs, so
-  the intermediate ChunkActs set doubles - BUT logits (n*VOCAB*4 = 508 MB at n=1024) does NOT:
-  the final logits are host-consumed at the block boundary, so the pipeline syncs before reuse.
-  Net: ~150-200 MB/card extra (sum of the mid buffers at n=1024, 32-bit floats). Turbo's margin
-  at 262144 (~109 MB) does NOT cover it; at 131072 the KV frees ~700 MB/card and it does. Design:
-  capacity-gated (PLAN_ACCOUNT knows headroom) - overlap ON when headroom > ~200 MB/card, OFF
-  otherwise; serve at 250k sequential, shorter ctx pipelined. Exact byte count: sum the alloc()
-  lines at :3242-3266 once, then pin it in the plan-account.
+- **PR-2b-2 (L, split into verifiable steps): the overlap.**
+  SCOPING FINDINGS (design pass 2026-12-07, before building):
+  1. The act set is 199 MiB/card at 1024 rows (the allocation site's own byte counter, measured at
+     arm time: "chunk overlap: armed, second act set 199 MiB/card (headroom 1511 MiB)" @105k turbo).
+     The earlier 450 MB guess and the 150-200 MB range are both superseded by this number.
+  2. The driver (prefill.cu) cudaDeviceSynchronize()s EVERY block for the drafter feed - the host
+     is NOT ahead of the GPU today. Removing that sync is part of the win, and the feed reads the
+     block's residual rows, so the reuse hazard for set k%2 is the FEED, not just B(k): A(k+2)
+     must wait cev_feed_[set], and the feed itself waits cev_b_[set]. Three event classes.
+  3. The megatron A section is only {ids H2D, embedding, embed round, vision inject}: in_proj
+     qkv/z/a/b are column-split local_x (no round, cheap) and stay in B. Overlap window = the
+     embed's random-row HBM reads + the embed round's wire - small but real (probe: embed round
+     waits are in bucket 0's 25.9 ms... no: embed round is tp_embed_round f32 - unprobed; measure
+     the gain directly).
+  4. Vision (chunk_mrope_) + overlap: the pos_t/pos_h/pos_w buffers exist only in set 0 -> the
+     trunk keeps the sequential path when chunk_mrope_ is armed. Text prefill gets the overlap.
+  5. cm_ (grouped-expert scratch) and chunk_partial_ stay SINGLE-buffered: only B touches them and
+     B is stream-sequential on s_/s1_.
+  Steps: **2b-2-i (this commit): second set + headroom gate + streams + events, dormant** - the
+  arm allocates and logs, nothing reads it; ids bitwise-identical by construction. **2b-2-ii
+  (next): split tp_chunk_trunk into A (s2_/s3_, set=parity) and B (s_/s1_), wire the three event
+  classes, replace the driver's device sync with feed-waits-cev_b / record-cev_feed, partial and
+  vision blocks keep the sequential path.** Gate: ids bitwise vs the OFF arm at 105k x2, pp x3
+  turbo (expect embed+round hidden) and supra (no-regress), capacity boot 262144 (must report
+  overlap off).
 - **PR-2c (S, only if 2b lands):** extend the window to the shared-expert GEMMs (also input-free
   w.r.t. the carry).
 

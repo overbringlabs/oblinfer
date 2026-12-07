@@ -52,12 +52,13 @@ get here".
   machinery is correct and kept (regression probes + byte-identical guarantee), but wiring the graph into step()
   for serving is the wrong lever; the real decode win is reducing GPU-side execution (kernel fusion, hop-latency
   overlap, or the MTP verify path) — a different slice. `qwen4-on-lancer` is the trunk.
-- `qwen35moe` **chunk pipeline: PR-2b BUILDING — 2b-1 (ring depth 3 + slot rotation) landed
-  bitwise-clean; 2b-2 (the overlap) is next, capacity-gated** (agent qwen35moe-chunkpipe,
-  P-20261207-03). Campaign closed first (R-20261207-03: engine beats llama pp BOTH topologies,
-  turbo +8.2% / supra +45.4%). 2b-2 design fact: the whole ChunkActs set doubles (~+280 MB/card
-  at n=1024) — overlap ships ON only where the capacity plan shows headroom; turbo@262144 runs
-  sequential. Gates: ids bitwise, pp x3 both hosts (win turbo, no-regress supra).
+- `qwen35moe` **chunk pipeline: PR-2b BUILDING — 2b-1 (ring depth 3 + slot rotation) and 2b-2-i
+  (second act set 199 MiB/card, headroom gate, streams+events, dormant) landed bitwise-clean;
+  2b-2-ii (the trunk split + feed events) is next** (agent qwen35moe-chunkpipe, P-20261207-03).
+  Campaign closed first (R-20261207-03: engine beats llama pp BOTH topologies, turbo +8.2% /
+  supra +45.4%). Overlap arms at 105k (headroom 1511 MiB), refuses at 262144 by construction.
+  Feed collision caught at design time: A(k+2) waits cev_feed, not cev_b. Gates for 2b-2-ii:
+  ids bitwise vs OFF arm, pp x3 both hosts (win turbo, no-regress supra), 262144 boot overlap-off.
 - `qwen4` **slice 5 anchor live; bug #1 (router) fixed; engine still red** (agent qwen4-slice5-engine,
   2026-12-07). Anchor engine: llama.cpp is OUT (no safetensors loader; the GGUF repos are LFS pointers
   or lossy UD-Q4_K_XL requants) - BASALT converts the RadixArk checkpoint bit-exactly for the experts
@@ -364,6 +365,16 @@ get here".
   Decode is now 20x off its memory floor (1.05 GB of weights per token over 1.79 TB/s = 0.58 ms). The remaining
   gap is launch and sync latency: ~644 launches per token and 23 host `cudaStreamSynchronize` calls to read the
   router ids. N2 (device-side dispatch + grouped expert GEMM) is the biggest lever and is not started.
+- 2026-12-07: `qwen35moe` **PR-2b-2-i landed (dormant): second ChunkActs set, headroom gate, overlap
+  streams + events** (agent qwen35moe-chunkpipe, P-20261207-03). Act set measured at 199 MiB/card
+  (byte counter at the arm; earlier 150-450 MB guesses superseded); arm needs free > set + 256 MB -
+  armed @105k turbo (headroom 1511 MiB), refuses at 262144 (~109 MiB margin) by construction.
+  Nothing reads the second set yet: rows bitwise-identical, cache PASS, RC=0. Design pass caught
+  the FEED collision (A(k+2) must wait cev_feed, not cev_b - the drafter feed reads the residuals
+  after B) and the per-block cudaDeviceSynchronize in the driver (the host is NOT ahead today;
+  removing it is part of the win). 2b-2-ii: trunk A/B split + three event classes + driver feed
+  waits; vision/partial blocks keep the sequential path.
+
 - 2026-12-07: `qwen35moe` **PR-2b-1 landed: ring depth 3 + pair-granularity slot rotation** (agent
   qwen35moe-chunkpipe, P-20261207-03). tp_round_seq_ advances once per PAIR (both cards' posts
   inside one host call - the slot is trivially identical across cards); per-card decode posts stay

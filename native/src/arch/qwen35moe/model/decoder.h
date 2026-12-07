@@ -1008,6 +1008,21 @@ class Decoder {
     void* y_bf = nullptr;
   };
   ChunkActs ca_[2];
+  // PR-2b-2 (overlap): a second ChunkActs set per card so block k+1's A section can write its buffers while
+  // block k's B section still reads the other set. Armed only under megatron TP when the card's headroom
+  // covers it (the sets are ~450 MB/card at 1024 rows - measured, not guessed); s2_/s3_ carry A, s_/s1_
+  // carry B, and the event pairs (cev_a: A done, cev_b: B done, cev_feed: the drafter feed done) are the
+  // only cross-stream edges. The feed event matters: A(k+2) reuses set k%2, which the drafter feed reads
+  // AFTER B(k) - waiting only on cev_b would let A(k+2) overwrite the residuals mid-feed (collision caught
+  // at design time, 2026-12-07).
+  ChunkActs ca2_[2];
+  bool chunk_overlap_ = false;
+  cudaStream_t s2_ = nullptr, s3_ = nullptr;
+  cudaEvent_t cev_a_[2][2] = {{nullptr, nullptr}, {nullptr, nullptr}};  // [card][set] A done on s2/s3
+  cudaEvent_t cev_b_[2][2] = {{nullptr, nullptr}, {nullptr, nullptr}};  // [card][set] B done on s/s1
+  cudaEvent_t cev_feed_[2] = {nullptr, nullptr};                        // [set] drafter feed done
+  int chunk_parity_ = 0;
+  ChunkActs& chunk_acts(int d, int set) { return set ? ca2_[d] : ca_[d]; }
   ChunkMoeCard cm_[2];
   float* chunk_pinned_ = nullptr;  // [2 slots]: x, ids, weights, y of one chunk layer
   bool dense_mirror_ = false;      // span 1 holds every layer's dense slots (uploader.h)
