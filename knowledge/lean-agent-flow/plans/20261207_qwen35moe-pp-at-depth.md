@@ -68,11 +68,12 @@ for nvidia: -27% vs their plain) is NOT operand math in the two big stages. It i
 > pp @258k 4,146 / tg plain 157.7; RC=0 both — the engine beats llama.cpp (4,645 / 207.3 inflated)
 > at depth on both metrics.** R-20261207-01 §3 has the final table and the stale-binary A/B lesson.
 
-## 2''. PR-2' — staged bf16 exchange — **open, no longer a deficit**
+## 2''. PR-2' — staged bf16 exchange — **CLOSED AS NO-OP (R-20261207-02 §1)**
 
-With the tile default supra sits at 89.56 ms/block @105k (moe 37.6, mixer 73). What remains of the
-exchange spin is inter-card BALANCE (the spin is the peer's compute), not wire time. Funded only to
-push pp past 1.23x llama; the bar is a lead now, not a gap.
+`post_sum_bf16` has no staged path and needs none: the zero-copy kernel already __stwt's uint4-packed
+bf16 to mapped host memory and consumes with __ldcv uint4 vector reads — same wire bytes as any staged
+mirror, minus two extra copies and an unpack. The 652 µs average is the peer-wait at a lockstep
+rendezvous; staging cannot shorten it. The successor lever is chunk pipelining (R-20261207-02 §2).
 
 ## 3. PR-2 — attention arm at depth — **answered by PR-0 for 105k; open at 262144**
 

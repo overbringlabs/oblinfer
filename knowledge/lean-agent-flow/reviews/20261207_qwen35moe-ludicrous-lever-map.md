@@ -1,0 +1,105 @@
+---
+id: R-20261207-02
+date: 2026-12-07
+status: standing
+areas: [qwen35moe, serving, gpu, perf]
+source: Isaak 2026-12-07 "what levers have we not pulled for LUDICROUS speed — and go for PR-2'".
+  PR-2' investigated (collective.cu read in full, the wire paths and the nsys rows of R-20261207-01)
+  and closed as a no-op — the argument is §1. Everything else is sized from banked measurements,
+  marked INFERRED where it isn't.
+question: What is left for LUDICROUS speed on qwen35moe after PR-1' closed pp-at-depth?
+---
+
+# LUDICROUS lever map (post tile-default)
+
+Current: supra pp 5,717 @105k / 4,146 @258k; tg plain 200.5 @105k / 157.7 @258k; tg spec 214.5 @105k.
+llama.cpp on the same cards: pp 4,645 / tg 207.3-inflated / ~90 prose. The budget per 512-token block
+@105k (supra): 89.6 ms wall, of which card-0's kernels are ~35-40 ms — **the rest is the peer's wait
+at the 4 rounds/layer** (§1). Decode @258k: ~3.2 GB/card/token against 630 GB/s — 80% of DRAM, mostly
+KV (1.32 GB) + experts.
+
+## 1. PR-2' staged bf16 exchange — CLOSED NO-OP (the argument, so nobody re-funds it)
+
+- The wire is already half-width: `exchange_sum_bf16_kernel` __stwt's uint4-packed bf16 (16 B writes)
+  to mapped host memory and consumes with `__ldcv` **uint4** vector reads — not 2-byte pokes. A staged
+  mirror (pack kernel, D2H, H2D, unpack-add) moves the SAME bytes through two extra copies and a
+  kernel pair, and its consumer-side wait is the identical flag poll.
+- The 652 µs average of the bf16 kernel IS the peer-wait: rounds are lockstep rendezvous, so the wait
+  equals the other card's compute imbalance. Staging cannot shorten it; only overlap can (§2).
+- The f32 rounds (decode step, embed) keep their staged path because it was measured there; the
+  chunk's big rounds chose zero-copy bf16 deliberately (`tp_bf16_wire_` default ON, decoder.cu:2487,
+  for rounds >= 32 rows — the wire bytes halve, which is the same win staging was supposed to
+  deliver, already banked).
+- If anyone re-funds this: the experiment is a staged `post_sum_bf16` behind an env, one pp row @105k,
+  and it must beat 89.56 ms/block to live. The prior says it won't.
+
+## 2. Chunk pipelining (double-buffered blocks) — the balance lever, ~1.5x pp INFERRED
+
+Issue block k+1's embedding+dense stages while block k's rounds are still waiting: the wait is ~50 ms
+of every 89.6 ms block, and a pipelined schedule converts most of it into overlapped compute. Needs:
+per-block scratch/plan double-buffering (the cm_ scratch is block-global today), the cev_/cx_ event
+pairs widened to two blocks, and the state carry (GDN state, conv history, KV window) sequenced across
+blocks. This is the plan's PR-3' — the biggest single remaining pp item, and the riskiest numerically
+(the chunk-vs-token contract is per-block; overlapping blocks must not reorder the state carry).
+Cost: large (decoder.cu's chunk engine). Gate: parity + ids + pp x3 both hosts.
+
+## 3. Chunk width 1024 (the ceiling bump) — measured +6.4-19% pp, owner call pending
+
+`kPrefillRows` is 256/card (512 total). The remtest of 2026-12-03 measured chunk 512/card at
+**pp +6.4% @258k / +16% @32k (f16), +7.4% / +19% (fp8)** — the KV re-read halves (each block reads
+the cache once per chunk instead of per 512) and rounds halve per token. M=1024 total was NOT
+reachable then ("prefill GEMM invalid argument at M=1024" — kernel cap, not VRAM). Under the tile
+default the same byte arithmetic applies. Cost: raise the GEMM M cap + workspace re-budget + flip the
+serving profile (an owner capacity call). Cheapest real pp win on this map.
+
+## 4. NVFP4 KV at depth — the tg ceiling mover, +20-25% @258k INFERRED, quality gate required
+
+tg @258k is ~80% of DRAM with KV at 1.32 GB/card/token (q8_0, 10 full layers, 1 kv head/card).
+NVFP4 KV halves it (inkling's `cvt.rn.f16x2.e2m1x2` precedent; the tg-headroom survivor #2). Q4_0's
+inkling failure (+1.1%, nibble-ALU-bound at 327 GB/s) does NOT transfer: the hw cvt path is the
+point. Bound: 157.7 → ~190-200 @258k. Needs the quality-gate protocol (multi-slice PPL/KL/top-1)
+and a KV-format ids story (lossy KV moves decode ids — the D-20261203-01 tolerance regime).
+
+## 5. DFlash2 drafter — tg spec upside, +28% on code measured (QEngine), 0.23 GB
+
+MTP drafts k≈2 with prose acceptance 70%; DFlash2 drafts up to 7 (RadixArk file exists on both
+hosts, T-20261206-01). QEngine measured code 474.7→607.7 (+28%), narrative flat; per-conversation
+auto-switch. The pack's `dflash.cu:369` refuses the FP8 head form — the fix is small and concrete:
+`run_head_argmax` there reads `head_scales_` as NVFP4 block scales; the FP8 dialect needs the same
+`fp8_gemv_batch + dense::argmax` pairing the MTP drafter already ships (mtp.cu:1098-1106), fed by the
+row-scale pointer `build_trunk_head` can export the way `head_fp8` already is. Cost: S-M.
+Gate: acceptance + ids under the existing spec tolerance.
+
+## 6. PDL chain (qwengine's whole-chain pattern) — decode launch tax, small but free-ish
+
+Programmatic dependent launch across the step's kernel chain (weights load before pdl_wait,
+activations after). qwengine's decode graph step is 3.08 ms T=1 on a 5090; ours is 4.99 ms @105k on
+5070 Ti cards — part is bytes, part is launch tails the graphs already mostly hide. Worth a probe
+row, not a plan.
+
+## 7. Concurrency (batching serve) — the OTHER LUDICROUS
+
+Single-stream decode leaves ~30 SMs idle at 258k (attention splits cap at kMaxSplits and the rounds
+serialize the pair). Two conversations sharing the cards roughly double aggregate tg; QEngine's
+stream-priority rows (decode gap 23-30 ms during prefill vs 76) are the serve-shape version. This is
+a scheduler feature, not a kernel — parked behind the pack's serve integration.
+
+## Explicitly dead / already shipped
+
+- GDN WY 3-term form, TC flash arms, grouped NVFP4+FP8 tiles, staged f32 rounds, vocab-split embed,
+  K8V8 banded KV, spec/MTP graph — all shipped (this is what the 5,717 is made of).
+- bf16 staged exchange (§1). Chunk width C delta vs llama (both at 16). D3 two-card prefill (16 GB
+  cards). Expert host-offload (W-20261204-02 rejection).
+- Wire-round reduction as a lever: 80 rounds = 0.36-0.43 ms of the decode step (R-20261204-02 §0) —
+  decode-side it is already ~7%; the chunk-side wait is imbalance (§2), not round cost.
+
+## Ranked for funding
+
+| # | lever | size | cost | risk |
+|---|---|---|---|---|
+| 3 | chunk 1024 ceiling | +6-19% pp (measured, stale arm) | S | capacity call |
+| 2 | chunk pipelining | ~1.5x pp (INFERRED from 50 ms wait) | L | numerics (state carry) |
+| 4 | NVFP4 KV | +20-25% tg @258k (INFERRED) | M | quality gate |
+| 5 | DFlash2 drafter | +28% tg code / ~0 prose | M | none (ids-safe) |
+| 6 | PDL probe | ≤5% decode | S | none |
+| 7 | concurrency | ~2x aggregate | L | serve rewrite |
