@@ -33,24 +33,32 @@ KV (1.32 GB) + experts.
 - If anyone re-funds this: the experiment is a staged `post_sum_bf16` behind an env, one pp row @105k,
   and it must beat 89.56 ms/block to live. The prior says it won't.
 
-## 2. Chunk pipelining (double-buffered blocks) — the balance lever, ~1.5x pp INFERRED
+## 2. Chunk pipelining (double-buffered blocks) — the balance lever, ~1.4x pp INFERRED (re-sized post-#1)
 
-Issue block k+1's embedding+dense stages while block k's rounds are still waiting: the wait is ~50 ms
-of every 89.6 ms block, and a pipelined schedule converts most of it into overlapped compute. Needs:
-per-block scratch/plan double-buffering (the cm_ scratch is block-global today), the cev_/cx_ event
-pairs widened to two blocks, and the state carry (GDN state, conv history, KV window) sequenced across
-blocks. This is the plan's PR-3' — the biggest single remaining pp item, and the riskiest numerically
-(the chunk-vs-token contract is per-block; overlapping blocks must not reorder the state carry).
-Cost: large (decoder.cu's chunk engine). Gate: parity + ids + pp x3 both hosts.
+Issue block k+1's embedding+dense stages while block k's rounds are still waiting. After the #1
+ceiling bump the supra block is 65.6 ms @105k (1,024-token blocks at 6,310 pp) against a kernel sum
+of ~45-50 ms — the wait is ~15-20 ms/block, and it lands mostly on the SECOND card's stream (card 0
+posts its round, card 1's compute arrives late, card 0's next stage stalls). A pipelined schedule
+(one chunk block in rounds while the next block's embed+dense-proj stages are issued) converts the
+wait into overlap. Needs: per-block double-buffering of the chunk state (ca_ activations, cm scratch,
+plan, pinned slots — ~1.1 GB/card of extra device memory at 1024 rows: does NOT fit the 16 GB pair at
+262144 with the tile default — the pipeline must share the scratch between blocks where the state
+carry allows, or run at 1024-row blocks with 512-row scratch rings), and the GDN/conv state carry +
+KV window sequencing across blocks (the numerics risk: the contract is per-block; overlap must not
+reorder the carry).
+Cost: L (decoder.cu's chunk engine). Gate: parity + ids + pp x3 both hosts. Re-measure the wait with
+the [tp-chunk] marks on the 1024 binary before writing code — the 50 ms figure was pre-#1.
 
-## 3. Chunk width 1024 (the ceiling bump) — measured +6.4-19% pp, owner call pending
+## 3. Chunk width 1024 (the ceiling bump) — **LANDED 2026-12-07 (f9a7127), +8-12% pp measured both hosts**
 
-`kPrefillRows` is 256/card (512 total). The remtest of 2026-12-03 measured chunk 512/card at
-**pp +6.4% @258k / +16% @32k (f16), +7.4% / +19% (fp8)** — the KV re-read halves (each block reads
-the cache once per chunk instead of per 512) and rounds halve per token. M=1024 total was NOT
-reachable then ("prefill GEMM invalid argument at M=1024" — kernel cap, not VRAM). Under the tile
-default the same byte arithmetic applies. Cost: raise the GEMM M cap + workspace re-budget + flip the
-serving profile (an owner capacity call). Cheapest real pp win on this map.
+> Measured (one binary, QWEN35MOE_PREFILL_CHUNK 512 vs 1024, GEN=256, tile default): turbo
+> +7.9/+7.4/+6.7% @32k/105k/258k; supra +11.7/+10.0/+8.0% -> **7,779 / 6,310 / 4,479**, i.e.
+> **1.11x llama's plain pp at 258k** (the campaign started at 0.73x). Capacity boots at 262144
+> with spec on both hosts (tg 218.7 turbo / 338.2 supra, coherent). The remtest "M=1024 invalid
+> argument" was purely the launcher validation; the real work was the GDN WY state-carry split
+> (launches of GDN_CHUNK_MAX rows, stream-ordered) and the flip-class check (unchanged — one
+> near-tie per arm, 1024's at 10x the margin). Serving default: the 3072 option clamps to
+> kPrefillRows, so the ceiling bump IS the default flip.
 
 ## 4. NVFP4 main KV — PROHIBITED (owner ruling 2026-12-07)
 
