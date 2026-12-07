@@ -186,6 +186,19 @@ post-slice).
    bandwidth-bound blocks: lm_head (1GB, PR-5f) and packing the already-MXFP6 GDN codes to true 6-bit (2x->2.67x).
    Committing the tool + opt-in wiring (default path unchanged, tg-neutral but reusable + VRAM); not claiming a
    speed win that isn't there.
+ - **SUPRA CORRECTION + inkling no-P2P tg recipe (2026-12-08, Isaak's redirect).** I was measuring tg on turbo
+   (2x5060Ti, 0.9 TB/s) — HALF the bandwidth. qwen4 runs on SUPRA (2x5070Ti, 1.79 TB/s) with the PLE n-gram
+   table NVMe-mmap'd (only the working set pages into supra's 16 GB RAM; the plan already said "NVMe-mmap on
+   supra, never VRAM" — I wrongly concluded supra couldn't run it). Clean-built ob-q4 on supra (OBLINFER_BUILD_TESTS
+   + explicit /usr/local/cuda/bin/nvcc; the rsync-mtime stale-object trap needed a clean rebuild). Both hosts are
+   currently held by the owner's llama-swap seats (supra 601025, turbo 200879) — waiting, not killing; SupraFreeWatch
+   armed. Expect supra tg ~2x turbo (~110-130 BF16, more with dense quant).
+   INKLING no-P2P tg recipe (model/runtime.cpp): (1) supra bandwidth; (2) dense-fp8 (I'm doing MXFP6/MXFP8);
+   (3) line 178 "a step that spans two devices is one captured graph too (the hop is a child graph node)" — the
+   WHOLE step+hop is ONE CUDA graph; (4) line 496 hop staged through pinned host memory (qwen4 already does this).
+   Why qwen4's graph gave only 5%: it was bandwidth-bound on BF16 dense, so removing launch overhead didn't help.
+   After dense quantization reduces bytes, the graph (and inkling's child-graph-hop capture) matters more — revisit
+   the decode graph wiring once dense-fp8/MXFP is complete AND on supra. This is the path to inkling-class tg.
 - **Anchor engine decision (2026-12-07)**: llama.cpp is OUT as the qwen4 anchor source - it has no
   safetensors loader (GGUF only), and the GGUF repos on the hosts are LFS pointers / UD-Q4_K_XL
   lossy requants, not the RadixArk codes. BASALT is the anchor: `convert.py --checkpoint` keeps the
