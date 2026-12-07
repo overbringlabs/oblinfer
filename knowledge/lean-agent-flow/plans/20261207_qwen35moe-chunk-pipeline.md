@@ -150,6 +150,41 @@ mainstream dual-GPU topology; supra's symmetric Gen5 x8/x8 is the other required
 4. VERIFY FIRST: the same phase probe on supra (symmetric expectation: pack ~equal, wait small).
    If supra shows asymmetry, the x8/x8 bifurcation claim on that board gets re-checked.
 
+## PR-2b-4 VERDICT: staged x split is a HARD protocol deadlock - guarded to sequential, audit open
+
+Measured 2026-12-08, three-arm matrix at 105k turbo (all other flags equal):
+
+| staged | split | probe | result |
+|---|---|---|---|
+| 1 | 0 | 0 | PASS (2,990 pp - the known -3.5%) |
+| 1 | 1 | 0 | HANG 2/2 attempts (both cards 100% util, host spinning) |
+| 1 | 1 | 1 | PASS (probe timing hides the race - a Heisenbug) |
+
+Forensics from the hung process (`/proc/PID/mem` at the QWEN35MOE_TP_FLAGS base - the working channel,
+cuda-gdb stays blind under driver spin): slot counters [dir0.s0 6626/6626, dir0.s1 148/148, dir0.s2
+147/146, dir1.s0 6626/6626, dir1.s1 148/148, dir1.s2 146/146] - slot 2 has a published, unconsumed
+fill while other slots advanced past it, which reads as a one-outstanding-fill-per-slot violation
+whose exact interleaving is NOT yet derived (the naive skip-ahead and stream-order arguments both
+come out consistent for staged - the counters say otherwise, and the counters are the ground truth).
+The cooperative-launch theory (SM starvation of the 1-block aux spin) was tried and REVERTED the
+same day: a 1-block grid has no residency constraint to exploit, and the counter state is not
+starvation-shaped.
+
+Shipped safety (this commit): `staged_bf16` forces the sequential trunk path - staged x split can
+no longer deadlock; poked x split (the default) is unaffected (control arm RC=0, rows bitwise).
+
+2b-5 (the protocol audit, before ANY deferred-consume schedule is built): reproduce with
+`QWEN35MOE_TP_FLAGS=1 QWEN35MOE_TP_BF16_STAGED=1` at 105k, dump all 12 counters at the hang, and
+derive the exact interleaving that lets a same-slot publish outrun its consume in the six-op form.
+The fix shape is known (release writes the exact consumed count, not the read-ahead posted) but it
+must be derived from the counters, not from argument - the poked form's discipline is atomic and
+provably holds; do not "fix" what the evidence does not yet convict.
+
+Economics note: staged x split was the vehicle for deferred consume; with the guard, staged is
+sequential-only and measured -3.5% - there is currently NO shipped configuration where staged
+rounds win. The audit either unlocks 2b-4's schedule or kills staging for good; the poked split
+(+0.6% neutral) stays as structure.
+
 ## The constraint that shapes the design
 
 Blocks are sequential through: (a) the GDN WY state (registers-per-launch, carried by stream order),

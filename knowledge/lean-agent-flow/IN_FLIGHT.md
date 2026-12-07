@@ -65,17 +65,17 @@ gpu-window: none held; S2 needs short supra windows for the ctest only (no model
 ```
 
 ```
-## agent: qwen35moe-chunkpipe   since: 2026-12-07T~now (PR-2b build)
-landed:  Campaign 39b6937/03ca0fb. PR-2b-1 f493ab2 (depth 3 + rotation). PR-2b-2-i 0dc84c7 (second
-         set + gate). PR-2b-2 920678c (trunk split + feed events + async drafter tail). PR-2b-3a
-         (this commit): A extended to norm+in_proj - measured NEUTRAL (+0.6% noise), ids bitwise;
-         verdict: stream overlap can't win (same SMs), the lever is 2b-4 staged+deferred-consume.
-next:    PR-2b-4 design + build (staged rounds as the chunk round form, consume deferred across
-         the A/B boundary). Write-set: collective.{h,cu} staged entry + decoder.{cu,h} rounds.
-gpu-window: none held; turbo ob-mm = this checkout, built, both arms RC=0.
-released: qwen4 collective (b0a5412), mtp.{h,cu} + prefill.cu feed contract (committed here).
-aware:   qwen4-mtp + qwen4-slice5-engine active on qwen4; nemotron_h active; qwen4_fast study
-         landed elsewhere (T-20261207-14 funding call is not mine).
+## agent: qwen35moe-chunkpipe   since: 2026-12-08T~now (PR-2b-4 closed at guard)
+landed:  Ring fixes, campaign, PR-2b-1/2-i/2/3a (f493ab2..ef50239). PR-2b-4 (this commit): staged x
+         split = HARD deadlock (2/2, Heisenbug under probe); forensics to slot counters via
+         /proc/mem; cooperative-launch theory tried + REVERTED (wrong by reasoning); shipped guard:
+         staged_bf16 forces sequential. Both arms RC=0, poked rows bitwise, pp unchanged.
+next:    2b-5 protocol audit (derive the exact interleaving from counters; fix shape = release
+         writes the consumed count). No deferred-consume schedule until it lands. Repro pinned in
+         the map. Alternatively: kill staging for good if the audit can't convict the mechanism.
+gpu-window: none held; turbo ob-mm = this checkout, built, guarded arms green.
+released: qwen4 collective, mtp/prefill feed contract (committed).
+aware:   qwen4-mtp + qwen4-slice5-engine active on qwen4; nemotron_h active; FAKE_DEPTH T-20261207-06.
 ```
 
 ```

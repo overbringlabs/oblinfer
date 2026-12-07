@@ -6738,9 +6738,23 @@ void Decoder::tp_chunk_B(int n, int pos, int set, bool l0_pre) {
 }
 
 void Decoder::tp_chunk_trunk(const int* ids, int n, int pos) {
+  // PR-2b-4 FINDING (measured 2026-12-08): staged bf16 rounds x the split deadlock HARD and
+  // reproducibly (2/2 attempts @105k; probe timing hides it - the third run passed). The ring counters
+  // at the hang (slot 1: dir0 posted 147 / taken 146, dir1 posted 148 / taken 148) are inconsistent
+  // with the one-outstanding-fill-per-slot invariant: the staged sequence splits a round into six
+  // stream-ordered ops, and the release's `peer_taken = peer_posted` skip-ahead then lets the peer's
+  // NEXT same-slot round pass its acquire before this round's fill has been read - a protocol race,
+  // not SM starvation (the cooperative-launch theory was tried and reverted the same day). Poked
+  // rounds are atomic acquire..release kernels and hold the invariant - which is why poked x split
+  // gates green. Until the release writes the exact consumed count (the protocol fix, designed in
+  // the map), staged bf16 forces the sequential path.
+  static const bool staged_bf16 = [] {
+    const char* v = std::getenv("QWEN35MOE_TP_BF16_STAGED");
+    return v && std::string(v) != "0";
+  }();
   // The overlap admits full text blocks only: partial blocks end prefill (the host syncs for the head anyway),
   // vision blocks keep set 0's pos_* buffers, and the skip-attn/skip-moe diagnostic arms run sequential.
-  const bool overlap = chunk_overlap_ && !chunk_mrope_ && n == kPrefillRows &&
+  const bool overlap = chunk_overlap_ && !staged_bf16 && !chunk_mrope_ && n == kPrefillRows &&
                        !std::getenv("QWEN35MOE_SKIP_ATTN") && !std::getenv("QWEN35MOE_SKIP_MOE");
   if (!overlap) {
     chunk_feed_armed_ = false;

@@ -407,6 +407,20 @@ get here".
   Decode is now 20x off its memory floor (1.05 GB of weights per token over 1.79 TB/s = 0.58 ms). The remaining
   gap is launch and sync latency: ~644 launches per token and 23 host `cudaStreamSynchronize` calls to read the
   router ids. N2 (device-side dispatch + grouped expert GEMM) is the biggest lever and is not started.
+- 2026-12-08: `qwen35moe` **PR-2b-4 stops at a HARD staged x split deadlock - guarded, audited to
+  the counter level, one wrong theory tried and reverted** (agent qwen35moe-chunkpipe, P-20261207-03).
+  Three-arm matrix @105k turbo: staged x no-split PASS (-3.5% as known), staged x split HANG 2/2
+  (both cards 100% util), staged x split x probe PASS (Heisenbug - timing hides it). Hung-process
+  forensics via /proc/PID/mem at the TP_FLAGS base (cuda-gdb still blind under driver spin): slot 2
+  holds a published-unconsumed fill (dir0 147/146) while other slots advanced - a one-outstanding
+  invariant violation whose exact interleaving resists derivation from first principles; counters
+  are ground truth, 2b-5 audits them. The cooperative-launch (SM starvation) fix was implemented,
+  found wrong-by-reasoning (1-block grids have no residency constraint; counters not starvation-
+  shaped), and REVERTED before commit. Shipped: staged_bf16 forces the sequential trunk path -
+  both gate arms RC=0, poked control rows bitwise-identical, pp unchanged (3,120). Economics: no
+  shipped config where staged wins today; 2b-5 either unlocks deferred-consume scheduling or
+  kills staging.
+
 - 2026-12-07: `qwen35moe` **PR-2b-2/3a landed: the trunk split is real, stream-level overlap is
   NEUTRAL - the lever is re-aimed at staged rounds with deferred consume** (agent qwen35moe-chunkpipe,
   P-20261207-03). 920678c split tp_chunk_trunk into A (secondary streams, parity sets, feed events
