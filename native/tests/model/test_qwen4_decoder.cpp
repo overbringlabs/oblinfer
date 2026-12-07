@@ -13,6 +13,7 @@
 #include <cuda_runtime.h>
 
 #include <cmath>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -70,6 +71,24 @@ int main() {
 
   q4::Decoder dec;
   CHECK(dec.init(arena, kMaxPos, &error));
+
+  // tg bench (PR-5c-ii): time N eager decode steps on a fresh sequence. Warm up 16 steps first so the
+  // pos-0 PLE host-gather page faults and the CUDA context are outside the measurement. QWEN4_TG=<n>.
+  if (const char* tg = std::getenv("QWEN4_TG")) {
+    const int n = std::atoi(tg);
+    int tok = 760;
+    for (int i = 0; i < 16 && i < n; ++i) { int nx = -1; CHECK(dec.step(tok, i, &nx, &error)); tok = nx; }
+    dec.reset_state();
+    tok = 760;
+    unsigned long long h = 1469598103934665603ull;  // FNV-1a over the greedy sequence
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < n; ++i) { int nx = -1; CHECK(dec.step(tok, i, &nx, &error)); tok = nx; h = (h ^ (unsigned)tok) * 1099511628211ull; }
+    const auto t1 = std::chrono::steady_clock::now();
+    const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    std::printf("tg: %d steps, %.1f ms, %.2f tok/s, %.3f ms/token, seq-hash %016llx\n", n, ms, n * 1000.0 / ms, ms / n, h);
+    q4::free_text_arena(&arena);
+    return 0;
+  }
 
   const bool skip_det = std::getenv("QWEN4_SKIP_DETERMINISM") != nullptr;
 

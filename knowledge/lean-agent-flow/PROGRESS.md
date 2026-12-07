@@ -10,6 +10,16 @@ bullets move into the journal; the head answers "where are we", not "how did we
 get here".
 
 ## In flight
+- `qwen4` **PR-5c-ii started: MoE-hop choreography +3.2% tg, tg bench** (agent qwen4-mtp, 2026-12-07).
+  Shared-expert projections now run BEFORE joining `s1_` so they overlap the peer's routed pass; the fold
+  order (moe_out_ = home, then +peer, then +w*shared) is preserved so the output is bit-identical (greedy
+  seq-hash unchanged). Measured on turbo @65536: 49.4 → 51.0 tok/s (`QWEN4_TG` bench added to
+  model_qwen4_decoder). The eager path is **launch-bound** (~20 ms/token for a 46 GB model = launch
+  overhead, not compute), so the real PR-5c-ii win is the **decode graph** (collapse the few-hundred
+  launches/step) and **chunked prefill** (batched forward) — both large and risky (cross-device graph
+  capture is refused → child-graph splice; a batched GR/QSA/PLE/MoE kernel surface), for a focused session.
+  NOTE: the reconciled qwen4 trunk status (GREEN + PR-5d MTP) lives on branch `qwen4-on-lancer`; main's
+  PROGRESS/TODO still show the pre-reconciliation slice-5 entry until main fast-forwards onto that branch.
 - `qwen35moe` **chunk pipeline: PR-2a landed default-OFF, PR-0 measured the skew** (agent
   qwen35moe-chunkpipe, P-20261207-03). Next step is PR-0b, cheap before PR-2b: card0's stream lags
   card1's ~0.6 ms per stage-close, every layer — find the cause (per-card stage events; placement

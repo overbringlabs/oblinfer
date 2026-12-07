@@ -668,6 +668,25 @@ void Decoder::moe(int l) {
   a0.scratch_down = fscratch_down_[0];
   check(xattn::fused_moe_apply(a0, nullptr), "fused moe home");
 
+  // PR-5c-ii hop choreography: the shared expert's BF16 projections are independent of the peer's
+  // routed pass, so compute them BEFORE joining s1_ - they then overlap the peer experts on the home
+  // stream instead of serialising after the join, and the gate-scalar host read hides behind the peer.
+  // The shared partial is still folded LAST (moe_out_ = home, then +peer, then +w*shared), so the
+  // addition order - and therefore the bits - are unchanged (the determinism gate proves it).
+  check(dense::gemv_bf16(static_cast<const __nv_bfloat16*>(ptr(p + "shared_expert.gate_proj.weight")),
+                         h2_, shared_h_, SHARED_INTER, HIDDEN, nullptr), "shared gate");
+  check(dense::gemv_bf16(static_cast<const __nv_bfloat16*>(ptr(p + "shared_expert.up_proj.weight")),
+                         h2_, shared_up_, SHARED_INTER, HIDDEN, nullptr), "shared up");
+  silu_mul_kernel<<<4, 256>>>(shared_h_, shared_up_, SHARED_INTER);
+  check(dense::gemv_bf16(static_cast<const __nv_bfloat16*>(ptr(p + "shared_expert.down_proj.weight")),
+                         shared_h_, shared_out_, HIDDEN, SHARED_INTER, nullptr), "shared down");
+  check(dense::gemv_bf16(
+            static_cast<const __nv_bfloat16*>(ptr(p + "shared_expert_gate.weight")), h2_, gate_scalar_,
+            1, HIDDEN, nullptr), "shared gate scalar");
+  float gs = 0.0f;
+  check(cudaMemcpy(&gs, gate_scalar_, 4, cudaMemcpyDeviceToHost), "shared gate read");
+  const float w = 1.0f / (1.0f + std::exp(-gs));
+
   if (hop) {
     if (dump_moe) dump_bin("l0_moe_home.bin", moe_out_, HIDDEN * 4);
     check(cudaStreamSynchronize(s1_), "hop peer sync");
@@ -683,20 +702,6 @@ void Decoder::moe(int l) {
     dump_bin("l0_moe_merged.bin", moe_out_, HIDDEN * 4);
   }
 
-  // The shared expert: BF16 dense projections (this export ships no FP8 dense glue).
-  check(dense::gemv_bf16(static_cast<const __nv_bfloat16*>(ptr(p + "shared_expert.gate_proj.weight")),
-                         h2_, shared_h_, SHARED_INTER, HIDDEN, nullptr), "shared gate");
-  check(dense::gemv_bf16(static_cast<const __nv_bfloat16*>(ptr(p + "shared_expert.up_proj.weight")),
-                         h2_, shared_up_, SHARED_INTER, HIDDEN, nullptr), "shared up");
-  silu_mul_kernel<<<4, 256>>>(shared_h_, shared_up_, SHARED_INTER);
-  check(dense::gemv_bf16(static_cast<const __nv_bfloat16*>(ptr(p + "shared_expert.down_proj.weight")),
-                         shared_h_, shared_out_, HIDDEN, SHARED_INTER, nullptr), "shared down");
-  check(dense::gemv_bf16(
-            static_cast<const __nv_bfloat16*>(ptr(p + "shared_expert_gate.weight")), h2_, gate_scalar_,
-            1, HIDDEN, nullptr), "shared gate scalar");
-  float gs = 0.0f;
-  check(cudaMemcpy(&gs, gate_scalar_, 4, cudaMemcpyDeviceToHost), "shared gate read");
-  const float w = 1.0f / (1.0f + std::exp(-gs));
   check(xattn::axpy(moe_out_, shared_out_, w, HIDDEN, nullptr), "shared merge");
 }
 
