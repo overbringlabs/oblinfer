@@ -88,6 +88,20 @@ int main() {
     return (ok && hop) ? 0 : 1;
   }
 
+  // Full-step capture de-risk (PR-5c-ii): fill the caches with eager steps, then capture the WHOLE GPU body
+  // (embed -> PLE gather at capture time -> all 40 layers incl. the inline cross-device hop -> mixer -> head
+  // -> argmax) at the next position, instantiate, replay, and check the replayed argmax equals eager. This is
+  // the fixed-position case; position patching (varying pos per replay) is the next slice. QWEN4_FULLGRAPH=1.
+  if (std::getenv("QWEN4_FULLGRAPH")) {
+    int tok = 760;
+    for (int i = 0; i < 5; ++i) { int nx = -1; CHECK(dec.step(tok, i, &nx, &error)); tok = nx; }
+    std::string ferr;
+    const bool full = dec.full_capture_probe(5, tok, &ferr);
+    std::printf("full_capture_probe %s%s\n", full ? "PASS" : "FAIL", full ? "" : (": " + ferr).c_str());
+    q4::free_text_arena(&arena);
+    return full ? 0 : 1;
+  }
+
   // tg bench (PR-5c-ii): time N eager decode steps on a fresh sequence. Warm up 16 steps first so the
   // pos-0 PLE host-gather page faults and the CUDA context are outside the measurement. QWEN4_TG=<n>.
   if (const char* tg = std::getenv("QWEN4_TG")) {

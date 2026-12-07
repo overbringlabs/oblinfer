@@ -586,6 +586,73 @@ bool Decoder::hop_probe(std::string* error) {
   }
 }
 
+bool Decoder::full_capture_probe(int pos, int token, std::string* error) {
+  try {
+    check(cudaSetDevice(dev0_), "full capture device");
+    dump_step0_ = false;  // no dumps - the dump reads are host syncs and would break capture.
+    // Eager reference: run the body at (pos, token) -> argmax E. The caches advance to pos; the KV write at
+    // pos is deterministic (same token/pos), so the capture and replay below re-write the same values and
+    // read the same KV[0..pos] - the fixed-position case is self-consistent.
+    check(cudaMemcpy(token_dev_, &token, sizeof(int), cudaMemcpyHostToDevice), "full eager token");
+    st_ = nullptr;
+    enqueue_body(pos, token);
+    check(cudaGetLastError(), "full eager launch");
+    check(cudaDeviceSynchronize(), "full eager sync");
+    int eager = -1;
+    check(cudaMemcpy(&eager, argmax_dev_, sizeof(int), cudaMemcpyDeviceToHost), "full eager read");
+
+    // Capture the identical body on a named non-blocking stream (the legacy stream cannot capture).
+    cudaStream_t cs = nullptr;
+    check(cudaStreamCreateWithFlags(&cs, cudaStreamNonBlocking), "full stream");
+    const cudaError_t berr = cudaStreamBeginCapture(cs, cudaStreamCaptureModeThreadLocal);
+    if (berr != cudaSuccess) {
+      cudaStreamDestroy(cs);
+      if (error) *error = std::string("begin capture: ") + cudaGetErrorString(berr);
+      return false;
+    }
+    st_ = cs;
+    enqueue_body(pos, token);
+    st_ = nullptr;
+    cudaGraph_t graph = nullptr;
+    const cudaError_t enderr = cudaStreamEndCapture(cs, &graph);
+    if (enderr != cudaSuccess || !graph) {
+      cudaStreamDestroy(cs);
+      if (error) *error = std::string("end capture: ") + cudaGetErrorString(enderr);
+      return false;
+    }
+    cudaGraphExec_t exec = nullptr;
+    const cudaError_t ierr = cudaGraphInstantiate(&exec, graph, 0);
+    if (ierr != cudaSuccess) {
+      cudaGraphDestroy(graph); cudaStreamDestroy(cs);
+      if (error) *error = std::string("instantiate: ") + cudaGetErrorString(ierr);
+      return false;
+    }
+    int zero = -1;
+    check(cudaMemcpy(argmax_dev_, &zero, sizeof(int), cudaMemcpyHostToDevice), "full reset argmax");
+    const cudaError_t lerr = cudaGraphLaunch(exec, cs);
+    if (lerr != cudaSuccess) {
+      cudaGraphExecDestroy(exec); cudaGraphDestroy(graph); cudaStreamDestroy(cs);
+      if (error) *error = std::string("launch: ") + cudaGetErrorString(lerr);
+      return false;
+    }
+    check(cudaStreamSynchronize(cs), "full sync");
+    int replay = -1;
+    check(cudaMemcpy(&replay, argmax_dev_, sizeof(int), cudaMemcpyDeviceToHost), "full replay read");
+
+    cudaGraphExecDestroy(exec); cudaGraphDestroy(graph); cudaStreamDestroy(cs);
+    std::fprintf(stderr, "[qwen4] full_capture_probe: eager argmax %d, replay argmax %d\n", eager, replay);
+    if (replay != eager) {
+      if (error) *error = "replayed argmax differs from eager";
+      return false;
+    }
+    return true;
+  } catch (const std::exception& e) {
+    st_ = nullptr;
+    if (error) *error = e.what();
+    return false;
+  }
+}
+
 // ------------------------------------------------------------------ the step's stages
 
 void Decoder::gr_read(const std::string& base, bool with_inject, float* mixed, float* inject) {
@@ -892,6 +959,56 @@ void Decoder::dump_bin(const char* file, const void* buf, std::size_t bytes) {
   }
 }
 
+// PR-5c-ii: the step's GPU body, enqueued on st_ with no host syncs and no dumps unless dump_step0_ is set
+// (the capture path leaves it false, so the body is pure stream work). step() wraps it with the host-side
+// token write / logits read / drain; the graph capture wraps it with cudaStreamBeginCapture/EndCapture.
+// Reads token from token_dev_ (written before the call), writes argmax_dev_ (read after). `token` is the host
+// token for the PLE n-gram gather - that gather is CPU work and runs at capture time; for replayed graphs the
+// gather must be re-issued eagerly before each replay (PR-5c-iii split-capture).
+void Decoder::enqueue_body(int pos, int token) {
+  embed_to_stack_kernel<<<1, 256, 0, st_>>>(
+      static_cast<const __nv_bfloat16*>(ptr("model.language_model.embed_tokens.weight")), token_dev_, s_);
+  for (int l = 0; l < LAYERS; ++l) {
+    if (l == PLE_TENSOR_LAYER && dump_step0_) dump_bin("ple_in.bin", s_, HC_COUNT * HIDDEN * 4);
+    if (l == PLE_TENSOR_LAYER) ple_stage(token);
+    if (l == PLE_TENSOR_LAYER && dump_step0_) dump_bin("ple_out.bin", s_, HC_COUNT * HIDDEN * 4);
+    gr_read(kLayer + std::to_string(l) + ".attn_hyper_connection", true, h_, inject_);
+    if (l == 0 && dump_step0_) dump_bin("l0_attn_in.bin", h_, HIDDEN * 4);
+    if (l == 3 && dump_step0_) dump_bin("l3_attn_in.bin", h_, HIDDEN * 4);
+    if (is_full_layer(l)) full_layer(l, pos); else linear_layer(l);
+    if (l == 3 && dump_step0_) dump_bin("l3_attn_out.bin", y_, HIDDEN * 4);
+    if (l == 0 && dump_step0_) dump_bin("l0_attn_y.bin", y_, HIDDEN * 4);
+    gr_write(y_, inject_);
+    gr_read(kLayer + std::to_string(l) + ".mlp_hyper_connection", true, h2_, inject_);
+    moe(l);
+    if (dump_step0_) {
+      char nm[48];
+      std::snprintf(nm, sizeof nm, "l%02d_router_ids.bin", l);
+      dump_bin(nm, ids_dev_, ple_k::ROUTER_TOP_K * 4);
+      std::snprintf(nm, sizeof nm, "l%02d_router_weights.bin", l);
+      dump_bin(nm, weights_dev_, ple_k::ROUTER_TOP_K * 4);
+    }
+    if (l == 0 && dump_step0_) {
+      dump_bin("l0_mlp_mixed.bin", h2_, HIDDEN * 4);
+      dump_bin("l0_router_ids.bin", ids_dev_, ple_k::ROUTER_TOP_K * 4);
+      dump_bin("l0_router_weights.bin", weights_dev_, ple_k::ROUTER_TOP_K * 4);
+      dump_bin("l0_shared.bin", shared_out_, HIDDEN * 4);
+      dump_bin("l0_moe_out.bin", moe_out_, HIDDEN * 4);
+    }
+    gr_write(moe_out_, inject_);
+    if (l == 0 && dump_step0_) dump_bin("l0_stack_after.bin", s_, HC_COUNT * HIDDEN * 4);
+    if (l == 1 && dump_step0_) {
+      dump_bin("l1_stack_after.bin", s_, HC_COUNT * HIDDEN * 4);
+      dump_bin("l1_ple_mixed.bin", h_, HIDDEN * 4);
+    }
+  }
+  gr_read("model.language_model.hyper_connection_mixer", false, h_, nullptr);
+  if (dump_step0_) dump_bin("head_in.bin", h_, HIDDEN * 4);
+  check(dense::gemv_bf16(static_cast<const __nv_bfloat16*>(ptr("lm_head.weight")), h_, logits_dev_,
+                         VOCAB, HIDDEN, st_), "lm_head");
+  check(dense::argmax(logits_dev_, VOCAB, argmax_dev_, nullptr, st_), "argmax");
+}
+
 bool Decoder::step(int token, int pos, int* next_token, std::string* error) {
   try {
     if (pos < 0 || pos >= max_pos_) {
@@ -910,52 +1027,9 @@ bool Decoder::step(int token, int pos, int* next_token, std::string* error) {
   dump_pos_ = pos;
   dump_tok_ = token;
     check(cudaMemcpy(token_dev_, &token, sizeof(int), cudaMemcpyHostToDevice), "token dev");
-    embed_to_stack_kernel<<<1, 256, 0, st_>>>(
-        static_cast<const __nv_bfloat16*>(ptr("model.language_model.embed_tokens.weight")), token_dev_, s_);
-    check(cudaGetLastError(), "embed launch");
-    for (int l = 0; l < LAYERS; ++l) {
-      if (l == PLE_TENSOR_LAYER && dumping) dump_bin("ple_in.bin", s_, HC_COUNT * HIDDEN * 4);
-      if (l == PLE_TENSOR_LAYER) ple_stage(token);
-      if (l == PLE_TENSOR_LAYER && dumping) dump_bin("ple_out.bin", s_, HC_COUNT * HIDDEN * 4);
-      gr_read(kLayer + std::to_string(l) + ".attn_hyper_connection", true, h_, inject_);
-      if (l == 0 && dumping) dump_bin("l0_attn_in.bin", h_, HIDDEN * 4);
-      if (l == 3 && dumping) dump_bin("l3_attn_in.bin", h_, HIDDEN * 4);
-      if (is_full_layer(l)) full_layer(l, pos); else linear_layer(l);
-      if (l == 3 && dumping) dump_bin("l3_attn_out.bin", y_, HIDDEN * 4);
-      if (l == 0 && dumping) dump_bin("l0_attn_y.bin", y_, HIDDEN * 4);
-      gr_write(y_, inject_);
-      gr_read(kLayer + std::to_string(l) + ".mlp_hyper_connection", true, h2_, inject_);
-      moe(l);
-      if (dumping) {
-        char nm[48];
-        std::snprintf(nm, sizeof nm, "l%02d_router_ids.bin", l);
-        dump_bin(nm, ids_dev_, ple_k::ROUTER_TOP_K * 4);
-        std::snprintf(nm, sizeof nm, "l%02d_router_weights.bin", l);
-        dump_bin(nm, weights_dev_, ple_k::ROUTER_TOP_K * 4);
-      }
-      if (l == 0 && dumping) {
-        dump_bin("l0_mlp_mixed.bin", h2_, HIDDEN * 4);
-        dump_bin("l0_router_ids.bin", ids_dev_, ple_k::ROUTER_TOP_K * 4);
-        dump_bin("l0_router_weights.bin", weights_dev_, ple_k::ROUTER_TOP_K * 4);
-        dump_bin("l0_shared.bin", shared_out_, HIDDEN * 4);
-        dump_bin("l0_moe_out.bin", moe_out_, HIDDEN * 4);
-      }
-      gr_write(moe_out_, inject_);
-      if (l == 0 && dumping) {
-        dump_bin("l0_stack_after.bin", s_, HC_COUNT * HIDDEN * 4);
-      }
-      if (l == 1 && dumping) {
-        dump_bin("l1_stack_after.bin", s_, HC_COUNT * HIDDEN * 4);
-        dump_bin("l1_ple_mixed.bin", h_, HIDDEN * 4);
-      }
-    }
-    gr_read("model.language_model.hyper_connection_mixer", false, h_, nullptr);
-    if (dumping) dump_bin("head_in.bin", h_, HIDDEN * 4);
-    check(dense::gemv_bf16(static_cast<const __nv_bfloat16*>(ptr("lm_head.weight")), h_, logits_dev_,
-                           VOCAB, HIDDEN, st_), "lm_head");
-    // Device argmax (PR-5c-ii): the greedy index is computed on the card - lower index on ties, matching
-    // std::max_element - so the token is a 4-byte read, not a 248k host scan. This is graph-capturable.
-    check(dense::argmax(logits_dev_, VOCAB, argmax_dev_, nullptr, st_), "argmax");
+    st_ = nullptr;
+    enqueue_body(pos, token);
+    check(cudaGetLastError(), "body launch");
     check(cudaMemcpy(logits_host_.data(), logits_dev_, std::size_t(VOCAB) * 4,
                      cudaMemcpyDeviceToHost), "logits read");
     if (dumping) {

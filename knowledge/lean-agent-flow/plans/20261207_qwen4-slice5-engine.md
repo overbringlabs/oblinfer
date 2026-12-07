@@ -93,6 +93,15 @@ post-slice).
     Remaining Phase B: the PLE split-capture decision + multi-field position patching (qsa_attend
     carries tail_start AND n_kv). This is now a smaller, tractable build than first feared; the step is
     ready to capture (Phase A removed every stream/host-sync blocker except the PLE gather).
+    - **Full-step capture PROVEN (2026-12-07, `full_capture_probe`)**: `enqueue_body(pos, token)` extracted
+      (the whole GPU body, no host syncs; the eager `step()` now wraps it and is byte-identical - trunk PASS on
+      3 greedy passes + determinism + fresh-decoder). Capturing `enqueue_body` at a fixed pos into ONE graph and
+      replaying reproduces the eager argmax exactly (5414 == 5414): embed, the pos-0 PLE gather (CPU, runs at
+      capture time), all 40 layers with the inline cross-device hop, the mixer, the head, the device argmax -
+      all captured, none dropped. So the graph machinery works end-to-end. What is left is NOT "can it capture"
+      but "can it replay at a different position/token": (a) position patching (the rope/qsa kernels bake the
+      capture-time pos into their node args - rewrite them per replay), and (b) the PLE gather is CPU so it does
+      not replay - re-issue it eagerly before each replay so the graph's staging upload reads fresh n-gram rows.
 - **Anchor engine decision (2026-12-07)**: llama.cpp is OUT as the qwen4 anchor source - it has no
   safetensors loader (GGUF only), and the GGUF repos on the hosts are LFS pointers / UD-Q4_K_XL
   lossy requants, not the RadixArk codes. BASALT is the anchor: `convert.py --checkpoint` keeps the

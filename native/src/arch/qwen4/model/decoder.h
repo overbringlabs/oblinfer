@@ -64,6 +64,13 @@ class Decoder {
   // is dropped at capture, the replay loses it and differs - proving the child-graph splice is mandatory.
   bool hop_probe(std::string* error);
 
+  // PR-5c-ii full-step capture de-risk: run the whole GPU body (embed -> 40 layers -> mixer -> head -> argmax)
+  // eagerly at (pos, token) for a reference argmax, then capture the identical enqueue_body on a named stream,
+  // instantiate, replay, and check the replayed argmax equals the eager one. This is the fixed-position case
+  // (no position patching yet): it proves the full step - PLE gather at capture time, every layer, the inline
+  // cross-device hop, the head - captures and replays as one graph. Returns false with the reason on any step.
+  bool full_capture_probe(int pos, int token, std::string* error);
+
   // The last step's logits (host, VOCAB).
   const std::vector<float>& logits() const { return logits_host_; }
   int max_pos() const { return max_pos_; }
@@ -86,6 +93,11 @@ class Decoder {
   void linear_layer(int l);
   void full_layer(int l, int pos);
   void moe(int l);
+
+  // PR-5c-ii: the step's GPU body (embed -> 40 layers -> mixer -> head -> argmax) enqueued on st_, with no
+  // host syncs and no dumps. step() wraps it with the host-side token write / logits read / drain; the graph
+  // capture wraps it with cudaStreamBeginCapture/EndCapture. Reads token from token_dev_, writes argmax_dev_.
+  void enqueue_body(int pos, int token);
 
   const TextArena* arena_ = nullptr;
   bool dump_step0_ = false;  // QWEN4_DUMP active for the current pos-0 step
