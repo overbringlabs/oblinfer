@@ -2130,11 +2130,14 @@ bool Decoder::init(const TextArena& arena, int max_pos, std::string* error) {
 
     // The head's format decides the argmax structure: the nvidia export ships lm_head as NVFP4 (packed
     // weights, block scales), the unsloth export as FP8 E4M3 with per-output-row BF16 scales. Byte count
-    // separates them exactly — summed over spans, because the megatron layout vocab-splits the rows:
-    // VOCAB * HIDDEN total for FP8, half that for the packed form.
+    // separates them exactly - summed over placed entries, which is the whole tensor in every layout:
+    // megatron vocab-splits the rows across spans, ep/layer hold one whole entry (on span 1 under the
+    // layer split), and a plane lookup per span would throw on the layouts that do not mirror the head.
+    // Same rule as generator.cpp's build_trunk_head.
     {
-      std::uint64_t head_bytes = plane("lm_head.weight", 0)->bytes;
-      if (arena.spans.size() > 1) head_bytes += plane("lm_head.weight", 1)->bytes;
+      std::uint64_t head_bytes = 0;
+      for (const PlacedTensor& p : arena.placed)
+        if (p.name == "lm_head.weight") head_bytes += p.bytes;
       head_fp8_ = head_bytes == std::uint64_t(VOCAB) * HIDDEN;
     }
     // The expert-parallel and layer layouts read the FP8 expert form through the same tables as NVFP4: the

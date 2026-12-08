@@ -46,9 +46,10 @@ gpu-window: none held; supra gates via short flock runs, never held.
 writing: native/src/arch/qwen35moe/kernels/moe/fused_experts.{h,cu}, kernels/batch/batch_moe.{h,cu},
          model/decoder.cu (guard out, tables carry the format flag, shared-expert fp8 arms x3),
          knowledge/lean-agent-flow/{IN_FLIGHT,PROGRESS}.md + todo/20261208_layer-mode-turbo-gaps.md
-next:    commit here (canonical), sync to turbo.local, build there, gate: unsloth arm boots in ep mode
-         (QWEN35MOE_DEVICES=1,0 - GPU1 is the CPU-direct x16 card, headless now, both 16 GB clean),
-         greedy rows vs the tp-megatron arm at 105k, then the ep-vs-tp-vs-llama bench rows.
+next:    2k gate PASSED on turbo (EP boots the unsloth arm - guard gone, head test fixed; ids identical
+         ep-vs-tp-megatron AND per-token-vs-chunked: 34756 364 1141 8807 3712 11 7431 11; EP 98.5 tg /
+         3252 pp @2k vs TP 159 / 3840 - shallow favors TP, depth decides). Now: 105k ids EP-vs-TP,
+         then serve --spec rows EP-vs-TP-vs-llama at 140k on turbo (QWEN35MOE_DEVICES=1,0 pinned).
 why:     the "gated" framing was wrong (Isaak): engine coverage gap, not a checkpoint thing. inkling's own
          turbo profile (decoder.cpp expert_split_hop + runtime.cpp kv_split) proves the ludicrous shape on
          this topology is EP expert-residency + spec, NOT layer mode - and EP's fit on turbo is comfortable
