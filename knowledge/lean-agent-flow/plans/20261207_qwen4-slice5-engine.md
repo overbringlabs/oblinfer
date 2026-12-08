@@ -296,6 +296,20 @@ post-slice).
     (200k+ on flat logits) which exercised the full-scan fallback: ids still bit-exact vs both oracles
     across trials. Hook into decoder.cu NOT done (qwen4-mtp holds decoder.cu); the real-logit survivor
     count and step win land with that hook's model gate.**
+  - **Status 2 (2026-12-08, REAL-WEIGHTS A/B CLOSED, all green)**: 3-arm gate on the extracted
+    `lm_head.weight` (md5-identical both hosts, /tmp/q4lm/) — flat + confident-peaked pools, 256 x-
+    vectors, ids vs host transcription AND device `dense::gemv_bf16`+`argmax`: **256/256 exact in every
+    phase on BOTH hosts** (`/tmp/q4f-ab11-{supra,turbo}.log`). Timing supra 5070Ti: B=1 peaked 628 us vs
+    1219 bf16 (**1.94x**), B=8 632 us vs 1889 batched-bf16 (**3.0x**) and 5978 mxfp6-1byte-x8 (**9.5x**);
+    turbo 5060Ti: B=1 1485 vs 2414 (**1.63x**), B=8 1500 vs 3438 (**2.3x**). The comparison verdict
+    (Isaak's ask): qwen4-mtp's `mxfp6_gemv` arm is 1.68x faster than bf16 at B=1 but top-1 90.6% on the
+    flat pool = anchor-moving for the head role; jmeans is exact-by-construction and wins B=8 outright;
+    flat-pool B=1 jmeans (1942) slower than bf16 — adversarial-regime honesty, real decode is peaked.
+    Port FINALIZED on their shipped v2 pair (kernels_w16), guards for non-finite scores kept as
+    corruption insurance (L-20261208-01 — the two "kernel bugs" this session were harness OOBs, both
+    mine, both proven by invariant probes; the earlier v1-mispair/seeding theories are RETRACTED in the
+    file comments and were messaged as corrected to qwen4-mtp). Remaining: the QWEN4_LM_JMEANS=1
+    decoder.cu hook (window granted by qwen4-mtp; canary 66e23063588bd59b @64 / bb882743be42c261 @128).
 
 Deltas that block reuse (decoder.cu specifics): attention call sites (QSA kernels vs
 decode_attn/prefill_flash — the QSA kernels exist but the paged-KV cache plumbing + indexer cache are

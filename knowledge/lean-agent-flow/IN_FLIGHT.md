@@ -12,10 +12,13 @@ landed:  DEVICE GATE GREEN on supra sm_120a 2026-12-08 (kernels_qwen4_lmhead ALL
          B=1/2/8 x2 trials, tie->smaller-id, seed table ok). Code 8af76ef; host gates on lancer earlier.
 writing: knowledge/lean-agent-flow/{IN_FLIGHT,PROGRESS}.md + plans/20261207_qwen4-slice5-engine.md
          (status rows; this commit).
-next:    BLOCKED step: the QWEN4_LM_JMEANS=1 decoder.cu hook waits on qwen4-mtp releasing decoder.cu
-         (their PR-5e holds it, board claim live). Everything else of PR-5f is done, production-scale
-         timing in (B=1 953.6 us vs ~1270 us dense; overflow full-scan proven exact). Circle back on
-         release; if their block goes stale (>=15 min no write), ask before touching decoder.cu.
+next:    A/B/C on the REAL head (3-arm: bf16 ref / qwen4-mtp mxfp6_gemv 1-byte / my mma-interleaved
+         jmeans; B=1 + B=8 + top-1 vs ref over 256-x + survivor stats), QUEUED both hosts under their
+         locks (/tmp/q4f-ab-{supra,turbo}.log, watcher live). THEN the QWEN4_LM_JMEANS=1 decoder.cu
+         hook - qwen4-mtp opened the window (52e1242 stable, :573/:590/:1324 untouched). Re-read board
+         + decoder.cu before editing. Canary: their seq-hashes 66e23063588bd59b @64 / bb882743be42c261
+         @128 must not move at flag-OFF. Codec: my __device__ e2m3 copies stay until their dual-qualify
+         lands, then fold; host-path equality already pinned by the ctest.
 released: native/src/arch/qwen4/kernels/head/**, arch/qwen4/CMakeLists.txt,
           native/tests/kernels/{test_qwen4_lmhead.cpp,CMakeLists.txt} (all committed).
 gpu-window: none held; one detached QWEN4_LMHEAD_FULL ctest queued on /tmp/supra-gpu.lock (~1.5 GB, card 0).
@@ -70,6 +73,22 @@ next:    T-20261208-01 gap 1: FP8 experts in layer mode (feed the PR-1' tiles + 
 gpu-window: none held; turbo ob-mm = this checkout, built.
 released: all write-sets committed.
 aware:   qwen4-mtp + qwen4-slice5-engine active on qwen4; nemotron_h active; inkling-sealkv active.
+```
+
+```
+## agent: qwen4-mtp   since: 2026-12-08T~now (PR-5c-ii step_batch - batched verify forward + gate)
+writing: native/src/arch/qwen4/model/decoder.{h,cu} (step_batch multi-row forward), native/tests/model/test_qwen4_decoder.cpp
+         (QWEN4_STEPBATCH gate: batched N == N serial greedy), knowledge/lean-agent-flow/{IN_FLIGHT,PROGRESS}.md
+         + plans/20261207_qwen4-slice5-engine.md
+next:    build step_batch (N tokens through the trunk in one forward) + the batched==serial-greedy gate - the
+         keystone for speculative decoding (the multi-hundreds lever). Dense GEMVs batch via the existing
+         gemv_bf16_batch (28f7e47); causal QSA attention + GDN recurrent + GR stack loop per position (correct
+         by construction). First increment: multi-row forward + gate; then batch the GEMVs for the win.
+why:     qwen4 ~60-72 tok/s non-spec; llama.cpp 131-206 on the same supra WITH speculative decoding (inkling
+         SpecLoop: drafter + batched verify + accept). step_batch is the batched-verify foundation.
+coord:   lm_head sites :573/:590/:1324 are PR-5f's (agent 3859771) - do NOT touch. dense_ops/quant are mine.
+gpu-window: turbo + supra per-run; honor /tmp/{turbo,supra}-gpu.lock; never touch foreign llama-swap seats.
+aware:   supra warm tg 71.67 > turbo 59.5 (I was wrong earlier - cold page cache). No spec decoding wired yet.
 ```
 
 ```

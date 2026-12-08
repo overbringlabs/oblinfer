@@ -160,23 +160,29 @@ void lmhead_mxfp6_build_cpu(LmheadMxfp6& t, const __nv_bfloat16* w, int rows) {
     t.w_norm[r] = std::sqrt(sw[0] + sw[1] + sw[2] + sw[3]);
     t.fp6_eps[r] = std::sqrt(se[0] + se[1] + se[2] + se[3]);
 
-    // Repack, identical to the device kernel.
-    for (int tid = 0; tid < 128; ++tid) {
-      const int c64 = tid >> 2;
+    // Repack (v2 layout, mirrors k_mxfp6_quant_bounds): 16 chunks of 128, threads 0..63, four
+    // 8-element windows at chunk offsets +0/+32/+64/+96 -> uint4 lo nibbles + uint2 hi pairs.
+    for (int tid = 0; tid < 64; ++tid) {
+      const int c128 = tid >> 2;
       const int t4 = tid & 3;
-      const uint8_t* p0 = &codes[c64 * 64 + t4 * 8];
-      const uint8_t* p1 = &codes[c64 * 64 + 32 + t4 * 8];
-      uint32_t lo0 = 0, lo1 = 0, hi = 0;
-      for (int i = 0; i < 8; ++i) {
-        const uint32_t a = p0[i], b = p1[i];
-        lo0 |= (a & 0xFu) << (i * 4);
-        lo1 |= (b & 0xFu) << (i * 4);
-        hi |= ((a >> 4) & 0x3u) << (i * 2);
-        hi |= ((b >> 4) & 0x3u) << (16 + i * 2);
+      uint32_t lo[4] = {0, 0, 0, 0}, hi01 = 0, hi23 = 0;
+      for (int slot = 0; slot < 4; ++slot) {
+        const uint8_t* p = &codes[c128 * 128 + slot * 32 + t4 * 8];
+        uint32_t lo_out = 0, hi_bits = 0;
+        for (int i = 0; i < 8; ++i) {
+          const uint32_t a = p[i];
+          lo_out |= (a & 0xFu) << (i * 4);
+          hi_bits |= ((a >> 4) & 0x3u) << (i * 2);
+        }
+        lo[slot] = lo_out;
+        if (slot == 0) hi01 |= hi_bits << 0;
+        if (slot == 1) hi01 |= hi_bits << 16;
+        if (slot == 2) hi23 |= hi_bits << 0;
+        if (slot == 3) hi23 |= hi_bits << 16;
       }
-      std::memcpy(t.lo4 + (static_cast<size_t>(r) * 1024) + static_cast<size_t>(tid) * 8, &lo0, 4);
-      std::memcpy(t.lo4 + (static_cast<size_t>(r) * 1024) + static_cast<size_t>(tid) * 8 + 4, &lo1, 4);
-      std::memcpy(t.hi2 + (static_cast<size_t>(r) * 512) + static_cast<size_t>(tid) * 4, &hi, 4);
+      std::memcpy(t.lo4 + (static_cast<size_t>(r) * 1024) + static_cast<size_t>(tid) * 16, lo, 16);
+      const uint32_t hiws[2] = {hi01, hi23};
+      std::memcpy(t.hi2 + (static_cast<size_t>(r) * 512) + static_cast<size_t>(tid) * 8, hiws, 8);
     }
   }
 }
@@ -188,6 +194,77 @@ void lmhead_mxfp6_free_host(LmheadMxfp6& t) {
   std::free(t.w_norm);
   std::free(t.fp6_eps);
   t = LmheadMxfp6{};
+}
+
+// Preseed activation-quantizer mirror (block-32 amax -> UE8M0 -> e4m3), byte-exact contract for the
+// ctest; norms follow the device warp-tree order.
+void lmhead_quant_act_cpu(const float* x, uint8_t* x_fp8, uint8_t* x_sc, float* x_hat_norm,
+                          float* x_err_norm) {
+  float sh[8], se[8];
+  for (int wid = 0; wid < 8; ++wid) {
+    float h2[32] = {0}, e2[32] = {0};
+    for (int it = 0; it < 8; ++it) {
+      const int blk = wid * 8 + it;
+      float amax = 0.0f;
+      for (int lane = 0; lane < 32; ++lane) amax = std::fmax(amax, std::fabs(x[blk * 32 + lane]));
+      const float ratio = std::fmax(amax * (1.0f / 448.0f), 1e-30f);
+      const int e_i = std::max(1, std::min(253, static_cast<int>((as_uint(ratio) + 0x007FFFFFu) >> 23)));
+      const float sc = ue8m0_to_f32_h(static_cast<uint8_t>(e_i));
+      const float inv_sc = ue8m0_to_f32_h(static_cast<uint8_t>(254 - e_i));
+      if (x_sc) x_sc[blk] = static_cast<uint8_t>(e_i);
+      for (int lane = 0; lane < 32; ++lane) {
+        const int k = blk * 32 + lane;
+        const uint8_t q8 = f32_to_e4m3_h(x[k] * inv_sc);
+        if (x_fp8) x_fp8[k] = q8;
+        const float xh = fp8_to_f32_h(q8) * sc;
+        const float df = x[k] - xh;
+        h2[lane] = std::fmaf(xh, xh, h2[lane]);
+        e2[lane] = std::fmaf(df, df, e2[lane]);
+      }
+    }
+    warp_sum_tree(h2);
+    warp_sum_tree(e2);
+    sh[wid] = h2[0];
+    se[wid] = e2[0];
+  }
+  float th = 0, te = 0;
+  for (int w = 0; w < 8; ++w) th += sh[w];
+  for (int w = 0; w < 8; ++w) te += se[w];
+  if (x_hat_norm) *x_hat_norm = std::sqrt(th);
+  if (x_err_norm) *x_err_norm = std::sqrt(te);
+}
+
+// Ideal dequant dot for one row from the HOST-mirror table: sum_k deq(W6[r,k])*deq(x̂[k]) in fp64.
+float ordered_int_to_float_cpu(int i) {
+  const int f = (i >= 0) ? i : (i ^ 0x7FFFFFFF);
+  float out;
+  std::memcpy(&out, &f, 4);
+  return out;
+}
+double gemv_row_reference_cpu(const __nv_bfloat16* wrow, const float* x) {
+  return double(gemv_row_reference(wrow, x));
+}
+double lmhead_ideal_dot_cpu(const LmheadMxfp6& t, int row, const uint8_t* x_fp8, const uint8_t* x_sc) {
+  const uint8_t* lo4 = t.lo4 + static_cast<size_t>(row) * 1024;
+  const uint8_t* hi2 = t.hi2 + static_cast<size_t>(row) * 512;
+  const uint8_t* scb = t.sc + static_cast<size_t>(row) * 64;
+  double dot = 0.0;
+  for (int e = 0; e < kH; ++e) {
+    const int c128 = e >> 7, slot = (e >> 5) & 3, t4 = (e >> 3) & 3, i = e & 7;
+    const int tid = c128 * 4 + t4;
+    uint32_t lo_word, hi_word;
+    std::memcpy(&lo_word, lo4 + static_cast<size_t>(tid) * 16 + slot * 4, 4);
+    std::memcpy(&hi_word, hi2 + static_cast<size_t>(tid) * 8 + (slot < 2 ? 0 : 4), 4);
+    const int bit_base = (slot & 1) ? 16 : 0;
+    const uint32_t a6 = ((lo_word >> (i * 4)) & 0xFu) | (((hi_word >> (bit_base + i * 2)) & 3u) << 4);
+    const int xblk = e >> 5;
+    const double w6 = static_cast<double>(e2m3_to_f32_h(static_cast<uint8_t>(a6))) *
+                      static_cast<double>(ue8m0_to_f32_h(scb[xblk]));
+    const double x8 = static_cast<double>(fp8_to_f32_h(x_fp8[e])) *
+                      static_cast<double>(ue8m0_to_f32_h(x_sc[xblk]));
+    dot += w6 * x8;
+  }
+  return dot;
 }
 
 double lmhead_bound_audit_cpu(const LmheadMxfp6& t, const __nv_bfloat16* w, const float* x, int rows) {
@@ -239,31 +316,27 @@ double lmhead_bound_audit_cpu(const LmheadMxfp6& t, const __nv_bfloat16* w, cons
 
   double worst = 0.0;
   for (int r = 0; r < rows; ++r) {
-    // Dequantize the planar row back to linear order (inverse of the repack).
+    // Dequantize the v2-planar row back to linear order (inverse of the c128 repack).
     double dot = 0.0;
     const uint8_t* lo4 = t.lo4 + static_cast<size_t>(r) * 1024;
     const uint8_t* hi2 = t.hi2 + static_cast<size_t>(r) * 512;
     const uint8_t* scb = t.sc + static_cast<size_t>(r) * 64;
-    for (int c64 = 0; c64 < kH / 64; ++c64) {
-      for (int t4 = 0; t4 < 4; ++t4) {
-        const int tid = c64 * 4 + t4;
-        uint32_t lo0, lo1, hi;
-        std::memcpy(&lo0, lo4 + static_cast<size_t>(tid) * 8, 4);
-        std::memcpy(&lo1, lo4 + static_cast<size_t>(tid) * 8 + 4, 4);
-        std::memcpy(&hi, hi2 + static_cast<size_t>(tid) * 4, 4);
-        for (int i = 0; i < 8; ++i) {
-          const uint32_t a6 = ((lo0 >> (i * 4)) & 0xFu) | (((hi >> (i * 2)) & 3u) << 4);
-          const uint32_t b6 = ((lo1 >> (i * 4)) & 0xFu) | (((hi >> (16 + i * 2)) & 3u) << 4);
-          const int k0 = c64 * 64 + t4 * 8 + i;
-          dot += static_cast<double>(e2m3_to_f32_h(static_cast<uint8_t>(a6)) *
-                                     ue8m0_to_f32_h(scb[k0 >> 5])) *
-                 static_cast<double>(fp8_to_f32_h(xq[k0]) * ue8m0_to_f32_h(xsc[k0 >> 5]));
-          const int k1 = k0 + 32;
-          dot += static_cast<double>(e2m3_to_f32_h(static_cast<uint8_t>(b6)) *
-                                     ue8m0_to_f32_h(scb[k1 >> 5])) *
-                 static_cast<double>(fp8_to_f32_h(xq[k1]) * ue8m0_to_f32_h(xsc[k1 >> 5]));
-        }
-      }
+    for (int e = 0; e < kH; ++e) {
+      const int c128 = e >> 7;                        // 128-elem chunk
+      const int slot = (e >> 5) & 3;                  // 32-elem block window (+0/32/64/96)
+      const int t4 = (e >> 3) & 3;                    // 8-elem thread window
+      const int i = e & 7;
+      const int tid = c128 * 4 + t4;
+      uint32_t lo_word;
+      std::memcpy(&lo_word, lo4 + static_cast<size_t>(tid) * 16 + slot * 4, 4);
+      uint32_t hi_word;
+      std::memcpy(&hi_word, hi2 + static_cast<size_t>(tid) * 8 + (slot < 2 ? 0 : 4), 4);
+      const int bit_base = (slot & 1) ? 16 : 0;
+      const uint32_t a6 = ((lo_word >> (i * 4)) & 0xFu) |
+                          (((hi_word >> (bit_base + i * 2)) & 3u) << 4);
+      dot += static_cast<double>(e2m3_to_f32_h(static_cast<uint8_t>(a6)) *
+                                 ue8m0_to_f32_h(scb[e >> 5])) *
+             static_cast<double>(fp8_to_f32_h(xq[e]) * ue8m0_to_f32_h(xsc[e >> 5]));
     }
     const float ref = gemv_row_reference(w + static_cast<size_t>(r) * kH, x);
     const float dm = xhn * static_cast<double>(t.fp6_eps[r]) +

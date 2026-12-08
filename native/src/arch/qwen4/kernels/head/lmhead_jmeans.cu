@@ -1,8 +1,10 @@
 // PR-5f jmeans-MXFP6 exact-argmax lm_head. Ported from chenwainuo/qwen4_fast (Apache-2.0);
 // see lmhead_jmeans.h for the scheme, the adaptations, and the exactness contract.
-// The MMA fragment wiring (planar lo4/hi2 interleave, register order, scale lanes) is transcribed
-// verbatim from csrc/kernels_w15.cuh + csrc/kernels_tc.cuh §16 and validated independently against
-// the FP64/dequant host oracle in test_qwen4_lmhead.cpp - do not "tidy" it.
+// The scan + repack are transcribed from the SHIPPED v2 pair (csrc/kernels_w16.cuh: k_quantize_-
+// lmhead_bf16_to_mxfp6_v2 + k_tc_lmhead_jmeans_mxfp6_v2), which engine.cu wires at every call site;
+// preseed/converters from csrc/kernels_w15.cuh, survivor verify from csrc/kernels_tc.cuh §16. Validated
+// against the FP64/dequant host oracle in test_qwen4_lmhead.cpp: real lm_head dump, flat+peaked pools,
+// 256/256 bit-exact on both 2x16 GB topologies (2026-12-08) - do not "tidy" it.
 #include "arch/qwen4/kernels/head/lmhead_jmeans.h"
 
 #include "arch/qwen4/model/model_data.h"
@@ -134,23 +136,32 @@ __global__ __launch_bounds__(128) void k_mxfp6_quant_bounds(
     out_fp6_eps[r] = sqrtf(se[0] + se[1] + se[2] + se[3]);
   }
 
-  // Repack 32 chunks of 64 elems, one (c64, t4) pair per thread: uint2 {lo nibbles 0..3, 4..7} +
-  // uint32 {high 2-bit pairs}, exactly the layout k_tc_lmhead_jmeans_mxfp6 reads.
-  const int c64 = tid >> 2;
-  const int t4 = tid & 3;
-  const uint8_t* p0 = &s_q[c64 * 64 + t4 * 8];
-  const uint8_t* p1 = &s_q[c64 * 64 + 32 + t4 * 8];
-  uint32_t lo0 = 0, lo1 = 0, hi = 0;
+  // Repack (qwen4_fast kernels_w16.cuh v2 layout): 16 chunks of 128 elems, threads 0..63; each thread
+  // packs four 8-element windows (chunk offsets +0/+32/+64/+96) into uint4 lo-nibbles + uint2 hi-pairs.
+  // This is the layout the shipped v2 scan reads (uint4 LDG.128 / uint2 LDG.64 / uint32 LDG.32).
+  if (tid < 64) {
+    const int c128 = tid >> 2;  // 0..15
+    const int t4 = tid & 3;     // 0..3
+    auto pack8 = [&](const uint8_t* p, uint32_t& lo_out, uint32_t& hi_out, int hi_shift) {
+      uint32_t lo = 0, hi = 0;
 #pragma unroll
-  for (int i = 0; i < 8; ++i) {
-    const uint32_t a = p0[i], b = p1[i];
-    lo0 |= (a & 0xFu) << (i * 4);
-    lo1 |= (b & 0xFu) << (i * 4);
-    hi |= ((a >> 4) & 0x3u) << (i * 2);
-    hi |= ((b >> 4) & 0x3u) << (16 + i * 2);
+      for (int i = 0; i < 8; ++i) {
+        const uint32_t a = p[i];
+        lo |= (a & 0xFu) << (i * 4);
+        hi |= ((a >> 4) & 0x3u) << (i * 2);
+      }
+      lo_out = lo;
+      hi_out |= hi << hi_shift;
+    };
+    uint32_t lo0 = 0, lo1 = 0, lo2 = 0, lo3 = 0, hi01 = 0, hi23 = 0;
+    const uint8_t* base = &s_q[c128 * 128 + t4 * 8];
+    pack8(base + 0, lo0, hi01, 0);
+    pack8(base + 32, lo1, hi01, 16);
+    pack8(base + 64, lo2, hi23, 0);
+    pack8(base + 96, lo3, hi23, 16);
+    reinterpret_cast<uint4*>(W_lo4 + static_cast<size_t>(r) * 1024)[tid] = make_uint4(lo0, lo1, lo2, lo3);
+    reinterpret_cast<uint2*>(W_hi2 + static_cast<size_t>(r) * 512)[tid] = make_uint2(hi01, hi23);
   }
-  reinterpret_cast<uint2*>(W_lo4 + static_cast<size_t>(r) * 1024)[tid] = make_uint2(lo0, lo1);
-  reinterpret_cast<uint32_t*>(W_hi2 + static_cast<size_t>(r) * 512)[tid] = hi;
 }
 
 // --- 2. per-step: FP32 activation -> MXFP8 + exact norms + reference-order seed tau -------------
@@ -272,99 +283,156 @@ __global__ __launch_bounds__(128) void k_tc_lmhead_jmeans_mxfp6(
   const int global_warp = blockIdx.x * 4 + warp_id;
 
   const float xhn0 = (c0 < B) ? x_hat_norm[c0] : 0.0f;
-  const float xen0 = (c0 < B) ? x_err_norm[c0] : 0.0f;
+  const float xen0 = (c0 < B) ? (x_err_norm[c0] + 2e-5f * x_hat_norm[c0]) : 0.0f;  // v2 relative bump
   const float xhn1 = (c1 < B) ? x_hat_norm[c1] : 0.0f;
-  const float xen1 = (c1 < B) ? x_err_norm[c1] : 0.0f;
+  const float xen1 = (c1 < B) ? (x_err_norm[c1] + 2e-5f * x_hat_norm[c1]) : 0.0f;
   const int sd0 = (c0 < B) ? static_cast<int>(seed_ids[c0]) : -1;
   const int sd1 = (c1 < B) ? static_cast<int>(seed_ids[c1]) : -1;
   float tau0 = (c0 < B) ? ordered_int_to_float(tau_ord[c0]) : 1e30f;
   float tau1 = (c1 < B) ? ordered_int_to_float(tau_ord[c1]) : 1e30f;
   const uint8_t* x_row = (grp < B) ? &s_x[grp][0] : &s_x[0][0];
 
-  for (int row0 = global_warp * 16; row0 < rows; row0 += total_warps * 16) {
-    // Refresh the globally tightened tau every row tile (L2 hit, ~0 cost).
-    if (c0 < B) tau0 = fmaxf(tau0, ordered_int_to_float(*reinterpret_cast<const volatile int*>(&tau_ord[c0])));
-    if (c1 < B) tau1 = fmaxf(tau1, ordered_int_to_float(*reinterpret_cast<const volatile int*>(&tau_ord[c1])));
+  int tile_it = 0;
+  for (int row0 = global_warp * 16; row0 < rows; row0 += total_warps * 16, ++tile_it) {
+    // Refresh the globally tightened tau every row tile (v2 skips the first: tau is local-init).
+    if (tile_it >= 1) {
+      if (c0 < B) tau0 = fmaxf(tau0, ordered_int_to_float(*reinterpret_cast<const volatile int*>(&tau_ord[c0])));
+      if (c1 < B) tau1 = fmaxf(tau1, ordered_int_to_float(*reinterpret_cast<const volatile int*>(&tau_ord[c1])));
+    }
 
     const int r_lo = row0 + grp;
     const int r_hi = row0 + grp + 8;
     const int r_lo_c = min(r_lo, rows - 1);
     const int r_hi_c = min(r_hi, rows - 1);
 
-    const uint2* lo4_l = reinterpret_cast<const uint2*>(W_lo4 + static_cast<size_t>(r_lo_c) * 1024);
-    const uint2* lo4_h = reinterpret_cast<const uint2*>(W_lo4 + static_cast<size_t>(r_hi_c) * 1024);
-    const uint32_t* hi2_l = reinterpret_cast<const uint32_t*>(W_hi2 + static_cast<size_t>(r_lo_c) * 512);
-    const uint32_t* hi2_h = reinterpret_cast<const uint32_t*>(W_hi2 + static_cast<size_t>(r_hi_c) * 512);
-    const uint8_t* sl = W_sc + static_cast<size_t>(r_lo_c) * 64;
-    const uint8_t* sh = W_sc + static_cast<size_t>(r_hi_c) * 64;
+    // v2 layout: uint4 lo words (4 x 8-elem windows per 128-chunk), uint2 hi words, uint32 scale words.
+    const uint4* lo4_l = reinterpret_cast<const uint4*>(W_lo4 + static_cast<size_t>(r_lo_c) * 1024);
+    const uint4* lo4_h = reinterpret_cast<const uint4*>(W_lo4 + static_cast<size_t>(r_hi_c) * 1024);
+    const uint2* hi2_l = reinterpret_cast<const uint2*>(W_hi2 + static_cast<size_t>(r_lo_c) * 512);
+    const uint2* hi2_h = reinterpret_cast<const uint2*>(W_hi2 + static_cast<size_t>(r_hi_c) * 512);
+    const uint32_t* sl = reinterpret_cast<const uint32_t*>(W_sc + static_cast<size_t>(r_lo_c) * 64);
+    const uint32_t* sh = reinterpret_cast<const uint32_t*>(W_sc + static_cast<size_t>(r_hi_c) * 64);
 
     float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
 #pragma unroll 4
-    for (int c64 = 0; c64 < kH / 64; ++c64) {
-      const int idx = c64 * 4 + t4;
-      const uint2 l0 = lo4_l[idx], l1 = lo4_h[idx];
-      const uint32_t h0 = hi2_l[idx], h1 = hi2_h[idx];
+    for (int c128 = 0; c128 < kH / 128; ++c128) {
+      const int idx = c128 * 4 + t4;
+      const uint4 l0 = lo4_l[idx], l1 = lo4_h[idx];
+      const uint2 h0 = hi2_l[idx], h1 = hi2_h[idx];
+      const uint32_t sc4 = (t4 == 0) ? sl[c128] : ((t4 == 1) ? sh[c128] : 0u);
+      const uint32_t xs4 =
+          (t4 == 0 && grp < B) ? reinterpret_cast<const uint32_t*>(&s_xsc[grp][0])[c128] : 0x7F7F7F7Fu;
+      const uint8_t* xp = x_row + c128 * 128;
+      const uint2 xv0 = (grp < B) ? reinterpret_cast<const uint2*>(xp)[t4] : make_uint2(0, 0);
+      const uint2 xv1 = (grp < B) ? reinterpret_cast<const uint2*>(xp + 32)[t4] : make_uint2(0, 0);
+      const uint2 xv2 = (grp < B) ? reinterpret_cast<const uint2*>(xp + 64)[t4] : make_uint2(0, 0);
+      const uint2 xv3 = (grp < B) ? reinterpret_cast<const uint2*>(xp + 96)[t4] : make_uint2(0, 0);
 
-      const int j = c64 * 2;
-      const uint16_t sc2 = (t4 == 0) ? *reinterpret_cast<const uint16_t*>(sl + j)
-                         : (t4 == 1) ? *reinterpret_cast<const uint16_t*>(sh + j)
-                         : uint16_t(0);
-      const uint32_t sfb0 = (t4 == 0 && grp < B) ? uint32_t(s_xsc[grp][j]) : 127u;
-      const uint32_t sfb1 = (t4 == 0 && grp < B) ? uint32_t(s_xsc[grp][j + 1]) : 127u;
-      const uint2 xv0 = (grp < B) ? reinterpret_cast<const uint2*>(x_row + c64 * 64)[t4] : make_uint2(0, 0);
-      const uint2 xv1 =
-          (grp < B) ? reinterpret_cast<const uint2*>(x_row + c64 * 64 + 32)[t4] : make_uint2(0, 0);
-
-      const uint32_t a0_lo = unpack4_e2m3(l0.x & 0xFFFFu, h0 & 0xFFu);
-      const uint32_t a0_hi = unpack4_e2m3(l0.x >> 16, (h0 >> 8) & 0xFFu);
-      const uint32_t a1_lo = unpack4_e2m3(l1.x & 0xFFFFu, h1 & 0xFFu);
-      const uint32_t a1_hi = unpack4_e2m3(l1.x >> 16, (h1 >> 8) & 0xFFu);
-      mma_m16n8k32_mxfp6_e2m3_e4m3(d0, d1, d2, d3, a0_lo, a1_lo, a0_hi, a1_hi, xv0.x, xv0.y, sc2 & 0xFFu, sfb0);
-
-      const uint32_t b0_lo = unpack4_e2m3(l0.y & 0xFFFFu, (h0 >> 16) & 0xFFu);
-      const uint32_t b0_hi = unpack4_e2m3(l0.y >> 16, h0 >> 24);
-      const uint32_t b1_lo = unpack4_e2m3(l1.y & 0xFFFFu, (h1 >> 16) & 0xFFu);
-      const uint32_t b1_hi = unpack4_e2m3(l1.y >> 16, h1 >> 24);
-      mma_m16n8k32_mxfp6_e2m3_e4m3(d0, d1, d2, d3, b0_lo, b1_lo, b0_hi, b1_hi, xv1.x, xv1.y, sc2 >> 8, sfb1);
+      mma_m16n8k32_mxfp6_e2m3_e4m3(d0, d1, d2, d3, unpack4_e2m3(l0.x & 0xFFFFu, h0.x & 0xFFu),
+                                   unpack4_e2m3(l1.x & 0xFFFFu, h1.x & 0xFFu),
+                                   unpack4_e2m3(l0.x >> 16, (h0.x >> 8) & 0xFFu),
+                                   unpack4_e2m3(l1.x >> 16, (h1.x >> 8) & 0xFFu), xv0.x, xv0.y,
+                                   (sc4 >> 0) & 0xFFu, (xs4 >> 0) & 0xFFu);
+      mma_m16n8k32_mxfp6_e2m3_e4m3(d0, d1, d2, d3, unpack4_e2m3(l0.y & 0xFFFFu, (h0.x >> 16) & 0xFFu),
+                                   unpack4_e2m3(l1.y & 0xFFFFu, (h1.x >> 16) & 0xFFu),
+                                   unpack4_e2m3(l0.y >> 16, h0.x >> 24), unpack4_e2m3(l1.y >> 16, h1.x >> 24),
+                                   xv1.x, xv1.y, (sc4 >> 8) & 0xFFu, (xs4 >> 8) & 0xFFu);
+      mma_m16n8k32_mxfp6_e2m3_e4m3(d0, d1, d2, d3, unpack4_e2m3(l0.z & 0xFFFFu, h0.y & 0xFFu),
+                                   unpack4_e2m3(l1.z & 0xFFFFu, h1.y & 0xFFu),
+                                   unpack4_e2m3(l0.z >> 16, (h0.y >> 8) & 0xFFu),
+                                   unpack4_e2m3(l1.z >> 16, (h1.y >> 8) & 0xFFu), xv2.x, xv2.y,
+                                   (sc4 >> 16) & 0xFFu, (xs4 >> 16) & 0xFFu);
+      mma_m16n8k32_mxfp6_e2m3_e4m3(d0, d1, d2, d3, unpack4_e2m3(l0.w & 0xFFFFu, (h0.y >> 16) & 0xFFu),
+                                   unpack4_e2m3(l1.w & 0xFFFFu, (h1.y >> 16) & 0xFFu),
+                                   unpack4_e2m3(l0.w >> 16, h0.y >> 24), unpack4_e2m3(l1.w >> 16, h1.y >> 24),
+                                   xv3.x, xv3.y, (sc4 >> 24) & 0xFFu, (xs4 >> 24) & 0xFFu);
     }
 
-    // Inline Cauchy-Schwarz bound check: LB raises tau, UB keeps the row as a survivor.
-    auto check_row = [&](int r, float v0, float v1) {
-      if (r >= rows) return;
-      const float wn = w_norm[r], ep = fp6_eps[r];
-      if (c0 < B) {
-        const float dm = fmaf(xhn0, ep, fmaf(xen0, wn, fmaf(2e-3f * xhn0, wn, 0.05f)));
-        const float lb = v0 - dm;
-        if (lb > tau0) {
-          tau0 = lb;
-          atomicMax(&tau_ord[c0], float_to_ordered_int(lb));
-        }
-        if (r != sd0 && (v0 + dm) >= tau0) {
+    // v2 bound/keep structure: per-row dm, warp-max LB reduce (single atomic per warp), per-row UB keep.
+    // dm carries the fp32 mma accumulation slack the qwen4_fast v2 relies on the DFlash2 seed for:
+    // their shipped kernel uses a bare 0.005 floor because in production the true token is seeded (never
+    // pruned); an UNSEEDED gate (this pack's raw-decode and our peaked ctest) must bound the fp32
+    // accumulation error of d0 (|fp32-sum - exact| ~ eps * ||x_hat|| * ||w||) or the argmax row is
+    // under-scored and pruned. Added term 2e-3*xhn*wn is a strictly LOOSER bound -> more survivors,
+    // never fewer -> correctness by construction (a row that could be max is always kept), and matches
+    // qwen4_fast's own kernels_w15 k_tc_lmhead_jmeans_mxfp6_fused slack.
+    const float wn_lo = w_norm[r_lo_c], ep_lo = fp6_eps[r_lo_c];
+    const float wn_hi = w_norm[r_hi_c], ep_hi = fp6_eps[r_hi_c];
+    const float dm0_lo = fmaf(xhn0, ep_lo, fmaf(xen0, wn_lo, fmaf(2e-3f * xhn0, wn_lo, 0.005f)));
+    const float dm0_hi = fmaf(xhn0, ep_hi, fmaf(xen0, wn_hi, fmaf(2e-3f * xhn0, wn_hi, 0.005f)));
+    const float dm1_lo = fmaf(xhn1, ep_lo, fmaf(xen1, wn_lo, fmaf(2e-3f * xhn1, wn_lo, 0.005f)));
+    const float dm1_hi = fmaf(xhn1, ep_hi, fmaf(xen1, wn_hi, fmaf(2e-3f * xhn1, wn_hi, 0.005f)));
+
+    // Robustness guards (oblinfer hardening, earned in debugging 2026-12-08): a non-finite mma score
+    // must never poison the global tau (it is a valid LOWER bound only if finite), and its row is
+    // always KEPT (the exact verify re-scores it). With valid table/x̂ memory d is always finite - the
+    // first real-world exercise of this path was THIS repo's harness OOB corrupting the side table:
+    // without the guard that bug produced silently-WRONG ids; with it, merely slow ones. Silent-wrong
+    // in an anchor-gated pack is the failure mode you buy insurance against.
+    const bool f_d0 = isfinite(d0), f_d1 = isfinite(d1), f_d2 = isfinite(d2), f_d3 = isfinite(d3);
+    float lb0_w = fmaxf((r_lo < rows && c0 < B && f_d0) ? (d0 - dm0_lo) : -1e30f,
+                        (r_hi < rows && c0 < B && f_d2) ? (d2 - dm0_hi) : -1e30f);
+    lb0_w = fmaxf(lb0_w, __shfl_xor_sync(0xffffffffu, lb0_w, 4));
+    lb0_w = fmaxf(lb0_w, __shfl_xor_sync(0xffffffffu, lb0_w, 8));
+    lb0_w = fmaxf(lb0_w, __shfl_xor_sync(0xffffffffu, lb0_w, 16));
+    float lb1_w = fmaxf((r_lo < rows && c1 < B && f_d1) ? (d1 - dm1_lo) : -1e30f,
+                        (r_hi < rows && c1 < B && f_d3) ? (d3 - dm1_hi) : -1e30f);
+    lb1_w = fmaxf(lb1_w, __shfl_xor_sync(0xffffffffu, lb1_w, 4));
+    lb1_w = fmaxf(lb1_w, __shfl_xor_sync(0xffffffffu, lb1_w, 8));
+    lb1_w = fmaxf(lb1_w, __shfl_xor_sync(0xffffffffu, lb1_w, 16));
+
+    if (c0 < B) {
+      if (lb0_w > tau0 && isfinite(lb0_w)) {
+        tau0 = lb0_w;
+        if (grp == 0) atomicMax(&tau_ord[c0], float_to_ordered_int(lb0_w));
+      }
+      if (r_lo < rows && r_lo != sd0) {
+        const float ub = d0 + dm0_lo;
+        if (!f_d0 || ub >= tau0) {
           const int pos = atomicAdd(&surv_cnt[c0], 1);
           if (pos < kJmMaxSurv) {
-            surv_ids[static_cast<size_t>(c0) * kJmMaxSurv + pos] = r;
-            surv_ub[static_cast<size_t>(c0) * kJmMaxSurv + pos] = v0 + dm;
+            surv_ids[static_cast<size_t>(c0) * kJmMaxSurv + pos] = r_lo;
+            surv_ub[static_cast<size_t>(c0) * kJmMaxSurv + pos] = f_d0 ? ub : INFINITY;
           }
         }
       }
-      if (c1 < B) {
-        const float dm = fmaf(xhn1, ep, fmaf(xen1, wn, fmaf(2e-3f * xhn1, wn, 0.05f)));
-        const float lb = v1 - dm;
-        if (lb > tau1) {
-          tau1 = lb;
-          atomicMax(&tau_ord[c1], float_to_ordered_int(lb));
+      if (r_hi < rows && r_hi != sd0) {
+        const float ub = d2 + dm0_hi;
+        if (!f_d2 || ub >= tau0) {
+          const int pos = atomicAdd(&surv_cnt[c0], 1);
+          if (pos < kJmMaxSurv) {
+            surv_ids[static_cast<size_t>(c0) * kJmMaxSurv + pos] = r_hi;
+            surv_ub[static_cast<size_t>(c0) * kJmMaxSurv + pos] = f_d2 ? ub : INFINITY;
+          }
         }
-        if (r != sd1 && (v1 + dm) >= tau1) {
+      }
+    }
+    if (c1 < B) {
+      if (lb1_w > tau1 && isfinite(lb1_w)) {
+        tau1 = lb1_w;
+        if (grp == 0) atomicMax(&tau_ord[c1], float_to_ordered_int(lb1_w));
+      }
+      if (r_lo < rows && r_lo != sd1) {
+        const float ub = d1 + dm1_lo;
+        if (!f_d1 || ub >= tau1) {
           const int pos = atomicAdd(&surv_cnt[c1], 1);
           if (pos < kJmMaxSurv) {
-            surv_ids[static_cast<size_t>(c1) * kJmMaxSurv + pos] = r;
-            surv_ub[static_cast<size_t>(c1) * kJmMaxSurv + pos] = v1 + dm;
+            surv_ids[static_cast<size_t>(c1) * kJmMaxSurv + pos] = r_lo;
+            surv_ub[static_cast<size_t>(c1) * kJmMaxSurv + pos] = f_d1 ? ub : INFINITY;
           }
         }
       }
-    };
-    check_row(r_lo, d0, d1);
-    check_row(r_hi, d2, d3);
+      if (r_hi < rows && r_hi != sd1) {
+        const float ub = d3 + dm1_hi;
+        if (!f_d3 || ub >= tau1) {
+          const int pos = atomicAdd(&surv_cnt[c1], 1);
+          if (pos < kJmMaxSurv) {
+            surv_ids[static_cast<size_t>(c1) * kJmMaxSurv + pos] = r_hi;
+            surv_ub[static_cast<size_t>(c1) * kJmMaxSurv + pos] = f_d3 ? ub : INFINITY;
+          }
+        }
+      }
+    }
   }
 }
 
@@ -480,10 +548,82 @@ __global__ __launch_bounds__(256) void k_jm_merge(const float* __restrict__ part
   }
 }
 
+// --- debug: raw mma score vector (fragment bisection), B=1, same pairing as k_tc_lmhead_jmeans_mxfp6.
+__global__ __launch_bounds__(128) void k_jm_debug_scores(
+    const uint8_t* __restrict__ X_fp8, const uint8_t* __restrict__ X_sc,
+    const uint8_t* __restrict__ W_lo4, const uint8_t* __restrict__ W_hi2, const uint8_t* __restrict__ W_sc,
+    float* __restrict__ y, int rows) {
+  __shared__ __align__(16) uint8_t s_x[kH];
+  __shared__ __align__(16) uint8_t s_xsc[kH / 32];
+  const int tid = threadIdx.x;
+  for (int i = tid; i < kH >> 4; i += 128)
+    reinterpret_cast<uint4*>(&s_x[0])[i] = reinterpret_cast<const uint4*>(X_fp8)[i];
+  for (int i = tid; i < kH >> 5; i += 128) s_xsc[i] = X_sc[i];
+  __syncthreads();
+
+  const int warp_id = tid >> 5, lane = tid & 31, grp = lane >> 2, t4 = lane & 3;
+  const int total_warps = gridDim.x * 4;
+  const int global_warp = blockIdx.x * 4 + warp_id;
+
+  for (int row0 = global_warp * 16; row0 < rows; row0 += total_warps * 16) {
+    const int r_lo = row0 + grp, r_hi = row0 + grp + 8;
+    const int r_lo_c = min(r_lo, rows - 1), r_hi_c = min(r_hi, rows - 1);
+    const uint4* lo4_l = reinterpret_cast<const uint4*>(W_lo4 + static_cast<size_t>(r_lo_c) * 1024);
+    const uint4* lo4_h = reinterpret_cast<const uint4*>(W_lo4 + static_cast<size_t>(r_hi_c) * 1024);
+    const uint2* hi2_l = reinterpret_cast<const uint2*>(W_hi2 + static_cast<size_t>(r_lo_c) * 512);
+    const uint2* hi2_h = reinterpret_cast<const uint2*>(W_hi2 + static_cast<size_t>(r_hi_c) * 512);
+    const uint32_t* sl = reinterpret_cast<const uint32_t*>(W_sc + static_cast<size_t>(r_lo_c) * 64);
+    const uint32_t* sh = reinterpret_cast<const uint32_t*>(W_sc + static_cast<size_t>(r_hi_c) * 64);
+    float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+#pragma unroll 4
+    for (int c128 = 0; c128 < kH / 128; ++c128) {
+      const int idx = c128 * 4 + t4;
+      const uint4 l0 = lo4_l[idx], l1 = lo4_h[idx];
+      const uint2 h0 = hi2_l[idx], h1 = hi2_h[idx];
+      const uint32_t sc4 = (t4 == 0) ? sl[c128] : ((t4 == 1) ? sh[c128] : 0u);
+      const uint32_t xs4 = (t4 == 0) ? reinterpret_cast<const uint32_t*>(&s_xsc[0])[c128] : 0x7F7F7F7Fu;
+      const uint8_t* xp = &s_x[0] + c128 * 128;
+      const uint2 xv0 = reinterpret_cast<const uint2*>(xp)[t4];
+      const uint2 xv1 = reinterpret_cast<const uint2*>(xp + 32)[t4];
+      const uint2 xv2 = reinterpret_cast<const uint2*>(xp + 64)[t4];
+      const uint2 xv3 = reinterpret_cast<const uint2*>(xp + 96)[t4];
+      mma_m16n8k32_mxfp6_e2m3_e4m3(d0, d1, d2, d3, unpack4_e2m3(l0.x & 0xFFFFu, h0.x & 0xFFu),
+                                   unpack4_e2m3(l1.x & 0xFFFFu, h1.x & 0xFFu),
+                                   unpack4_e2m3(l0.x >> 16, (h0.x >> 8) & 0xFFu),
+                                   unpack4_e2m3(l1.x >> 16, (h1.x >> 8) & 0xFFu), xv0.x, xv0.y,
+                                   (sc4 >> 0) & 0xFFu, (xs4 >> 0) & 0xFFu);
+      mma_m16n8k32_mxfp6_e2m3_e4m3(d0, d1, d2, d3, unpack4_e2m3(l0.y & 0xFFFFu, (h0.x >> 16) & 0xFFu),
+                                   unpack4_e2m3(l1.y & 0xFFFFu, (h1.x >> 16) & 0xFFu),
+                                   unpack4_e2m3(l0.y >> 16, h0.x >> 24), unpack4_e2m3(l1.y >> 16, h1.x >> 24),
+                                   xv1.x, xv1.y, (sc4 >> 8) & 0xFFu, (xs4 >> 8) & 0xFFu);
+      mma_m16n8k32_mxfp6_e2m3_e4m3(d0, d1, d2, d3, unpack4_e2m3(l0.z & 0xFFFFu, h0.y & 0xFFu),
+                                   unpack4_e2m3(l1.z & 0xFFFFu, h1.y & 0xFFu),
+                                   unpack4_e2m3(l0.z >> 16, (h0.y >> 8) & 0xFFu),
+                                   unpack4_e2m3(l1.z >> 16, (h1.y >> 8) & 0xFFu), xv2.x, xv2.y,
+                                   (sc4 >> 16) & 0xFFu, (xs4 >> 16) & 0xFFu);
+      mma_m16n8k32_mxfp6_e2m3_e4m3(d0, d1, d2, d3, unpack4_e2m3(l0.w & 0xFFFFu, (h0.y >> 16) & 0xFFu),
+                                   unpack4_e2m3(l1.w & 0xFFFFu, (h1.y >> 16) & 0xFFu),
+                                   unpack4_e2m3(l0.w >> 16, h0.y >> 24), unpack4_e2m3(l1.w >> 16, h1.y >> 24),
+                                   xv3.x, xv3.y, (sc4 >> 24) & 0xFFu, (xs4 >> 24) & 0xFFu);
+    }
+    if (t4 == 0) {  // d0/d2 belong to token column c0 = 2*t4 = 0
+      if (r_lo < rows) y[r_lo] = d0;
+      if (r_hi < rows) y[r_hi] = d2;
+    }
+  }
+}
+
 }  // namespace
 
 cudaError_t lmhead_get_seed_ids(int out[kJmSeedCount]) {
   return cudaMemcpyFromSymbol(out, c_jm_common_ids, sizeof(int) * kJmSeedCount);
+}
+
+cudaError_t lmhead_debug_scores(const LmheadMxfp6& t, const LmheadJmScratch& s, float* y, int grid,
+                                cudaStream_t stream) {
+  if (t.rows <= 0 || grid < 1 || !y) return cudaErrorInvalidValue;
+  k_jm_debug_scores<<<grid, 128, 0, stream>>>(s.x_fp8, s.x_sc, t.lo4, t.hi2, t.sc, y, t.rows);
+  return cudaGetLastError();
 }
 
 cudaError_t lmhead_mxfp6_alloc(LmheadMxfp6& t, int rows) {
@@ -521,7 +661,7 @@ cudaError_t lmhead_jm_scratch_alloc(LmheadJmScratch& s) {
   };
   const size_t a_x8 = take(8 * kH), a_xsc = take(8 * 64), a_norms = take(8 * 8 * 4), a_surv =
       take(static_cast<size_t>(8) * kJmMaxSurv * 4), a_ub = take(static_cast<size_t>(8) * kJmMaxSurv * 4),
-      a_part = take(8 * 64 * 8);
+      a_part = take(8 * kJmPartBlocks * 4 * 2);
   void* base = nullptr;
   if (cudaMalloc(&base, off) != cudaSuccess) return cudaErrorMemoryAllocation;
   char* p = static_cast<char*>(base);
@@ -536,7 +676,7 @@ cudaError_t lmhead_jm_scratch_alloc(LmheadJmScratch& s) {
   s.surv_ids = reinterpret_cast<int*>(p + a_surv);
   s.surv_ub = reinterpret_cast<float*>(p + a_ub);
   s.part_val = reinterpret_cast<float*>(p + a_part);
-  s.part_id = reinterpret_cast<int*>(p + a_part + 2048);
+  s.part_id = reinterpret_cast<int*>(p + a_part + 8 * kJmPartBlocks * 4);
   return cudaSuccess;
 }
 
@@ -559,10 +699,11 @@ cudaError_t lmhead_exact_argmax(const LmheadMxfp6& t, const __nv_bfloat16* w, co
                                                      t.fp6_eps, s.x_hat_norm, s.x_err_norm, s.tau_ord,
                                                      s.seed_id, s.surv_ids, s.surv_ub, s.surv_cnt, t.rows, B);
   if (cudaError_t e = cudaGetLastError(); e != cudaSuccess) return e;
-  k_jm_exact_verify<<<dim3(B, 64), 128, 0, stream>>>(x, w, s.surv_ids, s.surv_ub, s.surv_cnt, s.seed_tau,
-                                                     s.tau_ord, s.seed_id, s.part_val, s.part_id, t.rows);
+  k_jm_exact_verify<<<dim3(B, kJmPartBlocks), 128, 0, stream>>>(x, w, s.surv_ids, s.surv_ub, s.surv_cnt,
+                                                                s.seed_tau, s.tau_ord, s.seed_id, s.part_val,
+                                                                s.part_id, t.rows);
   if (cudaError_t e = cudaGetLastError(); e != cudaSuccess) return e;
-  k_jm_merge<<<B, 256, 0, stream>>>(s.part_val, s.part_id, out_ids, B, 64);
+  k_jm_merge<<<B, 256, 0, stream>>>(s.part_val, s.part_id, out_ids, B, kJmPartBlocks);
   return cudaGetLastError();
 }
 

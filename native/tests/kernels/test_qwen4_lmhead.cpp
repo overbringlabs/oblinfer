@@ -11,6 +11,7 @@
 #include "arch/qwen4/kernels/head/lmhead_jmeans.h"
 #include "arch/qwen4/model/model_data.h"
 #include "kernels/dense/dense_ops.h"
+#include "kernels/quant/gemv.h"
 
 #include <cuda_runtime.h>
 
@@ -18,10 +19,13 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <functional>
 #include <vector>
 
 namespace lm = oblinfer::arch::qwen4::kernels;
 namespace dense = oblinfer::kernels::dense;
+namespace quant = oblinfer::kernels::quant;
 using oblinfer::arch::qwen4::HIDDEN;
 using oblinfer::arch::qwen4::VOCAB;
 
@@ -186,6 +190,53 @@ bool device_arm(int rows, int bench_iters) {
       lm::lmhead_mxfp6_free_host(th);
     }
 
+    // 1b. Fragment-pairing probe (PR-5f debug, 2026-12-08): the raw mma score vector must equal the
+    // ideal dequant dot from the host-mirror table; the preseed x̂ must equal its host mirror byte-for-
+    // byte. Splits "bound too tight" from "fragment/layout bug" without touching the prune logic.
+    {
+      lm::lmhead_exact_argmax(t, d_w, d_x, 1, d_ids, s, grid, 0);  // populates x̂ for token 0
+      float* d_y = nullptr;
+      if (cudaMalloc(&d_y, sizeof(float) * rows) == cudaSuccess) {
+        lm::lmhead_debug_scores(t, s, d_y, grid, 0);
+        std::vector<float> ys(rows);
+        cudaMemcpy(ys.data(), d_y, sizeof(float) * rows, cudaMemcpyDeviceToHost);
+
+        std::vector<uint8_t> qx(kH), qs(kH / 32);
+        float qhn = 0.0f, qen = 0.0f;
+        lm::lmhead_quant_act_cpu(x.data(), qx.data(), qs.data(), &qhn, &qen);
+        std::vector<uint8_t> dxq(kH), dxs(kH / 32);
+        float dh0 = 0.0f, de0 = 0.0f;
+        cudaMemcpy(dxq.data(), s.x_fp8, kH, cudaMemcpyDeviceToHost);
+        cudaMemcpy(dxs.data(), s.x_sc, kH / 32, cudaMemcpyDeviceToHost);
+        cudaMemcpy(&dh0, s.x_hat_norm, 4, cudaMemcpyDeviceToHost);
+        cudaMemcpy(&de0, s.x_err_norm, 4, cudaMemcpyDeviceToHost);
+        const bool act_ok = std::memcmp(dxq.data(), qx.data(), kH) == 0 &&
+                            std::memcmp(dxs.data(), qs.data(), kH / 32) == 0 &&
+                            std::memcmp(&dh0, &qhn, 4) == 0 && std::memcmp(&de0, &qen, 4) == 0;
+        std::printf("%s preseed act mirror: %s\n", act_ok ? "PASS" : "FAIL",
+                    act_ok ? "codes/scales/norms byte-identical" : "MISMATCH");
+
+        lm::LmheadMxfp6 th{};
+        lm::lmhead_mxfp6_build_cpu(th, w.data(), rows);
+        double worst = 0.0;
+        int worst_row = -1;
+        for (int r = 0; r < rows; ++r) {
+          const double ideal = lm::lmhead_ideal_dot_cpu(th, r, qx.data(), qs.data());
+          const double d = std::fabs(double(ys[r]) - ideal);
+          if (d > worst) {
+            worst = d;
+            worst_row = r;
+          }
+        }
+        const bool pair_ok = worst < 0.05;
+        std::printf("%s fragment pairing: max |mma - ideal-dequant| = %.5f (row %d) over %d rows\n",
+                    pair_ok ? "PASS" : "FAIL", worst, worst_row, rows);
+        ok = ok && act_ok && pair_ok;
+        lm::lmhead_mxfp6_free_host(th);
+        cudaFree(d_y);
+      }
+    }
+
     // 2. Exactness at B=1/2/8, twice (determinism), vs host reference AND the dense path.
     float* d_ref = nullptr;  // dense::gemv_bf16 logits [B, rows] + ids
     int* d_ref_ids = nullptr;
@@ -297,7 +348,356 @@ bool device_arm(int rows, int bench_iters) {
 
 }  // namespace
 
-int main() {
+// ---- real-weights A/B/C (env QWEN4_LMHEAD_W=<lm_head.bin>): the D-20261207-11 follow-up Isaak
+// asked for - "MXFP6" (qwen4-mtp's 1-byte-container mxfp6_gemv, 524 MB/pass, approximate logits)
+// vs "MMA-interleaved" (the PR-5f planar 6-bit jmeans table, 397 MB, exact argmax), both against
+// the dense::gemv_bf16 reference, on the REAL head, both topologies. Quality = top-1 match rate
+// vs the reference over an x pool; survivor stats included (they decide the real-model win).
+static int real_weights_arm(const char* wpath) {
+  std::ifstream meta(std::string(wpath) + ".json");
+  if (!meta) {
+    std::printf("FAIL cannot read %s.json\n", wpath);
+    return 1;
+  }
+  std::string mj((std::istreambuf_iterator<char>(meta)), std::istreambuf_iterator<char>());
+  if (mj.find("\"BF16\"") == std::string::npos || mj.find("248320") == std::string::npos) {
+    std::printf("FAIL %s.json is not a BF16 [248320,2048] tensor: %s\n", wpath, mj.c_str());
+    return 1;
+  }
+  const int rows = VOCAB;
+  std::vector<__nv_bfloat16> hw(static_cast<size_t>(rows) * kH);
+  {
+    std::ifstream in(wpath, std::ios::binary);
+    if (!in || !in.read(reinterpret_cast<char*>(hw.data()),
+                        static_cast<std::streamsize>(hw.size() * 2))) {
+      std::printf("FAIL cannot read %s\n", wpath);
+      return 1;
+    }
+  }
+  // x pool: deterministic, per-component ~U(-0.9, 0.9) - decode-stream magnitudes at hidden 2048.
+  constexpr int kPool = 256;
+  std::vector<float> hx(static_cast<size_t>(kPool) * kH);
+  Lcg g{20261208};
+  for (auto& v : hx) v = g.next() * 0.9f;
+
+  __nv_bfloat16* d_w = nullptr;
+  float* d_x = nullptr;
+  float* d_logits = nullptr;
+  int* d_id = nullptr;
+  uint8_t* d_codes = nullptr;   // qwen4-mtp arm: e2m3 in 1-byte containers + UE8M0
+  uint8_t* d_scales = nullptr;
+  // d_logits must be [8, rows]: the B=8 timing arm uses dense::gemv_bf16_batch which writes y[t*rows+row]
+  // for all 8 tokens. Sizing it to [rows] (as an earlier draft did) overruns by 7*rows floats and corrupts
+  // the side table allocated next — that, not any kernel bug, produced the phantom peaked-x failures.
+  bool alloc = cudaMalloc(&d_w, static_cast<size_t>(rows) * kH * 2) == cudaSuccess &&
+               cudaMalloc(&d_x, static_cast<size_t>(kPool) * kH * 4) == cudaSuccess &&
+               cudaMalloc(&d_logits, static_cast<size_t>(8) * rows * 4) == cudaSuccess &&
+               cudaMalloc(&d_id, sizeof(int)) == cudaSuccess &&
+               cudaMalloc(&d_codes, static_cast<size_t>(rows) * kH) == cudaSuccess &&
+               cudaMalloc(&d_scales, static_cast<size_t>(rows) * (kH / 32)) == cudaSuccess;
+  if (!alloc) {
+    std::printf("FAIL real-arm device alloc (~2 GB)\n");
+    return 1;
+  }
+  cudaMemcpy(d_w, hw.data(), static_cast<size_t>(rows) * kH * 2, cudaMemcpyHostToDevice);
+  cudaMemcpy(d_x, hx.data(), static_cast<size_t>(kPool) * kH * 4, cudaMemcpyHostToDevice);
+  cudaDeviceProp p{};
+  cudaGetDeviceProperties(&p, 0);
+  const int grid = 5 * p.multiProcessorCount;
+  int* d_ids8 = nullptr;
+  if (cudaMalloc(&d_ids8, 8 * sizeof(int)) != cudaSuccess) {
+    std::printf("FAIL ids8 alloc\n");
+    return 1;
+  }
+
+  lm::LmheadMxfp6 side{};
+  lm::LmheadJmScratch scratch{};
+  bool rok = lm::lmhead_mxfp6_alloc(side, rows) == cudaSuccess;
+  rok = rok && lm::lmhead_jm_scratch_alloc(scratch) == cudaSuccess;
+  if (!rok) {
+    std::printf("FAIL side table / scratch\n");
+    return 1;
+  }
+
+  cudaEvent_t e0, e1;
+  cudaEventCreate(&e0);
+  cudaEventCreate(&e1);
+  auto timed = [&](const std::function<void()>& fn, int iters, double& us) {
+    for (int i = 0; i < 5; ++i) fn();
+    cudaEventRecord(e0);
+    for (int i = 0; i < iters; ++i) fn();
+    cudaEventRecord(e1);
+    cudaEventSynchronize(e1);
+    float ms = 0.f;
+    cudaEventElapsedTime(&ms, e0, e1);
+    us = ms * 1000.0 / iters;
+  };
+  const int iters = 64;
+
+  // Build costs (one-time, reported not scored).
+  double us_q6_build = 0, us_mtp_build = 0;
+  timed([&] { lm::lmhead_mxfp6_build(side, d_w, 0); }, 3, us_q6_build);
+  timed([&] { quant::quantize_bf16_to_mxfp6_rows(d_w, d_codes, d_scales, rows, kH, 0); }, 3, us_mtp_build);
+  std::printf("build-once: mma-interleaved MXFP6 (packed, +bounds) %.0f us | mxfp6 1-byte codes %.0f us\n"
+              "side bytes: packed planar 397 MB vs 1-byte containers 524 MB\n",
+              us_q6_build, us_mtp_build);
+
+  // Two phases: "flat-x" (uniform pool - adversarial for the bounds: flat logits, most rows survive;
+  // exactness + worst-case survivors) and "peaked-x" (x aligned to a real table row + noise - the
+  // realistic decode regime where the bounds do their work). All timing/quality per phase.
+  auto phase = [&](const char* tag, const std::vector<float>& pool) -> bool {
+    cudaMemcpy(d_x, pool.data(), pool.size() * 4, cudaMemcpyHostToDevice);
+    std::vector<int> ref_ids(kPool);
+    double us_ref = 0, us_m6 = 0, us_jm = 0;
+    int idx = 0;
+    timed(
+        [&] {
+          dense::gemv_bf16(d_w, d_x + size_t(idx % kPool) * kH, d_logits, rows, kH, 0);
+          dense::argmax(d_logits, rows, d_id, nullptr, 0);
+          ++idx;
+        },
+        iters, us_ref);
+    for (int t = 0; t < kPool; ++t) {
+      dense::gemv_bf16(d_w, d_x + size_t(t) * kH, d_logits, rows, kH, 0);
+      dense::argmax(d_logits, rows, d_id, nullptr, 0);
+      cudaMemcpy(&ref_ids[t], d_id, sizeof(int), cudaMemcpyDeviceToHost);
+    }
+
+    quant::Mxfp6GemvArgs m6{};
+    m6.w = d_codes;
+    m6.scales = d_scales;
+    m6.y = d_logits;
+    m6.rows = rows;
+    m6.cols = kH;
+    idx = 0;
+    timed(
+        [&] {
+          m6.x = d_x + size_t(idx % kPool) * kH;
+          quant::mxfp6_gemv(m6, 0);
+          dense::argmax(d_logits, rows, d_id, nullptr, 0);
+          ++idx;
+        },
+        iters, us_m6);
+    idx = 0;
+    timed(
+        [&] {
+          lm::lmhead_exact_argmax(side, d_w, d_x + size_t(idx % kPool) * kH, 1, d_id, scratch, grid, 0);
+          ++idx;
+        },
+        iters, us_jm);
+
+    // Two-phase survivor diagnostic: raw-score non-finite count for token 0 (any tag) — the real
+    // scan's d0 vector via the debug kernel, checked before anything else in the phase.
+    {
+      float* dy0 = nullptr;
+      if (cudaMalloc(&dy0, sizeof(float) * rows) == cudaSuccess) {
+        cudaMemset(dy0, 0xFF, sizeof(float) * rows);  // 0xFFFFFFFF = NaN sentinel: unwritten rows show
+        lm::lmhead_exact_argmax(side, d_w, d_x, 1, d_id, scratch, grid, 0);
+        lm::lmhead_debug_scores(side, scratch, dy0, grid, 0);
+        std::vector<float> y0(rows);
+        cudaMemcpy(y0.data(), dy0, sizeof(float) * rows, cudaMemcpyDeviceToHost);
+        int nonf0 = 0, first0 = -1, unwritten = 0;
+        for (int r = 0; r < rows; ++r) {
+          if (!std::isfinite(y0[r])) {
+            ++nonf0;
+            if (first0 < 0) first0 = r;
+          }
+          if (std::isnan(y0[r]) && first0 == r) unwritten = 1;  // sentinel ambiguity, informational
+        }
+        std::printf("DIAG[%s] token0 raw-scores: nonfinite %d first %d\n", tag, nonf0, first0);
+        std::vector<uint8_t> dev_xq(kH), dev_xs(kH / 32);
+        cudaMemcpy(dev_xq.data(), scratch.x_fp8, kH, cudaMemcpyDeviceToHost);
+        cudaMemcpy(dev_xs.data(), scratch.x_sc, kH / 32, cudaMemcpyDeviceToHost);
+        if (nonf0 > 0) {
+          // Real-table build mirror over the first 8192 rows, then the ideal dot from the DEVICE
+          // table bytes + DEVICE x̂ bytes for the first three non-finite rows: separates corrupt
+          // table memory, corrupt x̂, and true mma misbehavior.
+          const int mr = rows < 8192 ? rows - (rows % 16) : 8192;
+          lm::LmheadMxfp6 th{};
+          lm::lmhead_mxfp6_build_cpu(th, hw.data(), mr);
+          int bad = 0;
+          for (int r = 0; r < mr && bad < 3; ++r) {
+            if (!std::isfinite(y0[r])) {
+              ++bad;
+              const double ideal = lm::lmhead_ideal_dot_cpu(th, r, dev_xq.data(), dev_xs.data());
+              std::printf("DIAG[%s] row %d: mma=%.4g ideal(host-mirror-table,dev-xhat)=%.4f\n", tag, r,
+                          double(y0[r]), ideal);
+            }
+          }
+          // device-vs-host table bytes for that first bad row (16B lo + 8B hi + 64B... just sc words):
+          std::vector<uint8_t> dsc(64), hsc(64), dlo(16), dhi(8);
+          cudaMemcpy(dsc.data(), side.sc + size_t(first0) * 64, 64, cudaMemcpyDeviceToHost);
+          cudaMemcpy(dlo.data(), side.lo4 + size_t(first0) * 1024, 16, cudaMemcpyDeviceToHost);
+          cudaMemcpy(dhi.data(), side.hi2 + size_t(first0) * 512, 8, cudaMemcpyDeviceToHost);
+          memcpy(hsc.data(), th.sc + size_t(first0) * 64, 64);
+          const bool sc_ok = std::memcmp(dsc.data(), hsc.data(), 64) == 0;
+          printf("DIAG[%s] row %d scale bytes %s; device lo4[0..15] {", tag, first0,
+                 sc_ok ? "== host" : "!= HOST");
+          for (int b = 0; b < 16; ++b) printf("%02x ", dlo[b]);
+          printf("} hi2[0..7] {");
+          for (int b = 0; b < 8; ++b) printf("%02x ", dhi[b]);
+          printf("} sc {");
+          for (int b = 0; b < 16; ++b) printf("%d ", dsc[b]);
+          printf("...}\n");
+          lm::lmhead_mxfp6_free_host(th);
+        }
+        cudaFree(dy0);
+      }
+    }
+    int m6_match = 0, jm_match = 0;
+    long long surv_sum = 0, surv_max = 0;
+    int not_member = 0, member_wrong = 0;  // survivor-set membership diagnosis for the jmeans arm
+    bool dumped = false;                   // one deep dump on the first selective-path failure
+    float* dbg_y = nullptr;
+    if (!dumped && cudaMalloc(&dbg_y, sizeof(float) * rows) != cudaSuccess) dbg_y = nullptr;
+    for (int t = 0; t < kPool; ++t) {
+      m6.x = d_x + size_t(t) * kH;
+      quant::mxfp6_gemv(m6, 0);
+      dense::argmax(d_logits, rows, d_id, nullptr, 0);
+      int id;
+      cudaMemcpy(&id, d_id, sizeof id, cudaMemcpyDeviceToHost);
+      m6_match += id == ref_ids[t];
+      lm::lmhead_exact_argmax(side, d_w, d_x + size_t(t) * kH, 1, d_id, scratch, grid, 0);
+      cudaMemcpy(&id, d_id, sizeof id, cudaMemcpyDeviceToHost);
+      jm_match += id == ref_ids[t];
+      int c = 0;
+      cudaMemcpy(&c, scratch.surv_cnt, sizeof c, cudaMemcpyDeviceToHost);
+      surv_sum += c;
+      surv_max = c > surv_max ? c : surv_max;
+      if (id != ref_ids[t] && c <= lm::kJmMaxSurv) {  // selective path was used and the id is wrong:
+        const size_t cn = size_t(c);
+        std::vector<int> sl_local(cn);           // is the true argmax even in the survivor list?
+        cudaMemcpy(sl_local.data(), scratch.surv_ids, size_t(c) * 4, cudaMemcpyDeviceToHost);
+        bool member = false;
+        for (int v : sl_local)
+          if (v == ref_ids[t]) member = true;
+        if (member) ++member_wrong;  // present but lost -> verify/skip bug
+        else ++not_member;           // absent -> scan bound dropped the argmax
+        if (!dumped && dbg_y && !member) {  // first ABSENT: measure the real bound/tau state
+          dumped = true;
+          cudaMemset(dbg_y, 0, sizeof(float) * rows);  // unwritten rows then read 0, not garbage
+          lm::lmhead_debug_scores(side, scratch, dbg_y, grid, 0);  // scratch x̂ = this token's
+          std::vector<float> ys(rows);
+          cudaMemcpy(ys.data(), dbg_y, sizeof(float) * rows, cudaMemcpyDeviceToHost);
+          int nonfinite = 0;
+          for (float v : ys)
+            if (!std::isfinite(v)) ++nonfinite;
+          std::vector<float> wn(rows), ep(rows);
+          cudaMemcpy(wn.data(), side.w_norm, sizeof(float) * rows, cudaMemcpyDeviceToHost);
+          cudaMemcpy(ep.data(), side.fp6_eps, sizeof(float) * rows, cudaMemcpyDeviceToHost);
+          float xhn = 0, xen = 0;
+          int tau_o = 0;
+          cudaMemcpy(&xhn, scratch.x_hat_norm, 4, cudaMemcpyDeviceToHost);
+          cudaMemcpy(&xen, scratch.x_err_norm, 4, cudaMemcpyDeviceToHost);
+          cudaMemcpy(&tau_o, scratch.tau_ord, 4, cudaMemcpyDeviceToHost);
+          const float tau = lm::ordered_int_to_float_cpu(tau_o);
+          double worst_ratio = 0.0, mstar = 0.0;
+          int worst_r = -1;
+          for (int r = 0; r < rows; ++r) {
+            const double ex =
+                lm::gemv_row_reference_cpu(hw.data() + size_t(r) * kH, pool.data() + size_t(t) * kH);
+            if (ex > mstar) mstar = ex;
+            const double dm = double(xhn) * ep[r] + (double(xen) + 2e-5 * xhn) * wn[r] +
+                              2e-3 * xhn * wn[r] + 0.005;
+            const double ratio = std::fabs(double(ys[r]) - ex) / dm;
+            if (ratio > worst_ratio) {
+              worst_ratio = ratio;
+              worst_r = r;
+            }
+          }
+          const double ex_r = lm::gemv_row_reference_cpu(hw.data() + size_t(ref_ids[t]) * kH,
+                                                          pool.data() + size_t(t) * kH);
+          std::printf("DIAG-DUMP t=%d: nonfinite-scores %d | tau_final=%.4g M*=%.4f tau>M*? %s | "
+                      "worst |v-exact|/dm = %.3g (row %d) | rstar: v=%.4g exact=%.4f dm_ratio=%.3g | "
+                      "row5: wn=%.4g ep=%.4g v=%.4g\n",
+                      t, nonfinite, tau, mstar, tau > mstar ? "YES (corrupt lb source)" : "no",
+                      worst_ratio, worst_r,
+                      double(ys[ref_ids[t]]), ex_r,
+                      std::fabs(double(ys[ref_ids[t]]) - ex_r) /
+                          (double(xhn) * ep[ref_ids[t]] + (double(xen) + 2e-5 * xhn) * wn[ref_ids[t]] +
+                           2e-3 * xhn * wn[ref_ids[t]] + 0.005),
+                      wn[5], ep[5], double(ys[5]));
+        }
+      }
+    }
+
+    double us_ref8 = 0, us_m68 = 0, us_jm8 = 0;
+    idx = 0;
+    timed(
+        [&] {
+          dense::gemv_bf16_batch(d_w, d_x + size_t((idx++ % (kPool / 8)) * 8 * kH), d_logits, rows, kH, 8,
+                                 0);
+          for (int b = 0; b < 8; ++b) dense::argmax(d_logits + size_t(b) * rows, rows, d_ids8 + b, nullptr, 0);
+        },
+        iters / 8, us_ref8);
+    idx = 0;
+    timed(
+        [&] {
+          const float* xb = d_x + size_t((idx++ % (kPool / 8)) * 8 * kH);
+          for (int b = 0; b < 8; ++b) {
+            m6.x = xb + size_t(b) * kH;
+            quant::mxfp6_gemv(m6, 0);
+            dense::argmax(d_logits, rows, d_ids8 + b, nullptr, 0);
+          }
+        },
+        iters / 8, us_m68);
+    idx = 0;
+    timed(
+        [&] {
+          lm::lmhead_exact_argmax(side, d_w, d_x + size_t((idx++ % (kPool / 8)) * 8 * kH), 8, d_ids8,
+                                  scratch, grid, 0);
+        },
+        iters / 8, us_jm8);
+
+    std::printf("REAL-WEIGHTS[%s] (%s, %d SMs) B=1 us/step: bf16 %.0f | mxfp6-1byte %.0f (top1 %.1f%%) "
+                "| jmeans %.0f (top1 %.1f%%)\n",
+                tag, p.name, p.multiProcessorCount, us_ref, us_m6, 100.0 * m6_match / kPool, us_jm,
+                100.0 * jm_match / kPool);
+    std::printf("REAL-WEIGHTS[%s] B=8 us/block: bf16-batched %.0f | mxfp6-1byte x8 %.0f | jmeans %.0f | "
+                "survivors mean %.0f max %lld (cap %d)\n",
+                tag, us_ref8, us_m68, us_jm8, double(surv_sum) / kPool, surv_max, lm::kJmMaxSurv);
+    if (not_member || member_wrong)
+      std::printf("DIAG[%s]: wrong-id tokens: argmax-ABSENT-from-survivors %d, PRESENT-but-lost %d\n", tag,
+                  not_member, member_wrong);
+    const bool exact = jm_match == kPool;
+    std::printf("%s jmeans exact on real weights [%s] (%d/%d)\n", exact ? "PASS" : "FAIL", tag, jm_match,
+                kPool);
+    return exact;
+  };
+
+  const bool flat_exact = phase("flat-x", hx);
+  // Peaked pool: each token points along a real table row (the way a confident decode h aligns with
+  // its next-token row) + a quarter of the flat noise.
+  std::vector<float> hp(hx);
+  Lcg rg{777};
+  for (int t = 0; t < kPool; ++t) {
+    const int r = static_cast<int>((rg.next() * 0.5f + 0.5f) * float(rows - 1));
+    double nn = 0.0;
+    for (int k = 0; k < kH; ++k) nn += double(__bfloat162float(hw[size_t(r) * kH + k])) * __bfloat162float(hw[size_t(r) * kH + k]);
+    const float amp = float(20.0 / std::max(std::sqrt(nn), 1e-6));  // confident decode: peak logit ~20*||w||
+    for (int k = 0; k < kH; ++k)
+      hp[size_t(t) * kH + k] = __bfloat162float(hw[size_t(r) * kH + k]) * amp + hx[size_t(t) * kH + k] * 0.25f;
+  }
+  const bool peak_exact = phase("peaked-x", hp);
+  const bool exact = flat_exact && peak_exact;
+
+  lm::lmhead_mxfp6_free(side);
+  lm::lmhead_jm_scratch_free(scratch);
+  cudaEventDestroy(e0);
+  cudaEventDestroy(e1);
+  cudaFree(d_w);
+  cudaFree(d_x);
+  cudaFree(d_logits);
+  cudaFree(d_id);
+  cudaFree(d_ids8);
+  cudaFree(d_codes);
+  cudaFree(d_scales);
+  return exact ? 0 : 1;
+}
+
+int main(int argc, char** argv) {
+  if (argc > 2 && std::strcmp(argv[1], "--real-weights") == 0)
+    return have_sm120() ? real_weights_arm(argv[2]) : 77;
   bool ok = host_only_checks();
   if (have_sm120()) {
     ok &= device_arm(4096, 0);
@@ -305,6 +705,7 @@ int main() {
       std::printf("QWEN4_LMHEAD_FULL=1: production table row\n");
       ok &= device_arm(VOCAB, 50);
     }
+    if (const char* w = std::getenv("QWEN4_LMHEAD_W"); w && *w) ok = (real_weights_arm(w) == 0) && ok;
   }
   std::printf(ok ? "ALL PASS\n" : "FAILURES\n");
   return ok ? 0 : 1;

@@ -1,9 +1,12 @@
 // PR-5f (T-20261205-01, funded by D-20261207-11): jmeans-MXFP6 exact-argmax lm_head for Qwen4-35B-A3B.
 //
-// Design ported from chenwainuo/qwen4_fast (Apache-2.0): csrc/kernels_w15.cuh (k_quantize_lmhead_bf16_-
-// to_mxfp6_bounds, k_jm_quant_and_preseed_bf16, k_tc_lmhead_jmeans_mxfp6_fused), csrc/kernels_tc.cuh §16
-// (Stage-2/3 re-prune + exact BF16 survivor verify) and csrc/kernels_gemm.cuh (ue8m0/e2m3/ordered-int
-// helpers, mma fragment wiring). Adaptations to this pack:
+// Ported from chenwainuo/qwen4_fast (Apache-2.0): the SHIPPED v2 pair (csrc/kernels_w16.cuh
+// k_quantize_lmhead_bf16_to_mxfp6_v2 + k_tc_lmhead_jmeans_mxfp6_v2, which engine.cu wires at every
+// call site), csrc/kernels_w15.cuh (k_jm_quant_and_preseed_bf16 + converters), csrc/kernels_tc.cuh
+// §16 (exact BF16 survivor verify). v2 chosen over the unwired w15 fused variant because it is what
+// their engine ships and runs (LDG.128 vectorized table reads); the w15 variant was not proven wrong
+// - an early peaked-pool "failure" traced to an out-of-bounds in THIS repo's test harness (lessons).
+// Adaptations to this pack:
 //   - The activation is FP32 (the trunk hands the head an fp32 vector); the reference took BF16.
 //   - "Exact" is defined against OUR contract: bit-identical ARGMAX of dense::gemv_bf16 (per-lane
 //     c=lane; c<2048; c+=32 fp32 chain + shfl_down 16..1 reduce) followed by dense::argmax
@@ -45,6 +48,8 @@ namespace oblinfer::arch::qwen4::kernels {
 
 // Survivor buffer cap per token (their JM_MAX_SURV); beyond it the exact pass scans the full vocab.
 constexpr int kJmMaxSurv = 32768;
+// Verify-pass block grid per token (128 threads = 4 warps each); the merge reduces this many partials.
+constexpr int kJmPartBlocks = 256;
 // Seed candidates: the 16 most common short-ASCII token ids of the Qwen BPE family (shared tokenizer
 // lineage; any id outside [0, rows) falls back to another common candidate - the seed only tightens
 // tau, so a bad pick costs survivors, never exactness).
@@ -105,5 +110,20 @@ void lmhead_mxfp6_free_host(LmheadMxfp6& t);
 // Audit helper: worst |approx - exact| over all rows vs the kernel's dm for one token (fp32 dequant
 // of the side table, exact-order dot). Returns worst ratio (must be <= 1.0 for the bounds to hold).
 double lmhead_bound_audit_cpu(const LmheadMxfp6& t, const __nv_bfloat16* w, const float* x, int rows);
+
+// Bisection surface for the ctest (PR-5f fragment debugging, 2026-12-08):
+// Host mirror of the preseed activation quantizer: x_fp8 [2048] codes, x_sc [64] bytes, norms.
+void lmhead_quant_act_cpu(const float* x, uint8_t* x_fp8, uint8_t* x_sc, float* x_hat_norm,
+                          float* x_err_norm);
+// Ideal dequant dot for ONE row from the HOST-mirror side table: sum_k deq(W6[r,k])*deq(x̂[k]) in fp64.
+double lmhead_ideal_dot_cpu(const LmheadMxfp6& t, int row, const uint8_t* x_fp8, const uint8_t* x_sc);
+// Ordered-int inverse (host) and the reference single-row fp32 chain (host) for dump diagnostics.
+float ordered_int_to_float_cpu(int i);
+double gemv_row_reference_cpu(const __nv_bfloat16* wrow, const float* x);
+// Device debug: full approximate-score vector y[r] = the scan's mma result for the token already in
+// the scratch (run lmhead_exact_argmax once first to populate x̂). No bounds, no pruning - this is
+// the raw pairing the prune consumes, for fragment-bisection against lmhead_ideal_dot_cpu. B=1.
+cudaError_t lmhead_debug_scores(const LmheadMxfp6& t, const LmheadJmScratch& s, float* y, int grid,
+                                cudaStream_t stream);
 
 }  // namespace oblinfer::arch::qwen4::kernels

@@ -93,7 +93,11 @@ get here".
   build mirror byte-identical, ids bit-exact vs host transcription AND the device dense::gemv_bf16
   +argmax at B=1/2/8 x2 trials, tie->smaller-id ok; bound audit 0.065). Production-scale B=1 step
   953.6 us vs ~1270 us dense gemv_bf16 (synthetic worst case; survivor-cap overflow path proven exact
-  at B=2/8). Only the decoder.cu hook (QWEN4_LM_JMEANS=1) remains, blocked on qwen4-mtp's release.
+  at B=2/8). **Real-weights A/B CLOSED all-green both hosts: jmeans 256/256 exact everywhere; B=1 1.94x
+  (supra 628 vs 1219 us) / B=8 3.0x (632 vs 1889) — mxfp6_gemv arm faster at B=1 but top-1 90.6% flat,
+  fails the head's exactness bar.** Two phantom kernel bugs closed as harness OOBs (L-20261208-01);
+  port finalized on qwen4_fast's shipped v2 kernels + non-finite guards kept as corruption insurance.
+  Remaining: the QWEN4_LM_JMEANS=1 decoder.cu hook — window granted, canary hashes agreed.
 - `qwen35moe` **TURBO PROFILE RULING (D-20261208-01): no TP on non-bifurcated topologies - turbo
   runs LAYER MODE; the chunk-pipeline plan is demoted** (agent qwen35moe-chunkpipe). The 50 ms/block
   wire tax was TP-on-x4 - a topology we must never ship that way. All landed pipeline work stays
