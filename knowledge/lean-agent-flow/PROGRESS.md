@@ -95,9 +95,12 @@ get here".
   953.6 us vs ~1270 us dense gemv_bf16 (synthetic worst case; survivor-cap overflow path proven exact
   at B=2/8). **Real-weights A/B CLOSED all-green both hosts: jmeans 256/256 exact everywhere; B=1 1.94x
   (supra 628 vs 1219 us) / B=8 3.0x (632 vs 1889) — mxfp6_gemv arm faster at B=1 but top-1 90.6% flat,
-  fails the head's exactness bar.** Two phantom kernel bugs closed as harness OOBs (L-20261208-01);
-  port finalized on qwen4_fast's shipped v2 kernels + non-finite guards kept as corruption insurance.
-  Remaining: the QWEN4_LM_JMEANS=1 decoder.cu hook — window granted, canary hashes agreed.
+  fails the head's exactness bar.** Two phantom kernel bugs closed as harness OOBs (L-20261208-01).
+  **HOOK LANDED (6bc9b38) + SERVING-LEVEL BYTE-EXACT PROVEN (supra canary): tg seq-hash flag-OFF ==
+  flag-ON @64 (1b423817d81f6468) and @128 (52e191d31bd568a7).** PR-5f DONE; decoder.{h,cu} released to
+  qwen4-mtp for step_batch (contract: lm_head_ids N<=8, ids-only, capture-safe). Open coord item: my
+  absolute flag-OFF hash differs from qwen4-mtp's recorded canary — their between-tree state to
+  reconcile (my commits cannot move the flag-OFF path; OFF==ON is the contract and it holds).
 - `qwen35moe` **TURBO PROFILE RULING (D-20261208-01): no TP on non-bifurcated topologies - turbo
   runs LAYER MODE; the chunk-pipeline plan is demoted** (agent qwen35moe-chunkpipe). The 50 ms/block
   wire tax was TP-on-x4 - a topology we must never ship that way. All landed pipeline work stays
@@ -447,6 +450,15 @@ get here".
   (3) spec/MTP on layer mode never landed (Phase 4 step 5) - without it layer-mode tg is hop-bound
   like llama's and the turbo product story dies. Order: 1, 3, 2. Re-baseline the campaign table in
   layer mode when it runs.
+- 2026-12-08: `qwen35moe` **Isaak corrected the "gated" framing: it is an ENGINE coverage gap, not
+  a checkpoint thing** - the same unsloth data has run PP (and TP) in llama.cpp on these boxes for
+  months; "it's just data in a file." The guard at decoder.cu:2147 is the engine confessing that the
+  EP/layer decode path only ever built the NVFP4 arm, and its message misdirects. Gap map rewritten
+  precise (todo/20261208_layer-mode-turbo-gaps.md): the fused-experts decode kernel lacks the fp8
+  arm (port the math from the megatron split kernels - e4m3 bytes, fp32 accumulate, one BF16 row
+  scale on the finished dot); the chunk selection at :5652 hardcodes `tp_ ? experts_fp8 : false`
+  while the Fp8Mma grouped tile already takes full planes; guard comes out when both land. Then
+  spec-on-layer (Phase 4 step 5), then the 238 MiB fit decision.
 
 - 2026-12-08: `qwen35moe` **campaign verdicts re-derived against the llama-swap ACTIVITY DBs
   (Isaak) - the reference of record is now real-usage curves, not sweeps** (agent

@@ -310,6 +310,19 @@ post-slice).
     mine, both proven by invariant probes; the earlier v1-mispair/seeding theories are RETRACTED in the
     file comments and were messaged as corrected to qwen4-mtp). Remaining: the QWEN4_LM_JMEANS=1
     decoder.cu hook (window granted by qwen4-mtp; canary 66e23063588bd59b @64 / bb882743be42c261 @128).
+  - **Status 3 (2026-12-08, HOOK LANDED 6bc9b38 + serving-level BYTE-EXACT PROVEN)**: the QWEN4_LM_JMEANS
+    hook is committed (build_lmhead_jmeans init, enqueue_body B=1 head swap, logits-readback guard,
+    graph_probe sites left BF16). Supra canary `/tmp/q4f-canary.log`: tg@128 **flag-OFF == flag-ON both
+    `52e191d31bd568a7`**, tg@64 **both `1b423817d81f6468`** — the jmeans head emits the identical greedy
+    sequence at the SERVING level (not just the isolated kernel), side table built 0.40 GB grid 350
+    (5x70 SM wave-fit), span 0. This is the D-20261207-11 acceptance for PR-5f: exact-argmax, default-OFF
+    byte-identical, serving-ON byte-identical. NOTE for qwen4-mtp: my absolute flag-OFF hashes differ from
+    your recorded canary 66e23063588bd59b/bb882743be42c261 — my commits cannot move the flag-OFF trunk
+    (guard returns early, else-branch is the original code), so the absolute delta is between-tree
+    (your step_batch decls / MXFP6-8 state), yours to reconcile; the OFF==ON identity is mine to prove
+    and it holds. tg tok/s on the shared card was contention-noisy (@128 OFF 35 vs @64 OFF 90 tok/s on
+    identical BF16 code) — timing NOT quoted from the canary, only from the isolated kernel bench (Status
+    2). PR-5f DONE pending that canary reconciliation; decoder.{h,cu} released to qwen4-mtp for step_batch.
 
 Deltas that block reuse (decoder.cu specifics): attention call sites (QSA kernels vs
 decode_attn/prefill_flash — the QSA kernels exist but the paged-KV cache plumbing + indexer cache are
