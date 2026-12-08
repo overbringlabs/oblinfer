@@ -32,6 +32,7 @@
 #include <cuda_runtime.h>
 
 #include "arch/qwen4/kernels/gr/gr.h"
+#include "arch/qwen4/kernels/head/lmhead_jmeans.h"
 #include "arch/qwen4/model/uploader.h"
 
 namespace oblinfer::arch::qwen4 {
@@ -141,6 +142,19 @@ class Decoder {
   bool mxfp8_ready() const { return mxfp8_ready_; }
   void set_use_mxfp8(bool u) { use_mxfp8_ = u && mxfp8_ready_; }
 
+  // PR-5f: the jmeans MXFP6 exact-argmax lm_head. QWEN4_LM_JMEANS builds the side table at init and
+  // auto-enables the exact head; lm_jmeans_ready()/use_lm_jmeans() let a gate re-verify state. The
+  // batched-verify forward (step_batch) calls lm_head_ids() with up to 8 h-rows in one exact scan -
+  // B<=8 is the mma's N dimension; more rows split into B=8 calls. The head emits ids only (no
+  // logits buffer): full-logit modes keep the BF16 reference path.
+  bool lm_jmeans_ready() const { return lm6_.rows > 0; }
+  bool using_lm_jmeans() const { return use_lm_jmeans_; }
+  void set_use_lm_jmeans(bool u) { use_lm_jmeans_ = u && lm6_.rows > 0; }
+  cudaError_t lm_head_ids(const float* x, int B, int* out_ids, cudaStream_t stream) {
+    return kernels::lmhead_exact_argmax(lm6_, static_cast<const __nv_bfloat16*>(ptr("lm_head.weight")), x,
+                                        B, out_ids, lm6_scratch_, lm_grid_, stream);
+  }
+
   // The trunk's final hyper-connection stack after the last layer's mlp write, pre-final-mixer - exactly the
   // [HC_COUNT*HIDDEN] FP32 residual the MTP drafter feeds its fc_hidden. Valid until the next step() overwrites
   // it, so the MTP reads it right after the step that produced it.
@@ -155,6 +169,7 @@ class Decoder {
   // dispatch used at those call sites - mxfp6_gemv when use_mxfp6_ && the plane is quantized, else gemv_bf16.
   void build_mxfp6_planes();
   void build_mxfp8_planes();
+  void build_lmhead_jmeans();  // PR-5f: side table + auto-enable under QWEN4_LM_JMEANS
   cudaError_t dense_gemv(const std::string& name, const float* x, float* y, int rows, int cols, cudaStream_t s);
 
   void ple_gather_host(int token);                       // CPU n-gram gather + ple_hist_ advance (outside graph)
@@ -281,6 +296,14 @@ class Decoder {
   int* argmax_dev_ = nullptr;  // device argmax of the logits (PR-5c-ii: graph-capturable greedy, no host scan)
   int* token_dev_ = nullptr;   // the step's input token on device (PR-5c-ii: embed reads it, capture-safe)
   std::vector<float> logits_host_;
+
+  // PR-5f: the jmeans-MXFP6 side table + scratch for the exact-argmax lm_head (QWEN4_LM_JMEANS). The BF16
+  // lm_head stays in the arena: the survivor verify re-scores against it, so ids are bit-identical to
+  // dense::gemv_bf16+argmax by construction. Buffers ride alloc_dev_, ~Decoder frees them per card.
+  kernels::LmheadMxfp6 lm6_{};
+  kernels::LmheadJmScratch lm6_scratch_{};
+  bool use_lm_jmeans_ = false;
+  int lm_grid_ = 0;  // scan grid: 5 x SM count (C3 wave-fit)
 
   std::vector<void*> allocs_;          // device buffers, freed in ~Decoder per their card
   std::vector<std::pair<int, void*>> alloc_dev_;

@@ -25,7 +25,7 @@ endif()
 # non-degenerate logits, determinism across two passes (QWEN4_SNAPSHOT + two sm_120 cards; skip else)
 if(TARGET qwen4_decoder)
   oblinfer_add_test(NAME model_qwen4_decoder SOURCES test_qwen4_decoder.cpp
-                    LIBS qwen4_decoder qwen4_moe qwen4_ple_store qwen4_qsa qwen4_gr qwen4_ple qwen4_uploader
+                    LIBS qwen4_decoder qwen4_head qwen4_moe qwen4_ple_store qwen4_qsa qwen4_gr qwen4_ple qwen4_uploader
                          qwen4_placement qwen4_names qwen4_capacity qwen4_collective
                          qwen35moe_attn qwen35moe_moe oblinfer_kernels_gdn
                          oblinfer_kernels_dense_ops oblinfer_kernels_quant oblinfer_core
@@ -35,7 +35,7 @@ endif()
 # (QWEN4_SNAPSHOT + two sm_120 cards; skip else)
 if(TARGET qwen4_mtp)
   oblinfer_add_test(NAME model_qwen4_spec_depth SOURCES test_qwen4_spec_depth.cpp
-                    LIBS qwen4_mtp qwen4_decoder qwen4_moe qwen4_ple_store qwen4_qsa qwen4_gr qwen4_ple
+                    LIBS qwen4_mtp qwen4_decoder qwen4_head qwen4_moe qwen4_ple_store qwen4_qsa qwen4_gr qwen4_ple
                          qwen4_uploader qwen4_placement qwen4_names qwen4_capacity qwen4_collective
                          qwen35moe_attn qwen35moe_moe qwen35moe_mtp_kernels oblinfer_kernels_gdn
                          oblinfer_kernels_dense_ops oblinfer_kernels_quant oblinfer_core

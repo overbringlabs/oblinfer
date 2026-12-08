@@ -441,6 +441,7 @@ bool Decoder::init(const TextArena& arena, int max_pos, std::string* error) {
     }
     build_mxfp6_planes();  // PR-5e: no-op unless QWEN4_DENSE_MXFP6 is set
     build_mxfp8_planes();  // PR-5e: no-op unless QWEN4_DENSE_MXFP8 is set
+    build_lmhead_jmeans();  // PR-5f: no-op unless QWEN4_LM_JMEANS is set (auto-enables the exact head)
     std::fprintf(stderr,
                  "[qwen4] decoder init: max_pos %d, kv caches %.2f GB + indexer %.2f GB, experts %d/%d, "
                  "ple table %llu MiB\n",
@@ -537,6 +538,42 @@ void Decoder::build_mxfp8_planes() {
   check(cudaSetDevice(dev0_), "mxfp8 restore device");
   mxfp8_ready_ = !mxfp8_w_.empty();
   std::fprintf(stderr, "[qwen4] MXFP8 dense planes built: %zu (QWEN4_DENSE_MXFP8)\n", mxfp8_w_.size());
+}
+
+// PR-5f: build the jmeans-MXFP6 side table for the lm_head at init and auto-enable the exact-argmax
+// head when QWEN4_LM_JMEANS is set. The BF16 lm_head stays in the arena - the survivor pass re-scores
+// against it in dense::gemv_bf16 order, so ids are bit-identical to gemv_bf16+argmax by construction
+// (gate: kernels_qwen4_lmhead, real dump, 256/256 both hosts, commit 3008eb8). Buffers ride
+// alloc_dev_ (~Decoder frees per card); the scan grid is wave-fit 5 x SMs (C3 discipline).
+void Decoder::build_lmhead_jmeans() {
+  if (!std::getenv("QWEN4_LM_JMEANS")) return;
+  const auto it = placed_.find("lm_head.weight");
+  if (it == placed_.end()) {
+    std::fprintf(stderr, "[qwen4] QWEN4_LM_JMEANS: lm_head.weight not placed - head stays BF16\n");
+    return;
+  }
+  const int dev = arena_->spans[std::size_t(it->second->span)].cuda_device;
+  check(cudaSetDevice(dev), "lmhead jmeans device");
+  if (kernels::lmhead_mxfp6_alloc(lm6_, VOCAB) != cudaSuccess)
+    throw std::runtime_error("lmhead jmeans table alloc");
+  if (kernels::lmhead_jm_scratch_alloc(lm6_scratch_) != cudaSuccess)
+    throw std::runtime_error("lmhead jmeans scratch alloc");
+  for (void* p : {reinterpret_cast<void*>(lm6_.lo4), reinterpret_cast<void*>(lm6_.hi2),
+                  reinterpret_cast<void*>(lm6_.sc), reinterpret_cast<void*>(lm6_.w_norm),
+                  reinterpret_cast<void*>(lm6_.fp6_eps), reinterpret_cast<void*>(lm6_scratch_.x_fp8)})
+    alloc_dev_.emplace_back(dev, p);
+  int sms = 0;
+  check(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev), "lmhead jmeans sms");
+  lm_grid_ = 5 * sms;
+  check(kernels::lmhead_mxfp6_build(lm6_, static_cast<const __nv_bfloat16*>(ptr("lm_head.weight")), nullptr),
+        "lmhead jmeans build");
+  check(cudaDeviceSynchronize(), "lmhead jmeans build drain");
+  if (dev != dev0_) check(cudaSetDevice(dev0_), "lmhead jmeans restore");
+  use_lm_jmeans_ = true;
+  std::fprintf(stderr,
+               "[qwen4] MXFP6 jmeans lm_head built: side %.2f GB, scan grid %d (%d SMs), span %d "
+               "(QWEN4_LM_JMEANS)\n",
+               double(std::size_t(VOCAB) * 1608) / 1e9, lm_grid_, sms, int(it->second->span));
 }
 
 cudaError_t Decoder::dense_gemv(const std::string& name, const float* x, float* y, int rows, int cols,
@@ -1430,9 +1467,17 @@ void Decoder::enqueue_body(int pos) {
   }
   gr_read("model.language_model.hyper_connection_mixer", false, h_, nullptr);
   if (dump_step0_) dump_bin("head_in.bin", h_, HIDDEN * 4);
-  check(dense::gemv_bf16(static_cast<const __nv_bfloat16*>(ptr("lm_head.weight")), h_, logits_dev_,
-                         VOCAB, HIDDEN, st_), "lm_head");
-  check(dense::argmax(logits_dev_, VOCAB, argmax_dev_, nullptr, st_), "argmax");
+  if (use_lm_jmeans_) {
+    check(kernels::lmhead_exact_argmax(lm6_, static_cast<const __nv_bfloat16*>(ptr("lm_head.weight")), h_,
+                                       1, argmax_dev_, lm6_scratch_, lm_grid_, st_), "lm_head jmeans");
+    if (dump_step0_)  // dump/anchor triage modes need the reference logits too: run the BF16 head as well
+      check(dense::gemv_bf16(static_cast<const __nv_bfloat16*>(ptr("lm_head.weight")), h_, logits_dev_,
+                             VOCAB, HIDDEN, st_), "lm_head (dump)");
+  } else {
+    check(dense::gemv_bf16(static_cast<const __nv_bfloat16*>(ptr("lm_head.weight")), h_, logits_dev_,
+                           VOCAB, HIDDEN, st_), "lm_head");
+    check(dense::argmax(logits_dev_, VOCAB, argmax_dev_, nullptr, st_), "argmax");
+  }
 }
 
 bool Decoder::step(int token, int pos, int* next_token, std::string* error) {
@@ -1457,8 +1502,9 @@ bool Decoder::step(int token, int pos, int* next_token, std::string* error) {
     ple_gather_host(token);
     enqueue_body(pos);
     check(cudaGetLastError(), "body launch");
-    check(cudaMemcpy(logits_host_.data(), logits_dev_, std::size_t(VOCAB) * 4,
-                     cudaMemcpyDeviceToHost), "logits read");
+    if (!use_lm_jmeans_ || dumping)  // the jmeans head emits ids only; logits exist only for the ref/dump path
+      check(cudaMemcpy(logits_host_.data(), logits_dev_, std::size_t(VOCAB) * 4,
+                       cudaMemcpyDeviceToHost), "logits read");
     if (dumping) {
       dump_bin("logits.bin", logits_dev_, std::size_t(VOCAB) * 4);
       std::vector<int> order(VOCAB);

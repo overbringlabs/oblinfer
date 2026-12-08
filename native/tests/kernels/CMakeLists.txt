@@ -285,5 +285,6 @@ endif()
 # only the host halves run. QWEN4_LMHEAD_FULL=1 adds the 248,320-row production timing.
 if(TARGET qwen4_head)
   oblinfer_add_test(NAME kernels_qwen4_lmhead SOURCES test_qwen4_lmhead.cpp
-                  LIBS qwen4_head oblinfer_kernels_dense_ops CUDA::cudart ORACLE TIMEOUT 600)
+                  LIBS qwen4_head oblinfer_kernels_dense_ops oblinfer_kernels_quant CUDA::cudart
+                  ORACLE TIMEOUT 600)
 endif()

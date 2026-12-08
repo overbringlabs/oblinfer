@@ -90,7 +90,7 @@ add_library(qwen4_decoder OBJECT model/decoder.cu)
 oblinfer_cuda_target(qwen4_decoder)
 target_include_directories(qwen4_decoder PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(qwen4_decoder PUBLIC qwen4_qsa qwen4_gr qwen4_ple qwen4_ple_store qwen4_uploader
-                      qwen4_moe qwen35moe_attn qwen35moe_moe oblinfer_kernels_gdn
+                      qwen4_moe qwen4_head qwen35moe_attn qwen35moe_moe oblinfer_kernels_gdn
                       oblinfer_kernels_dense_ops oblinfer_kernels_quant oblinfer_core
                       PRIVATE qwen4_data CUDA::cudart)
 
