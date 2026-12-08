@@ -47,16 +47,22 @@ meg split kernels' math on full planes) incl. FP64 CPU refs; chunk selection rea
 shared-expert fp8 arms at all three widths (single-token via the ep fp8_gemv sequence, verify
 via fp8_gemv_batch + row_scales_for, chunk via chunk_dense(Fp8)); the guard is OUT.
 
-THE MODE CHOICE CHANGED: inkling's SHIPPED turbo profile is EP expert-residency, not layer
-mode (decoder.cpp expert_split_hop: x+idx+wts out ~9 KB, FP32 partial [m,H] back - 4x smaller
-than per-slot rows, hop captured as a child graph of the step so GPU1's experts overlap GPU0's
-attention + local experts; runtime.cpp: kv_split rides on EP; no allreduce anywhere). The
-ruling bans TP; EP is what the flagship actually runs here. For qwen35moe this is strictly
-better on turbo: EP splits the experts (the bulk of the 22.5 GB) 64/64 and replicates only the
-dense planes (~2.2 GB/card) - fits 262k with room where layer mode missed 238 MiB - and spec/MTP
-ALREADY SHIPS on EP (supra's profile), the thing layer mode never got (Phase 4 step 5). Turbo
-product = EP + fp8 experts + spec. Layer mode stays supported (correct placement, now runnable
-with fp8 too) but is no longer the turbo target.
+THE MODE CHOICE, measured (superseding the EP-first guess in this file's earlier revision): the
+inkling precedent (expert_split_hop: x+idx+wts out, FP32 partial [m,H] back, hop as captured child
+graph, kv_split riding on EP, no allreduce) is real and inkling ships it on turbo - but for
+qwen35moe it loses: measured tonight at 105k batch pp EP 2377 vs TP 3126, at 2k decode EP 98.5 vs
+TP 159.2. The ep step reads the FULL dense (~4.5 GB) on the primary per token; inkling's dense is
+small, so its shape does not transfer. LAYER MODE is the turbo profile (the ruling's original
+prescription): it halves per-card bytes without allreduce, hops once per token like llama, and
+NOW RUNS the unsloth export (guard + head test fixed). Open gaps, in order:
+- FIT: layer at 262144 misses by 238 MiB (measured: 579 MiB free on the primary after init,
+  weights 10285+12525 MiB). Options: trim the 512 MiB workspace, KV ladder degrade before refuse,
+  or ship 196608 on turbo. Decide with measurements.
+- SPEC ON LAYER (Phase 4 step 5): spec rollback's span-keyed recording, MTP tables on layer,
+  graphs refused until role-snapshot is capture-safe. Without it layer tg is hop-bound like
+  llama's (~135 @25k); with it the target is llama's curve x the acceptance factor.
+EP stays supported and gated-correct (its rows are now in the record); layer mode's fp8 arms share
+every kernel EP just used, so the bitwise gates carry both.
 
 LIVE TOPOLOGY (measured 2026-12-08, ssh turbo.local): HEADLESS - both 5060 Ti at 16311 MiB,
 2 MiB used. NO DESKTOP TAX ANYMORE; the plans' "GPU0 ~2 GB desktop / GPU1 clean x8" prose is

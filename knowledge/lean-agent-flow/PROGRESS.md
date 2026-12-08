@@ -111,18 +111,19 @@ get here".
   qwen4-mtp for step_batch (contract: lm_head_ids N<=8, ids-only, capture-safe). Canary item CLOSED same
   day: hash delta vs their canary = the documented SUPRA-vs-TURBO class divergence (plan :207-208), not
   an open risk; qwen4-mtp cross-checks 52e191d3 on their next supra gate.
-- `qwen35moe` **TURBO PROFILE RULING (D-20261208-01, amended same day): no TP on non-bifurcated
-  topologies - turbo ships EP expert-residency, the inkling precedent** (agent qwen35moe-chunkpipe).
-  The 50 ms/block wire tax was TP-on-x4 - a topology we must never ship that way. The first amendment
-  read "turbo runs layer mode"; inkling's own shipped turbo profile (expert_split_hop + kv_split + spec,
-  no allreduce) shows the better shape, and it fits: EP splits the 22.5 GB experts 64/64 and replicates
-  only ~2.2 GB/card dense - comfortable at 262k where layer mode missed 238 MiB - and spec/MTP already
-  ships on EP. Gap 1 (fp8 experts in ep/layer decode + chunk + shared arms, guard OUT) landed in code;
-  gating on turbo next: boot ep with the unsloth arm (QWEN35MOE_DEVICES=1,0 - GPU1 is the CPU-direct
-  x16 card; headless now, no desktop tax), greedy vs the tp-megatron arm, then ep-vs-tp-vs-llama rows.
-  All landed pipeline work stays (ring fixes f9b1eb8/6d8ff59, trunk split, role-slots - correct and
-  reusable); 2b-4 deferred-consume is unfunded (~1% on the only TP-allowed class). Campaign table must
-  be re-baselined on turbo EP when it runs.
+- `qwen35moe` **TURBO PROFILE RULING (D-20261208-01, EP experiment measured and rejected): no TP on
+  non-bifurcated topologies - turbo runs LAYER MODE** (agent qwen35moe-chunkpipe). The 50 ms/block
+  wire tax was TP-on-x4 - a topology we must never ship that way. Tonight's rows (turbo, unsloth
+  arm): EP pp 2377 / tg 98.5 @2k vs TP 3126 / 159 - EP loses because the step reads the FULL dense
+  on the primary per token; the inkling EP precedent does not transfer to this much dense. Layer
+  mode now BOOTS the unsloth export (guard was an engine coverage gap - fp8 arms landed
+  728c5aa/7c9480d, bitwise-gated vs the tp-megatron arm) and misses the 262k fit by 238 MiB
+  (579 MiB free after init). The turbo work is exactly two items: the FIT (workspace trim / KV
+  ladder / 196608) and SPEC ON LAYER (Phase 4 step 5) - without spec, layer tg is hop-bound like
+  llama's (~135 @25k) and there is no product. Primary pinned QWEN35MOE_DEVICES=1,0 (GPU1=x16 CPU
+  direct, GPU0=chipset x4, headless, auto rule a no-op). All landed pipeline work stays (ring
+  fixes f9b1eb8/6d8ff59, trunk split, role-slots); 2b-4 deferred-consume unfunded (~1% on the only
+  TP-allowed class). Campaign table re-baselines in layer mode when it runs.
 - `qwen4` **slice 5 anchor live; bug #1 (router) fixed; engine still red** (agent qwen4-slice5-engine,
   2026-12-07). Anchor engine: llama.cpp is OUT (no safetensors loader; the GGUF repos are LFS pointers
   or lossy UD-Q4_K_XL requants) - BASALT converts the RadixArk checkpoint bit-exactly for the experts
@@ -498,7 +499,20 @@ get here".
   scale on the finished dot); the chunk selection at :5652 hardcodes `tp_ ? experts_fp8 : false`
   while the Fp8Mma grouped tile already takes full planes; guard comes out when both land. Then
   spec-on-layer (Phase 4 step 5), then the 238 MiB fit decision.
+- 2026-12-08: `qwen35moe` **EP amendment REJECTED by measurement - ruling restored to layer mode;
+  the unsloth arm now BOOTS in layer mode for the first time** (agent qwen35moe-chunkpipe). 105k
+  batch-prefill rows (turbo, lock-held, BENCH_MTP=0): EP pp 2377 / TP pp 3126 tok/s; 2k decode EP
+  98.5 / TP 159.2. EP loses both: the ep step reads the FULL dense (~4.5 GB) on the primary per
+  token while the hop overlaps only the secondary's experts - inkling's EP precedent does not
+  transfer to a model with this much dense. Layer mode boots the unsloth export (guard + head test
+  fixed - the 2k bitwise gates carry it: ids identical ep-vs-tp-megatron, first cache block
+  identical every layer/band) and OOMs only at 262k: 579 MiB free on the primary after init, the
+  238 MiB fit gap is real and is the turbo work (workspace trim / KV ladder / 196608). Then spec
+  on layer mode (Phase 4 step 5) - without it layer tg is hop-bound like llama's. Decision file
+  carries the full arc so nobody re-runs the EP experiment.
 - 2026-12-08: `qwen35moe` **gap 1 landed in code + the inkling lesson redirects the turbo target to EP**
+  (SUPERSEDED the same night by the entry above - the EP redirect was measured and rejected; the
+  kernel work stands)
   (agent qwen35moe-chunkpipe): fp8 arms in fused_experts.cu + batch_moe.cu (full planes, the meg split
   kernels' math, FP64 refs), format flag on both decode tables from the plane byte count, chunk selection
   reads it, shared-expert fp8 arms at all three widths, the guard is OUT. Isaak: "look at what inkling

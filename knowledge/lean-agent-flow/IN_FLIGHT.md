@@ -59,14 +59,16 @@ gpu-window: none held; supra gates via short flock runs, never held.
 writing: native/src/arch/qwen35moe/kernels/moe/fused_experts.{h,cu}, kernels/batch/batch_moe.{h,cu},
          model/decoder.cu (guard out, tables carry the format flag, shared-expert fp8 arms x3),
          knowledge/lean-agent-flow/{IN_FLIGHT,PROGRESS}.md + todo/20261208_layer-mode-turbo-gaps.md
-next:    2k gate PASSED on turbo (EP boots the unsloth arm - guard gone, head test fixed; ids identical
-         ep-vs-tp-megatron AND per-token-vs-chunked: 34756 364 1141 8807 3712 11 7431 11; EP 98.5 tg /
-         3252 pp @2k vs TP 159 / 3840 - shallow favors TP, depth decides). Now: 105k ids EP-vs-TP,
-         then serve --spec rows EP-vs-TP-vs-llama at 140k on turbo (QWEN35MOE_DEVICES=1,0 pinned).
-why:     the "gated" framing was wrong (Isaak): engine coverage gap, not a checkpoint thing. inkling's own
-         turbo profile (decoder.cpp expert_split_hop + runtime.cpp kv_split) proves the ludicrous shape on
-         this topology is EP expert-residency + spec, NOT layer mode - and EP's fit on turbo is comfortable
-         where layer mode missed 238 MiB. Released the chunk-pipeline claim; this is its successor step.
+next:    2k gate PASSED + 105k rows in (EP pp 2377 vs TP 3126; EP REJECTED as turbo profile - ruling
+         restored to LAYER MODE, which now boots the unsloth arm but OOMs at 262k, 579 MiB free on
+         the primary). Work now: (1) the layer-mode FIT - trim the 512 MiB workspace / KV ladder
+         before refuse, gate bitwise vs tp-megatron at 105k; (2) SPEC ON LAYER (Phase 4 step 5);
+         (3) re-baseline the campaign table in layer mode. QWEN35MOE_DEVICES=1,0 pinned throughout.
+why:     the "gated" framing was wrong (Isaak): engine coverage gap, not a checkpoint thing - the
+         unsloth bytes run PP in llama.cpp on this box. The inkling EP precedent was then measured
+         for qwen35moe and REJECTED (full dense on the primary per token); the ruling's layer-mode
+         prescription stands, unblocked by the fp8 arms. Released the chunk-pipeline claim; this is
+         its successor step.
 gpu-window: none held; honor /tmp/turbo-gpu.lock; turbo runs are ssh turbo.local only (this box is NOT
          turbo - single 4070 SUPER, owner's work on it).
 aware:   qwen4-mtp + qwen4-slice5-engine active on qwen4; nemotron_h active; inkling-sealkv active;
