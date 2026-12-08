@@ -90,7 +90,7 @@ add_library(qwen4_decoder OBJECT model/decoder.cu)
 oblinfer_cuda_target(qwen4_decoder)
 target_include_directories(qwen4_decoder PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(qwen4_decoder PUBLIC qwen4_qsa qwen4_gr qwen4_ple qwen4_ple_store qwen4_uploader
-                      qwen4_moe qwen4_head qwen35moe_attn qwen35moe_moe oblinfer_kernels_gdn
+                      qwen4_moe qwen4_batch qwen35moe_attn qwen35moe_moe oblinfer_kernels_gdn
                       oblinfer_kernels_dense_ops oblinfer_kernels_quant oblinfer_core
                       PRIVATE qwen4_data CUDA::cudart)
 
@@ -102,6 +102,15 @@ add_library(qwen4_head OBJECT kernels/head/lmhead_jmeans.cu kernels/head/lmhead_
 oblinfer_cuda_target(qwen4_head)
 target_include_directories(qwen4_head PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(qwen4_head PRIVATE qwen4_data CUDA::cudart)
+
+# PR-5c-ii step_batch increment 2: the verify-width (n-row) batched GEMV kernels - fp8 / nvfp4 / bf16, one
+# weight read serves all n positions of a speculative verify block. Pack copy of qwen38's batch_gemv (the same
+# NVFP4 dialect and lane->column assignment), namespaced to qwen4. OBJECT library; qwen4_decoder links it for
+# the batched forward, whose correctness the QWEN4_STEPBATCH gate proves (batched forward == serial greedy).
+add_library(qwen4_batch OBJECT kernels/batch/batch_gemv.cu)
+oblinfer_cuda_target(qwen4_batch)
+target_include_directories(qwen4_batch PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(qwen4_batch PRIVATE qwen4_data CUDA::cudart)
 
 # Slice 5 PR-5d (T-20261205-01): the MTP drafter. The layer body is the trunk's full_layer + moe with the mtp
 # name prefix and a single-slot cache; the packed BF16 routed experts reuse qwen35moe's bf16_moe_apply
