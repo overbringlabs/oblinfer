@@ -103,11 +103,14 @@ enum class PlacementMode : std::uint8_t {
 
 // Which span owns the layer a tensor belongs to under the layer split. Model-level tensors have fixed homes: the
 // embedding and the vision tower on the first span, the head and the MTP block on the last, which is the end the
-// pipeline hands off to.
-[[nodiscard]] inline int layer_parallel_owner(bool embedding_or_vision, bool head_or_mtp, int layer) noexcept {
+// pipeline hands off to. Trunk layers split at `split`: [0, split) on span 0, [split, LAYERS) on span 1. The
+// point is byte-balanced, not a fixed half (plan_placement): with the unsloth export's fp8 layers at the tail,
+// the fixed half handed span 1 2.2 GiB more than span 0 and the 262k cache did not fit the tight card.
+[[nodiscard]] inline int layer_parallel_owner(bool embedding_or_vision, bool head_or_mtp, int layer,
+                                              int split = LAYERS / 2) noexcept {
   if (embedding_or_vision) return 0;
   if (head_or_mtp) return 1;
-  return layer >= LAYERS / 2 ? 1 : 0;
+  return layer >= split ? 1 : 0;
 }
 
 // Do the routed experts' planes hold whole output rows (a gather) or a column slice (a sum)? True under the
@@ -163,6 +166,9 @@ struct PlacementPlan {
   std::uint64_t total_bytes_span[2] = {0, 0};
   std::uint64_t model_bytes_span[2] = {0, 0};
   PlacementMode mode = PlacementMode::ExpertParallel;
+  // LayerParallel: the byte-balanced contiguous split point - layers [0, layer_split) on span 0, the rest on
+  // span 1 (layer_parallel_owner). Every other mode keeps LAYERS / 2, which nothing reads.
+  int layer_split = LAYERS / 2;
   Dialect dialect = Dialect::Unknown;
 };
 

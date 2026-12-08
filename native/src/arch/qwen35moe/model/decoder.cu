@@ -2051,7 +2051,11 @@ bool Decoder::init(const TextArena& arena, int max_pos, std::string* error) {
     // placement problem from an executor one.
     layer_split_ = arena.mode == PlacementMode::LayerParallel && std::getenv("QWEN35MOE_LAYER_NOEXEC") == nullptr;
     if (layer_split_) {
-      for (int l = 0; l < LAYERS + MTP_LAYERS; ++l) layer_span_[l] = l < LAYERS / 2 ? 0 : 1;
+      // The byte-balanced contiguous point from the plan, not a fixed half: the unsloth export's fp8 tail
+      // layers would otherwise land 2.2 GiB heavier on span 1 and the 262k cache would not fit the tight
+      // card (the split point is what the placement's owner rule used, so the two cannot disagree).
+      const int split = arena.plan.layer_split;
+      for (int l = 0; l < LAYERS + MTP_LAYERS; ++l) layer_span_[l] = l < split ? 0 : 1;
     }
     max_pos_ = max_pos;
     dev0_ = arena.spans.empty() ? 0 : arena.spans[0].cuda_device;
