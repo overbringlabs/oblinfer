@@ -10,6 +10,8 @@ bullets move into the journal; the head answers "where are we", not "how did we
 get here".
 
 ## In flight
+- `qwen4` **PDL port wave (D-20261208-02, P-20261208-01): increment 1 LANDED (gr+qsa chains, gates green
+  OFF+ON on supra); steps 2-8 queued behind qwen4-mtp / qwen35moe-chunkpipe releases, all owners acked.**
 - `nemotron_h` **depth plan written and awaiting the bar + funding** (2026-12-07, R-20261207-03 +
   P-20261207-04, T-20261207-06/07). Re-ranked the lever map against depth instead of 1024 ctx:
   decode costs a measured **1.91 us per context position** (93.2 / 82.5 / 56.0 / 38.9 tok/s at
@@ -341,6 +343,19 @@ get here".
 
 ## Last completed
 
+- 2026-12-08: `qwen4` **PDL port funded + increment 1 lands (D-20261208-02, P-20261208-01):** qwen4's gr
+  and qsa chains get inkling's discipline - trigger first, weights in flight BEFORE a fenced
+  `griddepcontrol.wait`, predecessor-written data only after it via non-nc loads; PSS launchers live
+  inside the existing wrappers so decoder call sites do not move; default OFF behind `QWEN4_PDL`
+  (unset = plain launches, byte-identical pre-PDL call graph). Gates on supra sm_120a under
+  /tmp/supra-gpu.lock: `kernels_qwen4_{gr,qsa}` green with the flag unset AND =1 (qsa 5.62/5.63 s,
+  gr 0.61/0.61 s - test-level wall delta is noise BY DESIGN: a standalone chain has no busy predecessor
+  to overlap; the quantification that matters is the step-2 tg ON-vs-OFF ids+tok/s row at qwen4-mtp's
+  fresh baseline - 52e191d3 is stale post-85ea0c1 sigmoid fix, they will ping). Steps 3-8 (ple/router,
+  shared-gemv additive variants, decoder glue, qwen35moe tp+EP dual chain with trigger/wait outside the
+  fp8 format branch, nemotron_h, qwen38) blocked per plan on owner releases; 3817469/856836/3891152 all
+  acked the boundaries same-day. det2-P3's verdict (programmatic-edge class NOT the nondeterminism
+  mechanism) is the safety clearance this port cites.
 - 2026-12-08: **T0a partial: llama holds 146.9 tok/s (spec0) / 212.5 (spec1) at 258048; the oblinfer rows
   cannot run yet.** `plans/20261207_nemotron_h-depth-bars.md` (new). llama spec0: 6138.58 prefill tok/s,
   42.03 s TTFT, 21.46 GB peak; spec1: 5040.37, 51.19 s, 25.99 GB, acceptance 0.958. So the plan's "~48, 2x

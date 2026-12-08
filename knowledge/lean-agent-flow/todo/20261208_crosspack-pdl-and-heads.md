@@ -1,13 +1,16 @@
 ---
 id: T-20261208-02
 date: 2026-12-08
-status: open
+status: in-progress
 areas: [qwen35moe, inkling, qwen4, nemotron_h, serving, gpu]
 question: Port the two proven-in-tree levers the per-pack maps never unionized - PDL chaining (inkling ->
   qwen35moe/qwen38/qwen4/nemotron_h) and the jmeans-MXFP6 exact-argmax head (qwen4 -> qwen35moe, inkling)?
 ---
 
 # Cross-pack PDL + jmeans head (R-20261208-01 §2)
+
+**Update 2026-12-08: half A funded** (D-20261208-02, plan `plans/20261208_pdl-port.md`). Half B
+(jmeans head to qwen35moe/inkling) still awaits its fund call.
 
 ## A. PDL chain — the highest-confidence gap
 

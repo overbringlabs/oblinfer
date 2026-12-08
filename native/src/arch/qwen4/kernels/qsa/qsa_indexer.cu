@@ -1,6 +1,12 @@
 // QSA decode kernels: indexer query norm+rope, per-block scores, radix block selection, block-sparse
 // gated attend. Chain and semantics: qsa.h. FP64 host oracles: qsa_ref.cpp.
+//
+// PDL (kernels/common/pdl.cuh): the four launches are one serial chain, so every kernel triggers its
+// dependent, waits before touching predecessor-written data (q_idx/scores/sel/caches), and prefetches
+// only the invariant indexer weights. QWEN4_PDL unset = plain launches, device helpers no-op.
 #include "arch/qwen4/kernels/qsa/qsa.h"
+
+#include "arch/qwen4/kernels/common/pdl.cuh"
 
 #include <cstddef>
 #include <cstdint>
@@ -29,12 +35,15 @@ __device__ __forceinline__ float bf16f(__nv_bfloat16 v) { return __bfloat162floa
 
 // Indexer query: per-head RMSNorm over 128 (weight bf16), then partial rotary on the leading 64 dims at
 // pos. One block per head, 128 threads = 4 warps; the reduction is the repo's warp-sum + stage recipe.
-__global__ __launch_bounds__(IDX_DIM) void qsa_q_norm_rope_kernel(QsaQNormRopeArgs args) {
+__global__ __launch_bounds__(IDX_DIM) void qsa_q_norm_rope_kernel(QsaQNormRopeArgs args, uint32_t zero) {
+  pdl::trigger();
   __shared__ float warp_sums[IDX_DIM / 32];
   __shared__ float inv;
   const int h = blockIdx.x, d = threadIdx.x;
   float* x = args.q + h * IDX_DIM;
-  const float v = x[d];
+  const float wq = __bfloat162float(args.q_weight[d]);  // invariant weight: in flight before the wait
+  pdl::wait_fenced(zero);
+  const float v = pdl::coherent_load(x + d);  // q row: written by the q_proj gemv earlier in the stream
   float sum = v * v;
   for (int off = 16; off > 0; off >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, off);
   if ((d & 31) == 0) warp_sums[d >> 5] = sum;
@@ -45,7 +54,7 @@ __global__ __launch_bounds__(IDX_DIM) void qsa_q_norm_rope_kernel(QsaQNormRopeAr
     inv = rsqrtf(total / float(IDX_DIM) + EPS);
   }
   __syncthreads();
-  x[d] = round_bf16(v * inv * (1.0f + bf16f(args.q_weight[d])));
+  x[d] = round_bf16(v * inv * (1.0f + wq));
   __syncthreads();
   if (d < IDX_ROT / 2) {
     const float x0 = x[d], x1 = x[d + IDX_ROT / 2];
@@ -60,13 +69,19 @@ __global__ __launch_bounds__(IDX_DIM) void qsa_q_norm_rope_kernel(QsaQNormRopeAr
 // model's .float().mean().to(bf16)), k_layernorm, rotary at the block's FIRST member position, then the
 // four indexer-head dots in fp32, relu per head, summed over heads, divided by sqrt(128). The lane owns
 // four of the 128 dims; the pool/norm reductions are warp butterflies.
-__global__ __launch_bounds__(256) void qsa_score_kernel(QsaScoreArgs args) {
+__global__ __launch_bounds__(256) void qsa_score_kernel(QsaScoreArgs args, uint32_t zero) {
   const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
   const int b = blockIdx.x * 8 + warp;
   const int n_complete = args.n_kv / IDX_R;
+  pdl::trigger();
   if (b >= n_complete) return;
   const int d0 = lane * 4;
   const int pos_blk = b * IDX_R;
+
+  float kw[4];
+#pragma unroll
+  for (int j = 0; j < 4; ++j) kw[j] = bf16f(args.k_weight[d0 + j]);  // invariant: before the wait
+  pdl::wait_fenced(zero);
 
   float p[4];
 #pragma unroll
@@ -74,7 +89,7 @@ __global__ __launch_bounds__(256) void qsa_score_kernel(QsaScoreArgs args) {
     float s = 0.0f;
 #pragma unroll
     for (int c = 0; c < IDX_R; ++c)
-      s += bf16f(args.raw_keys[(std::size_t(IDX_R * b + c)) * IDX_DIM + d0 + j]);
+      s += bf16f(pdl::coherent_load(&args.raw_keys[(std::size_t(IDX_R * b + c)) * IDX_DIM + d0 + j]));
     p[j] = round_bf16(s * 0.25f);
   }
 
@@ -85,7 +100,7 @@ __global__ __launch_bounds__(256) void qsa_score_kernel(QsaScoreArgs args) {
   const float inv = rsqrtf(sumsq / float(IDX_DIM) + EPS);
   float n[4];
 #pragma unroll
-  for (int j = 0; j < 4; ++j) n[j] = round_bf16((p[j] * inv) * (1.0f + bf16f(args.k_weight[d0 + j])));
+  for (int j = 0; j < 4; ++j) n[j] = round_bf16((p[j] * inv) * (1.0f + kw[j]));
 
   // Partial rotary at the block's first member position. The 16 lanes owning dims 0..63 rotate; the
   // partner is eight lanes away (pair i lives at dims i and i + IDX_ROT/2). The shuffle runs on every
@@ -106,10 +121,10 @@ __global__ __launch_bounds__(256) void qsa_score_kernel(QsaScoreArgs args) {
   float acc = 0.0f;
 #pragma unroll
   for (int h = 0; h < IDX_HEADS; ++h) {
-    const float* q = args.q_idx + h * IDX_DIM + d0;
+    const float* q = args.q_idx + h * IDX_DIM + d0;  // written by norm_rope: after the wait
     float d = 0.0f;
 #pragma unroll
-    for (int j = 0; j < 4; ++j) d += n[j] * q[j];
+    for (int j = 0; j < 4; ++j) d += n[j] * pdl::coherent_load(q + j);
     d = warp_sum(d);
     acc += d > 0.0f ? d : 0.0f;
   }
@@ -126,19 +141,21 @@ __device__ __forceinline__ uint32_t order_key(float s) {
   return (bits & 0x80000000u) ? ~bits : (bits | 0x80000000u);
 }
 
-__global__ __launch_bounds__(256) void qsa_select_kernel(QsaSelectArgs args) {
+__global__ __launch_bounds__(256) void qsa_select_kernel(QsaSelectArgs args, uint32_t zero) {
   __shared__ int hist[256];
   __shared__ int s_a[256], s_b[256], s_c[256];
   __shared__ int s_digit, s_above, s_total;
   const int t = threadIdx.x;
   const int n = args.n_complete;
+  pdl::trigger();
+  pdl::wait_fenced(zero);
   if (n <= IDX_TOPK_BLOCKS) {  // everything fits the budget: identity selection
     for (int j = t; j < n; j += 256) args.sel_blocks[j] = j;
     if (t == 0) *args.n_sel = n;
     return;
   }
   const int width = IDX_TOPK_BLOCKS;
-  const float* sc = args.scores;
+  const float* sc = args.scores;  // written by the score kernel: after the wait
   const int per = (n + 255) / 256;
   const int b0 = t * per, b1 = min(b0 + per, n);
 
@@ -148,7 +165,7 @@ __global__ __launch_bounds__(256) void qsa_select_kernel(QsaSelectArgs args) {
     __syncthreads();
     const uint32_t hi_mask = shift == 24 ? 0u : (0xffffffffu << (shift + 8));
     for (int b = b0; b < b1; ++b) {
-      const uint32_t k = order_key(sc[b]);
+      const uint32_t k = order_key(pdl::coherent_load(sc + b));
       if ((k & hi_mask) == (uint32_t(prefix) & hi_mask)) atomicAdd(&hist[(k >> shift) & 255], 1);
     }
     __syncthreads();
@@ -171,7 +188,7 @@ __global__ __launch_bounds__(256) void qsa_select_kernel(QsaSelectArgs args) {
 
   int gt = 0, eq = 0;
   for (int b = b0; b < b1; ++b) {
-    const uint32_t k = order_key(sc[b]);
+    const uint32_t k = order_key(pdl::coherent_load(sc + b));
     if (k > thr) ++gt;
     else if (k == thr) ++eq;
   }
@@ -208,7 +225,7 @@ __global__ __launch_bounds__(256) void qsa_select_kernel(QsaSelectArgs args) {
   int64_t wpos = s_a[t];
   int eq_left = my_eq;
   for (int b = b0; b < b1; ++b) {
-    const uint32_t k = order_key(sc[b]);
+    const uint32_t k = order_key(pdl::coherent_load(sc + b));
     if (k > thr) args.sel_blocks[wpos++] = b;
     else if (k == thr && eq_left > 0) {
       args.sel_blocks[wpos++] = b;
@@ -221,14 +238,16 @@ __global__ __launch_bounds__(256) void qsa_select_kernel(QsaSelectArgs args) {
 // incomplete tail, GQA scores in fp32, softmax, probabilities rounded to bf16 like the model's
 // .to(query.dtype), P@V accumulated in fp32 and rounded to bf16, then the sigmoid output gate. One
 // block per q head, 256 threads; the cell list and scores live in static smem (16.4 KB).
-__global__ __launch_bounds__(256) void qsa_attend_kernel(QsaAttendArgs args) {
+__global__ __launch_bounds__(256) void qsa_attend_kernel(QsaAttendArgs args, uint32_t zero) {
   __shared__ int s_cells[kMaxCells];
   __shared__ float s_scores[kMaxCells];
   __shared__ float s_warp[8];
+  pdl::trigger();
+  pdl::wait_fenced(zero);
   const int t = threadIdx.x;
   const int h = blockIdx.x;
   const int kv = h / (HEADS / KV_HEADS);
-  const int n_sel = *args.n_sel;
+  const int n_sel = pdl::coherent_load(args.n_sel);  // select kernel output: after the wait
   const int n_tail = args.n_kv - args.tail_start;
   const int n_cells = n_sel * IDX_R + n_tail;
   const int n_sel_cells = n_sel * IDX_R;
@@ -236,7 +255,7 @@ __global__ __launch_bounds__(256) void qsa_attend_kernel(QsaAttendArgs args) {
   // Cell list: selected blocks ascending, then the tail. The oracle builds the same order, so P@V's
   // sequential accumulation sees the same sequence in both chains.
   for (int c = t; c < n_cells; c += 256) {
-    s_cells[c] = c < n_sel_cells ? args.sel_blocks[c >> 2] * IDX_R + (c & 3)
+    s_cells[c] = c < n_sel_cells ? pdl::coherent_load(args.sel_blocks + (c >> 2)) * IDX_R + (c & 3)
                                  : args.tail_start + (c - n_sel_cells);
   }
   __syncthreads();
@@ -244,15 +263,15 @@ __global__ __launch_bounds__(256) void qsa_attend_kernel(QsaAttendArgs args) {
   // Scores: one warp per cell stride; the lane owns eight of the 256 dims.
   const int lane = t & 31, warp = t >> 5;
   float qv[8];
-  const float* qrow = args.q + h * HEAD_DIM + lane * 8;
+  const float* qrow = args.q + h * HEAD_DIM + lane * 8;  // norm_rope output
 #pragma unroll
-  for (int j = 0; j < 8; ++j) qv[j] = qrow[j];
+  for (int j = 0; j < 8; ++j) qv[j] = pdl::coherent_load(qrow + j);
   for (int c = warp; c < n_cells; c += 8) {
     const __nv_bfloat16* krow =
         args.k_cache + (std::size_t(s_cells[c]) * KV_HEADS + kv) * HEAD_DIM + lane * 8;
     float d = 0.0f;
 #pragma unroll
-    for (int j = 0; j < 8; ++j) d += qv[j] * bf16f(krow[j]);
+    for (int j = 0; j < 8; ++j) d += qv[j] * bf16f(pdl::coherent_load(krow + j));
     d = warp_sum(d);
     if (lane == 0) s_scores[c] = d * ATTN_SCALE;
   }
@@ -292,10 +311,10 @@ __global__ __launch_bounds__(256) void qsa_attend_kernel(QsaAttendArgs args) {
   for (int c = 0; c < n_cells; ++c) {
     const __nv_bfloat16* vrow =
         args.v_cache + (std::size_t(s_cells[c]) * KV_HEADS + kv) * HEAD_DIM + t;
-    acc += s_scores[c] * bf16f(*vrow);
+    acc += s_scores[c] * bf16f(pdl::coherent_load(vrow));
   }
   acc = round_bf16(acc);
-  const float g = args.gate[h * HEAD_DIM + t];
+  const float g = pdl::coherent_load(args.gate + h * HEAD_DIM + t);
   const float sig = round_bf16(1.0f / (1.0f + __expf(-g)));
   args.out[h * HEAD_DIM + t] = round_bf16(acc * sig);
 }
@@ -304,8 +323,8 @@ __global__ __launch_bounds__(256) void qsa_attend_kernel(QsaAttendArgs args) {
 
 cudaError_t qsa_q_norm_rope(QsaQNormRopeArgs args, cudaStream_t stream) {
   if (!args.q || !args.q_weight) return cudaErrorInvalidValue;
-  qsa_q_norm_rope_kernel<<<IDX_HEADS, IDX_DIM, 0, stream>>>(args);
-  return cudaGetLastError();
+  return pdl::launch(qsa_q_norm_rope_kernel, dim3(IDX_HEADS), dim3(IDX_DIM), pdl::enabled(), stream,
+                     args, 0u);
 }
 
 cudaError_t qsa_score(QsaScoreArgs args, cudaStream_t stream) {
@@ -313,24 +332,22 @@ cudaError_t qsa_score(QsaScoreArgs args, cudaStream_t stream) {
     return cudaErrorInvalidValue;
   const int n_complete = args.n_kv / IDX_R;
   if (n_complete <= 0) return cudaSuccess;  // no complete block: nothing to score
-  qsa_score_kernel<<<(n_complete + 7) / 8, 256, 0, stream>>>(args);
-  return cudaGetLastError();
+  return pdl::launch(qsa_score_kernel, dim3((n_complete + 7) / 8), dim3(256), pdl::enabled(), stream,
+                     args, 0u);
 }
 
 cudaError_t qsa_select(QsaSelectArgs args, cudaStream_t stream) {
   if (!args.sel_blocks || !args.n_sel || (args.n_complete > 0 && !args.scores))
     return cudaErrorInvalidValue;
   // The kernel's identity path covers n_complete <= IDX_TOPK_BLOCKS, including 0.
-  qsa_select_kernel<<<1, 256, 0, stream>>>(args);
-  return cudaGetLastError();
+  return pdl::launch(qsa_select_kernel, dim3(1), dim3(256), pdl::enabled(), stream, args, 0u);
 }
 
 cudaError_t qsa_attend(QsaAttendArgs args, cudaStream_t stream) {
   if (!args.q || !args.gate || !args.k_cache || !args.v_cache || !args.sel_blocks || !args.n_sel ||
       !args.out || args.n_kv < 1)
     return cudaErrorInvalidValue;
-  qsa_attend_kernel<<<HEADS, 256, 0, stream>>>(args);
-  return cudaGetLastError();
+  return pdl::launch(qsa_attend_kernel, dim3(HEADS), dim3(256), pdl::enabled(), stream, args, 0u);
 }
 
 }  // namespace oblinfer::arch::qwen4::kernels
