@@ -6,6 +6,20 @@ A claim older than ~15 minutes with no matching fresh write is stale — delete 
 This file is a whiteboard, not a ledger.
 
 ```
+## agent: qwen4fast-study   since: 2026-12-08T~now (PDL port wave, funded by Isaak; increment 1 = qwen4 gr+qsa)
+writing: native/src/arch/qwen4/kernels/{gr/gr.cu,qsa/qsa_indexer.cu} + NEW kernels/common/pdl.cuh (qwen4-local
+         copy, Attribution: inkling common/pdl.cuh <- fngine Apache-2.0), native/tests/kernels/{test_qwen4_gr.cpp,
+         test_qwen4_qsa.cpp} ONLY if gates need env additions, ledger files (IN_FLIGHT,PROGRESS,TODO,DECISIONS.md,
+         decisions/20261208_pdl-port-funded.md, plans/20261208_pdl-port.md).
+NOT touched: decoder.{h,cu}, kernels/dense/, kernels/quant/, gdn/ (qwen4-mtp live), qwen35moe/**, qwen38/**,
+         inkling/**, nemotron_h/**. Default OFF = plain launches (QWEN4_PDL unset) - byte-identical call graphs.
+next:    increment 1 gates: kernels_qwen4_{gr,qsa} device-green on supra (per-run flock), then tg ON-vs-OFF ids
+         row (needs qwen4-mtp's current HEAD baseline - asking). Then increments: ple+router chain; decoder
+         call-site adoption AFTER qwen4-mtp releases; then qwen35moe/nemotron_h/qwen38 per plan ordering.
+coord:   messages sent to 3817469 (qwen4 territory + tg baseline), 856836 (qwen35moe queue), 3891152 (NEMO queue).
+```
+
+```
 ## agent: qwen4-mtp   since: 2026-12-08T~now (PR-5e FP8 dense - increment 5b: lm_head/packing)
 writing: native/src/kernels/quant/gemv.{h,cu} (MXFP8 tool), native/src/arch/qwen4/model/decoder.{h,cu}
          (build_mxfp8_planes, dense_gemv MXFP8 dispatch), native/tests/kernels/test_quant_gemv.cpp,
@@ -25,19 +39,18 @@ aware:   94e527c decode-graph + 28f7e47 batched GEMV committed. I am the active 
 ```
 
 ```
-## agent: inkling-sealkv   since: 2026-12-08T~now (P-20261207-05 S3c)
-writing: (S3c) native/src/arch/inkling/kernels/attn/attn.cu (seal READ arm - design settled in
-         plans/20261207_inkling-sealkv.md S3c DESIGN note) + the k_full shrink sites;
-         S3d (CLI + park/restore) after. Re-check this board before starting.
-landed:  S1+S2 verified on supra. S3a 64f3b7c8 (regions+flag). S3b-b0 7b9fdc6158 (counter
-         trigger + boundary truth, L-20261208-02). S3b-b1 55093c070a (decode mirror + step
-         launch, both devices). S3b-b2 (this commit): prefill mirror + scratch-source bulk
-         pack (rotate_src; slot_base = pos0-kSink - the kSink-relative row coordinate bit me
-         once, comment guards it), rows.cu bf16 scratch out, ctr handoff; supra gates:
-         kernels_seal PASS incl. mirror/rotate_src bit-identity; attn/runtime/state re-run.
-next:    S3c read arm (frame math + LutMode1, per the DESIGN note).
-aware:   qwen35moe batch_moe.cu RED locally (double*/const float* at :569) - foreign in-flight
-         (chunkpipe claim), untouched, recorded per the attribution rule.
+## agent: inkling-sealkv   since: 2026-12-08T~now (P-20261207-05 S3c-1)
+writing: (S3c-1, this step) kernels/seal/{seal.h,seal_rotate.cuh,seal_decode.cuh,seal_kernels.h,.cu},
+         kernels/attn/attn.cu (mirror store simplification ONLY), model/decoder.cpp (step args);
+         (S3c-2 next) attn.cu read arm + k_full shrink. Board re-checked 02:5x: inkling files mine,
+         fresh HEAD commits are qwen35moe/qwen4/qwen38 - disjoint.
+ruling:  S3c-1 RAW-RING: ring stores plain BF16 (not pre-rotated); rotation moves inside the
+         codec (rotate_src, already byte-identity-gated). All three regions then read as true-
+         frame bf16 rows -> the read arm is a row RESOLVER in the existing bf16 path; no frame
+         split, no mu bookkeeping in softmax. Codes format unchanged; sink already raw.
+landed:  S3a 64f3b7c8, S3b-b0 7b9fdc6158, b1 55093c070a, b2 baaeab03c9 - all gated on supra.
+next:    S3c-1 gates green -> commit; S3c-2 = M=1 resolver in load_kv + decode helper (design in
+         the plan's S3c DESIGN note, rewritten for raw-ring).
 gpu-window: none held; supra gates via short flock runs, never held.
 ```
 
@@ -61,67 +74,43 @@ aware:   qwen4-mtp + qwen4-slice5-engine active on qwen4; nemotron_h active; ink
 ```
 
 ```
-## agent: qwen4-mtp   since: 2026-12-08T~now (PR-5c-ii step_batch - batched verify forward + gate)
-writing: native/src/arch/qwen4/model/decoder.{h,cu} (step_batch multi-row forward), native/tests/model/test_qwen4_decoder.cpp
-         (QWEN4_STEPBATCH gate: batched N == N serial greedy), knowledge/lean-agent-flow/{IN_FLIGHT,PROGRESS}.md
-         + plans/20261207_qwen4-slice5-engine.md
-next:    build step_batch (N tokens through the trunk in one forward) + the batched==serial-greedy gate - the
-         keystone for speculative decoding (the multi-hundreds lever). Dense GEMVs batch via the existing
-         gemv_bf16_batch (28f7e47); causal QSA attention + GDN recurrent + GR stack loop per position (correct
-         by construction). First increment: multi-row forward + gate; then batch the GEMVs for the win.
+## agent: qwen4-mtp   since: 2026-12-08T~now (batched verify / step_batch - PR-5c-ii CLOSED, this is the PR-5d lever)
+landed:  increment 1 committed `2a4a14a` (step_batch: looped causal body + batched lm_head_ids B<=8 + the
+         QWEN4_STEPBATCH gate) + the GDN gate_sigmoid fix `85ea0c1` (the conv.h field was never committed so
+         HEAD's qwen4 pack did not build). enqueue_body split into enqueue_body_layers + head (behavior-preserving).
+next:    GATE GREEN on supra (QWEN4_STEPBATCH=8, jmeans ON): batched ids == serial greedy bit-for-bit n=1..8 +
+         deterministic. Increment 2 next: batch the per-layer GEMVs (bf16/fp8/nvfp4_gemv_batch) over multi-row
+         activations - the actual amortization win (61.7% dense-GEMV cost falls ~N-fold). The parked batch/ copy
+         (qwen38 batch_gemv) is the candidate machinery; may link qwen35moe_batch instead.
+writing: native/src/arch/qwen4/model/decoder.{h,cu}, native/tests/model/test_qwen4_decoder.cpp,
+         native/src/kernels/gdn/conv.{cu,h} (mine, committed), + parked untracked native/src/arch/qwen4/kernels/batch/
 why:     qwen4 ~60-72 tok/s non-spec; llama.cpp 131-206 on the same supra WITH speculative decoding (inkling
          SpecLoop: drafter + batched verify + accept). step_batch is the batched-verify foundation.
-coord:   lm_head sites :573/:590/:1324 are PR-5f's (agent 3859771) - do NOT touch. dense_ops/quant are mine.
-gpu-window: turbo + supra per-run; honor /tmp/{turbo,supra}-gpu.lock; never touch foreign llama-swap seats.
-aware:   supra warm tg 71.67 > turbo 59.5 (I was wrong earlier - cold page cache). No spec decoding wired yet.
+coord:   PR-5f lm_head DONE (agent 3859771, 6bc9b38); decoder.{h,cu} mine. mtp.cu drafter fix -> agent 4043137
+         (blocked on my gate result). batch/ copy (qwen38 batch_gemv) parked untracked for increment 2.
+gpu-window: supra build-sb (compile, no lock); the gate run needs /tmp/supra-gpu.lock. Never touch foreign seats.
+aware:   PR-5c-ii graph capture is only ~5% (GPU-bound) - CLOSED as a finding. Batched verify is the real lever.
 ```
 
 ```
-## agent: nemotron-depth   since: 2026-12-07T~now (updated 2026-12-08: B0 correction + T0a expiry)
-landed:  B1 split-K decode `a9455ff` (32768 14.0->67.6, 8192 39.2->88.0, 1024 82.2->96.3 tok/s).
-         G0 `d5f14fa`: chunked==step delta is amplification (seed 1.6e-6, x10/attention layer).
-         B0 `7009a1f`: 32 KB staged round 10.9 us supra / 20.7 turbo. Report
-         tools/nemotron_h/reports/20261207_fabric_probe.md.
-         B0 correction (5dad2a7): baseline is the shipping span split (1.17 ms supra /
-         2.78 ms turbo); EP = 1.06 ms (943 tok/s) / 2.09 ms (478) -> EP +10%/+26%,
-         so B7 stays open; B7 first step is a zero-copy ring round (per-round threshold
-         15.6 us supra / 50 us turbo; staged arm 10.9/20.7 us clears it; in-tree serialized
-         hop 27.1 us does not). TP stays prefill-only.
-running: none (T0a expired; llama light 258048 spec0 (42.53 s) + spec1 (51.65 s) rc=0 in
-         /tmp/t0a.log; oblinfer light 258048 spec0/spec1 produced no output).
-T0b:    turbo setup incomplete: HF data copied to /TANK/nh-data (22.76 GB), GGUF entries
-         broken symlinks (rsync -a did not follow), llama bin missing libnccl.so.2; ob-nh
-         tree built (oblinfer + oblinfer-bench 100%).
-next:    rerun the two oblinfer light 258048 rows individually (per-run lock, /tmp/gpu-run.sh
-         pattern); then write plans/20261207_nemotron_h-depth-bars.md from the eight rows;
-         then B2 tiled prefill attention.
-writing: plans/20261207_nemotron_h-depth-bars.md (next), this block.
-released: native/tests/*, native/src/arch/nemotron_h/model/decoder.cu, native/src/arch/nemotron_h/kernels/attn/*
-gpu-window: none held (lock free; other agents hold it now and then).
-```
-## agent: qwen38-ctx-step01   since: 2026-12-05T19:0xZ (resumed after interruption)
-writing: native/src/arch/qwen38/model/{placement.cpp,decoder.cu|.h,chunk.cu,mtp.cu,uploader.cpp,decode_graph.cu|.h}
-         native/src/arch/qwen38/kernels/batch/batch_gemv.cu|.h
-         native/tests/model/{test_qwen38_placement.cpp,test_qwen38_load.cpp}
-         knowledge/lean-agent-flow/{IN_FLIGHT,PROGRESS,TODO}.md + todo/20261204_qwen38-ctx-262k-plan.md
-         supra:/home/tisaak/work/ob-ctx (synced from the local checkout; build-q38 = ARCH_PACK=qwen38, tests ON)
-why:     Isaak: "go ahead with step 0 and step 1" of T-20261204-10. Step 0 (loud kv_f16 v2->v1 fallback +
-         startup config line) was already in the tree and is kept. Step 1 = vocab-parallel embed_tokens:
-         placement.cpp axis_of(EmbedTokens) -> Output, the lookup zero-fills ids outside the span's half
-         (embedding_rows_vocab / embedding_row_vocab[_dev] + fp8 twins), and ONE exchange round restores
-         the whole row. Values are bitwise-identical (fp32 x + 0.0f == x), so the ids gates must pass
-         UNCHANGED - any flip is a defect, not a re-roll. MTP fill/enter paths pair the same round.
-gates:   model_qwen38_placement (host, PASS: 9.804 GB/span, was 10.4) -> model_qwen38_load (ids anchor
-         2739 1822 363 313 198 262 737 307 514 198 262 8611 53029 2031 77 8, per-span bytes -621 MiB) ->
-         spec_depth 2k/mid/ses streamhashes e91d700c090ad803 / d8353bf9b4341940 / 4504c839c6d008c2
-         UNCHANGED -> serve boot at --max-ctx 262144 with a real request.
-gpu-window: NOT HELD. /tmp/q38ctx/gate.sh waits for real free VRAM (the container's nvidia-smi view is
-         wrong: 15.7 GB "free" while cudaMemGetInfo says 2.4 GB - foreign seats) then runs each arm
-         through a per-run flock on /tmp/q38ctx/supra.lock. Logs /tmp/q38ctx/*.log.
-aware:   vision-impl's embed-FP8 (QWEN38_EMBED_FP8=1) is preserved: the uploader now converts either
-         axis with ONE whole-table scale, so the flag still boots after the split. kernels/dense
-         untouched (q38-local kernels only). kernels_qwen38_gdn_split stays 40/4 RED pre-existing
-         (T-20261204-07) - not mine, not a gate for this change.
+## agent: nemotron-depth   RELEASED 2026-12-08 (T0a/T0b handoff; no live claim, no held GPU)
+landed:  B1 split-K decode `a9455ff`; G0 `d5f14fa`; B0 `7009a1f` + correction `5dad2a7`.
+         T0a partial `plans/20261207_nemotron_h-depth-bars.md`: llama 258048 supra
+         146.92 spec0 / 212.50 spec1 (acceptance 0.958), prefill 6138.58 / 5040.37.
+blocker: the oblinfer 258048 rows cannot run yet - prefill was still going after 85 min and the
+         driver hit its 90 min ceiling with no report. Shallow prefill is 162.4 tok/s at 1024
+         tokens vs llama 6139, and prefill_attn is the naive per-(row,head) loop (quadratic).
+         **B2/B3 are prerequisites for a depth row, not follow-ups.** Order to resume:
+         B2 tiled prefill attention (`kernels/attn/prefill_attn.cu`, oracle = the naive path in
+         `tests/kernels/test_nemotron_h_attn.cpp`) -> B3 MMA -> then the two oblinfer rows.
+T0b:    turbo tree `/home/tisaak/work/ob-nh` built green (oblinfer + oblinfer-bench, 2026-12-08);
+         HF data at `/TANK/nh-data/hf` (22.76 GB). Two gaps: `/TANK/nh-data/gguf` holds broken
+         symlinks (re-copy with `rsync -aL`, ~19.7 GB) and llama-server needs libnccl.so.2
+         (344 MB, `/lib/x86_64-linux-gnu/` on supra) or a no-NCCL build.
+next:    nobody. Whoever takes this: the plan (P-20261207-04 §8) is the task table; the bars doc
+         says exactly which rows are missing and why.
+released: all native/ paths. Nothing of mine is uncommitted in code.
+gpu-window: none held (supra 2/2 MiB, turbo idle).
 ```
 
 ```

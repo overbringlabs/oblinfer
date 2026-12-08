@@ -341,6 +341,18 @@ get here".
 
 ## Last completed
 
+- 2026-12-08: **T0a partial: llama holds 146.9 tok/s (spec0) / 212.5 (spec1) at 258048; the oblinfer rows
+  cannot run yet.** `plans/20261207_nemotron_h-depth-bars.md` (new). llama spec0: 6138.58 prefill tok/s,
+  42.03 s TTFT, 21.46 GB peak; spec1: 5040.37, 51.19 s, 25.99 GB, acceptance 0.958. So the plan's "~48, 2x
+  = 96" bar was the 524288 row: at this depth 2x llama is **>= 294 tok/s spec0 / >= 425 spec1**. Our split-K
+  row is 67.6 at 32768, so the remaining gap is B3 + B7, not kernel polish - and llama's spec is a +45 %
+  win at depth (23/24 accepted) while ours measured -12 % shallow, so the shallow spec verdict does not
+  transfer. The oblinfer 258048 rows are **blocked, not slow**: prefill was still running at 85 min when
+  the driver hit its 90 min ceiling, no report written; shallow prefill is 162.4 tok/s at 1024 tokens
+  (llama 6139) and `prefill_attn` is the naive per-(row,head) loop, quadratic in context. Ordering
+  consequence: B2/B3 gate the depth bars. T0b is set up on turbo (tree built green, HF data copied,
+  22.76 GB) with two gaps recorded: broken GGUF symlinks and a missing libnccl for llama-server.
+  The nemotron-depth claim is released.
 - 2026-12-08: `inkling` **SealKV S2 lands: the device pack/step kernels are BIT-IDENTICAL to the
   reference on sm_120.** `291538dabf`, gate green on supra (`/tmp/seal-gate.log`, RC=0): 2 blocks x
   4 heads x 2 sides of model-like ring (per-channel offsets, spike channel) - 0 differing bytes in
