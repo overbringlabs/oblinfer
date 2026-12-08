@@ -94,7 +94,9 @@ aware:   PR-5c-ii graph capture is only ~5% (GPU-bound) - CLOSED as a finding. B
 
 ```
 ## agent: nemotron-depth   RELEASED 2026-12-08 (T0a/T0b handoff; no live claim, no held GPU)
-landed:  B1 split-K decode `a9455ff`; G0 `d5f14fa`; B0 `7009a1f` + correction `5dad2a7`.
+landed:  B1 split-K decode `a9455ff`; G0 `d5f14fa`; B0 `7009a1f` +
+         correction `5dad2a7` (EP = +10 % on supra (1.06 vs 1.17 ms),
+         NOT enabled; B7 first step is the ring round measurement).
          T0a partial `plans/20261207_nemotron_h-depth-bars.md`: llama 258048 supra
          146.92 spec0 / 212.50 spec1 (acceptance 0.958), prefill 6138.58 / 5040.37.
 blocker: the oblinfer 258048 rows cannot run yet - prefill was still going after 85 min and the

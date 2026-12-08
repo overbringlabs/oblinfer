@@ -272,11 +272,11 @@ Status table — rewrite the row when a task's state changes; the body below car
 | task | state | evidence |
 |---|---|---|
 | T0a/T0b | open | no 258048 row on either host yet |
-| B0 | **LANDED** 2026-12-07 | 32 KB round 10.9 us supra / 20.7 turbo; EP off the decode path, span split stays (`reports/20261207_fabric_probe.md`) |
+| B0 | **LANDED** 2026-12-07 | 32 KB round 10.9 us supra / 20.7 turbo; EP = +10 % on supra (1.06 vs 1.17 ms) but NOT enabled; span split stays until B7's ring round is measured (`reports/20261207_fabric_probe.md`) |
 | G0 | **CLOSED** `d5f14fa` | not a defect: kernel seed 1.6e-6, x10/attention-layer amplification; gate is now relrms+top-8+argmax |
 | B1 | **LANDED** `a9455ff` | 1024 82.2->96.3, 8192 39.2->88.0, 32768 14.0->67.6 tok/s; split==fused <= 3.6e-7 |
 | B2, B3, B6 | open | G0 closed, so B3 may use the chunked==step gate |
-| B7 | **OPEN, re-priced by B0** | EP = 1.06 ms vs span 1.17 ms on supra (+10 %); first step is a ring round measurement, not the staged arm |
+| B7 | **OPEN, re-priced by B0** | EP = 1.06 ms vs span 1.17 ms on supra (+10 %), not enabled; first step is a ring round measurement, not the staged arm |
 | C1, C2, C3, B4, B5, C4 | open | — |
 
 Each task ends in a commit with its gate output in the message. Times are agent-hours on supra with
@@ -688,12 +688,12 @@ task in the plan.**
 
 | wave | tasks | lands | unblocks |
 |---|---|---|---|
-| 0 | T0a, T0b, B0 (**landed**) | eight bars + the topology ruling (EP off decode, span split) | every claim, both hosts |
+| 0 | T0a, T0b, B0 (**landed**) | eight bars + the topology ruling (EP = +10 % on supra but NOT enabled; span split until B7's ring round) | every claim, both hosts |
 | 1 | B1 (**landed** `a9455ff`), G0 (**closed** `d5f14fa`) | depth tg 32k 14.0 -> 67.6 tok/s; chunked gate now distribution-based | the decode bar and B2/B3's gate |
 | 2 | B2, B3, B6 | depth pp on two cards -> far past | the pp bar |
 | 3 | C1, C2, C3 | shallow pp/tg, MoE 62% -> digestible | C4, B4, B7 |
 | 4 | B4, B5, C4 | launch gap gone, spec flips positive | the spec bar |
-| 5 | B7 | EP beats the shipping span split by 10 % (supra) / 26 % (turbo) once the round is 10.9 / 20.7 us; ring first | the supra-only edge over llama, kept alive by B0 |
+| 5 | B7 | EP = +10 % (supra) / +26 % (turbo) over the span split once the ring round is measured; NOT enabled; ring first | the supra-only edge over llama, kept alive by B0 |
 
 Waves 0-2 are the answer to "far surpass llama at depth", on both hosts. Waves 3-4 stop the shallow
 regression and flip spec positive. Wave 5 is the only item that beats llama's topology rather than
