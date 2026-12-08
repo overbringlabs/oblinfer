@@ -100,12 +100,22 @@ bool mtp_span0_only() {
 // plane is a whole output row, so the block the verify block assembles is disjoint and a gather moves half of
 // what a sum would. Every other tensor, the shared expert and the MTP block included, keeps the input axis.
 TensorSplit plan_tensor_split(const TensorSize& tensor, const TensorName& parsed, PlacementMode mode,
-                              bool mtp_span0, bool replicated_embed, int layer_split) {
+                              bool mtp_span0, bool replicated_embed, int layer_split, int head_home) {
   TensorSplit split = whole_tensor(tensor);
   if (mode == PlacementMode::LayerParallel) {
+    // The MTP block is the drafter's bytes, not the trunk's: it lives whole on span 0 (the primary card) in
+    // EVERY layout - ep reserves it there, megatron places it there (mtp_span0_only), and the layer split does
+    // the same. When the arena carries it (include_mtp: the bench, drafter-less runs) it is the only copy:
+    // MtpDrafter::init_from_arena borrows the planes instead of loading a second one, so no card ever pays
+    // twice. Serving drops it from the arena (include_mtp=false) and the drafter loads its own copy on the
+    // primary card after the upload.
+    if (parsed.mtp || parsed.layer == LAYERS) {
+      split.bytes[0] = tensor.bytes;
+      split.bytes[1] = 0;
+      return split;
+    }
     const int owner = layer_parallel_owner(parsed.role == Role::Embedding || parsed.role == Role::Vision,
-                                           parsed.role == Role::Head || parsed.mtp || parsed.layer == LAYERS,
-                                           parsed.layer, layer_split);
+                                           parsed.role == Role::Head, parsed.layer, layer_split, head_home);
     split.bytes[std::size_t(owner)] = tensor.bytes;
     split.bytes[std::size_t(1 - owner)] = 0;
     return split;
@@ -227,12 +237,14 @@ TensorSplit plan_tensor_split(const TensorSize& tensor, const TensorName& parsed
 // MTP block. Without that second case the block's scales would stay replicated after its weights had moved to
 // span 0 alone, which is a plane on the card that never reads it and a plan whose span totals do not add up.
 TensorSplit plan_artifact_split(const TensorSize& tensor, const TensorName& parsed, const TensorSplit* weight,
-                                PlacementMode mode, bool mtp_span0, bool replicated_embed, int layer_split) {
+                                PlacementMode mode, bool mtp_span0, bool replicated_embed, int layer_split,
+                                int head_home) {
   const bool mtp_block = mode == PlacementMode::TensorParallelMegatron && (parsed.mtp || parsed.layer == LAYERS);
   if (mode == PlacementMode::LayerParallel || (mtp_span0 && mtp_block)) {
-    return plan_tensor_split(tensor, parsed, mode, mtp_span0, replicated_embed, layer_split);
+    return plan_tensor_split(tensor, parsed, mode, mtp_span0, replicated_embed, layer_split, head_home);
   }
-  if (weight == nullptr) return plan_tensor_split(tensor, parsed, mode, mtp_span0, replicated_embed, layer_split);
+  if (weight == nullptr)
+    return plan_tensor_split(tensor, parsed, mode, mtp_span0, replicated_embed, layer_split, head_home);
   const TensorSplit& it_value = *weight;
   TensorSplit split = whole_tensor(tensor);
   if (it_value.axis == SplitAxis::Replicated) return split;
@@ -291,7 +303,7 @@ std::optional<PlacementMode> parse_placement_mode(std::string_view text) {
 }
 
 std::optional<PlacementPlan> plan_placement(std::span<const TensorSize> tensors, std::string* error,
-                                            PlacementMode mode, bool include_mtp) {
+                                            PlacementMode mode, bool include_mtp, bool drafter_wanted) {
   auto fail = [&](const std::string& what) -> std::optional<PlacementPlan> {
     if (error) *error = what;
     return std::nullopt;
@@ -317,32 +329,60 @@ std::optional<PlacementPlan> plan_placement(std::span<const TensorSize> tensors,
   // span 1 12525 MiB against span 0's 10285, and the 262k cache did not fit the tight card (579 MiB free,
   // cudaMalloc OOM at the rows warmup).
   int layer_split = LAYERS / 2;
+  int head_home = 1;  // the layer split's pipeline end; recomputed below from the split point
   if (mode == PlacementMode::LayerParallel) {
+    // The balance is over EFFECTIVE per-card bytes, not arena bytes: each span's cursor starts at its own
+    // padded model base (span 0: embedding + norms + head + the MTP block when the arena carries it; span 1:
+    // the final norm), then advances through the layer areas it owns. Serving drops the block from the arena
+    // and MtpDrafter loads its own copy on the primary card instead (mtp.cu binds the primary device), so
+    // the drafter's footprint is charged to span 0's base in that case - the same bytes either way, never
+    // twice. The pipeline's END is span 0 because the drafter borrows the trunk's lm_head and embedding rows
+    // from the primary card (build_trunk_head resolves span 0's planes, and MtpDrafter::init refuses to
+    // start without them); the executor hops the tail residual back before the final norm and head, keyed
+    // off the plan's head_home so placement and step cannot disagree.
+    std::uint64_t drafter_bytes = 0;
     std::uint64_t layer_bytes[LAYERS] = {};
-    std::uint64_t home[2] = {0, 0};
+    std::uint64_t model0 = 0, model1 = 0;  // arena model bytes per span, head on span 0 (the drafter home)
     for (const TensorSize& t : tensors) {
       const std::optional<TensorName> parsed = parse_tensor_name(t.name);
       if (!parsed || parsed->role == Role::Vision) continue;
-      if (!include_mtp && parsed->layer >= LAYERS) continue;
-      if (parsed->layer < 0)
-        home[parsed->role == Role::Head ? 1 : 0] += t.bytes;
-      else if (parsed->layer < LAYERS)
-        layer_bytes[parsed->layer] += t.bytes;
-      else
-        home[1] += t.bytes;  // the MTP block: the pipeline end that span 1 owns
+      if (parsed->layer < 0) {
+        (parsed->role == Role::Head ? model0 : model1) += t.bytes;
+        continue;
+      }
+      if (parsed->layer < LAYERS) {
+        layer_bytes[parsed->layer] += t.bytes;  // packed expert stacks carry the trunk layer in `layer`
+        continue;
+      }
+      // The MTP block (layer == LAYERS): charged to span 0 - placed there by plan_tensor_split when the
+      // arena carries it, loaded there by the drafter when it does not.
+      drafter_bytes += t.bytes;
+      if (include_mtp) model0 += t.bytes;
     }
-    std::uint64_t total = home[0] + home[1];
-    for (int l = 0; l < LAYERS; ++l) total += layer_bytes[l];
-    std::uint64_t run = home[0];
+    // One pricing: the end is span 0 (head + block there); the balance just cuts the trunk. The drafter's
+    // load footprint rides on span 0 when the caller says a drafter will load after this upload (serving
+    // with --spec): the block's bytes plus its q4_0 cache and buffers (~400 MiB total overhead).
+    const std::uint64_t base0 = align_up(model0, kDenseSlotAlign);
+    const std::uint64_t base1 = align_up(model1, kDenseSlotAlign);
+    const std::uint64_t drafter_load =
+        drafter_wanted && !include_mtp ? drafter_bytes + (400ull << 20) : 0;
+    std::uint64_t total = base0 + base1 + drafter_load;
+    std::uint64_t layer_area = 0;
+    for (int l = 0; l < LAYERS; ++l) layer_area += align_up(layer_bytes[l], kDenseSlotAlign);
+    total += layer_area;
+    std::uint64_t run = base0 + drafter_load;
     std::uint64_t best = ~0ull;
-    for (int k = 0; k <= LAYERS; ++k) {
-      if (k > 0) run += layer_bytes[k - 1];
+    int k = LAYERS / 2;
+    for (int c = 0; c <= LAYERS; ++c) {
+      if (c > 0) run += align_up(layer_bytes[c - 1], kDenseSlotAlign);
       const std::uint64_t gap = run * 2 > total ? run * 2 - total : total - run * 2;
       if (gap < best) {
         best = gap;
-        layer_split = k;
+        k = c;
       }
     }
+    layer_split = k;
+    head_home = 0;
   }
 
   std::set<std::string> seen;
@@ -363,7 +403,8 @@ std::optional<PlacementPlan> plan_placement(std::span<const TensorSize> tensors,
     const std::optional<TensorName> parsed = parse_tensor_name(t.name);
     if (!parsed || parsed->role == Role::Vision || parsed->artifact != Artifact::Weight) continue;
     if (!include_mtp && parsed->layer >= LAYERS) continue;
-    weight_split[group_key(*parsed)] = plan_tensor_split(t, *parsed, mode, mtp_span0, replicated_embed, layer_split);
+    weight_split[group_key(*parsed)] =
+        plan_tensor_split(t, *parsed, mode, mtp_span0, replicated_embed, layer_split, head_home);
   }
 
   for (const TensorSize& t : tensors) {
@@ -377,9 +418,9 @@ std::optional<PlacementPlan> plan_placement(std::span<const TensorSize> tensors,
       TensorSlot slot{t.name, parsed->projection, parsed->artifact, 0};
       const auto group = weight_split.find(group_key(*parsed));
       slot.split = parsed->artifact == Artifact::Weight
-                       ? plan_tensor_split(t, *parsed, mode, mtp_span0, replicated_embed, layer_split)
+                       ? plan_tensor_split(t, *parsed, mode, mtp_span0, replicated_embed, layer_split, head_home)
                        : plan_artifact_split(t, *parsed, group == weight_split.end() ? nullptr : &group->second,
-                                             mode, mtp_span0, replicated_embed, layer_split);
+                                             mode, mtp_span0, replicated_embed, layer_split, head_home);
       if (parsed->layer < 0) {
         model_bytes = align_up(model_bytes, kDenseSlotAlign);
         slot.offset = model_bytes;
@@ -423,10 +464,11 @@ std::optional<PlacementPlan> plan_placement(std::span<const TensorSize> tensors,
       tmpl.slots.emplace(key, std::make_pair(t.name, t.bytes));
       const auto group = weight_split.find(group_key(*parsed));
       tmpl.splits.emplace(key, parsed->artifact == Artifact::Weight
-                                   ? plan_tensor_split(t, *parsed, mode, mtp_span0, replicated_embed, layer_split)
+                                   ? plan_tensor_split(t, *parsed, mode, mtp_span0, replicated_embed, layer_split,
+                                                       head_home)
                                    : plan_artifact_split(t, *parsed,
                                                          group == weight_split.end() ? nullptr : &group->second,
-                                                         mode, mtp_span0, replicated_embed, layer_split));
+                                                         mode, mtp_span0, replicated_embed, layer_split, head_home));
     } else if (it->second.second != t.bytes) {
       return fail("expert artifact size differs between experts: " + t.name);
     }
@@ -551,6 +593,7 @@ std::optional<PlacementPlan> plan_placement(std::span<const TensorSize> tensors,
   plan.total_bytes_span[1] = span_cursor[1];
   plan.mode = mode;
   plan.layer_split = layer_split;
+  plan.head_home = head_home;
   plan.layers = std::move(layers);
   // QWEN35MOE_PLAN_CHECK: every plane must end inside the span that holds it. The layer split puts a tensor's
   // whole plane on one span and a zero-byte plane on the other, a shape no earlier layout produced, so this is

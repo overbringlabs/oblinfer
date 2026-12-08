@@ -77,9 +77,12 @@ struct TextArena {
 // policy and the KV band cut both need the same number, so it is public rather than file-local.
 std::uint64_t device_bandwidth(int cuda_device);
 
+// `drafter_wanted` (layer split): the serving path will load the MTP drafter on the primary card after the
+// arena upload (include_mtp=false drops the block from the plan), so the byte-balance charges its footprint
+// to span 0. Callers that never load a drafter (the bench) pass false.
 bool upload_text_model(const std::filesystem::path& snapshot_dir, bool include_mtp, int experts_on_first,
                        TextArena* out, std::string* error, int primary_device = -1, int secondary_device = -1,
-                       std::uint64_t vision_reserve_bytes = 0);
+                       std::uint64_t vision_reserve_bytes = 0, bool drafter_wanted = false);
 
 void free_text_arena(TextArena* arena);
 

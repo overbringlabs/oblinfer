@@ -533,7 +533,7 @@ std::string with_expert(const std::string& name, int expert) {
 
 bool upload_text_model(const std::filesystem::path& snapshot_dir, bool include_mtp, int experts_on_first,
                        TextArena* out, std::string* error, int primary_device, int secondary_device,
-                       std::uint64_t vision_reserve_bytes) {
+                       std::uint64_t vision_reserve_bytes, bool drafter_wanted) {
   auto fail = [&](const std::string& what) {
     if (error) *error = what;
     return false;
@@ -581,7 +581,7 @@ bool upload_text_model(const std::filesystem::path& snapshot_dir, bool include_m
   if (!resolve_device_pair(primary_device, secondary_device, devs, error)) return false;
 
   std::string plan_error;
-  const auto planned = plan_placement(sizes, &plan_error, mode, include_mtp);
+  const auto planned = plan_placement(sizes, &plan_error, mode, include_mtp, drafter_wanted);
   if (!planned) return fail("placement: " + plan_error);
   const PlacementPlan& plan = *planned;
   if (mode != PlacementMode::ExpertParallel) {

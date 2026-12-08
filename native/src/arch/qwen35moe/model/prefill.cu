@@ -96,6 +96,8 @@ bool prefill(Decoder& decoder, const int* ids, int n, int pos, const std::vector
     };
     std::unique_ptr<float, decltype(free_row)> prev_row(nullptr, free_row);
     std::unique_ptr<float, decltype(free_row)> token_rows(nullptr, free_row);
+    // Layer split: the chunk rows staged onto the primary for the drafter feed (lazy, one chunk wide).
+    std::unique_ptr<float, decltype(free_row)> staged_rows(nullptr, free_row);
     if (drafter) cudaSetDevice(decoder.primary_device());
     if (drafter) {
       float* p = nullptr;
@@ -193,8 +195,27 @@ bool prefill(Decoder& decoder, const int* ids, int n, int pos, const std::vector
         }
         const float* residuals = decoder.chunk_residual_dev(0);
         if (!residuals) throw std::runtime_error("prefill: the chunk left no residual rows");
+        // Layer split: the rows sit on the last layer's owner card; the fill's kernels are bound to the
+        // primary and would fault on a remote pointer. Stage the chunk's rows over (cross-device D2D is
+        // runtime-staged; 8 MB a chunk against a ~220 ms block is noise). `residuals` doubles as the
+        // embedding rows (chunk_embed_dev reads the same x buffer), so one stage serves both.
+        if (decoder.chunk_residual_on_peer()) {
+          if (!staged_rows) {
+            float* p = nullptr;
+            if (cudaMalloc(reinterpret_cast<void**>(&p),
+                           std::size_t(Decoder::kPrefillRows) * HIDDEN * sizeof(float)) != cudaSuccess)
+              throw std::runtime_error("prefill: drafter feed row staging");
+            staged_rows.reset(p);
+          }
+          if (cudaMemcpy(staged_rows.get(), residuals, std::size_t(rows) * HIDDEN * sizeof(float),
+                         cudaMemcpyDeviceToDevice) != cudaSuccess)
+            throw std::runtime_error("prefill: drafter feed row stage copy");
+          residuals = staged_rows.get();
+        }
         if (!fill_drafter_chunk(*drafter, ids, start, rows, pos, first, residuals, error, pos_t, pos_h, pos_w,
-                                vision_slices, decoder.chunk_embed_dev(start), !ov))
+                                vision_slices, staged_rows ? staged_rows.get() + std::size_t(start) * HIDDEN
+                                                           : decoder.chunk_embed_dev(start),
+                                !ov))
           return false;
         if (ov) {
           if (cudaMemcpyAsync(prev, residuals + std::size_t(rows - 1) * HIDDEN, std::size_t(HIDDEN) * sizeof(float),

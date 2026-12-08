@@ -101,15 +101,19 @@ enum class PlacementMode : std::uint8_t {
   TensorParallelMegatron,
 };
 
-// Which span owns the layer a tensor belongs to under the layer split. Model-level tensors have fixed homes: the
-// embedding and the vision tower on the first span, the head and the MTP block on the last, which is the end the
-// pipeline hands off to. Trunk layers split at `split`: [0, split) on span 0, [split, LAYERS) on span 1. The
-// point is byte-balanced, not a fixed half (plan_placement): with the unsloth export's fp8 layers at the tail,
-// the fixed half handed span 1 2.2 GiB more than span 0 and the 262k cache did not fit the tight card.
+// Which span owns the layer a tensor belongs to under the layer split. Model-level tensors have fixed homes:
+// the embedding and the vision tower on the first span; the head and the MTP block on the pipeline's END,
+// which is span 1 while any trunk layer sits there and span 0 when the byte-balanced split point moves them
+// all (the head runs where its layer's residual is produced, so the end is a consequence of the split, never
+// a constant). The MTP block follows the head's home: the drafter (mtp.cu) binds the primary card, but the
+// block's arena copy is the trunk's, and splitting the pair would put the pipeline end's weights on one card
+// and its head on the other. Trunk layers split at `split`: [0, split) on span 0, [split, LAYERS) on span 1
+// (plan_placement balances the bytes - the fixed half handed span 1 2.2 GiB more with the unsloth export's
+// fp8 tail and the 262k cache did not fit the tight card).
 [[nodiscard]] inline int layer_parallel_owner(bool embedding_or_vision, bool head_or_mtp, int layer,
-                                              int split = LAYERS / 2) noexcept {
+                                              int split = LAYERS / 2, int head_home = 1) noexcept {
   if (embedding_or_vision) return 0;
-  if (head_or_mtp) return 1;
+  if (head_or_mtp) return head_home;
   return layer >= split ? 1 : 0;
 }
 
@@ -169,6 +173,9 @@ struct PlacementPlan {
   // LayerParallel: the byte-balanced contiguous split point - layers [0, layer_split) on span 0, the rest on
   // span 1 (layer_parallel_owner). Every other mode keeps LAYERS / 2, which nothing reads.
   int layer_split = LAYERS / 2;
+  // LayerParallel: the span holding the pipeline's end (head, and the MTP block when the plan carries it).
+  // 1 while the trunk's tail layers sit on span 1; 0 when the byte balance moved every layer to span 0.
+  int head_home = 1;
   Dialect dialect = Dialect::Unknown;
 };
 
@@ -179,10 +186,12 @@ struct PlacementPlan {
 // mode, from the inventory alone, so a caller can inspect it before switching (`PlacementPlan::mode`).
 // `include_mtp = false` drops the MTP block from the plan entirely, so the arena does not reserve it. Serving
 // passes `include_mtp = false` (generator.cpp) and loads the drafter separately; reserving it there cost
-// 1,646 MiB on span 0 that was never written (T-20261204-09).
+// 1,646 MiB on span 0 that was never written (T-20261204-09). `drafter_wanted` tells the layer split's byte
+// balance that the drafter's load footprint (~block + cache + buffers) will land on span 0 after the upload,
+// so the split point accounts for it; callers that never load a drafter pass false.
 std::optional<PlacementPlan> plan_placement(std::span<const TensorSize> tensors, std::string* error,
-                                           PlacementMode mode = PlacementMode::ExpertParallel,
-                                           bool include_mtp = true);
+                                            PlacementMode mode = PlacementMode::ExpertParallel,
+                                            bool include_mtp = true, bool drafter_wanted = false);
 
 // --------------------------------------------------------------- routed-expert split between the two spans
 

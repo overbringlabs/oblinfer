@@ -2070,9 +2070,11 @@ bool Decoder::init(const TextArena& arena, int max_pos, std::string* error) {
     if (layer_split_) {
       // The byte-balanced contiguous point from the plan, not a fixed half: the unsloth export's fp8 tail
       // layers would otherwise land 2.2 GiB heavier on span 1 and the 262k cache would not fit the tight
-      // card (the split point is what the placement's owner rule used, so the two cannot disagree).
+      // card (the split point is what the placement's owner rule used, so the two cannot disagree). The
+      // pipeline's end - the layer whose residual the head consumes - follows the plan's head_home.
       const int split = arena.plan.layer_split;
-      for (int l = 0; l < LAYERS + MTP_LAYERS; ++l) layer_span_[l] = l < split ? 0 : 1;
+      for (int l = 0; l < LAYERS; ++l) layer_span_[l] = l < split ? 0 : 1;
+      for (int l = LAYERS; l < LAYERS + MTP_LAYERS; ++l) layer_span_[l] = arena.plan.head_home;
     }
     max_pos_ = max_pos;
     dev0_ = arena.spans.empty() ? 0 : arena.spans[0].cuda_device;
@@ -3617,6 +3619,44 @@ const float* Decoder::batch_embed_dev(int t) const {
   return base + std::size_t(t) * HIDDEN;
 }
 
+// Layer split: the drafter's fill runs bound to the primary card (mtp.cu pins device_ at load), while the
+// trunk's residual rows sit on the card the last layer ran on - and with the byte-balanced split point that
+// card alternates with the prompt's row count. The bridge copies the one row the fill needs onto the primary
+// (cross-device D2D is runtime-staged and legal without P2P; a kernel dereferencing the remote pointer is what
+// faults). Outside the layer split these are the plain accessors, no copy.
+const float* Decoder::residual_for_drafter(std::string* err) {
+  if (!layer_split_) return residual_dev();
+  return batch_residual_for_drafter(-1, err);
+}
+
+const float* Decoder::batch_residual_for_drafter(int t, std::string* err) {
+  if (!layer_split_) return t < 0 ? residual_dev() : batch_residual_dev(t);
+  const float* src = t < 0 ? x_ : batch_residual_dev(t);
+  if (!src) return nullptr;
+  if (active_span_ == 0) return src;  // the last stage ran on the primary card the drafter reads from
+  const int cur = primary_device();
+  if (cudaSetDevice(cur) != cudaSuccess) {
+    if (err) *err = "drafter feed stage: device";
+    return nullptr;
+  }
+  if (!feed_row_dev_ && cudaMalloc(reinterpret_cast<void**>(&feed_row_dev_), std::size_t(HIDDEN) * 4) !=
+                            cudaSuccess) {
+    feed_row_dev_ = nullptr;
+    if (err) *err = "drafter feed stage: device alloc failed";
+    cudaSetDevice(phys_[active_span_]);
+    return nullptr;
+  }
+  // The source rows are written by streams_[owner]; the prefill/verify drivers sync before the fill, and the
+  // single-token step's residual is stream-ordered against the legacy stream this copy rides, so a plain
+  // synchronous D2D sees settled bytes.
+  if (cudaMemcpy(feed_row_dev_, src, std::size_t(HIDDEN) * 4, cudaMemcpyDeviceToDevice) != cudaSuccess) {
+    if (err) *err = "drafter feed stage: copy failed";
+    cudaSetDevice(phys_[active_span_]);
+    return nullptr;
+  }
+  return feed_row_dev_;
+}
+
 const float* Decoder::chunk_residual_dev(int t) const {
   const float* base = tp_ ? chunk_acts(0, chunk_last_set_).x : ca_[chunk_set(0)].x;
   if (!base || t < 0 || t >= kPrefillRows) return nullptr;
@@ -3638,9 +3678,11 @@ void Decoder::chunk_record_feed(cudaStream_t feed_stream) {
 
 void Decoder::ensure_linear_record() {
   if (lin_rec_qkv_[0]) return;
-  const int spans = tp_ ? 2 : 1;
+  // tp keeps one record per card; under the layer split the recorded inputs are each card's own layers' and
+  // the replay walks them per span, so both cards need theirs too (phys_, not the collapsed role pair).
+  const int spans = tp_ || layer_split_ ? 2 : 1;
   for (int d = 0; d < spans; ++d) {
-    check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "linear record device");
+    check(cudaSetDevice(layer_split_ ? phys_[d] : (d == 0 ? dev0_ : dev1_)), "linear record device");
     const std::size_t rows = std::size_t(NUM_LINEAR_LAYERS) * kernels::BATCH_MAX;
     lin_rec_qkv_[d] = static_cast<float*>(alloc(rows * LIN_CONV_DIM * 4));
     lin_rec_a_[d] = static_cast<float*>(alloc(rows * LIN_VALUE_HEADS * 4));
@@ -3652,7 +3694,9 @@ void Decoder::ensure_linear_record() {
 void Decoder::record_linear_layer(int span, int slot, int n, const float* qkv, const float* a, const float* b) {
   if (!linear_record_) return;
   ensure_linear_record();
-  const cudaStream_t st = span == 0 ? s_ : s1_;
+  // Layer split: the record is physical-card indexed and the card's own private stream orders it; the role
+  // streams (s_/s1_) are collapsed there.
+  const cudaStream_t st = layer_split_ ? streams_[span] : (span == 0 ? s_ : s1_);
   const int cdim = tp_megatron_ ? (LIN_CONV_DIM / 2) : LIN_CONV_DIM;
   const int vheads = tp_megatron_ ? (LIN_VALUE_HEADS / 2) : LIN_VALUE_HEADS;
   const std::size_t qkv_off = std::size_t(slot) * kernels::BATCH_MAX * LIN_CONV_DIM;
@@ -3674,34 +3718,37 @@ bool Decoder::replay_linear_prefix(int rows, std::string* error) {
                                std::to_string(linear_record_rows_));
     }
     if (!restore_gdn(error)) return false;
-    const int spans = tp_ ? 2 : 1;
+    // tp keeps one record per card; under the layer split each card replays its own layers on its own card
+    // (phys_ + streams_, the role pair is collapsed for the whole run).
+    const int spans = tp_ || layer_split_ ? 2 : 1;
     for (int l = 0; l < LAYERS; ++l) {
       if (is_full_layer(l)) continue;
       int slot = 0;
       for (int i = 0; i < l; ++i) slot += is_full_layer(i) ? 0 : 1;
       const std::string p = layer_name(l, "linear_attn.");
       for (int d = 0; d < spans; ++d) {
-        check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "replay device");
-        const cudaStream_t st = d == 0 ? s_ : s1_;
+        if (layer_split_ && layer_span_[l] != d) continue;  // the owner card replays its own layers
+        check(cudaSetDevice(layer_split_ ? phys_[d] : (d == 0 ? dev0_ : dev1_)), "replay device");
+        const cudaStream_t st = layer_split_ ? streams_[d] : (d == 0 ? s_ : s1_);
         const std::size_t qkv_off = std::size_t(slot) * kernels::BATCH_MAX * LIN_CONV_DIM;
         const std::size_t gate_off = std::size_t(slot) * kernels::BATCH_MAX * LIN_VALUE_HEADS;
         const float* qkv = lin_rec_qkv_[d] + qkv_off;
         const float* a_in = lin_rec_a_[d] + gate_off;
         const float* b_in = lin_rec_b_[d] + gate_off;
-        float* qkv2 = tp_ ? tb_[d].qkv2 : ba_.qkv2;
-        float* beta = tp_ ? tb_[d].beta : ba_.beta;
-        float* g = tp_ ? tb_[d].g : ba_.g;
-        float* q_lin = tp_ ? tb_[d].q_lin : ba_.q_lin;
-        float* k_lin = tp_ ? tb_[d].k_lin : ba_.k_lin;
-        float* v_lin = tp_ ? tb_[d].v_lin : ba_.v_lin;
-        float* gout = tp_ ? tb_[d].gout : ba_.gout;
-        float* conv_hist = (tp_ ? acts_[d].conv_state : conv_state_) +
+        float* qkv2 = tp_ ? tb_[d].qkv2 : (layer_split_ ? acts_[d].qkv2 : ba_.qkv2);
+        float* beta = tp_ ? tb_[d].beta : (layer_split_ ? acts_[d].beta : ba_.beta);
+        float* g = tp_ ? tb_[d].g : (layer_split_ ? acts_[d].g : ba_.g);
+        float* q_lin = tp_ ? tb_[d].q_lin : (layer_split_ ? acts_[d].q_lin : ba_.q_lin);
+        float* k_lin = tp_ ? tb_[d].k_lin : (layer_split_ ? acts_[d].k_lin : ba_.k_lin);
+        float* v_lin = tp_ ? tb_[d].v_lin : (layer_split_ ? acts_[d].v_lin : ba_.v_lin);
+        float* gout = tp_ ? tb_[d].gout : (layer_split_ ? acts_[d].gout : ba_.gout);
+        float* conv_hist = (tp_ || layer_split_ ? acts_[d].conv_state : conv_state_) +
                            std::size_t(slot) * (CONV_K - 1) * LIN_CONV_DIM;
-        float* state = (tp_ ? acts_[d].gdn_state : gdn_state_) +
+        float* state = (tp_ || layer_split_ ? acts_[d].gdn_state : gdn_state_) +
                        std::size_t(slot) * LIN_VALUE_HEADS * LIN_KEY_DIM * LIN_VALUE_DIM;
-        const float* conv_w = tp_ ? tp_layers_[l].conv_w[d] : f32(p + "conv1d.weight");
-        const float* dt_bias = tp_ ? tp_layers_[l].dt_bias[d] : f32(p + "dt_bias");
-        const float* a_log = tp_ ? tp_layers_[l].a_log[d] : f32(p + "A_log");
+        const float* conv_w = tp_ ? tp_layers_[l].conv_w[d] : chunk_f32(p + "conv1d.weight", false, d);
+        const float* dt_bias = tp_ ? tp_layers_[l].dt_bias[d] : chunk_f32(p + "dt_bias", false, d);
+        const float* a_log = tp_ ? tp_layers_[l].a_log[d] : chunk_f32(p + "A_log", false, d);
 
         const int cdim = tp_megatron_ ? (LIN_CONV_DIM / 2) : LIN_CONV_DIM;
         const int kheads = tp_megatron_ ? (LIN_KEY_HEADS / 2) : LIN_KEY_HEADS;
@@ -3753,8 +3800,8 @@ bool Decoder::replay_linear_prefix(int rows, std::string* error) {
       }
     }
     for (int d = 0; d < spans; ++d) {
-      check(cudaSetDevice(d == 0 ? dev0_ : dev1_), "replay device");
-      check(cudaStreamSynchronize(d == 0 ? s_ : s1_), "replay sync");
+      check(cudaSetDevice(layer_split_ ? phys_[d] : (d == 0 ? dev0_ : dev1_)), "replay device");
+      check(cudaStreamSynchronize(layer_split_ ? streams_[d] : (d == 0 ? s_ : s1_)), "replay sync");
     }
     check(cudaSetDevice(dev0_), "replay device");
     linear_record_rows_ = 0;  // one restore per recorded block
@@ -3983,7 +4030,10 @@ void Decoder::batch_linear_layer(int l, int n) {
 
   int slot = 0;
   for (int i = 0; i < l; ++i) slot += is_full_layer(i) ? 0 : 1;
-  float* conv_hist = conv_state_ + std::size_t(slot) * (CONV_K - 1) * LIN_CONV_DIM;
+  // Under the layer split the per-card state pairs live in acts_[] (the member globals are span 0's); the
+  // running card is the layer's owner, so the record lands in that card's own record (active_span_).
+  float* conv_hist = (layer_split_ ? acts_[active_span_].conv_state : conv_state_) +
+                     std::size_t(slot) * (CONV_K - 1) * LIN_CONV_DIM;
   kernels::ConvStepsArgs conv;
   conv.x = ba_.qkv;
   conv.weight = f32(p + "conv1d.weight");
@@ -4024,7 +4074,7 @@ void Decoder::batch_linear_layer(int l, int n) {
   gather.grouped = grouped_qkv_;
   check(kernels::gather_qkv_rows(gather, s_), "batch gather qkv");
 
-  record_linear_layer(0, slot, n, ba_.qkv, ba_.a, ba_.b);
+  record_linear_layer(layer_split_ ? active_span_ : 0, slot, n, ba_.qkv, ba_.a, ba_.b);
 
   kernels::GdnStepsArgs step;
   step.q = ba_.q_lin;
@@ -4032,12 +4082,12 @@ void Decoder::batch_linear_layer(int l, int n) {
   step.v = ba_.v_lin;
   step.beta = ba_.beta;
   step.g = ba_.g;
-  step.state = gdn_state_ + std::size_t(slot) * LIN_VALUE_HEADS * LIN_KEY_DIM * LIN_VALUE_DIM;
+  step.state = (layer_split_ ? acts_[active_span_].gdn_state : gdn_state_) +
+               std::size_t(slot) * LIN_VALUE_HEADS * LIN_KEY_DIM * LIN_VALUE_DIM;
   step.out = ba_.gout;
   step.v_heads = LIN_VALUE_HEADS;
   step.n = n;
   check(kernels::gdn_recurrent_steps(step, s_), "batch gdn steps");
-
   kernels::GatedNormRowsArgs norm;
   norm.x = ba_.gout;
   norm.z = ba_.z;
@@ -4568,6 +4618,9 @@ void Decoder::batch_trunk(const int* ids, int n, int pos, bool captured) {
     }
   }
 
+  // The pipeline's end is span 0 under the layer split (head + MTP block on the primary card, where the
+  // drafter borrows them): hop the tail block back before the final norm. No-op outside the layer split.
+  activate_layer(LAYERS, n, kBatchResidual);
   check(kernels::rms_norm_rows(ba_.x, f32("model.language_model.norm.weight", true), ba_.h, n, HIDDEN, EPS, s_),
         "batch final norm");
 }
@@ -5972,8 +6025,11 @@ void Decoder::chunk_trunk(const int* ids, int n, int pos) {
     check(cudaStreamWaitEvent(s_, cx_gather_, 0), "chunk x back wait");
     check(cudaMemcpyAsync(a.x + at * HIDDEN, chunk_xstage_, bytes, cudaMemcpyHostToDevice, s_), "chunk x back in");
   }
-  // The trunk's tail runs where the last layer left the roles: the final norm and the head live on the
-  // split's far card (placement.cpp), so nothing crosses here.
+  // The pipeline's end is span 0 under the layer split (the head and the MTP block live on the primary card,
+  // where the drafter borrows them - placement.cpp): hop the tail residual back before the final norm and
+  // head. Outside the layer split this call is a no-op.
+  activate_layer(LAYERS, n, kChunkResidual);
+  // The trunk's tail runs on the end's card: the final norm and the head read one block there.
   ChunkActs& out = ca_[chunk_set(0)];
   prof_mark(12);
   chunk_rms_norm_kernel<<<n, kChunkThreads, 0, s_>>>(out.x, f32("model.language_model.norm.weight", true), out.h,
@@ -7645,6 +7701,9 @@ void Decoder::body(int token, int pos, bool captured) {
 
   }
 
+  // The pipeline's end is span 0 under the layer split (head + MTP block on the primary card, where the
+  // drafter borrows them): hop the tail row back before the final norm. No-op outside the layer split.
+  activate_layer(LAYERS, 1, kStepResidual);
   check(dense::rms_norm(x_, f32("model.language_model.norm.weight", true), h_, HIDDEN, EPS, s_), "final norm");
   if (std::getenv("QWEN35MOE_HASH")) {
     // Measurement knob: hash the head's three inputs to split trunk divergence from head divergence.

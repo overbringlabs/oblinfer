@@ -517,7 +517,10 @@ bool ingest_with_drafter(qwen::Decoder& decoder, qwen::MtpDrafter& drafter, cons
                          double* prefill_ms, std::string* error) {
   const int depth = int(prompt.size());
   float* prev = nullptr;
-  OBLINFER_TEST_CUDA(cudaSetDevice(0));
+  // The drafter's card: arena span 0 (ep/layer borrow, and tp-megatron's primary too). The harness must not
+  // assume device 0 - DEVICES=1,0 inverts the pair and the stage rows then live on a different card than the
+  // fill kernels read them from.
+  OBLINFER_TEST_CUDA(cudaSetDevice(decoder.primary_device()));
   OBLINFER_TEST_CUDA(cudaMalloc(reinterpret_cast<void**>(&prev), std::size_t(HIDDEN) * 4));
   auto fill = [&](const int* tokens, const float* hidden, int rows, int at) {
     return batched ? drafter.fill_cache_batch(tokens, hidden, rows, at, error)
@@ -565,7 +568,7 @@ bool ingest_with_drafter(qwen::Decoder& decoder, qwen::MtpDrafter& drafter, cons
       return false;
     }
     filled += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_fill).count();
-    OBLINFER_TEST_CUDA(cudaSetDevice(0));
+    OBLINFER_TEST_CUDA(cudaSetDevice(decoder.primary_device()));
     OBLINFER_TEST_CUDA(cudaMemcpy(prev, residuals + std::size_t(rows - 1) * HIDDEN, std::size_t(HIDDEN) * 4,
                                 cudaMemcpyDeviceToDevice));
     if (last_chunk) {
@@ -920,12 +923,20 @@ bool run_spec_mode(const std::filesystem::path& dir, int gen, const std::vector<
   const char* mode_text = std::getenv("QWEN35MOE_SPLIT_MODE");
   const auto requested = qwen::parse_placement_mode(mode_text ? std::string_view(mode_text) : std::string_view());
   const bool expert_parallel = requested && *requested == qwen::PlacementMode::ExpertParallel;
+  // The arena carries the MTP block and the drafter borrows it (no second copy) in both single-plane layouts;
+  // under tp the planes would be a fresh 1.69 GB per span, so there the drafter loads its own. The block is
+  // BORROWED only when it is also UPLOADED (include_mtp): serving drops it from the plan and the drafter
+  // loads its own copy beside the trunk's, which is what the fit is priced for - keep the upload flag false
+  // and borrow only when it is genuinely in the arena.
+  const bool arena_drafter =
+      requested && (*requested == qwen::PlacementMode::ExpertParallel ||
+                    *requested == qwen::PlacementMode::LayerParallel);
   // The split can also be pinned here (the bench's QWEN35MOE_SPLIT); -1 keeps the uploader's free-memory choice.
   const char* split_env = std::getenv("QWEN35MOE_SPLIT");
   const int split = split_env ? std::atoi(split_env) : -1;
   qwen::TextArena arena;
   std::string error;
-  if (!qwen::upload_text_model(dir, expert_parallel, split, &arena, &error)) {
+  if (!qwen::upload_text_model(dir, arena_drafter, split, &arena, &error)) {
     std::printf("FAIL upload: %s\n", error.c_str());
     return false;
   }
@@ -944,15 +955,15 @@ bool run_spec_mode(const std::filesystem::path& dir, int gen, const std::vector<
     return false;
   }
   qwen::MtpDrafter drafter;
-  if (expert_parallel ? !drafter.init_from_arena(arena, head, max_pos, qwen::kMtpKvDefault, &error)
-                      : !drafter.init(dir, head, max_pos, qwen::kMtpKvDefault, 0, &error)) {
+  if (arena_drafter ? !drafter.init_from_arena(arena, head, max_pos, qwen::kMtpKvDefault, &error)
+                    : !drafter.init(dir, head, max_pos, qwen::kMtpKvDefault, decoder.primary_device(), &error)) {
     std::printf("FAIL drafter init: %s\n", error.c_str());
     qwen::free_text_arena(&arena);
     return false;
   }
   std::printf("drafter: %s cache, %.4f GB weights (%s), %.4f GB cache at %d positions\n",
               qwen::kernels::mtp_kv_type_name(drafter.kv_type()), double(drafter.weight_bytes()) / 1e9,
-              expert_parallel ? "borrowed from the arena" : "loaded from the snapshot",
+              arena_drafter ? "borrowed from the arena" : "loaded from the snapshot",
               double(drafter.cache_bytes()) / 1e9, max_pos);
 
   // The batched fill's byte gate needs no loop and no head: the trunk ingests each depth once and the two fills
@@ -1053,7 +1064,12 @@ int main() {
   // cards: 1.69 GB of headroom the fit does not have to make.
   qwen::TextArena arena;
   std::string error;
-  if (!qwen::upload_text_model(dir, false, -1, &arena, &error)) {
+  const char* mode_text = std::getenv("QWEN35MOE_SPLIT_MODE");
+  const auto requested_mode = qwen::parse_placement_mode(mode_text ? std::string_view(mode_text) : std::string_view());
+  const bool arena_drafter_alpha =
+      requested_mode && (*requested_mode == qwen::PlacementMode::ExpertParallel ||
+                         *requested_mode == qwen::PlacementMode::LayerParallel);
+  if (!qwen::upload_text_model(dir, arena_drafter_alpha, -1, &arena, &error)) {
     std::printf("FAIL upload: %s\n", error.c_str());
     return 1;
   }
@@ -1099,7 +1115,13 @@ int main() {
   // and the difference is the cache's cost in acceptance ----
   for (qwen::MtpKvType type : {qwen::MtpKvType::Q4_0, qwen::MtpKvType::Bf16}) {
     qwen::MtpDrafter drafter;
-    if (!drafter.init(dir, head, kMaxPos, type, 0, &error)) {
+    // The arena carries the block when the mode is single-plane (ep/layer) - borrow it; under tp the drafter
+    // loads its own copy. init_from_arena pins the drafter to the arena's first device.
+    const bool borrowed = requested_mode &&
+                          (*requested_mode == qwen::PlacementMode::ExpertParallel ||
+                           *requested_mode == qwen::PlacementMode::LayerParallel);
+    if (borrowed ? !drafter.init_from_arena(arena, head, kMaxPos, type, &error)
+                 : !drafter.init(dir, head, kMaxPos, type, arena.spans[0].cuda_device, &error)) {
       std::printf("FAIL drafter init (%s cache): %s\n", mtpk::mtp_kv_type_name(type), error.c_str());
       qwen::free_text_arena(&arena);
       return 1;

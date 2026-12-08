@@ -575,7 +575,7 @@ inline bool spec_generate(Decoder* decoder, MtpDrafter* drafter, const SpecOptio
       out->push_back(next);
       ++st.tokens;
       pending = next;
-      hidden = decoder->residual_dev();
+      hidden = decoder->residual_for_drafter(error);
       ++pos;
       first_round = false;
       continue;
@@ -642,11 +642,11 @@ inline bool spec_generate(Decoder* decoder, MtpDrafter* drafter, const SpecOptio
     }
 
     // ---- advance: the trunk residual of the last accepted row is the next draft's hidden ----
-    const float* row = decoder->batch_residual_dev(accepted);
+    const float* row = decoder->batch_residual_for_drafter(accepted, error);
     if (accepted == k && row && options.fill_rows) {
       // The last accepted candidate was never a draft *input*, so no chain wrote its cache row; the verify's
       // residual of the position before it is what that row needs.
-      const float* before = decoder->batch_residual_dev(k - 1);
+      const float* before = decoder->batch_residual_for_drafter(k - 1, error);
       if (!before) {
         if (error) *error = "spec_generate: the verify block left no residual row for the last candidate";
         return false;

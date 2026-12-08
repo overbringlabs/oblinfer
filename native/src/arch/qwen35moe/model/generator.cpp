@@ -220,7 +220,7 @@ class Qwen35MoeGenerator final : public Generator {
     const std::uint64_t vision_reserve =
         options.vision && options.vision_vram ? (std::uint64_t(2048) << 20) : 0;
     if (!qwen::upload_text_model(options.model_dir, /*include_mtp=*/false, -1, &arena_, &error, primary_dev,
-                                 secondary_dev, vision_reserve)) {
+                                 secondary_dev, vision_reserve, want_spec)) {
       throw std::runtime_error("qwen35moe upload: " + error);
     }
 
@@ -536,10 +536,11 @@ class Qwen35MoeGenerator final : public Generator {
     // Decode positions take the shifted rope angle; KV slots stay at kv_pos (Decoder::rope_delta_).
     dec_->set_rope_delta(vision_run ? mrope.rope_delta : 0);
     if (dr_) dr_->set_rope_delta(vision_run ? mrope.rope_delta : 0);
-    // Save the last prefilled row's residual on dev0 for the first MTP draft.
+    // Save the last prefilled row's residual on the primary card for the first MTP draft. Under the layer
+    // split the chunk's rows sit on the last layer's owner card, so the bridge stages the row over.
     const float* last_res =
         int(suffix.size()) <= qwen::kernels::BATCH_MAX && prefill_from == 0 && !vision_run
-            ? dec_->residual_dev()
+            ? dec_->residual_for_drafter(&error)
             : dec_->chunk_residual_dev((int(suffix.size()) - 1) % qwen::kPrefillChunk);
     if (dec_->chunk_residual_dev(0) != nullptr && int(suffix.size()) > qwen::kernels::BATCH_MAX) {
       // prefill_last's final chunk size:
@@ -556,6 +557,8 @@ class Qwen35MoeGenerator final : public Generator {
     }
     if (last_res) {
       cudaSetDevice(dec_->primary_device());
+      // Cross-device D2D is runtime-staged and legal without P2P; only a kernel on the drafter's card
+      // reading a remote pointer would fault (that is what fill_cache_batch does, so prefill.cu stages).
       cudaMemcpy(last_hidden_dev_, last_res, std::size_t(qwen::HIDDEN) * sizeof(float), cudaMemcpyDeviceToDevice);
     }
     st.prefill_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
@@ -648,7 +651,7 @@ class Qwen35MoeGenerator final : public Generator {
     while (*emitted < budget && p < max_ctx_ - 1) {
       if (dr_ && greedy) {
         // Keep drafter cache warm on plain steps if drafter is alive.
-        const float* h = (p == pos) ? last_hidden_dev_ : dec_->residual_dev();
+        const float* h = (p == pos) ? last_hidden_dev_ : dec_->residual_for_drafter(error);
         if (h) dr_->fill_cache(&tok, h, 1, p, error, dec_->embed_row_dev());
       }
       int next_greedy = -1;
@@ -684,6 +687,7 @@ class Qwen35MoeGenerator final : public Generator {
     opts.adaptive = true;
     opts.default_drafts = 3;
     opts.max_drafts = 5;  // caps graph capture fanout while hitting peak E/T at both 32k and 258k
+    opts.rerun_rollback = std::getenv("QWEN35MOE_SPEC_RERUN") != nullptr;  // diagnostic: replay off
     qwen::SpecStats s = spec_history_;
     int pending = first_tok;
     const float* hidden = last_hidden_dev_;
@@ -711,7 +715,7 @@ class Qwen35MoeGenerator final : public Generator {
         live_len_ = std::size_t(p + 1);
         ++p;
         pending = next;
-        hidden = dec_->residual_dev();
+        hidden = dec_->residual_for_drafter(error);
         first_round = false;
         one = int32_t(next);
         if (emit_tokens(std::span<const int32_t>(&one, 1), stop_ids, on, emitted)) {
@@ -761,9 +765,9 @@ class Qwen35MoeGenerator final : public Generator {
             s.candidate_samples[std::size_t(i)] == 1 ? hit : (0.85 * s.alpha_ema[std::size_t(i)] + 0.15 * hit);
       }
 
-      const float* row = dec_->batch_residual_dev(accepted);
+      const float* row = dec_->batch_residual_for_drafter(accepted, error);
       if (accepted == k && row) {
-        const float* before = dec_->batch_residual_dev(k - 1);
+        const float* before = dec_->batch_residual_for_drafter(k - 1, error);
         if (before) {
           int row_tok = cand[std::size_t(k - 1)];
           if (!dr_->fill_cache(&row_tok, before, 1, p + k, error, dec_->batch_embed_dev(k - 1))) break;

@@ -64,9 +64,12 @@ writing: native/src/arch/qwen35moe/kernels/moe/fused_experts.{h,cu}, kernels/bat
          knowledge/lean-agent-flow/{IN_FLIGHT,PROGRESS}.md + todo/20261208_layer-mode-turbo-gaps.md
 next:    2k gate PASSED + 105k rows in (EP pp 2377 vs TP 3126; EP REJECTED as turbo profile - ruling
          restored to LAYER MODE, which now boots the unsloth arm but OOMs at 262k, 579 MiB free on
-         the primary). Work now: (1) the layer-mode FIT - trim the 512 MiB workspace / KV ladder
-         before refuse, gate bitwise vs tp-megatron at 105k; (2) SPEC ON LAYER (Phase 4 step 5);
-         (3) re-baseline the campaign table in layer mode. QWEN35MOE_DEVICES=1,0 pinned throughout.
+         the primary). FIT LANDED (0c6f418 + this step): byte-balance over EFFECTIVE per-card bytes
+         (model bases, drafter footprint charged to span 0, head + MTP block homed on the primary
+         where the drafter borrows them), tail hop at all three trunk exits, owner-card state/record/
+         replay in the verify path, harness device-pair fixes. Gate now: FULL rebuild on turbo (the
+         garbled-text serve run used a stale binary), then serve layer text+acc vs tp-megatron.
+         QWEN35MOE_DEVICES=1,0 pinned throughout.
 why:     the "gated" framing was wrong (Isaak): engine coverage gap, not a checkpoint thing - the
          unsloth bytes run PP in llama.cpp on this box. The inkling EP precedent was then measured
          for qwen35moe and REJECTED (full dense on the primary per token); the ruling's layer-mode

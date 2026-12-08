@@ -145,6 +145,14 @@ class Decoder {
   const float* residual_dev() const { return x_; }
   const float* batch_residual_dev(int t) const;
   const float* chunk_residual_dev(int t) const;
+  // Layer split: true when the last chunk's residual rows sit on the peer card (the last layer's owner), so
+  // a drafter kernel bound to the primary must not dereference them. False outside the layer split.
+  bool chunk_residual_on_peer() const { return layer_split_ && active_span_ != 0; }
+  // Layer split: the residual rows the drafter's fill reads live on the card the last layer ran on, while the
+  // drafter is bound to the primary. These stage the requested row into a primary-card buffer (one row, HIDDEN
+  // floats) and return it; outside the layer split they are the plain accessors above, no copy.
+  const float* residual_for_drafter(std::string* err);
+  const float* batch_residual_for_drafter(int t, std::string* err);
   // PR-2b-2-ii (overlap): the drafter feed's cross-stream contract. The feed reads the last chunk
   // block's residual rows, so it waits cev_b_[0][last set] (B done) instead of device-syncing, and
   // records cev_feed_[last set] when its copy is enqueued - A(k+2) waits that, not cev_b, because
@@ -743,6 +751,8 @@ class Decoder {
   int active_span_ = 0;  // which logical role the last layer ran on
   int layer_span_[LAYERS + MTP_LAYERS] = {};  // the logical span that owns each layer
   bool layer_split_ = false;
+  // Drafter-feed bridge (layer split): one primary-card row, lazily allocated.
+  float* feed_row_dev_ = nullptr;
   // Multimodal RoPE state (see set_rope_delta): the decode-time angle shift, and the per-chunk MRoPE arrays
   // and vision embedding slices armed by step_chunk_ingest for the duration of one call.
   int rope_delta_ = 0;
