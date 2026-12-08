@@ -2,9 +2,12 @@
 // conv mixer, and the conv-state fold used by speculative rollback.
 //
 // Ported from qwengine's ple.cu (github.com/satellitedown/qwengine) with the arithmetic unchanged;
-// the programmatic dependent launch plumbing is dropped (plain launches, the pack's idiom - gr.cu)
-// and argument errors return cudaErrorInvalidValue instead of throwing.
+// the programmatic dependent launch plumbing is RESTORED (kernels/common/pdl.cuh, D-20261208-02):
+// trigger first, invariant table metadata before the fenced wait, predecessor-written data after it.
+// Argument errors return cudaErrorInvalidValue instead of throwing. QWEN4_PDL unset = plain launches.
 #include "arch/qwen4/kernels/ple/ple.h"
+
+#include "arch/qwen4/kernels/common/pdl.cuh"
 
 #include <cuda_fp8.h>
 
@@ -29,7 +32,9 @@ __device__ __forceinline__ uint2 load_relaxed_sys_u2(const void* p) {
 
 // One CTA per token: 256 threads x 8 FP8 elements = 2048 BF16 outputs.
 __launch_bounds__(kDequantThreads) __global__ void ple_dequant_fp8_kernel(
-    const std::uint8_t* rows, float scale, __nv_bfloat16* E) {
+    const std::uint8_t* rows, float scale, __nv_bfloat16* E, uint32_t zero) {
+  pdl::trigger();
+  pdl::wait_fenced(zero);  // rows arrive via the stream (copy or earlier kernel)
   const int t = static_cast<int>(blockIdx.x);
   const int tid = static_cast<int>(threadIdx.x);
   const std::uint8_t* src = rows + static_cast<std::int64_t>(t) * kTokenRawBytes + tid * 8;
@@ -59,28 +64,31 @@ __launch_bounds__(kDequantThreads) __global__ void ple_dequant_fp8_kernel(
 __launch_bounds__(kDequantThreads) __global__ void ple_gather_dequant_fp8_kernel(
     PleDeviceTable table, const std::int32_t* __restrict__ tokens,
     const std::int32_t* __restrict__ history_dev, std::int32_t prev1_host,
-    std::int32_t prev2_host, __nv_bfloat16* __restrict__ E) {
+    std::int32_t prev2_host, __nv_bfloat16* __restrict__ E, uint32_t zero) {
+  pdl::trigger();
   const int t = static_cast<int>(blockIdx.x);
   const int tid = static_cast<int>(threadIdx.x);
   const int head = tid >> 4;  // 0..15
   const int sub = tid & 15;   // 0..15 (8 bytes per thread -> 128 B row)
 
-  const std::int32_t p1 = history_dev != nullptr ? history_dev[0] : prev1_host;
-  const std::int32_t p2 = history_dev != nullptr ? history_dev[1] : prev2_host;
+  // Invariant table metadata in flight before the wait; the row itself needs the token, which is
+  // predecessor-written, so the gather load stays after it.
+  const std::int64_t m0 = table.multipliers[0], m1 = table.multipliers[1], m2 = table.multipliers[2];
+  const std::int64_t hsz = table.head_sizes[head];
+  const std::int64_t hoff = table.head_offsets[head];
 
-  const std::int32_t x0 = tokens[t];
-  const std::int32_t h1 = (t == 0) ? p1 : tokens[t - 1];
-  const std::int32_t h2_raw = (t == 0) ? p2 : (t == 1 ? p1 : tokens[t - 2]);
+  pdl::wait_fenced(zero);
+  const std::int32_t p1 = history_dev != nullptr ? pdl::coherent_load(history_dev) : prev1_host;
+  const std::int32_t p2 = history_dev != nullptr ? pdl::coherent_load(history_dev + 1) : prev2_host;
+  const std::int32_t x0 = pdl::coherent_load(tokens + t);
+  const std::int32_t h1 = (t == 0) ? p1 : pdl::coherent_load(tokens + t - 1);
+  const std::int32_t h2_raw =
+      (t == 0) ? p2 : (t == 1 ? p1 : pdl::coherent_load(tokens + t - 2));
   const std::int32_t h2 = (h1 == table.eos) ? table.eos : h2_raw;
 
-  const std::int64_t mixed2 =
-      (static_cast<std::int64_t>(x0) * table.multipliers[0]) ^
-      (static_cast<std::int64_t>(h1) * table.multipliers[1]);
-  const std::int64_t mixed =
-      (head < 8) ? mixed2
-                 : (mixed2 ^ (static_cast<std::int64_t>(h2) * table.multipliers[2]));
-  const std::uint64_t row = static_cast<std::uint64_t>(
-      mixed % table.head_sizes[head] + table.head_offsets[head]);
+  const std::int64_t mixed2 = (static_cast<std::int64_t>(x0) * m0) ^ (static_cast<std::int64_t>(h1) * m1);
+  const std::int64_t mixed = (head < 8) ? mixed2 : (mixed2 ^ (static_cast<std::int64_t>(h2) * m2));
+  const std::uint64_t row = static_cast<std::uint64_t>(mixed % hsz + hoff);
 
   const std::uint8_t* src =
       table.data + row * static_cast<std::uint64_t>(PLE_ROW_BYTES) + sub * 8;
@@ -133,16 +141,28 @@ __device__ __forceinline__ float round_bf16(float x) {
 // Phase 1, one CTA per (stream s, token t): Kn, Qn, the gate, GV and c of one 2048 group.
 __launch_bounds__(kMixThreads) __global__ void ple_gate_kernel(
     const float* X, const __nv_bfloat16* K, const __nv_bfloat16* V, PleMixWeights w,
-    __nv_bfloat16* c_record, float* gate_sig) {
+    __nv_bfloat16* c_record, float* gate_sig, uint32_t zero) {
   __shared__ float red[kMixThreads / 32];
   const int s = static_cast<int>(blockIdx.x);
   const int t = static_cast<int>(blockIdx.y);
   const int tid = static_cast<int>(threadIdx.x);
   // K, X and c share the [T][8192] = [T][4][2048] indexing.
-  const std::int64_t group = static_cast<std::int64_t>(t) * PLE_STREAM_HIDDEN + s * PLE_EMBED_DIM;
   const float* nk = w.norm_key + s * PLE_EMBED_DIM;
   const float* nq = w.norm_query + s * PLE_EMBED_DIM;
   const float* nc = w.norm_conv + s * PLE_EMBED_DIM;
+
+  pdl::trigger();
+  // The three norm vectors are invariant weights: 8 fp32 each per thread, in flight before the wait.
+  float nv[kMixPerThread], qv[kMixPerThread], cv[kMixPerThread];
+#pragma unroll
+  for (int i = 0; i < kMixPerThread; ++i) {
+    const int d = tid + i * kMixThreads;
+    nv[i] = nk[d];
+    qv[i] = nq[d];
+    cv[i] = nc[d];
+  }
+  pdl::wait_fenced(zero);
+  const std::int64_t group = static_cast<std::int64_t>(t) * PLE_STREAM_HIDDEN + s * PLE_EMBED_DIM;
 
   float kv[kMixPerThread], xv[kMixPerThread];
   float sk = 0.0f, sx = 0.0f;
@@ -162,9 +182,8 @@ __launch_bounds__(kMixThreads) __global__ void ple_gate_kernel(
   float dot = 0.0f;
 #pragma unroll
   for (int i = 0; i < kMixPerThread; ++i) {
-    const int d = tid + i * kMixThreads;
-    const float kn = round_bf16(kv[i] * rk * nk[d]);
-    const float qn = round_bf16(xv[i] * rx * nq[d]);
+    const float kn = round_bf16(kv[i] * rk * nv[i]);
+    const float qn = round_bf16(xv[i] * rx * qv[i]);
     dot += kn * qn;
   }
   dot = ple_block_sum(dot, red);
@@ -187,7 +206,7 @@ __launch_bounds__(kMixThreads) __global__ void ple_gate_kernel(
 #pragma unroll
   for (int i = 0; i < kMixPerThread; ++i) {
     const int d = tid + i * kMixThreads;
-    c_record[group + d] = __float2bfloat16_rn(gv[i] * rc * nc[d]);
+    c_record[group + d] = __float2bfloat16_rn(gv[i] * rc * cv[i]);
   }
   if (tid == 0) { gate_sig[t * PLE_STREAMS + s] = sig; }
 }
@@ -208,7 +227,9 @@ __device__ __forceinline__ void bf16x8_to_float(const uint4& packed, float (&out
 // Phase 2, one thread per (token, 8 channels): GV + silu(dilated conv over c), added to X.
 __launch_bounds__(kConvThreads) __global__ void ple_conv_kernel(
     float* X, const __nv_bfloat16* V, const float* conv_weight, const __nv_bfloat16* conv_state,
-    const __nv_bfloat16* c_record, const float* gate_sig, std::int32_t T) {
+    const __nv_bfloat16* c_record, const float* gate_sig, std::int32_t T, uint32_t zero) {
+  pdl::trigger();
+  pdl::wait_fenced(zero);
   const std::int64_t idx =
       static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (idx >= static_cast<std::int64_t>(T) * kChunksPerToken) { return; }
@@ -252,7 +273,9 @@ __launch_bounds__(kConvThreads) __global__ void ple_conv_kernel(
 template <bool kDeviceCount>
 __global__ void ple_fold_kernel(__nv_bfloat16* conv_state, const __nv_bfloat16* c_record,
                                 const std::int32_t* n_commit, std::int32_t n_scalar,
-                                std::int32_t max_commit) {
+                                std::int32_t max_commit, uint32_t zero) {
+  pdl::trigger();
+  pdl::wait_fenced(zero);
   const int chunk = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
   if (chunk >= kChunksPerToken) { return; }
   int n = kDeviceCount ? *n_commit : n_scalar;
@@ -285,9 +308,8 @@ cudaError_t ple_dequant(const std::uint8_t* rows, std::int32_t T, float weight_s
       (reinterpret_cast<std::uintptr_t>(E) % 16) != 0) {
     return cudaErrorInvalidValue;
   }
-  ple_dequant_fp8_kernel<<<static_cast<unsigned>(T), kDequantThreads, 0, stream>>>(
-      rows, weight_scale, E);
-  return cudaGetLastError();
+  return pdl::launch(ple_dequant_fp8_kernel, dim3(static_cast<unsigned>(T)), dim3(kDequantThreads),
+                     pdl::enabled(), stream, rows, weight_scale, E, 0u);
 }
 
 cudaError_t ple_gather_dequant(const PleDeviceTable& table, const std::int32_t* tokens,
@@ -300,9 +322,9 @@ cudaError_t ple_gather_dequant(const PleDeviceTable& table, const std::int32_t* 
       (reinterpret_cast<std::uintptr_t>(E) % 16) != 0) {
     return cudaErrorInvalidValue;
   }
-  ple_gather_dequant_fp8_kernel<<<static_cast<unsigned>(T), kDequantThreads, 0, stream>>>(
-      table, tokens, history_dev, prev1_host, prev2_host, E);
-  return cudaGetLastError();
+  return pdl::launch(ple_gather_dequant_fp8_kernel, dim3(static_cast<unsigned>(T)),
+                     dim3(kDequantThreads), pdl::enabled(), stream, table, tokens, history_dev,
+                     prev1_host, prev2_host, E, 0u);
 }
 
 std::size_t ple_mix_workspace_bytes(std::int32_t T) {
@@ -324,20 +346,19 @@ cudaError_t ple_mix(float* X, const __nv_bfloat16* K, const __nv_bfloat16* V,
   if ((reinterpret_cast<std::uintptr_t>(workspace) % 16) != 0) return cudaErrorInvalidValue;
   if (workspace_bytes < ple_mix_workspace_bytes(T)) return cudaErrorInvalidValue;
   auto* gate_sig = static_cast<float*>(workspace);
-  ple_gate_kernel<<<dim3(PLE_STREAMS, static_cast<unsigned>(T)), kMixThreads, 0, stream>>>(
-      X, K, V, w, c_record, gate_sig);
-  cudaError_t e = cudaGetLastError();
+  const bool pdl = pdl::enabled();
+  cudaError_t e = pdl::launch(ple_gate_kernel, dim3(PLE_STREAMS, static_cast<unsigned>(T)),
+                              dim3(kMixThreads), pdl, stream, X, K, V, w, c_record, gate_sig, 0u);
   if (e != cudaSuccess) return e;
   const std::int64_t items = static_cast<std::int64_t>(T) * kChunksPerToken;
-  ple_conv_kernel<<<static_cast<unsigned>(div_up(items, kConvThreads)), kConvThreads, 0, stream>>>(
-      X, V, w.conv_weight, conv_state, c_record, gate_sig, T);
-  e = cudaGetLastError();
+  e = pdl::launch(ple_conv_kernel, dim3(static_cast<unsigned>(div_up(items, kConvThreads))),
+                  dim3(kConvThreads), pdl, stream, X, V, w.conv_weight, conv_state, c_record,
+                  gate_sig, T, 0u);
   if (e != cudaSuccess) return e;
   if (commit_state) {
-    ple_fold_kernel<false><<<div_up(kChunksPerToken, kFoldThreads), kFoldThreads, 0, stream>>>(
-        conv_state, c_record, static_cast<const std::int32_t*>(nullptr), T, T);
-    e = cudaGetLastError();
-    if (e != cudaSuccess) return e;
+    return pdl::launch(ple_fold_kernel<false>, dim3(div_up(kChunksPerToken, kFoldThreads)),
+                       dim3(kFoldThreads), pdl, stream, conv_state, c_record,
+                       static_cast<const std::int32_t*>(nullptr), T, T, 0u);
   }
   return cudaSuccess;
 }
@@ -347,9 +368,9 @@ cudaError_t ple_fold(__nv_bfloat16* conv_state, const __nv_bfloat16* c_record,
                      cudaStream_t stream) {
   if (conv_state == nullptr || c_record == nullptr || n_commit == nullptr)
     return cudaErrorInvalidValue;
-  ple_fold_kernel<true><<<div_up(kChunksPerToken, kFoldThreads), kFoldThreads, 0, stream>>>(
-      conv_state, c_record, n_commit, 0, max_commit);
-  return cudaGetLastError();
+  return pdl::launch(ple_fold_kernel<true>, dim3(div_up(kChunksPerToken, kFoldThreads)),
+                     dim3(kFoldThreads), pdl::enabled(), stream, conv_state, c_record, n_commit, 0,
+                     max_commit, 0u);
 }
 
 }  // namespace oblinfer::arch::qwen4::kernels

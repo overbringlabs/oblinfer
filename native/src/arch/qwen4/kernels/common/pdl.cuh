@@ -46,12 +46,17 @@ __device__ __forceinline__ void wait_fenced(uint32_t zero) {
 }
 
 // A global load that ptxas cannot hoist above the wait (plain ld.global, not the .nc form a
-// const __restrict__ pointer earns). 2/4/8-byte types only.
+// const __restrict__ pointer earns). 1/2/4/8/16-byte types only.
 template <class T>
 __device__ __forceinline__ T coherent_load(const T* p) {
-  static_assert(sizeof(T) == 2 || sizeof(T) == 4 || sizeof(T) == 8, "coherent_load: need 2/4/8 bytes");
+  static_assert(sizeof(T) == 1 || sizeof(T) == 2 || sizeof(T) == 4 || sizeof(T) == 8 || sizeof(T) == 16,
+                "coherent_load: need 1/2/4/8/16 bytes");
   T v;
-  if constexpr (sizeof(T) == 2) {
+  if constexpr (sizeof(T) == 1) {
+    uint32_t u;
+    asm volatile("ld.global.u8 %0, [%1];" : "=r"(u) : "l"(p) : "memory");
+    v = static_cast<T>(u);
+  } else if constexpr (sizeof(T) == 2) {
     uint16_t u;
     asm volatile("ld.global.b16 %0, [%1];" : "=h"(u) : "l"(p) : "memory");
     __builtin_memcpy(&v, &u, sizeof(v));
@@ -59,9 +64,15 @@ __device__ __forceinline__ T coherent_load(const T* p) {
     uint32_t u;
     asm volatile("ld.global.b32 %0, [%1];" : "=r"(u) : "l"(p) : "memory");
     __builtin_memcpy(&v, &u, sizeof(v));
-  } else {
+  } else if constexpr (sizeof(T) == 8) {
     uint64_t u;
     asm volatile("ld.global.b64 %0, [%1];" : "=l"(u) : "l"(p) : "memory");
+    __builtin_memcpy(&v, &u, sizeof(v));
+  } else {
+    uint4 u;
+    asm volatile("ld.global.v4.b32 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(u.x), "=r"(u.y), "=r"(u.z), "=r"(u.w)
+                 : "l"(p) : "memory");
     __builtin_memcpy(&v, &u, sizeof(v));
   }
   return v;

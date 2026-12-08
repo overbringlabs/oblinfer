@@ -1,5 +1,7 @@
 #include "arch/qwen4/kernels/moe/router.h"
 
+#include "arch/qwen4/kernels/common/pdl.cuh"
+
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -14,13 +16,22 @@ constexpr int kRouterThreads = 256;
 constexpr int kExpertsPerBlock = kRouterThreads / 32;
 
 __global__ __launch_bounds__(kRouterThreads) void router_logits_kernel(const __nv_bfloat16* w, const float* x,
-                                                                      float* logits) {
+                                                                      float* logits, uint32_t zero) {
+  pdl::trigger();
   const int expert = blockIdx.x * kExpertsPerBlock + (threadIdx.x >> 5);
   if (expert >= ROUTER_EXPERTS) return;
   const int lane = threadIdx.x & 31;
   const __nv_bfloat16* row = w + std::size_t(expert) * ROUTER_HIDDEN;
+  // The router table is the DRAM stream; put the first 8 elements per lane in flight before the
+  // wait, consume them in the original order after it - bit-identical accumulation.
+  float wv[8];
+#pragma unroll
+  for (int k = 0; k < 8; ++k) wv[k] = __bfloat162float(row[lane + k * 32]);
+  pdl::wait_fenced(zero);
   float acc = 0.0f;
-  for (int i = lane; i < ROUTER_HIDDEN; i += 32) acc += __bfloat162float(row[i]) * x[i];
+  int k = 0;
+  for (int i = lane; i < ROUTER_HIDDEN; i += 32, ++k)
+    acc += (k < 8 ? wv[k] : __bfloat162float(row[i])) * x[i];
   for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, off);
   if (lane == 0) logits[expert] = acc;
 }
@@ -35,7 +46,9 @@ __device__ __forceinline__ bool beats(float a, int ia, float b, int ib) {
 // selected probabilities are rounded to bf16 like the reference's `.to(router_logits.dtype)`. No
 // renormalization over the eight: norm_topk_prob is unset in this export's config.
 __global__ __launch_bounds__(ROUTER_EXPERTS) void router_select_kernel(const float* logits, int* ids,
-                                                                      float* weights) {
+                                                                      float* weights, uint32_t zero) {
+  pdl::trigger();
+  pdl::wait_fenced(zero);
   __shared__ __align__(16) float s_key[ROUTER_EXPERTS];
   __shared__ float s_pick[ROUTER_TOP_K];
   const int e = threadIdx.x;
@@ -78,11 +91,12 @@ cudaError_t route(const RouterArgs& args, cudaStream_t stream) {
   if (!args.weight || !args.x || !args.ids || !args.weights) return cudaErrorInvalidValue;
   if (!args.logits) return cudaErrorInvalidValue;
   const auto grid = (ROUTER_EXPERTS + kExpertsPerBlock - 1) / kExpertsPerBlock;
-  router_logits_kernel<<<grid, kRouterThreads, 0, stream>>>(args.weight, args.x, args.logits);
-  cudaError_t err = cudaGetLastError();
+  const bool pdl = pdl::enabled();
+  cudaError_t err = pdl::launch(router_logits_kernel, dim3(grid), dim3(kRouterThreads), pdl, stream,
+                                args.weight, args.x, args.logits, 0u);
   if (err != cudaSuccess) return err;
-  router_select_kernel<<<1, ROUTER_EXPERTS, 0, stream>>>(args.logits, args.ids, args.weights);
-  return cudaGetLastError();
+  return pdl::launch(router_select_kernel, dim3(1), dim3(ROUTER_EXPERTS), pdl, stream, args.logits,
+                     args.ids, args.weights, 0u);
 }
 
 void route_cpu(const RouterArgs& args) {

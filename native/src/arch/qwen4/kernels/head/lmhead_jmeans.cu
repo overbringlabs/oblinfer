@@ -7,6 +7,7 @@
 // 256/256 bit-exact on both 2x16 GB topologies (2026-12-08) - do not "tidy" it.
 #include "arch/qwen4/kernels/head/lmhead_jmeans.h"
 
+#include "arch/qwen4/kernels/common/pdl.cuh"
 #include "arch/qwen4/model/model_data.h"
 
 #include <cuda_fp8.h>
@@ -171,7 +172,9 @@ __global__ __launch_bounds__(256) void k_jm_quant_preseed(
     const float* __restrict__ X, const __nv_bfloat16* __restrict__ W, const int* __restrict__ seed_ids,
     uint8_t* __restrict__ X_fp8, uint8_t* __restrict__ X_sc, float* __restrict__ x_hat_norm,
     float* __restrict__ x_err_norm, int* __restrict__ tau_ord, float* __restrict__ seed_tau,
-    int64_t* __restrict__ seed_id, int* __restrict__ surv_cnt, int rows, int B) {
+    int64_t* __restrict__ seed_id, int* __restrict__ surv_cnt, int rows, int B, uint32_t zero) {
+  pdl::trigger();
+  pdl::wait_fenced(zero);  // X is the step's final hidden vector: predecessor-written
   const int b = blockIdx.x;
   const int tid = threadIdx.x;
   const int wid = tid >> 5;
@@ -182,7 +185,7 @@ __global__ __launch_bounds__(256) void k_jm_quant_preseed(
   for (int it = 0; it < 8; ++it) {
     const int blk = wid * 8 + it;
     const int k = blk * 32 + lane;
-    const float v = X[static_cast<size_t>(b) * kH + k];
+    const float v = pdl::coherent_load(X + static_cast<size_t>(b) * kH + k);
     float amax = fabsf(v);
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
@@ -225,7 +228,8 @@ __global__ __launch_bounds__(256) void k_jm_quant_preseed(
     if (cand < 0 || cand >= rows) cand = 0;  // rows < id: the seed is inert, tau stays valid
     const __nv_bfloat16* wrow = W + static_cast<size_t>(cand) * kH;
     float acc = 0.0f;
-    for (int cv = lane; cv < kH; cv += 32) acc += __bfloat162float(wrow[cv]) * x_row[cv];
+    for (int cv = lane; cv < kH; cv += 32)
+      acc += __bfloat162float(wrow[cv]) * pdl::coherent_load(x_row + cv);
     const float s = warp_reduce_sum(acc);
     if (lane == 0 && (s > bv || (s == bv && cand < bi))) {
       bv = s;
@@ -258,20 +262,25 @@ __global__ __launch_bounds__(256) void k_jm_quant_preseed(
 
 // --- 3. fused single-pass MXFP6 scan: Cauchy-Schwarz prune + online LB tightening --------------
 // Grid: (5 x SMs, suggested), Block: (128 = 4 warps). Ported from k_tc_lmhead_jmeans_mxfp6_fused
-// (their v2 adds the per-survivor ub write, kept here; PDL triggers dropped - no PDL launches yet).
+// (their v2 adds the per-survivor ub write, kept here; the upstream PDL triggers restored
+// D-20261208-02 - the invariant table stream stays plain/nc, preseed outputs are coherent).
 __global__ __launch_bounds__(128) void k_tc_lmhead_jmeans_mxfp6(
     const uint8_t* __restrict__ X_fp8, const uint8_t* __restrict__ X_sc,
     const uint8_t* __restrict__ W_lo4, const uint8_t* __restrict__ W_hi2, const uint8_t* __restrict__ W_sc,
     const float* __restrict__ w_norm, const float* __restrict__ fp6_eps, const float* __restrict__ x_hat_norm,
     const float* __restrict__ x_err_norm, int* __restrict__ tau_ord, const int64_t* __restrict__ seed_ids,
-    int* __restrict__ surv_ids, float* __restrict__ surv_ub, int* __restrict__ surv_cnt, int rows, int B) {
+    int* __restrict__ surv_ids, float* __restrict__ surv_ub, int* __restrict__ surv_cnt, int rows, int B,
+    uint32_t zero) {
   __shared__ __align__(16) uint8_t s_x[8][kH];
   __shared__ __align__(16) uint8_t s_xsc[8][kH / 32];
 
+  pdl::trigger();
+  pdl::wait_fenced(zero);  // X_fp8/X_sc/norms/tau/seed come from the preseed kernel
   const int tid = threadIdx.x;
   for (int i = tid; i < (B * kH) >> 4; i += 128)
-    reinterpret_cast<uint4*>(&s_x[0][0])[i] = reinterpret_cast<const uint4*>(X_fp8)[i];
-  for (int i = tid; i < B * (kH >> 5); i += 128) s_xsc[0][i] = X_sc[i];
+    reinterpret_cast<uint4*>(&s_x[0][0])[i] =
+        pdl::coherent_load(reinterpret_cast<const uint4*>(X_fp8) + i);
+  for (int i = tid; i < B * (kH >> 5); i += 128) s_xsc[0][i] = pdl::coherent_load(X_sc + i);
   __syncthreads();
 
   const int warp_id = tid >> 5;
@@ -282,14 +291,16 @@ __global__ __launch_bounds__(128) void k_tc_lmhead_jmeans_mxfp6(
   const int total_warps = gridDim.x * 4;
   const int global_warp = blockIdx.x * 4 + warp_id;
 
-  const float xhn0 = (c0 < B) ? x_hat_norm[c0] : 0.0f;
-  const float xen0 = (c0 < B) ? (x_err_norm[c0] + 2e-5f * x_hat_norm[c0]) : 0.0f;  // v2 relative bump
-  const float xhn1 = (c1 < B) ? x_hat_norm[c1] : 0.0f;
-  const float xen1 = (c1 < B) ? (x_err_norm[c1] + 2e-5f * x_hat_norm[c1]) : 0.0f;
-  const int sd0 = (c0 < B) ? static_cast<int>(seed_ids[c0]) : -1;
-  const int sd1 = (c1 < B) ? static_cast<int>(seed_ids[c1]) : -1;
-  float tau0 = (c0 < B) ? ordered_int_to_float(tau_ord[c0]) : 1e30f;
-  float tau1 = (c1 < B) ? ordered_int_to_float(tau_ord[c1]) : 1e30f;
+  const float xhn0 = (c0 < B) ? pdl::coherent_load(x_hat_norm + c0) : 0.0f;
+  const float xen0 =
+      (c0 < B) ? (pdl::coherent_load(x_err_norm + c0) + 2e-5f * pdl::coherent_load(x_hat_norm + c0)) : 0.0f;
+  const float xhn1 = (c1 < B) ? pdl::coherent_load(x_hat_norm + c1) : 0.0f;
+  const float xen1 =
+      (c1 < B) ? (pdl::coherent_load(x_err_norm + c1) + 2e-5f * pdl::coherent_load(x_hat_norm + c1)) : 0.0f;
+  const int sd0 = (c0 < B) ? static_cast<int>(pdl::coherent_load(seed_ids + c0)) : -1;
+  const int sd1 = (c1 < B) ? static_cast<int>(pdl::coherent_load(seed_ids + c1)) : -1;
+  float tau0 = (c0 < B) ? ordered_int_to_float(pdl::coherent_load(tau_ord + c0)) : 1e30f;
+  float tau1 = (c1 < B) ? ordered_int_to_float(pdl::coherent_load(tau_ord + c1)) : 1e30f;
   const uint8_t* x_row = (grp < B) ? &s_x[grp][0] : &s_x[0][0];
 
   int tile_it = 0;
@@ -444,20 +455,24 @@ __global__ __launch_bounds__(128) void k_jm_exact_verify(
     const float* __restrict__ X, const __nv_bfloat16* __restrict__ W, const int* __restrict__ surv_ids,
     const float* __restrict__ surv_ub, const int* __restrict__ surv_cnt, const float* __restrict__ tau_arr,
     const int* __restrict__ tau_ord, const int64_t* __restrict__ seed_ids, float* __restrict__ part_val,
-    int* __restrict__ part_id, int rows) {
+    int* __restrict__ part_id, int rows, uint32_t zero) {
+  pdl::trigger();
+  pdl::wait_fenced(zero);  // survivors/tau/seed come from the scan and preseed kernels
   const int b = blockIdx.x;
   const int blk = blockIdx.y;
   const int tid = threadIdx.x;
   const int warp_id = tid >> 5;
   const int lane = tid & 31;
 
-  const int raw_cnt = surv_cnt[b];
+  const int raw_cnt = pdl::coherent_load(surv_cnt + b);
   const bool ovf = (raw_cnt > kJmMaxSurv);
   const int limit = ovf ? rows : raw_cnt;
-  const float f_tau = fmaxf(tau_arr[b], ordered_int_to_float(tau_ord[b]));
+  const float f_tau = fmaxf(pdl::coherent_load(tau_arr + b),
+                             ordered_int_to_float(pdl::coherent_load(tau_ord + b)));
 
-  float best_v = (blk == 0 && warp_id == 0) ? tau_arr[b] : -1e30f;
-  int best_i = (blk == 0 && warp_id == 0) ? static_cast<int>(seed_ids[b]) : 0;
+  float best_v = (blk == 0 && warp_id == 0) ? pdl::coherent_load(tau_arr + b) : -1e30f;
+  int best_i =
+      (blk == 0 && warp_id == 0) ? static_cast<int>(pdl::coherent_load(seed_ids + b)) : 0;
 
   if (limit > 0) {
     const float* x_row = X + static_cast<size_t>(b) * kH;
@@ -467,11 +482,12 @@ __global__ __launch_bounds__(128) void k_jm_exact_verify(
     const int gw = blk * 4 + warp_id;
 
     for (int idx = gw; idx < limit; idx += total_w) {
-      if (!ovf && s_ub[idx] < f_tau) continue;  // provably cannot win: skip, 1 cycle
-      const int row = ovf ? idx : s_ids[idx];
+      if (!ovf && pdl::coherent_load(s_ub + idx) < f_tau) continue;  // provably cannot win: skip, 1 cycle
+      const int row = ovf ? idx : pdl::coherent_load(s_ids + idx);
       const __nv_bfloat16* wrow = W + static_cast<size_t>(row) * kH;
       float acc = 0.0f;
-      for (int cv = lane; cv < kH; cv += 32) acc += __bfloat162float(wrow[cv]) * x_row[cv];
+      for (int cv = lane; cv < kH; cv += 32)
+        acc += __bfloat162float(wrow[cv]) * pdl::coherent_load(x_row + cv);
       const float s = warp_reduce_sum(acc);
       if (lane == 0 && (s > best_v || (s == best_v && row < best_i))) {
         best_v = s;
@@ -504,7 +520,9 @@ __global__ __launch_bounds__(128) void k_jm_exact_verify(
 // --- 5. merge the 64 partials -> token ids (ties -> smaller id, same rule as dense::argmax) ------
 __global__ __launch_bounds__(256) void k_jm_merge(const float* __restrict__ part_val,
                                                   const int* __restrict__ part_id, int* __restrict__ out_ids,
-                                                  int B, int n_part) {
+                                                  int B, int n_part, uint32_t zero) {
+  pdl::trigger();
+  pdl::wait_fenced(zero);  // partials come from the verify kernel
   const int b = blockIdx.x;
   if (b >= B) return;
   const int lane = threadIdx.x & 31;
@@ -515,8 +533,8 @@ __global__ __launch_bounds__(256) void k_jm_merge(const float* __restrict__ part
   float best = -INFINITY;
   int best_i = 0;
   for (int i = threadIdx.x; i < n_part; i += 256) {
-    const float v = part_val[b * n_part + i];
-    const int id = part_id[b * n_part + i];
+    const float v = pdl::coherent_load(part_val + b * n_part + i);
+    const int id = pdl::coherent_load(part_id + b * n_part + i);
     if (v > best || (v == best && id < best_i)) {
       best = v;
       best_i = id;
@@ -692,19 +710,21 @@ cudaError_t lmhead_exact_argmax(const LmheadMxfp6& t, const __nv_bfloat16* w, co
                                 const int* seed_ids) {
   if (!w || !x || B < 1 || B > 8 || t.rows <= 0 || grid < 1) return cudaErrorInvalidValue;
   if ((t.rows % 16) != 0) return cudaErrorInvalidValue;  // the mma tile takes 16 rows
-  k_jm_quant_preseed<<<B, 256, 0, stream>>>(x, w, seed_ids, s.x_fp8, s.x_sc, s.x_hat_norm, s.x_err_norm,
-                                            s.tau_ord, s.seed_tau, s.seed_id, s.surv_cnt, t.rows, B);
-  if (cudaError_t e = cudaGetLastError(); e != cudaSuccess) return e;
-  k_tc_lmhead_jmeans_mxfp6<<<grid, 128, 0, stream>>>(s.x_fp8, s.x_sc, t.lo4, t.hi2, t.sc, t.w_norm,
-                                                     t.fp6_eps, s.x_hat_norm, s.x_err_norm, s.tau_ord,
-                                                     s.seed_id, s.surv_ids, s.surv_ub, s.surv_cnt, t.rows, B);
-  if (cudaError_t e = cudaGetLastError(); e != cudaSuccess) return e;
-  k_jm_exact_verify<<<dim3(B, kJmPartBlocks), 128, 0, stream>>>(x, w, s.surv_ids, s.surv_ub, s.surv_cnt,
-                                                                s.seed_tau, s.tau_ord, s.seed_id, s.part_val,
-                                                                s.part_id, t.rows);
-  if (cudaError_t e = cudaGetLastError(); e != cudaSuccess) return e;
-  k_jm_merge<<<B, 256, 0, stream>>>(s.part_val, s.part_id, out_ids, B, kJmPartBlocks);
-  return cudaGetLastError();
+  const bool pdl = pdl::enabled();
+  cudaError_t e = pdl::launch(k_jm_quant_preseed, dim3(B), dim3(256), pdl, stream, x, w, seed_ids,
+                              s.x_fp8, s.x_sc, s.x_hat_norm, s.x_err_norm, s.tau_ord, s.seed_tau,
+                              s.seed_id, s.surv_cnt, t.rows, B, 0u);
+  if (e != cudaSuccess) return e;
+  e = pdl::launch(k_tc_lmhead_jmeans_mxfp6, dim3(grid), dim3(128), pdl, stream, s.x_fp8, s.x_sc,
+                  t.lo4, t.hi2, t.sc, t.w_norm, t.fp6_eps, s.x_hat_norm, s.x_err_norm, s.tau_ord,
+                  s.seed_id, s.surv_ids, s.surv_ub, s.surv_cnt, t.rows, B, 0u);
+  if (e != cudaSuccess) return e;
+  e = pdl::launch(k_jm_exact_verify, dim3(B, kJmPartBlocks), dim3(128), pdl, stream, x, w, s.surv_ids,
+                  s.surv_ub, s.surv_cnt, s.seed_tau, s.tau_ord, s.seed_id, s.part_val, s.part_id,
+                  t.rows, 0u);
+  if (e != cudaSuccess) return e;
+  return pdl::launch(k_jm_merge, dim3(B), dim3(256), pdl, stream, s.part_val, s.part_id, out_ids, B,
+                    kJmPartBlocks, 0u);
 }
 
 }  // namespace oblinfer::arch::qwen4::kernels

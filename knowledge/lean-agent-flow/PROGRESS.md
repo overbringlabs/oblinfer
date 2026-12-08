@@ -344,6 +344,16 @@ get here".
 
 ## Last completed
 
+- 2026-12-08: `qwen4` **PDL port step 3 lands (P-20261208-01): ple, router, and the lm_head jmeans chain
+  are PDL-linked.** Same discipline as increment 1 (`0a4d913`): trigger first, invariant data before the
+  fenced wait (PLE table metadata + 3x8 norm floats/thread in gate; router row head in registers; head
+  chain's seed rows stream via nc while the gemv tail drains), predecessor data after it via coherent
+  loads (the scan's uint4 smem staging got a 16B coherent case; X_sc a 1B one). Gates on supra:
+  kernels_qwen4_ple 0.42/0.43 s and kernels_qwen4_lmhead 1.02/1.03 s PASS with QWEN4_PDL unset AND =1 -
+  lmhead is the pack's BIT-EXACT 256/256 oracle, so value-neutrality under PDL is proven on the
+  tightest contract in the repo. router has no standalone ctest (model-level coverage; step-2 tg row
+  exercises it). Named follow-on: scan table-prefetch restructure (the 43 MB stream still starts after
+  its wait; needs loop restructure, not plumbing). Steps 4+ remain blocked on qwen4-mtp release.
 - 2026-12-08: `qwen4` **PDL port funded + increment 1 lands (D-20261208-02, P-20261208-01):** qwen4's gr
   and qsa chains get inkling's discipline - trigger first, weights in flight BEFORE a fenced
   `griddepcontrol.wait`, predecessor-written data only after it via non-nc loads; PSS launchers live
