@@ -105,6 +105,15 @@ class Decoder {
   // greedy" gate. Returns false + error on any CUDA failure or n out of range.
   bool step_batch(const int* ids, int n, int pos, int* next_tokens, std::string* error);
 
+  // PR-5c-ii SpecLoop (skeleton): speculative decoding with a model-free context-lookup drafter + the
+  // step_batch verify. From `seed`, generate n_tokens tokens by repeatedly drafting up to kVerifyMax-1
+  // continuations (the tokens that followed the longest earlier match of the recent suffix), verifying the
+  // block in ONE step_batch, and accepting the longest prefix the target agrees with plus the target's
+  // correction. Because the verify is exact, the output is LOSSLESS - identical to the pure greedy sequence,
+  // which the gate asserts. Returns false on any step_batch failure. Serving wiring is a follow-on; the
+  // QWEN4_SPEC gate drives this directly.
+  bool spec_generate(int seed, int n_tokens, std::vector<int>* out, std::string* error);
+
   // Clears the recurrence, conv and PLE state for a fresh sequence (caches are overwritten by pos).
   void reset_state();
 

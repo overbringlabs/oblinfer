@@ -238,6 +238,46 @@ int main() {
     return all_ok ? 0 : 1;
   }
 
+  // PR-5c-ii SpecLoop gate: speculative decode must be LOSSLESS - the drafted+verified+accepted sequence
+  // equals the pure greedy sequence token-for-token (the verify is exact, so every accepted draft IS a greedy
+  // token and the emitted correction IS the greedy next). The tg ratio is informational (a context-lookup
+  // drafter only pays on repetitive content; general speed comes with the MTP drafter). Needs
+  // QWEN4_LM_JMEANS=1 (step_batch). QWEN4_SPEC=<n>.
+  if (const char* sp = std::getenv("QWEN4_SPEC")) {
+    const int n = std::atoi(sp);
+    if (!dec.lm_jmeans_ready()) {
+      std::printf("FAIL: QWEN4_SPEC needs QWEN4_LM_JMEANS=1 (step_batch requires the exact head)\n");
+      q4::free_text_arena(&arena);
+      return 1;
+    }
+    dec.reset_state();
+    std::vector<int> greedy;
+    int tok = 760;
+    greedy.push_back(tok);
+    const auto g0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < n; ++i) { int nx = -1; CHECK(dec.step(tok, i, &nx, &error)); greedy.push_back(nx); tok = nx; }
+    const auto g1 = std::chrono::steady_clock::now();
+    dec.reset_state();
+    std::vector<int> spec;
+    const auto s0 = std::chrono::steady_clock::now();
+    CHECK(dec.spec_generate(760, n, &spec, &error));
+    const auto s1 = std::chrono::steady_clock::now();
+    const bool lossless = (spec == greedy);
+    const double g_ms = std::chrono::duration<double, std::milli>(g1 - g0).count();
+    const double s_ms = std::chrono::duration<double, std::milli>(s1 - s0).count();
+    std::printf("%s SpecLoop losslessness: spec == greedy over %d tokens\n", lossless ? "PASS" : "FAIL", n);
+    if (!lossless) {
+      for (int i = 0; i <= n; ++i) {
+        const int a = i < static_cast<int>(spec.size()) ? spec[i] : -1;
+        if (a != greedy[i]) { std::printf("  first diff at %d: spec %d greedy %d\n", i, a, greedy[i]); break; }
+      }
+    }
+    std::printf("  greedy %.1f ms (%.2f tok/s); spec %.1f ms (%.2f tok/s), %.2fx\n",
+                g_ms, n * 1000.0 / g_ms, s_ms, n * 1000.0 / s_ms, g_ms / s_ms);
+    q4::free_text_arena(&arena);
+    return lossless ? 0 : 1;
+  }
+
   // tg bench (PR-5c-ii): time N eager decode steps on a fresh sequence. Warm up 16 steps first so the
   // pos-0 PLE host-gather page faults and the CUDA context are outside the measurement. QWEN4_TG=<n>.
   if (const char* tg = std::getenv("QWEN4_TG")) {

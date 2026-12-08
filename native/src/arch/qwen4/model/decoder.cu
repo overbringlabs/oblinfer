@@ -1631,4 +1631,70 @@ bool Decoder::step_batch(const int* ids, int n, int pos, int* next_tokens, std::
   }
 }
 
+namespace {
+// PR-5c-ii SpecLoop: model-free context-lookup drafter (inkling-style). Find the longest suffix of `hist`
+// (up to 8 tokens) that occurred earlier in `hist`, and propose the tokens that followed that earlier
+// occurrence, up to max_n. No trained block - it exploits repeated n-grams, which code/JSON/boilerplate
+// have in abundance. Empty when there is no earlier match (the verify then runs at width 1 == greedy).
+std::vector<int> context_draft(const std::vector<int>& hist, int max_n) {
+  std::vector<int> out;
+  if (hist.size() < 2 || max_n < 1) return out;
+  const int top = std::min<int>(8, static_cast<int>(hist.size()) - 1);
+  for (int k = top; k >= 1 && out.empty(); --k) {
+    const auto tail = hist.end() - k;
+    for (int j = 0; j + k < static_cast<int>(hist.size()); ++j) {
+      if (std::equal(tail, hist.end(), hist.begin() + j)) {
+        for (int t = j + k; t < static_cast<int>(hist.size()) && static_cast<int>(out.size()) < max_n; ++t)
+          out.push_back(hist[t]);
+        break;
+      }
+    }
+  }
+  return out;
+}
+}  // namespace
+
+// PR-5c-ii SpecLoop skeleton. Draft -> verify (one step_batch) -> accept. Lossless by construction: the
+// accepted drafts equal the target's own greedy predictions and the emitted correction is the target's
+// next token, so the output is exactly the greedy sequence, just produced in fewer, wider forwards.
+bool Decoder::spec_generate(int seed, int n_tokens, std::vector<int>* out, std::string* error) {
+  try {
+    if (n_tokens < 0) {
+      if (error) *error = "spec_generate: negative n_tokens";
+      return false;
+    }
+    if (!lm_jmeans_ready()) {
+      if (error) *error = "spec_generate needs the jmeans exact head: run with QWEN4_LM_JMEANS=1";
+      return false;
+    }
+    out->clear();
+    out->push_back(seed);
+    int pos = 0;  // position of out.back(); out[i] sits at position i.
+    while (static_cast<int>(out->size()) <= n_tokens) {
+      const int cur = out->back();
+      const std::vector<int> drafts = context_draft(*out, kVerifyMax - 1);
+      std::vector<int> block;
+      block.reserve(drafts.size() + 1);
+      block.push_back(cur);
+      for (int d : drafts) block.push_back(d);
+      const int N = static_cast<int>(block.size());
+      std::vector<int> next(N);
+      if (!step_batch(block.data(), N, pos, next.data(), error)) return false;
+      // next[j] is the target's token for position pos+j+1; drafts[j] is the draft for the same position.
+      // Accept the longest prefix where they agree; the first disagreement (or the tail) is corrected by
+      // next[k], which is always the true greedy token.
+      int k = 0;
+      while (k < static_cast<int>(drafts.size()) && drafts[k] == next[k]) ++k;
+      for (int j = 0; j < k; ++j) out->push_back(drafts[j]);
+      out->push_back(next[k]);
+      pos += k + 1;
+    }
+    out->resize(n_tokens + 1);  // trim any overshoot to exactly seed + n_tokens.
+    return true;
+  } catch (const std::exception& e) {
+    if (error) *error = e.what();
+    return false;
+  }
+}
+
 }  // namespace oblinfer::arch::qwen4
