@@ -344,6 +344,22 @@ get here".
 
 ## Last completed
 
+- 2026-12-08: **LUDICROUS idea x architecture matrix (R-20261208-02) — the "what exists / what is
+  landed / what nobody has looked at" map, read-only.** 81 levers: 67 over 10 groups in-tree (decode
+  structure, weight bytes, attention, prefill, speculation, topology, capacity, safety machinery,
+  serving, plus a new prefill/determinism group from a llama.cpp + Maya + qwengine pass) and 14 from
+  basalt + Strata (which are one lineage: basalt forks Strata). Cells are implementation degree (default-on / flag-gated / partial /
+  planned / measured-rejected / open / N-A) with an investigation suffix, so `⬜·` cells are the blind
+  spots. Verdicts worth carrying: the two structural ideas we would most want from basalt/Strata we
+  already ship (disjoint-expert activation fan-out, and reducing on the peer card to one vector per
+  token = `moe_down_partial` / `post_sum`); the wire is latency-bound not byte-bound (third independent
+  confirmation); qwen4 has **no prefill path at all** so every qwen4 pp claim is fiction; nemotron_h's
+  two defects (naive attention, 850 launches + a 993 KB D2H per token) are the cheapest wins in the
+  repo and nobody has taken them; the turbo SM count is 36/45/60 in three different ledger places.
+  Also corrects two reviews in place: R-20261208-01 marks inkling's TC split-KV drafter attention OPEN
+  when `arch/inkling/kernels/draft/attention.cu:95` ships it, and R-20261202-01's mmq row was written
+  against a llama.cpp tree that predates native FP4 MMQ (verdict stands, evidence base does not).
+  No code, no build, no GPU.
 - 2026-12-08: `qwen4` **jmeans head port funded (D-20261208-03) + shared-home extraction lands
   (P-20261208-02 step 1).** `arch/qwen4/kernels/head/` -> `kernels/lmhead/` (namespace
   `oblinfer::kernels::lmhead`), PDL helper -> `kernels/common/pdl.cuh` with a per-pack `pdl_env`
