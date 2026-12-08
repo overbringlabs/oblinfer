@@ -322,6 +322,41 @@ class Decoder {
   float* head_in_all_ = nullptr;        // [kVerifyMax, HIDDEN] fp32 head_in rows
   int* next_ids_dev_ = nullptr;         // [kVerifyMax] device ids from the batched head
 
+  // PR-5c-ii step_batch increment 2: the multi-row activation buffers for the batched verify forward. Each is
+  // [kVerifyMax, <width>] row-major (row stride = the width), so one batched GEMV reads a weight row once and
+  // dots it against all n rows. The causal parts (attention, GDN, MoE experts, GR) run per-row over these via
+  // row slices, reusing the existing single-row kernels unchanged (their Args take pointers, not the members).
+  // Mirrors qwen35moe's BatchActs. Allocated in init on span 0; alloc_dev_ frees them.
+  struct BatchActs {
+    int* in_ids = nullptr;          // [n] the block's input token ids on device (batched embed reads these)
+    float* s = nullptr;             // [n, HC_COUNT*HIDDEN] the GR stack
+    float* h = nullptr;             // [n, HIDDEN] attn-side gr_read mixed
+    float* h2 = nullptr;            // [n, HIDDEN] mlp-side gr_read mixed
+    float* y = nullptr;             // [n, HIDDEN] sublayer output before gr_write
+    float* inject = nullptr;        // [n, HC_COUNT] gr inject
+    float* moe = nullptr;           // [n, HIDDEN] routed-expert output
+    float* shared = nullptr;        // [n, HIDDEN] shared-expert output
+    float* shared_h = nullptr;      // [n, SHARED_INTER] shared gate / silu product
+    float* shared_up = nullptr;     // [n, SHARED_INTER] shared up
+    float* router_logits = nullptr; // [n, ROUTER_EXPERTS]
+    int* router_ids = nullptr;      // [n, ROUTER_TOP_K]
+    float* router_weights = nullptr;// [n, ROUTER_TOP_K]
+    float* qkv = nullptr;           // [n, LIN_CONV_DIM] conv input
+    float* qkv2 = nullptr;          // [n, LIN_CONV_DIM] conv output
+    float* z = nullptr;             // [n, LIN_VALUE_DIM_TOT]
+    float* a = nullptr;             // [n, LIN_VALUE_HEADS]
+    float* b = nullptr;             // [n, LIN_VALUE_HEADS]
+    float* beta = nullptr;          // [n, LIN_VALUE_HEADS]
+    float* g = nullptr;             // [n, LIN_VALUE_HEADS]
+    float* gout = nullptr;          // [n, LIN_VALUE_DIM_TOT]
+    float* qgate = nullptr;         // [n, Q_PROJ_ROWS]
+    float* q_attn = nullptr;        // [n, Q_DIM]
+    float* gate_attn = nullptr;     // [n, Q_DIM]
+    float* k = nullptr;             // [n, KV_DIM]
+    float* v = nullptr;             // [n, KV_DIM]
+    float* attn_out = nullptr;      // [n, Q_DIM] gated attend result
+  } ba_{};
+
   // PR-5f: the jmeans-MXFP6 side table + scratch for the exact-argmax lm_head (QWEN4_LM_JMEANS). The BF16
   // lm_head stays in the arena: the survivor verify re-scores against it, so ids are bit-identical to
   // dense::gemv_bf16+argmax by construction. Buffers ride alloc_dev_, ~Decoder frees them per card.

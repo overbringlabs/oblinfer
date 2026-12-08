@@ -63,6 +63,20 @@ __global__ void embed_to_stack_kernel(const __nv_bfloat16* __restrict__ table,
   }
 }
 
+// PR-5c-ii step_batch increment 2: the batched embedding. One block per verify row; each block broadcasts its
+// token's embedding row into the HC streams of s_all[row]. Replaces n single-token embed launches with one
+// grid-n launch. Same per-row layout as embed_to_stack_kernel, so a row matches the serial stack exactly.
+__global__ void embed_to_stack_batch_kernel(const __nv_bfloat16* __restrict__ table,
+                                            const int* __restrict__ ids, float* __restrict__ s_all) {
+  float* dst = s_all + std::size_t(blockIdx.x) * (HC_COUNT * HIDDEN);
+  const __nv_bfloat16* emb = table + std::size_t(ids[blockIdx.x]) * HIDDEN;
+  for (int i = threadIdx.x; i < HIDDEN; i += blockDim.x) {
+    const float v = __bfloat162float(emb[i]);
+#pragma unroll
+    for (int c = 0; c < HC_COUNT; ++c) dst[c * HIDDEN + i] = v;
+  }
+}
+
 __global__ void f32_to_bf16_kernel(const float* __restrict__ in, __nv_bfloat16* __restrict__ out, int n) {
   for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x)
     out[i] = __float2bfloat16_rn(in[i]);
@@ -316,6 +330,41 @@ bool Decoder::init(const TextArena& arena, int max_pos, std::string* error) {
     // block (kVerifyMax=8); a wider verify loops two blocks. alloc_dev_ frees both on span 0.
     head_in_all_ = static_cast<float*>(alloc_at(std::size_t(kVerifyMax) * HIDDEN * 4));
     next_ids_dev_ = static_cast<int*>(alloc_at(std::size_t(kVerifyMax) * sizeof(int)));
+    // PR-5c-ii step_batch increment 2: the multi-row activation buffers. Row-major [kVerifyMax, width]; the
+    // batched GEMVs read them whole, the causal/GR/expert kernels take a row slice (pointer = base + i*width).
+    // Sized once for a full block; alloc_dev_ frees them on span 0.
+    {
+      auto rows = [&](std::size_t width) {
+        return static_cast<float*>(alloc_at(std::size_t(kVerifyMax) * width * 4));
+      };
+      ba_.in_ids = static_cast<int*>(alloc_at(std::size_t(kVerifyMax) * sizeof(int)));
+      ba_.s = rows(HC_COUNT * HIDDEN);
+      ba_.h = rows(HIDDEN);
+      ba_.h2 = rows(HIDDEN);
+      ba_.y = rows(HIDDEN);
+      ba_.inject = rows(HC_COUNT);
+      ba_.moe = rows(HIDDEN);
+      ba_.shared = rows(HIDDEN);
+      ba_.shared_h = rows(SHARED_INTER);
+      ba_.shared_up = rows(SHARED_INTER);
+      ba_.router_logits = rows(ple_k::ROUTER_EXPERTS);
+      ba_.router_weights = rows(ple_k::ROUTER_TOP_K);
+      ba_.router_ids = static_cast<int*>(alloc_at(std::size_t(kVerifyMax) * ple_k::ROUTER_TOP_K * sizeof(int)));
+      ba_.qkv = rows(LIN_CONV_DIM);
+      ba_.qkv2 = rows(LIN_CONV_DIM);
+      ba_.z = rows(LIN_VALUE_DIM_TOT);
+      ba_.a = rows(LIN_VALUE_HEADS);
+      ba_.b = rows(LIN_VALUE_HEADS);
+      ba_.beta = rows(LIN_VALUE_HEADS);
+      ba_.g = rows(LIN_VALUE_HEADS);
+      ba_.gout = rows(LIN_VALUE_DIM_TOT);
+      ba_.qgate = rows(Q_PROJ_ROWS);
+      ba_.q_attn = rows(Q_DIM);
+      ba_.gate_attn = rows(Q_DIM);
+      ba_.attn_out = rows(Q_DIM);
+      ba_.k = rows(KV_DIM);
+      ba_.v = rows(KV_DIM);
+    }
     logits_host_.resize(VOCAB);
 
     // Fused expert tables, one per span, entry [l * EXPERTS + e]; a foreign expert has stride 0 and
