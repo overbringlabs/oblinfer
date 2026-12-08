@@ -60,7 +60,8 @@ __global__ __launch_bounds__(kNormThreads) void gated_norm_kernel(GatedNormArgs 
   __syncthreads();
 
   const float z = args.z[base + d];
-  args.x[base + d] = x * inv * args.weight[d] * silu(z);
+  const float g = args.gate_sigmoid ? (1.0f / (1.0f + __expf(-z))) : silu(z);
+  args.x[base + d] = x * inv * args.weight[d] * g;
 }
 
 }  // namespace
@@ -161,7 +162,7 @@ void gated_norm_cpu(GatedNormArgs args) {
     for (int d = 0; d < args.v_dim; ++d) {
       const double x = args.x[base + d];
       const double z = args.z[base + d];
-      const double gate = z / (1.0 + std::exp(-z));
+      const double gate = args.gate_sigmoid ? (1.0 / (1.0 + std::exp(-z))) : (z / (1.0 + std::exp(-z)));
       args.x[base + d] = float(x * inv * double(args.weight[d]) * gate);
     }
   }

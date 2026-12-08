@@ -55,9 +55,12 @@ struct GatedNormArgs {
   int v_heads = 0;
   int v_dim = 0;
   float eps = 1e-6f;
+  // The gate activation: Qwen3.x (qwen35moe/qwen38) uses output_gate_type "silu"; qwen4exp sets it to
+  // "sigmoid" (config output_gate_type). silu(z)/sigmoid(z) = z, so the wrong choice scales the output by z.
+  bool gate_sigmoid = false;
 };
 
-// x_h = rms_norm(x_h, weight) * silu(z_h), per value head h.
+// x_h = rms_norm(x_h, weight) * (gate_sigmoid ? sigmoid(z_h) : silu(z_h)), per value head h.
 cudaError_t gated_norm(GatedNormArgs args, cudaStream_t stream);
 void gated_norm_cpu(GatedNormArgs args);
 
