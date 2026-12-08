@@ -147,6 +147,8 @@ __global__ void __launch_bounds__(256) attn_prep_kernel(const AttnPrepParams p) 
     } else {
       store_bf16x4(static_cast<uint16_t*>(dst) + size_t(t) * CC + c, y);
     }
+    if (void* dst2 = kv == 0 ? p.k_bf16 : p.v_bf16)  // SealKV scratch (S3b-b2): the BF16 truth
+      store_bf16x4(static_cast<uint16_t*>(dst2) + size_t(t) * CC + c, y);
   }
 }
 

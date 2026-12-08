@@ -34,6 +34,38 @@ only) steps further; circle back.
 
 ## Status notes
 
+- 2026-12-08 S3c DESIGN (settled this session from the attn.cu design header; the arm is one new
+  template dimension on the FULL path, reading sink/ring BF16 + sealed codes instead of k_full):
+  * Frame math (the whole arm stands on this): a sealed row is xhat = mu + R^-1(a*C) with R the
+    signed Hadamard (R^-1 = R/128, seal.h bit order + CPTC Eq. 9). For a query q:
+    q . xhat = q . mu + (R q) . (a C) / 128 - so K-scores use the ROTATED query (one FWHT per q
+    row per head, into smem/fragments) against the codebook values a*C, plus a cheap per-block
+    SIMT dot q.mu (128 MACs per block, shared by the block's 16 keys).
+    V-side: sum_j p_j xhat_j = (sum_j in block p_j) mu_block + R(acc_rot)/128 where
+    acc_rot = sum_j p_j (a_j C_j) - the mma shape is IDENTICAL to today's, only the accumulator
+    splits (direct rows -> acc, sealed rows -> acc_rot); one FWHT over acc_rot at the end + the
+    per-block (l_block . mu) SIMT adds. mu_block = aux INT4 record x m (bf16) - decode once per
+    (block, head) into smem.
+  * Code -> value: C_L[w] via the packed-pair LUT (LutMode 1): index = (6-bit state << 8) | byte
+    (two 4-bit codes), 16384 entries x 2 f16 = 64 KiB in smem/const -> one __ldg per 2 dims;
+    state chain per row is sequential in dim order (lane-mapping must keep the 10-bit window
+    reads: w_i spans bytes at bit 4i, two unaligned loads + hash Eq. 9 - mode 0 fallback =
+    per-element window compute, no big table, for M > 2 if 64 KiB smem does not fit occupancy).
+  * Insertion points: M=1 - the compute lambda's kf[8] unpack (half-warp owns key j, dims 8c..8c+7):
+    sealed keys decode there, direct keys (sink/ring) read BF16 rows as today; ring is now the
+    seal ring (rotated!) - ring rows are ROTATED frame too, so they score against Rq directly with
+    NO mu term (they are pre-mean... NO: the ring holds full rotated keys x' = R x, not residual:
+    q.x = (Rq).(Rx)/128 - ring rows score as (Rq . ring_row)/128, same frame as sealed, no mu.
+    SINK rows are real-frame: score with plain q. Two q variants live in smem (q, Rq) - the
+    per-tile frame pick is uniform.)
+  * M>1 - tile loader decodes (or copies for sink/ring) into the existing swizzled bf16 smem
+    layout; the mma path is untouched; epilogue adds the mu/128 terms per block-range.
+  * rel-skip: nb_seal_far = blocks whose distance > EXT: their rel bias is 0 (skip the rel_proj
+    window), scores still needed - no key skipping (exactness bar).
+  * Capacity: with the arm live, k_full/v_full shrink to ZERO rows for seal (S3a left them
+    full-size; flip in S3c) - the row-count math sites are runtime.cpp:473+ (park/restore) and
+    DecodeArgs::cache_rows; park/restore of the seal regions is S3d (save/restore_full_rows
+    gain a seal branch: codes+aux+sink+ring+ctr, the hi shard through pinned staging as today).
 - 2026-12-07: plan opened, S1 started (this session).
 - 2026-12-07 S1 CLOSED on both ISAs: kernels_seal PASS locally (host halves) AND on supra
   (sm_120a, device halves executed: codebook constant read-back == host, geometry mirror ==

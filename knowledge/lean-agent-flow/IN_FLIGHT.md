@@ -25,19 +25,20 @@ aware:   94e527c decode-graph + 28f7e47 batched GEMV committed. I am the active 
 ```
 
 ```
-## agent: inkling-sealkv   since: 2026-12-08T~now (P-20261207-05 S3b)
-writing: (S3b) native/src/arch/inkling/kernels/attn/attn.cu (owner store -> sink/ring rotated +
-         seal_step launch sites in model/decoder.cpp), kernels/seal/** (trigger already landed);
-         S3c re-checks this board BEFORE the attn read arm.
-landed:  S1 + S2 verified on supra (bit-identical device pack). S3a 64f3b7c8 (State seal regions
-         + kv_seal_b, allocation gate green both binaries on supra). S3b-b0 (this commit):
-         counter-driven seal_step trigger (exact-match could SKIP boundaries at verify widths -
-         L-20261208-02) + seal_boundary/block_sealable unified on the kDelta truth + maximality
-         sweep; kernels_seal PASS on sm_120 incl. bounce/recovery/m=8 scenarios.
-next:    S3b-b1: attn.cu owner store writes sink (real frame) / ring (rotated) when seal is on,
-         seal_step launched per full visit in decoder.cpp (graph-captured); k_full keeps being
-         written until S3c so outputs stay bit-identical to fp8 during the transition.
-gpu-window: none held; supra gates via short flock runs on /tmp/supra-gpu.lock, never held.
+## agent: inkling-sealkv   since: 2026-12-08T~now (P-20261207-05 S3c)
+writing: (S3c) native/src/arch/inkling/kernels/attn/attn.cu (seal READ arm - design settled in
+         plans/20261207_inkling-sealkv.md S3c DESIGN note) + the k_full shrink sites;
+         S3d (CLI + park/restore) after. Re-check this board before starting.
+landed:  S1+S2 verified on supra. S3a 64f3b7c8 (regions+flag). S3b-b0 7b9fdc6158 (counter
+         trigger + boundary truth, L-20261208-02). S3b-b1 55093c070a (decode mirror + step
+         launch, both devices). S3b-b2 (this commit): prefill mirror + scratch-source bulk
+         pack (rotate_src; slot_base = pos0-kSink - the kSink-relative row coordinate bit me
+         once, comment guards it), rows.cu bf16 scratch out, ctr handoff; supra gates:
+         kernels_seal PASS incl. mirror/rotate_src bit-identity; attn/runtime/state re-run.
+next:    S3c read arm (frame math + LutMode1, per the DESIGN note).
+aware:   qwen35moe batch_moe.cu RED locally (double*/const float* at :569) - foreign in-flight
+         (chunkpipe claim), untouched, recorded per the attribution rule.
+gpu-window: none held; supra gates via short flock runs, never held.
 ```
 
 ```

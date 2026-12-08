@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -312,6 +313,8 @@ void test_device_pack(int dev_index) {
   // synthetic rotated ring: model-like offsets + per-channel sigma + one spike channel per head
   std::vector<uint16_t> ring_k(static_cast<std::size_t>(kRing) * heads * kHeadDim, 0);
   std::vector<uint16_t> ring_v(ring_k.size(), 0);
+  std::vector<uint16_t> scratch_k(static_cast<std::size_t>(nref) * kBlock * heads * kHeadDim, 0);
+  std::vector<uint16_t> scratch_v(scratch_k.size(), 0);  // pre-rotation bf16 bits (mirror/pack src)
   for (int h = 0; h < heads; ++h) {
     float mu_c[kHeadDim], sig_c[kHeadDim];
     for (int c = 0; c < kHeadDim; ++c) {
@@ -329,8 +332,13 @@ void test_device_pack(int dev_index) {
         const int slot = (t - kSink) & (kRing - 1);
         uint16_t* dst = (side == 0 ? ring_k.data() : ring_v.data()) +
                         (static_cast<std::size_t>(slot) * heads + h) * kHeadDim;
-        for (int c = 0; c < kHeadDim; ++c)
+        uint16_t* scr = (side == 0 ? scratch_k.data() : scratch_v.data()) +
+                        (static_cast<std::size_t>(t - kSink) * heads + h) * kHeadDim;
+        for (int c = 0; c < kHeadDim; ++c) {
+          const uint16_t rb = static_cast<uint16_t>(std::bit_cast<uint32_t>(bf16r(raw[c])) >> 16);
+          scr[c] = rb;  // what attn_prep's bf16 scratch would hold
           dst[c] = static_cast<uint16_t>(std::bit_cast<uint32_t>(bf16r(rot[c])) >> 16);
+        }
       }
     }
   }
@@ -506,6 +514,61 @@ void test_device_pack(int dev_index) {
   expect(all_ctr, "every (head, side) counter reached target");
   expect(block_state(0, -1) && block_state(1, -1) && block_state(2, -1),
          "step-sealed bytes bit-identical to reference for all blocks");
+
+  // S3b-b2: the prefill mirror reproduces the host ring bits, and packing the raw scratch with
+  // rotate_src=true seals byte-identical to packing the mirrored ring (prefill.cpp contract).
+  auto aux_cmp = [](const uint8_t* g, const uint8_t* e) {  // bytes 132..143 pad: don't care
+    for (std::size_t i = 0; i < 132; ++i)
+      if (g[i] != e[i]) return false;
+    return true;
+  };
+  uint16_t *dsk = nullptr, *dsv = nullptr, *drk2 = nullptr, *drv2 = nullptr;
+  uint8_t *pk_ = nullptr, *pv_ = nullptr, *pa_ = nullptr;
+  cudaMalloc(&dsk, scratch_k.size() * 2);
+  cudaMalloc(&dsv, scratch_v.size() * 2);
+  cudaMemcpy(dsk, scratch_k.data(), scratch_k.size() * 2, cudaMemcpyHostToDevice);
+  cudaMemcpy(dsv, scratch_v.data(), scratch_v.size() * 2, cudaMemcpyHostToDevice);
+  cudaMalloc(&drk2, ring_k.size() * 2);
+  cudaMalloc(&drv2, ring_v.size() * 2);
+  cudaMemset(drk2, 0, ring_k.size() * 2);
+  cudaMemset(drv2, 0, ring_v.size() * 2);
+  seal_mirror_rows(0, dsk, dsv, kSink, nref * kBlock, nullptr, nullptr, drk2, drv2, heads);
+  expect(cudaGetLastError() == cudaSuccess && cudaDeviceSynchronize() == cudaSuccess, "seal_mirror_rows launches clean");
+  std::vector<uint16_t> got_ring(ring_k.size());
+  cudaMemcpy(got_ring.data(), drk2, ring_k.size() * 2, cudaMemcpyDeviceToHost);
+  bool ring_ok = true;
+  for (std::size_t i = 0; i < static_cast<std::size_t>(nref) * kBlock * heads * kHeadDim; ++i)
+    ring_ok = ring_ok && got_ring[i] == ring_k[i];  // slots 0..nref*16-1 vs host rotation
+  expect(ring_ok, "mirror ring bits == host rotate_row + bf16");
+  cudaMalloc(&pk_, exp_k.size());
+  cudaMalloc(&pv_, exp_v.size());
+  cudaMalloc(&pa_, exp_aux.size());
+  SealPackArgs pa2{};
+  pa2.ring_k = dsk;  // scratch as source
+  pa2.ring_v = dsv;
+  pa2.k_blk = pk_;
+  pa2.v_blk = pv_;
+  pa2.aux = pa_;
+  pa2.heads = heads;
+  pa2.blk_first = 0;
+  pa2.nblk = nref;
+  pa2.slot_base = 0;  // scratch index = kernel row coordinate (both kSink-relative)
+  pa2.slot_mask = std::numeric_limits<int>::max();
+  pa2.rotate_src = true;
+  seal_pack_blocks(0, pa2);
+  expect(cudaGetLastError() == cudaSuccess && cudaDeviceSynchronize() == cudaSuccess, "rotate_src pack launches clean");
+  std::vector<uint8_t> g2k(exp_k.size()), g2v(exp_v.size()), g2a(exp_aux.size());
+  cudaMemcpy(g2k.data(), pk_, g2k.size(), cudaMemcpyDeviceToHost);
+  cudaMemcpy(g2v.data(), pv_, g2v.size(), cudaMemcpyDeviceToHost);
+  cudaMemcpy(g2a.data(), pa_, g2a.size(), cudaMemcpyDeviceToHost);
+  int p2bad = 0;
+  for (std::size_t i = 0; i < g2k.size(); ++i) p2bad += g2k[i] != exp_k[i] || g2v[i] != exp_v[i];
+  for (std::size_t bi = 0; bi < nref; ++bi)
+    for (int h = 0; h < heads; ++h)
+      p2bad += !aux_cmp(g2a.data() + (bi * heads + h) * kAuxBytes, exp_aux.data() + (bi * heads + h) * kAuxBytes);
+  std::snprintf(msg, sizeof msg, "rotate_src pack == ring pack, bit-identical (bad = %d)", p2bad);
+  expect(p2bad == 0, msg);
+  cudaFree(dsk); cudaFree(dsv); cudaFree(drk2); cudaFree(drv2); cudaFree(pk_); cudaFree(pv_); cudaFree(pa_);
 
   cudaFree(drk); cudaFree(drv); cudaFree(dk); cudaFree(dv); cudaFree(da); cudaFree(dpos); cudaFree(dctr);
 }

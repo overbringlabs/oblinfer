@@ -10,6 +10,8 @@
 
 #include <cstdint>
 
+#include "seal.h"  // geometry constants (kRing default in SealPackArgs, Spec sizes)
+
 namespace oblinfer::arch::inkling::kernels::seal {
 
 struct SealDeviceConsts {  // header constants mirrored to the host for capture-time asserts
@@ -46,6 +48,17 @@ struct SealPackArgs {
                              // races), seals [ctr, sealed_blocks_at(frontier)) and stores back -
                              // so a verify round that advances the frontier by 1..8 or rolls it
                              // back cannot skip a boundary (the exact-match trigger could).
+  // S3b-b2 (prefill): the bulk pack may read a CONTIGUOUS bf16 scratch of new rows instead of
+  // the ring - a 3072-row chunk does not fit the 256-slot ring, and segment-wise ring packing
+  // leaks blocks across segment edges. The kernel's row coordinate is kSink-RELATIVE (ring slot
+  // = row & (kRing-1)); slot = (row - slot_base) & slot_mask, so a scratch covering absolute
+  // positions [pos0, pos0+T) needs slot_base = pos0 - kSink (getting this wrong wraps negative
+  // through the mask into a huge slot - illegal access). rotate_src rotates each loaded row
+  // in-register (bf16-rounded, identical to what the mirror stores to the ring), so both
+  // sources seal byte-identical. Defaults: ring semantics (slot_base 0, mask kRing-1).
+  int slot_base = 0;
+  int slot_mask = kRing - 1;
+  bool rotate_src = false;
 };
 
 // Seal nblk complete blocks per head per side. Deterministic; identical inputs -> bit-identical
@@ -62,5 +75,11 @@ void seal_step(cudaStream_t stream, const SealPackArgs& a);
 // Gate helper: rotate n_rows fp32 rows of 128 (one warp each) to the ring's bf16 bits - the
 // same transcription attn.cu's store uses; test_seal compares it against seal_ref::rotate_row.
 void seal_rotate_rows(cudaStream_t stream, const float* raw, uint16_t* out, int n_rows);
+
+// Prefill mirror (S3b-b2): bf16 chunk rows [nrows][heads][128] -> sink (pos < kSink) and rotated
+// ring ((pos-kSink) mod kRing). Call per chunk per (visit, device shard); pack from the same
+// scratch with rotate_src=true (byte-identical to packing the mirrored ring).
+void seal_mirror_rows(cudaStream_t stream, const uint16_t* src_k, const uint16_t* src_v, int pos0, int nrows,
+                      uint16_t* sink_k, uint16_t* sink_v, uint16_t* ring_k, uint16_t* ring_v, int heads);
 
 }  // namespace oblinfer::arch::inkling::kernels::seal

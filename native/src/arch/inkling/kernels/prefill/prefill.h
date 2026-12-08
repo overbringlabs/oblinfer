@@ -77,6 +77,10 @@ struct AttnPrepParams {
   void* k_out = nullptr;
   void* v_out = nullptr;
   bool out_fp8 = false;
+  // SealKV (S3b-b2): optional bf16 scratch [T, cache_heads, 128] receiving the pre-e4m3 rows
+  // (sink/ring mirror + pack source); null = off.
+  void* k_bf16 = nullptr;
+  void* v_bf16 = nullptr;
   // KV-head split (--kv-split): this call covers KV heads [head_begin, head_begin + head_count) of the 8 and
   // their query / rel heads (3 per KV head); the cache rows, conv state and k_static/v_static hold
   // `cache_heads` heads (this device's shard). proj, q, rel and q_scale/r_scale stay full width (absolute

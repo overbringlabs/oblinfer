@@ -207,6 +207,25 @@ __global__ void __launch_bounds__(256, 1) seal_pack_kernel(const __grid_constant
   __syncthreads();
 
   const uint16_t* ring = side == 0 ? a.ring_k : a.ring_v;
+  // one row's 4 lane-dims as fp32, from the ring or (rotate_src) a contiguous scratch rotated
+  // in-register to the ring's bf16 truth (warp-uniform rows; all lanes participate)
+  auto row_vals = [&](int64_t row, float v[4]) {
+    const int slot = static_cast<int>((row - a.slot_base) & a.slot_mask);
+    const uint2 raw = *reinterpret_cast<const uint2*>(
+        ring + (static_cast<int64_t>(slot) * a.heads + g) * kHeadDim + 4 * static_cast<int>(lane));
+    v[0] = f32_bf16(static_cast<uint16_t>(raw.x & 0xFFFFu));
+    v[1] = f32_bf16(static_cast<uint16_t>(raw.x >> 16));
+    v[2] = f32_bf16(static_cast<uint16_t>(raw.y & 0xFFFFu));
+    v[3] = f32_bf16(static_cast<uint16_t>(raw.y >> 16));
+    if (a.rotate_src) {
+      uint16_t bits[4];
+      seal_rotate_warp_bits(v, lane, bits);
+      v[0] = f32_bf16(bits[0]);
+      v[1] = f32_bf16(bits[1]);
+      v[2] = f32_bf16(bits[2]);
+      v[3] = f32_bf16(bits[3]);
+    }
+  };
   for (int it = 0; it < n_loop; ++it, ++bi) {  // STEP_MODE: blocks [ctr, target); pack: one block
   const int64_t row_base = static_cast<int64_t>(bi) * kBlock;  // ring slot of block row t: (row_base+t)&255
 
@@ -214,16 +233,10 @@ __global__ void __launch_bounds__(256, 1) seal_pack_kernel(const __grid_constant
   float q0[4], q1[4], q2[4], q3[4];
   float* qq[4] = {q0, q1, q2, q3};
   for (int grp = 0; grp < 4; ++grp) {
-    for (int e = 0; e < 4; ++e) {
-      auto load = [&](int t, int ee) {
-        const int slot = static_cast<int>((row_base + t) & (kRing - 1));
-        const uint16_t* p = ring + (static_cast<int64_t>(slot) * a.heads + g) * kHeadDim +
-                            4 * static_cast<int>(lane) + ee;
-        return f32_bf16(*p);
-      };
-      qq[grp][e] = __fadd_rn(__fadd_rn(load(4 * grp + 0, e), load(4 * grp + 1, e)),
-                             __fadd_rn(load(4 * grp + 2, e), load(4 * grp + 3, e)));
-    }
+    float vals[4][4];
+    for (int r = 0; r < 4; ++r) row_vals(row_base + 4 * grp + r, vals[r]);
+    for (int e = 0; e < 4; ++e)
+      qq[grp][e] = __fadd_rn(__fadd_rn(vals[0][e], vals[1][e]), __fadd_rn(vals[2][e], vals[3][e]));
   }
   float mu[4], muhat[4];
   for (int e = 0; e < 4; ++e)
@@ -259,13 +272,12 @@ __global__ void __launch_bounds__(256, 1) seal_pack_kernel(const __grid_constant
   float* zrow = my + 2 * ns<BB>() + kHeadDim * ns<BB>() / 4;
   for (int rr = 0; rr < 2; ++rr) {
     const int t = warp * 2 + rr;
-    const int slot = static_cast<int>((row_base + t) & (kRing - 1));
-    const uint16_t* rp = ring + (static_cast<int64_t>(slot) * a.heads + g) * kHeadDim;
-    const uint2 raw = *reinterpret_cast<const uint2*>(rp + 4 * lane);
-    const float d0 = __fadd_rn(f32_bf16(static_cast<uint16_t>(raw.x & 0xFFFFu)), -muhat[0]);
-    const float d1 = __fadd_rn(f32_bf16(static_cast<uint16_t>(raw.x >> 16)), -muhat[1]);
-    const float d2 = __fadd_rn(f32_bf16(static_cast<uint16_t>(raw.y & 0xFFFFu)), -muhat[2]);
-    const float d3 = __fadd_rn(f32_bf16(static_cast<uint16_t>(raw.y >> 16)), -muhat[3]);
+    float v[4];
+    row_vals(row_base + t, v);
+    const float d0 = __fadd_rn(v[0], -muhat[0]);
+    const float d1 = __fadd_rn(v[1], -muhat[1]);
+    const float d2 = __fadd_rn(v[2], -muhat[2]);
+    const float d3 = __fadd_rn(v[3], -muhat[3]);
 
     float p = __fadd_rn(__fadd_rn(d0, d1), __fadd_rn(d2, d3));  // pairwise, as seal_ref
     for (int h = 16; h >= 1; h >>= 1) p = __fadd_rn(p, __shfl_xor_sync(0xffffffffu, p, h));
@@ -355,6 +367,48 @@ __global__ void seal_rotate_kernel(const float* raw, uint16_t* out, int n_rows) 
 void seal_rotate_rows(cudaStream_t stream, const float* raw, uint16_t* out, int n_rows) {
   const dim3 block(32, 8);
   seal_rotate_kernel<<<(n_rows + 7) / 8, block, 0, stream>>>(raw, out, n_rows);
+}
+
+namespace {
+// prefill mirror (S3b-b2): chunk rows [pos0, pos0+nrows) of bf16 scratch [nrows][heads][128] ->
+// sink (positions < kSink, raw copy) and rotated ring (slot (pos-kSink)&(kRing-1)). One warp per
+// (row, head, side); later chunks overwrite older ring slots, the final state is the ring truth.
+__global__ void seal_mirror_kernel(const uint16_t* src_k, const uint16_t* src_v, int pos0, int nrows,
+                                   uint16_t* sink_k, uint16_t* sink_v, uint16_t* ring_k, uint16_t* ring_v,
+                                   int heads) {
+  const int t = static_cast<int>(blockIdx.x) * 8 + static_cast<int>(threadIdx.y);
+  if (t >= nrows) return;
+  const int g = static_cast<int>(blockIdx.y), side = static_cast<int>(blockIdx.z);
+  const unsigned lane = threadIdx.x;
+  const int pos = pos0 + t;
+  const uint2 raw = *reinterpret_cast<const uint2*>(
+      (side ? src_v : src_k) + (static_cast<int64_t>(t) * heads + g) * kHeadDim + 4 * lane);
+  uint16_t* dst;
+  if (pos < kSink) {
+    dst = (side ? sink_v : sink_k) + (static_cast<int64_t>(pos) * heads + g) * kHeadDim + 4 * lane;
+    *reinterpret_cast<uint2*>(dst) = raw;  // real frame, bf16 as stored
+  } else {
+    float v[4];
+    v[0] = f32_bf16(static_cast<uint16_t>(raw.x & 0xFFFFu));
+    v[1] = f32_bf16(static_cast<uint16_t>(raw.x >> 16));
+    v[2] = f32_bf16(static_cast<uint16_t>(raw.y & 0xFFFFu));
+    v[3] = f32_bf16(static_cast<uint16_t>(raw.y >> 16));
+    uint16_t bits[4];
+    seal_rotate_warp_bits(v, lane, bits);
+    const int slot = (pos - kSink) & (kRing - 1);
+    dst = (side ? ring_v : ring_k) + (static_cast<int64_t>(slot) * heads + g) * kHeadDim + 4 * lane;
+    *reinterpret_cast<uint2*>(dst) = make_uint2(unsigned(bits[0]) | (unsigned(bits[1]) << 16),
+                                                unsigned(bits[2]) | (unsigned(bits[3]) << 16));
+  }
+}
+}  // namespace
+
+void seal_mirror_rows(cudaStream_t stream, const uint16_t* src_k, const uint16_t* src_v, int pos0, int nrows,
+                      uint16_t* sink_k, uint16_t* sink_v, uint16_t* ring_k, uint16_t* ring_v, int heads) {
+  if (nrows <= 0) return;
+  const dim3 block(32, 8);
+  const dim3 grid((nrows + 7) / 8, heads, 2);
+  seal_mirror_kernel<<<grid, block, 0, stream>>>(src_k, src_v, pos0, nrows, sink_k, sink_v, ring_k, ring_v, heads);
 }
 
 }  // namespace oblinfer::arch::inkling::kernels::seal

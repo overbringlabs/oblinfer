@@ -19,10 +19,12 @@
 #include "oblinfer/generator.h"
 #include "kernels/dense/dense.h"
 #include "kernels/prefill/prefill.h"
+#include "kernels/seal/seal_kernels.h"
 #include "model/model_kernels.h"
 
 #include <algorithm>
 #include <cstdlib>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -30,8 +32,46 @@
 namespace oblinfer::model {
 namespace pk = kernels::prefill;
 namespace dense = kernels::dense;
+namespace sealn = arch::inkling::kernels::seal;
 
 namespace {
+
+// SealKV prefill mirror + bulk pack for one chunk of one full visit (P-20261207-05 S3b-b2):
+// rows go to sink/rotated-ring, and every block complete inside the chunk is packed straight
+// from the bf16 scratch (rotate_src - the ring cannot hold a 3072-row chunk and segment-wise
+// ring packing leaks blocks across segment edges). ctr := blocks packed, so the decode step
+// continues from here; pre-sealed blocks (end inside kDelta of the frontier) hold the same
+// bytes the step would write - prefill rows are accepted, never rolled back. One instance per
+// device shard (the split's second device passes its own regions and hop stream).
+void seal_prefill_chunk(const void* krows, const void* vrows, int pos0, int T, int heads, void* sink_k,
+                        void* sink_v, void* ring_k, void* ring_v, void* k_blk, void* v_blk, void* aux, int* ctr,
+                        cudaStream_t s) {
+  namespace sl = sealn;
+  sl::seal_mirror_rows(s, static_cast<const uint16_t*>(krows), static_cast<const uint16_t*>(vrows), pos0, T,
+                       static_cast<uint16_t*>(sink_k), static_cast<uint16_t*>(sink_v), static_cast<uint16_t*>(ring_k),
+                       static_cast<uint16_t*>(ring_v), heads);
+  const int b_lo = std::max((std::max(pos0, sl::kSink) - sl::kSink + sl::kBlock - 1) / sl::kBlock, 0);
+  const int b_hi = std::max(b_lo, (pos0 + T - sl::kSink) / sl::kBlock);  // blocks complete in the chunk
+  if (b_hi > b_lo) {
+    sl::SealPackArgs pa{};
+    pa.ring_k = static_cast<const uint16_t*>(krows);  // scratch as source, slot = row - pos0
+    pa.ring_v = static_cast<const uint16_t*>(vrows);
+    pa.k_blk = static_cast<uint8_t*>(k_blk);
+    pa.v_blk = static_cast<uint8_t*>(v_blk);
+    pa.aux = static_cast<uint8_t*>(aux);
+    pa.heads = heads;
+    pa.blk_first = b_lo;
+    pa.nblk = b_hi - b_lo;
+    pa.slot_base = pos0 - sl::kSink;  // the kernel's row coordinate is kSink-relative
+    pa.slot_mask = std::numeric_limits<int>::max();
+    pa.rotate_src = true;
+    sl::seal_pack_blocks(s, pa);
+  }
+  const std::vector<int32_t> host_ctr(heads * 2, b_hi);
+  // synchronous: the source is stack memory (an async copy could read it after return); this is
+  // the chunked prefill's eager path, 64 B, and the ctr must be set before the next step graph
+  CUDA_CHECK(cudaMemcpy(ctr, host_ctr.data(), host_ctr.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+}
 
 constexpr int H = HIDDEN;
 
@@ -572,7 +612,16 @@ void Prefiller::run(State& st, const std::int32_t* tokens, int T, int pos0, floa
       if (st.kv_heads_hi != 0) {
         full_attn_split(st, layer, ap, at, T, pos0, v, s);
       } else {
+        const bool seal_on = st.kv_seal_b != 0;  // single device: mirror + pack this chunk (S3b-b2)
+        if (seal_on) {
+          ap.k_bf16 = krows_;
+          ap.v_bf16 = vrows_;
+        }
         pk::attn_prep(ap, s);
+        if (seal_on)
+          seal_prefill_chunk(krows_, vrows_, pos0, T, kv, st.seal_sink_k_at(fi), st.seal_sink_v_at(fi),
+                             st.seal_ring_k_at(fi), st.seal_ring_v_at(fi), st.seal_k_at(fi), st.seal_v_at(fi),
+                             st.seal_aux_at(fi), st.seal_ctr_at(fi), s);
         pk::conv_state_update(st.conv_k_at(v), proj_ + SEG_BEGIN[SEG_K], R, T, KV_DIM, s);
         pk::conv_state_update(st.conv_v_at(v), proj_ + SEG_BEGIN[SEG_V], R, T, KV_DIM, s);
         pk::rel_logits(rel16_, f32p(layer.rel_proj), T, rel_, s);
@@ -1250,7 +1299,20 @@ void Prefiller::full_attn_split(State& st, const Layer& layer, pk::AttnPrepParam
     a1.q = q1, a1.rel = rel16_1;
     a1.k_out = kc1, a1.v_out = vc1;
     a1.head_begin = here, a1.head_count = there, a1.cache_heads = there;
+    const bool seal_on = st.kv_seal_b != 0 && !ref_coda;  // the coda keeps the linear cache
+    uint16_t* kscr1 = nullptr;
+    if (seal_on) {  // bf16 scratch for the shard's mirror + pack, lazily on the second device
+      if (kv_hi_.buffers.size() < 8)
+        kv_hi_.buffers.emplace_back(2 * std::size_t(kpos_rows_) * std::size_t(there) * HEAD_DIM * 2);
+      kscr1 = static_cast<uint16_t*>(kv_hi_.buffers[7].p);
+      a1.k_bf16 = kscr1;
+      a1.v_bf16 = kscr1 + std::size_t(kpos_rows_) * there * HEAD_DIM;
+    }
     pk::attn_prep(a1, hop_stream_);
+    if (seal_on)
+      seal_prefill_chunk(kscr1, a1.v_bf16, pos0, T, there, st.seal_sink_k_hi_at(fi), st.seal_sink_v_hi_at(fi),
+                         st.seal_ring_k_hi_at(fi), st.seal_ring_v_hi_at(fi), st.seal_k_hi_at(fi),
+                         st.seal_v_hi_at(fi), st.seal_aux_hi_at(fi), st.seal_ctr_hi_at(fi), hop_stream_);
     pk::rel_logits(rel16_1, wl.rel_proj, T, rel_1, hop_stream_, q0, kVkQ);
 
     pk::AttnParams b1 = at;
@@ -1273,7 +1335,16 @@ void Prefiller::full_attn_split(State& st, const Layer& layer, pk::AttnPrepParam
   }
 
   // this device's heads run while the second device's do
+  const bool seal_here = st.kv_seal_b != 0 && !ref_coda;
+  if (seal_here) {
+    ap.k_bf16 = krows_;
+    ap.v_bf16 = vrows_;
+  }
   pk::attn_prep(ap, stream);
+  if (seal_here)
+    seal_prefill_chunk(krows_, vrows_, pos0, T, here, st.seal_sink_k_at(fi), st.seal_sink_v_at(fi),
+                       st.seal_ring_k_at(fi), st.seal_ring_v_at(fi), st.seal_k_at(fi), st.seal_v_at(fi),
+                       st.seal_aux_at(fi), st.seal_ctr_at(fi), stream);
   pk::conv_state_update(ck_state, proj_ + SEG_BEGIN[SEG_K], R, T, here * HEAD_DIM, stream);
   pk::conv_state_update(cv_state, proj_ + SEG_BEGIN[SEG_V], R, T, here * HEAD_DIM, stream);
   pk::rel_logits(rel16_, f32p(layer.rel_proj), T, rel_, stream, 0, here * 3);
