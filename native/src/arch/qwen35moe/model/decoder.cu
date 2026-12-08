@@ -2037,11 +2037,28 @@ const __nv_bfloat16* Decoder::row_scales_for(const std::string& base, int span, 
   // scales of NVFP4 are other widths and stay unaddressed here.
   const auto it = planes_.find(base + ".weight_scale");
   if (it == planes_.end()) return nullptr;
-  const int use_span = it->second[std::size_t(span)] ? span : 0;  // dense-on-span-0 plans (expert parallel)
-  const PlacedTensor* sp = it->second[std::size_t(use_span)];    // still want the vector
-  if (!sp || sp->bytes != std::uint64_t(rows) * 2) return nullptr;
+  const auto pick = [&](int s) -> const PlacedTensor* {
+    return s < int(it->second.size()) ? it->second[std::size_t(s)] : nullptr;
+  };
+  // A whole-plane tensor (the layer split's head, ep's dense-on-span-0) lives on exactly one span: when the
+  // asked span holds no plane, the vector on the other span IS the whole row vector - take it. A genuinely
+  // split tensor's per-span plane is rows/2 wide and fails the byte test below, so this fallback can never
+  // hand a half vector to a caller that asked for the whole.
+  const PlacedTensor* sp = pick(span);
+  if (!sp || sp->bytes != std::uint64_t(rows) * 2) {
+    const PlacedTensor* other = pick(1 - span);
+    if (other && other->bytes == std::uint64_t(rows) * 2) {
+      sp = other;
+    } else if (!sp || sp->bytes != std::uint64_t(rows) * 2) {
+      return nullptr;
+    }
+  }
+  const int found = sp == pick(0) ? 0 : 1;
+  // `found` is the PHYSICAL span holding the plane; `span_base` takes the role index, which the layer split
+  // swaps mid-step, so the arena's own span is the only correct base for a physically-indexed plane.
   return static_cast<const __nv_bfloat16*>(
-      static_cast<const void*>(static_cast<const std::byte*>(span_base(use_span)) + sp->offset));
+      static_cast<const void*>(static_cast<const std::byte*>(arena_->spans[std::size_t(found)].device) +
+                               sp->offset));
 }
 
 bool Decoder::init(const TextArena& arena, int max_pos, std::string* error) {
