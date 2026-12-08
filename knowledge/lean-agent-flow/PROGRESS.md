@@ -71,6 +71,14 @@ get here".
   tg-NEUTRAL** (64.6 vs MXFP6-only 64.8) — shared_expert is [512,2048], latency-bound not bandwidth-bound, so
   halving its bytes saves nothing; it frees ~126 MB VRAM. Honest tg ceiling on turbo: BF16 59.5 → MXFP6 64.8;
   the big remaining lever is lm_head (1GB, PR-5f) + 6-bit-packing the GDN MXFP6 codes. `qwen4-on-lancer` is the trunk.
+  **step_batch batched-verify FORWARD increment 1 LANDED + gate green on supra (2026-12-08):** `Decoder::step_batch`
+  runs n<=8 tokens through the trunk in one call (looped causal body advancing KV/GDN/conv/GR/PLE-hist + one batched
+  `lm_head_ids` exact head); `enqueue_body` split into `enqueue_body_layers` + head (flag-OFF serving hash unchanged).
+  `QWEN4_STEPBATCH=8` with `QWEN4_LM_JMEANS=1`: batched ids == serial greedy bit-for-bit n=1..8 + deterministic
+  (2a4a14a / 83ab51b). PR-5f lm_head DONE (6bc9b38, byte-exact canary). Increment 2 (batch the per-layer GEMVs = the
+  61.7% win) next; the drafter mtp.cu RED is the parallel dependency (agent 4043137). Also fixed a real HEAD defect:
+  the committed qwen4 pack did NOT build — `conv.h` `gate_sigmoid` field was never committed (6ffe9a9 added the
+  decoder.cu reference only); landed as `85ea0c1`.
 - `qwen4` **qwen4_fast studied — copy map R-20261207-05, tally done, 6 copyables + a banked
   graveyard** (agent qwen4fast-study, 2026-12-07). Third external engine for our exact model/checkpoint
   (Apache-2.0, RTX 5090 single-card, one-day agent-built). Already-have: QSA decode chain incl. the same

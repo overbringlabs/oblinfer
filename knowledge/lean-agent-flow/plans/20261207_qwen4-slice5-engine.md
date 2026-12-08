@@ -129,6 +129,17 @@ post-slice).
    vs greedy) - the win is real only if ~N tokens are accepted per verify step; a low-acceptance drafter
    (Qwen3.8 MTP heads measured 0.21-0.29 and were left off) would shrink it. Then: batched target forward
    (attention/gr/MoE over N rows) + verify/accept + the drafter loop.
+ - **step_batch batched-verify FORWARD, increment 1 LANDED + gate green on supra (2026-12-08, qwen4-mtp).**
+   `Decoder::step_batch(ids, n, pos, next)` runs n tokens through the trunk in ONE call: it loops the per-token
+   body (embed -> 40 layers -> mixer, `enqueue_body_layers`) advancing KV/GDN/conv/GR/PLE-hist causally, collects
+   each row's head_in into a multi-row buffer, then ONE batched exact-argmax head (`lm_head_ids`, B<=8, PR-5f).
+   `enqueue_body` split into `enqueue_body_layers` + head (behavior-preserving: flag-OFF serving hash unchanged).
+   Gate `QWEN4_STEPBATCH=8` on supra (RadixArk NVFP4, QWEN4_LM_JMEANS=1): batched ids == serial greedy ids
+   bit-for-bit for n=1..8 + deterministic (commits 2a4a14a / 83ab51b). Increment 1 batches only the head; the
+   per-layer GEMVs go batched in increment 2 (the amortization win - the 61.7% dense-GEMV cost falls ~N-fold).
+   step_batch requires the jmeans head (guard fails loudly if QWEN4_LM_JMEANS unset). PR-5c-ii graph capture is
+   CLOSED (~5%, GPU-bound, above). The drafter (mtp.cu, RED) is the parallel dependency for the end-to-end
+   speedup - agent 4043137 taking it; the batched head's `seed_ids` arg is where the drafter's candidates meet.
  - **Acceptance gate (PR-5d prerequisite) FAILED - MTP-verify is BLOCKED on the drafter, not the batched
    forward (2026-12-07).** Ran the existing `model_qwen4_spec_depth` on turbo (QWEN4_MTP_GEN=16): teacher-forced
    one-step hits 10/16 (floor 12), self-fed acceptance depth 1/16 (chain diverges after token 0), per-position
