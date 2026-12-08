@@ -92,6 +92,19 @@ class Decoder {
   // One greedy decode step: token at index `pos` in, next token out. Eager, host-argmax.
   bool step(int token, int pos, int* next_token, std::string* error);
 
+  // The maximum verify width step_batch handles in one block: the mma N dimension of the exact-argmax head
+  // (lm_head_ids accepts B in 1..8). A wider speculative block loops two calls.
+  static constexpr int kVerifyMax = 8;
+
+  // PR-5c-ii batched verify forward: process n tokens (ids[0..n-1]) at positions pos..pos+n-1 in ONE
+  // forward, advancing the KV/GDN/conv/GR/PLE-hist caches causally, and emit n greedy ids from one batched
+  // lm_head_ids over the collected head_in rows. n is 1..kVerifyMax. This is the speculative-decode verify
+  // primitive (the multi-hundreds lever): the target checks n draft candidates in one pass instead of n
+  // serial steps. Increment 1 loops the per-token body (correct by construction) and batches only the head;
+  // the per-layer GEMVs become batched in the next increment, validated by the same "batched == n serial
+  // greedy" gate. Returns false + error on any CUDA failure or n out of range.
+  bool step_batch(const int* ids, int n, int pos, int* next_tokens, std::string* error);
+
   // Clears the recurrence, conv and PLE state for a fresh sequence (caches are overwritten by pos).
   void reset_state();
 
@@ -186,6 +199,12 @@ class Decoder {
   // the body calls ple_stage_gpu, which uploads the staging the gather filled. step() wraps it with the
   // host-side token write / logits read / drain; the graph capture wraps it with cudaStreamBeginCapture/EndCapture.
   void enqueue_body(int pos);
+
+  // PR-5c-ii step_batch: enqueue_body WITHOUT the head - embed -> 40 layers -> the final mixer gr_read,
+  // leaving the head_in (the pre-head trunk residual) in h_. step_batch runs this once per verify position,
+  // copies each position's h_ into a multi-row head_in_all_, then does one batched lm_head_ids over the
+  // block. enqueue_body is this plus the head, so the serial step and the graph capture are unchanged.
+  void enqueue_body_layers(int pos);
 
   const TextArena* arena_ = nullptr;
   bool dump_step0_ = false;  // QWEN4_DUMP active for the current pos-0 step
@@ -296,6 +315,12 @@ class Decoder {
   int* argmax_dev_ = nullptr;  // device argmax of the logits (PR-5c-ii: graph-capturable greedy, no host scan)
   int* token_dev_ = nullptr;   // the step's input token on device (PR-5c-ii: embed reads it, capture-safe)
   std::vector<float> logits_host_;
+
+  // PR-5c-ii step_batch (batched verify forward): the multi-row head_in collected across the verify block
+  // (row stride HIDDEN=2048, exactly the contiguous layout lm_head_ids requires) and the batched argmax ids.
+  // Sized for one full block; a wider verify loops two. Allocated in init on span 0 (alloc_dev_ frees them).
+  float* head_in_all_ = nullptr;        // [kVerifyMax, HIDDEN] fp32 head_in rows
+  int* next_ids_dev_ = nullptr;         // [kVerifyMax] device ids from the batched head
 
   // PR-5f: the jmeans-MXFP6 side table + scratch for the exact-argmax lm_head (QWEN4_LM_JMEANS). The BF16
   // lm_head stays in the arena: the survivor verify re-scores against it, so ids are bit-identical to

@@ -311,6 +311,11 @@ bool Decoder::init(const TextArena& arena, int max_pos, std::string* error) {
     logits_dev_ = static_cast<float*>(alloc_at(std::size_t(VOCAB) * 4));
     argmax_dev_ = static_cast<int*>(alloc_at(sizeof(int)));
     token_dev_ = static_cast<int*>(alloc_at(sizeof(int)));
+    // PR-5c-ii step_batch: the multi-row head_in (row stride HIDDEN=2048, exactly the contiguous layout
+    // lm_head_ids requires) collected across the verify block, and the batched argmax ids. Sized for a full
+    // block (kVerifyMax=8); a wider verify loops two blocks. alloc_dev_ frees both on span 0.
+    head_in_all_ = static_cast<float*>(alloc_at(std::size_t(kVerifyMax) * HIDDEN * 4));
+    next_ids_dev_ = static_cast<int*>(alloc_at(std::size_t(kVerifyMax) * sizeof(int)));
     logits_host_.resize(VOCAB);
 
     // Fused expert tables, one per span, entry [l * EXPERTS + e]; a foreign expert has stride 0 and
@@ -1426,9 +1431,10 @@ void Decoder::dump_bin(const char* file, const void* buf, std::size_t bytes) {
 // PR-5c-ii: the step's GPU body, enqueued on st_ with no host syncs and no dumps unless dump_step0_ is set
 // (the capture path leaves it false, so the body is pure stream work). step() wraps it with the host-side
 // token write / logits read / drain; the graph capture wraps it with cudaStreamBeginCapture/EndCapture.
-// Reads token from token_dev_ (written before the call), writes argmax_dev_. The PLE CPU gather is the
-// caller's job (ple_gather_host before this); at layer 1 the body runs ple_stage_gpu on the staging it filled.
-void Decoder::enqueue_body(int pos) {
+// Reads token from token_dev_ (written before the call), leaves the head_in in h_ (no argmax here - the head
+// is enqueue_body's job). The PLE CPU gather is the caller's job (ple_gather_host before this); at layer 1
+// the body runs ple_stage_gpu on the staging it filled.
+void Decoder::enqueue_body_layers(int pos) {
   embed_to_stack_kernel<<<1, 256, 0, st_>>>(
       static_cast<const __nv_bfloat16*>(ptr("model.language_model.embed_tokens.weight")), token_dev_, s_);
   for (int l = 0; l < LAYERS; ++l) {
@@ -1467,6 +1473,10 @@ void Decoder::enqueue_body(int pos) {
   }
   gr_read("model.language_model.hyper_connection_mixer", false, h_, nullptr);
   if (dump_step0_) dump_bin("head_in.bin", h_, HIDDEN * 4);
+}
+
+void Decoder::enqueue_body(int pos) {
+  enqueue_body_layers(pos);
   if (use_lm_jmeans_) {
     check(kernels::lmhead_exact_argmax(lm6_, static_cast<const __nv_bfloat16*>(ptr("lm_head.weight")), h_,
                                        1, argmax_dev_, lm6_scratch_, lm_grid_, st_), "lm_head jmeans");
@@ -1520,6 +1530,44 @@ bool Decoder::step(int token, int pos, int* next_token, std::string* error) {
     check(cudaDeviceSynchronize(), "step drain");
     check(cudaMemcpy(next_token, argmax_dev_, sizeof(int), cudaMemcpyDeviceToHost), "argmax read");
     check(cudaGetLastError(), "step launch tail");
+    return true;
+  } catch (const std::exception& e) {
+    if (error) *error = e.what();
+    return false;
+  }
+}
+
+// PR-5c-ii batched verify forward. Increment 1: the per-token body is looped over the n positions (the same
+// kernels and the same causal cache advancement as the serial step, so position p+i's head_in equals the
+// serial h_ at that position by construction), collected into the multi-row head_in_all_, then ONE batched
+// exact-argmax head over the block. The head is the only piece batched here; the per-layer GEMVs become
+// batched in the next increment, and this same call is the oracle the "batched == n serial greedy" gate runs.
+bool Decoder::step_batch(const int* ids, int n, int pos, int* next_tokens, std::string* error) {
+  try {
+    if (n < 1 || n > kVerifyMax) {
+      if (error) *error = "step_batch n must be in [1, kVerifyMax]";
+      return false;
+    }
+    if (pos < 0 || pos + n > max_pos_) {
+      if (error) *error = "step_batch position out of range";
+      return false;
+    }
+    check(cudaSetDevice(dev0_), "step_batch device");
+    st_ = nullptr;
+    for (int i = 0; i < n; ++i) {
+      check(cudaMemcpy(token_dev_, &ids[i], sizeof(int), cudaMemcpyHostToDevice), "step_batch token");
+      ple_gather_host(ids[i]);            // advances ple_hist_ exactly as the serial step would
+      enqueue_body_layers(pos + i);       // embed -> 40 layers -> mixer, leaves head_in in h_
+      check(cudaGetLastError(), "step_batch body");
+      check(cudaMemcpyAsync(head_in_all_ + std::size_t(i) * HIDDEN, h_, HIDDEN * 4,
+                            cudaMemcpyDeviceToDevice, st_), "step_batch head_in");
+    }
+    // One exact-argmax scan over the n contiguous head_in rows (stride HIDDEN=2048) -> n device ids.
+    check(lm_head_ids(head_in_all_, n, next_ids_dev_, st_), "step_batch head");
+    check(cudaStreamSynchronize(st_), "step_batch drain");
+    check(cudaMemcpy(next_tokens, next_ids_dev_, std::size_t(n) * sizeof(int), cudaMemcpyDeviceToHost),
+          "step_batch ids");
+    check(cudaGetLastError(), "step_batch tail");
     return true;
   } catch (const std::exception& e) {
     if (error) *error = e.what();

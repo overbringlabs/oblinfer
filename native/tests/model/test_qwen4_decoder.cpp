@@ -191,6 +191,53 @@ int main() {
     return ok ? 0 : 1;
   }
 
+  // PR-5c-ii step_batch gate: the batched verify forward must reproduce the serial greedy sequence exactly,
+  // for every width 1..nmax. For each n: run n serial greedy steps from reset recording the full sequence
+  // seq[0..n] (seq[i+1] is the token the step at position i emits); reset; run ONE step_batch over
+  // seq[0..n-1] at pos 0; every batched id must equal seq[i+1]. The body is looped (same code path as the
+  // serial step) and the head is the batched exact-argmax (bit-exact per row), so the ids must match to the
+  // last bit - the oracle that will catch divergence when the per-layer GEMVs go batched next increment.
+  // Also checks a second identical step_batch reproduces the same ids (determinism). QWEN4_STEPBATCH=<nmax>.
+  if (const char* sb = std::getenv("QWEN4_STEPBATCH")) {
+    const int nmax = std::atoi(sb);
+    if (nmax < 1 || nmax > q4::Decoder::kVerifyMax) {
+      std::printf("FAIL: QWEN4_STEPBATCH needs nmax in [1, %d]\n", q4::Decoder::kVerifyMax);
+      q4::free_text_arena(&arena);
+      return 1;
+    }
+    bool all_ok = true;
+    for (int n = 1; n <= nmax; ++n) {
+      dec.reset_state();
+      std::vector<int> seq;
+      seq.reserve(n + 1);
+      int tok = 760;
+      for (int i = 0; i < n; ++i) {
+        seq.push_back(tok);
+        int nx = -1;
+        CHECK(dec.step(tok, i, &nx, &error));
+        tok = nx;
+      }
+      seq.push_back(tok);  // the token predicted at position n-1
+      dec.reset_state();
+      std::vector<int> batch_next(n, -1);
+      CHECK(dec.step_batch(seq.data(), n, 0, batch_next.data(), &error));
+      int mism = 0;
+      for (int i = 0; i < n; ++i) if (batch_next[i] != seq[i + 1]) ++mism;
+      std::vector<int> again(n, -1);
+      dec.reset_state();
+      CHECK(dec.step_batch(seq.data(), n, 0, again.data(), &error));
+      const bool det = (again == batch_next);
+      const bool ok = (mism == 0) && det;
+      all_ok = all_ok && ok;
+      std::printf("%s step_batch n=%d: %d/%d ids match serial greedy; determinism %s\n",
+                  ok ? "PASS" : "FAIL", n, n - mism, n, det ? "ok" : "FAIL");
+    }
+    std::printf("%s step_batch verify-width gate (batched == n serial greedy, n=1..%d)\n",
+                all_ok ? "PASS" : "FAIL", nmax);
+    q4::free_text_arena(&arena);
+    return all_ok ? 0 : 1;
+  }
+
   // tg bench (PR-5c-ii): time N eager decode steps on a fresh sequence. Warm up 16 steps first so the
   // pos-0 PLE host-gather page faults and the CUDA context are outside the measurement. QWEN4_TG=<n>.
   if (const char* tg = std::getenv("QWEN4_TG")) {
