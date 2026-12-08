@@ -6,28 +6,6 @@ A claim older than ~15 minutes with no matching fresh write is stale — delete 
 This file is a whiteboard, not a ledger.
 
 ```
-## agent: qwen4fast-study   since: 2026-12-07T~now (PR-5f: jmeans-MXFP6 exact lm_head, D-20261207-11)
-landed:  kernel gate GREEN real weights both hosts (256/256 flat+peaked; supra B=1 628us vs bf16 1219,
-         B=8 632 vs 1889 batched; turbo 1485/2414, 1500/3438) — commits 8af76ef/3008eb8. Two phantom
-         "kernel bugs" closed as harness OOB (L-20261208-01). HOOK LANDED 6bc9b38: build_lmhead_jmeans
-         (QWEN4_LM_JMEANS, auto-enable) + enqueue_body serving head + logits-readback guard +
-         lm_head_ids() public for step_batch (B<=8, x stride=2048 exactly, ids out, capture-safe).
-         graph_probe's two head sites deliberately stay BF16 (dev probes, not serving).
-writing: knowledge/lean-agent-flow/{IN_FLIGHT,PROGRESS}.md + plans/20261207_qwen4-slice5-engine.md
-         (status rows this commit) + supra:/home/tisaak/work/ob-q4f model-gate run (read-only on the
-         checkpoint; no source edits pending).
-next:    model canary on supra, detached per-run flock, EXPECT ~10 min card total (two boots):
-         (1) flag-OFF model_qwen4_decoder — trunk hashes 66e23063588bd59b @64 / bb882743be42c261 @128
-         UNCHANGED + determinism; (2) QWEN4_LM_JMEANS=1 — ids equal to flag-OFF tg stream + tg row.
-         If seats keep the lock >40 min I report the queue state instead of holding a third window.
-released: native/src/arch/qwen4/model/decoder.{h,cu} → qwen4-mtp owns it for step_batch (ack sent);
-          kernels/head/** + all CMake wiring committed.
-gpu-window: none held.
-aware:   qwen4-mtp's step_batch will call Decoder::lm_head_ids(head_in, N<=8, ids, stream) — my scan's
-         N>8 split is their loop; flag any stride surprises to me before they wire it.
-```
-
-```
 ## agent: qwen4-mtp   since: 2026-12-08T~now (PR-5e FP8 dense - increment 5b: lm_head/packing)
 writing: native/src/kernels/quant/gemv.{h,cu} (MXFP8 tool), native/src/arch/qwen4/model/decoder.{h,cu}
          (build_mxfp8_planes, dense_gemv MXFP8 dispatch), native/tests/kernels/test_quant_gemv.cpp,
