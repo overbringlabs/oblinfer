@@ -2,6 +2,7 @@
 
 #include <cmath>
 #include <cstddef>
+#include <cstring>
 
 #include "arch/qwen35moe/kernels/batch/batch_dequant.cuh"
 #include "arch/qwen35moe/kernels/moe/router.h"
@@ -118,6 +119,35 @@ __global__ __launch_bounds__(kThreads) void batch_gate_up_kernel(const BatchMoeA
 #pragma unroll
     for (int r = 0; r < kRowsPerWarp; ++r) {
       const int row = row0 + r;
+      if (L.fp8) {
+        // The unsloth form: e4m3 bytes at row stride MOE_HIDDEN; the BF16 row scale lands on the finished
+        // dot in the epilogue, exactly as the tp-megatron split kernels apply it to their half planes.
+        const uint2 gword = *reinterpret_cast<const uint2*>(gw + std::size_t(row) * MOE_HIDDEN + c);
+        const uint2 uword = *reinterpret_cast<const uint2*>(uw + std::size_t(row) * MOE_HIDDEN + c);
+        const std::uint16_t gp[4] = {std::uint16_t(gword.x & 0xFFFFu), std::uint16_t(gword.x >> 16),
+                                     std::uint16_t(gword.y & 0xFFFFu), std::uint16_t(gword.y >> 16)};
+        const std::uint16_t up_[4] = {std::uint16_t(uword.x & 0xFFFFu), std::uint16_t(uword.x >> 16),
+                                      std::uint16_t(uword.y & 0xFFFFu), std::uint16_t(uword.y >> 16)};
+        float pg[N], pu[N];
+#pragma unroll
+        for (int j = 0; j < N; ++j) pg[j] = pu[j] = 0.0f;
+#pragma unroll
+        for (int p = 0; p < kLanePairs; ++p) {
+          const float2 gv = bd::e4m3x2_decode(gp[p]);
+          const float2 uv = bd::e4m3x2_decode(up_[p]);
+#pragma unroll
+          for (int j = 0; j < N; ++j) {
+            pg[j] += gv.x * xv[j][p].x + gv.y * xv[j][p].y;
+            pu[j] += uv.x * xv[j][p].x + uv.y * xv[j][p].y;
+          }
+        }
+#pragma unroll
+        for (int j = 0; j < N; ++j) {
+          acc_g[r][j] += pg[j];
+          acc_u[r][j] += pu[j];
+        }
+        continue;
+      }
       const std::uint32_t gword = *reinterpret_cast<const std::uint32_t*>(gw + std::size_t(row) * (MOE_HIDDEN / 2) + c / 2);
       const std::uint32_t uword = *reinterpret_cast<const std::uint32_t*>(uw + std::size_t(row) * (MOE_HIDDEN / 2) + c / 2);
       const float gsc = bd::e4m3_decode(gs[std::size_t(row) * (MOE_HIDDEN / 16) + c / 16]);
@@ -151,8 +181,13 @@ __global__ __launch_bounds__(kThreads) void batch_gate_up_kernel(const BatchMoeA
 #pragma unroll
     for (int j = 0; j < N; ++j) {
       if (j >= rows) break;
-      const float tg = bd::warp_sum(acc_g[r][j]) * L.gate_scale2;
-      const float tu = bd::warp_sum(acc_u[r][j]) * L.up_scale2;
+      float tg = bd::warp_sum(acc_g[r][j]) * L.gate_scale2;
+      float tu = bd::warp_sum(acc_u[r][j]) * L.up_scale2;
+      if (L.fp8) {
+        const int row = row0 + r;
+        tg *= __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(gs)[row]);
+        tu *= __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(us)[row]);
+      }
       if (lane == 0) {
         const std::size_t at = std::size_t(pair[j]) * MOE_INTER + row0 + r;
         args.scratch_gate[at] = tg;
@@ -219,6 +254,25 @@ __global__ __launch_bounds__(kThreads) void batch_down_kernel(const BatchMoeArgs
 #pragma unroll
     for (int r = 0; r < kRowsPerWarp; ++r) {
       const int row = row0 + r;
+      if (L.fp8) {
+        // The unsloth down form: e4m3 bytes at row stride MOE_INTER, the BF16 row scale landing on the
+        // finished dot in the epilogue.
+        const uint2 word = *reinterpret_cast<const uint2*>(dw + std::size_t(row) * MOE_INTER + c);
+        const std::uint16_t pairs[4] = {std::uint16_t(word.x & 0xFFFFu), std::uint16_t(word.x >> 16),
+                                        std::uint16_t(word.y & 0xFFFFu), std::uint16_t(word.y >> 16)};
+        float part[N];
+#pragma unroll
+        for (int j = 0; j < N; ++j) part[j] = 0.0f;
+#pragma unroll
+        for (int p = 0; p < kLanePairs; ++p) {
+          const float2 wv = bd::e4m3x2_decode(pairs[p]);
+#pragma unroll
+          for (int j = 0; j < N; ++j) part[j] += wv.x * xv[j][p].x + wv.y * xv[j][p].y;
+        }
+#pragma unroll
+        for (int j = 0; j < N; ++j) acc[r][j] += part[j];
+        continue;
+      }
       const std::uint32_t word =
           *reinterpret_cast<const std::uint32_t*>(dw + std::size_t(row) * (MOE_INTER / 2) + c / 2);
       const float blk = bd::e4m3_decode(ds[std::size_t(row) * (MOE_INTER / 16) + c / 16]);
@@ -243,7 +297,8 @@ __global__ __launch_bounds__(kThreads) void batch_down_kernel(const BatchMoeArgs
 #pragma unroll
     for (int j = 0; j < N; ++j) {
       if (j >= rows) break;
-      const float total = bd::warp_sum(acc[r][j]) * L.down_scale2;
+      float total = bd::warp_sum(acc[r][j]) * L.down_scale2;
+      if (L.fp8) total *= __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(ds)[row0 + r]);
       if (lane == 0) {
         const int d = pair[j];
         args.scratch_down[std::size_t(d) * MOE_HIDDEN + row0 + r] = total * args.weights[d];
@@ -375,6 +430,22 @@ void expert_row(const std::uint8_t* w, const std::uint8_t* s, double scale, cons
   }
 }
 
+// The unsloth fp8 form: e4m3 bytes at row stride `cols`, one BF16 scale per output row in `s`.
+template <typename X>
+void expert_row_fp8(const std::uint8_t* w, const std::uint8_t* s, double scale, const X* x, double* y, int rows,
+                    int cols) {
+  for (int r = 0; r < rows; ++r) {
+    const std::uint8_t* wr = w + std::size_t(r) * cols;
+    const std::uint32_t sbits = std::uint32_t(s[2 * r]) | (std::uint32_t(s[2 * r + 1]) << 8);
+    const std::uint32_t fbits = sbits << 16;
+    float rsc = 0.0f;
+    std::memcpy(&rsc, &fbits, 4);
+    double acc = 0.0;
+    for (int c = 0; c < cols; ++c) acc += double(quant::fp8_e4m3_to_float(wr[c])) * double(x[c]);
+    y[r] = acc * scale * double(rsc);
+  }
+}
+
 }  // namespace
 
 void batch_moe_plan_cpu(const int* ids, int n, BatchMoePlanHost* out) {
@@ -488,12 +559,16 @@ void batch_moe_apply_cpu(const BatchMoeArgs& args, const BatchMoePlanHost& host)
       if (L.stride_bytes == 0) continue;  // other card, as the device sees it
       const std::uint8_t* wb = L.w_base + std::size_t(eid) * std::size_t(L.stride_bytes);
       const std::uint8_t* sb = L.s_base + std::size_t(eid) * std::size_t(L.scale_stride_bytes);
-      expert_row(wb + L.gate_w, sb + L.gate_s, double(L.gate_scale2),
-                 args.x + std::size_t(t) * MOE_HIDDEN, g, MOE_INTER, MOE_HIDDEN);
-      expert_row(wb + L.up_w, sb + L.up_s, double(L.up_scale2),
-                 args.x + std::size_t(t) * MOE_HIDDEN, u, MOE_INTER, MOE_HIDDEN);
+      auto (*proj)(const std::uint8_t*, const std::uint8_t*, double, const float*, double*, int, int) =
+          L.fp8 ? +expert_row_fp8<float> : +expert_row<float>;
+      proj(wb + L.gate_w, sb + L.gate_s, double(L.gate_scale2),
+           args.x + std::size_t(t) * MOE_HIDDEN, g, MOE_INTER, MOE_HIDDEN);
+      proj(wb + L.up_w, sb + L.up_s, double(L.up_scale2),
+           args.x + std::size_t(t) * MOE_HIDDEN, u, MOE_INTER, MOE_HIDDEN);
       for (int i = 0; i < MOE_INTER; ++i) h[i] = g[i] / (1.0 + std::exp(-g[i])) * u[i];
-      expert_row(wb + L.down_w, sb + L.down_s, double(L.down_scale2), h, d, MOE_HIDDEN, MOE_INTER);
+      auto (*projd)(const std::uint8_t*, const std::uint8_t*, double, const double*, double*, int, int) =
+          L.fp8 ? +expert_row_fp8<double> : +expert_row<double>;
+      projd(wb + L.down_w, sb + L.down_s, double(L.down_scale2), h, d, MOE_HIDDEN, MOE_INTER);
       for (int i = 0; i < MOE_HIDDEN; ++i) {
         args.y[std::size_t(t) * MOE_HIDDEN + i] += float(wk * d[i]);
       }

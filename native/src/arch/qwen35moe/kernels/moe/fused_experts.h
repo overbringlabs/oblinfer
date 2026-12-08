@@ -31,6 +31,10 @@ struct FusedExpertLayer {
   int gate_weight_off = 0, up_weight_off = 0, down_weight_off = 0;
   int gate_scale_off = 0, up_scale_off = 0, down_scale_off = 0;
   float gate_scale2 = 1.0f, up_scale2 = 1.0f, down_scale2 = 1.0f;  // per-tensor weight_scale_2
+  // The unsloth dialect (its layers 32+): the planes are e4m3 bytes and the *_scale_off fields address one
+  // BF16 scale per output ROW, not NVFP4 block scales. Same addressing as the tp-megatron tables' fp8 arm;
+  // the kernels branch on this flag instead of reading those bytes as nibble-packed garbage.
+  bool fp8 = false;
 };
 
 struct FusedMoeArgs {

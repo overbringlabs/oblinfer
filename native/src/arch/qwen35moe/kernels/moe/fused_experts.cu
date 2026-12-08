@@ -1,9 +1,11 @@
 #include "arch/qwen35moe/kernels/moe/fused_experts.h"
 
+#include <cuda_bf16.h>
 #include <cuda_fp16.h>
 
 #include <cmath>
 #include <cstddef>
+#include <cstring>
 
 namespace oblinfer::arch::qwen35moe::kernels {
 namespace {
@@ -132,9 +134,10 @@ __device__ __forceinline__ void chunk_pair_dot(std::uint32_t gc, std::uint32_t u
 
 struct DownSlot {
   const std::uint8_t* w;  // down rows of the expert named by ids[k]
-  const std::uint8_t* s;  // its block scales
+  const std::uint8_t* s;  // its block scales, or the BF16 row-scale vector in the fp8 form
   const float* h;         // [MOE_INTER] of slot k
   float scale;            // weight_scale_2 * router weight
+  bool fp8;               // unsloth form: e4m3 bytes, one BF16 scale on the finished row dot
 };
 
 __global__ __launch_bounds__(kThreads, 6) void fused_gate_up_kernel(const FusedMoeArgs args) {
@@ -182,6 +185,27 @@ __global__ __launch_bounds__(kThreads, 6) void fused_gate_up_kernel(const FusedM
 #pragma unroll
     for (int r = 0; r < kGateUpRowsPerWarp; ++r) {
       const int row = rowg + r;
+      if (L.fp8) {
+        // The unsloth form: e4m3 bytes at row stride MOE_HIDDEN, one BF16 row scale applied to the
+        // finished dot in the epilogue (the tp-megatron split kernels' shape, full planes here).
+        const uint2 gword = *reinterpret_cast<const uint2*>(gw + std::size_t(row) * MOE_HIDDEN + c);
+        const uint2 uword = *reinterpret_cast<const uint2*>(uw + std::size_t(row) * MOE_HIDDEN + c);
+        const std::uint16_t gp[4] = {std::uint16_t(gword.x & 0xFFFFu), std::uint16_t(gword.x >> 16),
+                                     std::uint16_t(gword.y & 0xFFFFu), std::uint16_t(gword.y >> 16)};
+        const std::uint16_t up_[4] = {std::uint16_t(uword.x & 0xFFFFu), std::uint16_t(uword.x >> 16),
+                                      std::uint16_t(uword.y & 0xFFFFu), std::uint16_t(uword.y >> 16)};
+        float pg = 0.0f, pu = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          const float2 gv = e4m3x2_decode(gp[i]);
+          const float2 uv = e4m3x2_decode(up_[i]);
+          pg += gv.x * x[i].x + gv.y * x[i].y;
+          pu += uv.x * x[i].x + uv.y * x[i].y;
+        }
+        part_g[r] += pg;
+        part_u[r] += pu;
+        continue;
+      }
       const std::uint32_t gc = *reinterpret_cast<const std::uint32_t*>(gw + std::size_t(row) * (MOE_HIDDEN / 2) + c / 2);
       const std::uint32_t uc = *reinterpret_cast<const std::uint32_t*>(uw + std::size_t(row) * (MOE_HIDDEN / 2) + c / 2);
       const float2 gsc = e4m3x2_decode(reinterpret_cast<const std::uint16_t*>(gs + std::size_t(row) * (MOE_HIDDEN / 16))[c / 32]);
@@ -194,8 +218,12 @@ __global__ __launch_bounds__(kThreads, 6) void fused_gate_up_kernel(const FusedM
   }
 #pragma unroll
   for (int r = 0; r < kGateUpRowsPerWarp; ++r) {
-    const float ag = warp_sum(part_g[r]) * L.gate_scale2;
-    const float au = warp_sum(part_u[r]) * L.up_scale2;
+    float ag = warp_sum(part_g[r]) * L.gate_scale2;
+    float au = warp_sum(part_u[r]) * L.up_scale2;
+    if (L.fp8) {
+      ag *= __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(gs)[rowg + r]);
+      au *= __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(us)[rowg + r]);
+    }
     if (lane == 0) {
       // h = silu(gate) * up: the same expression and the same rounded operands the separate step used.
       outg[rowg + r] = (ag / (1.0f + __expf(-ag))) * au;
@@ -219,7 +247,8 @@ __global__ __launch_bounds__(kThreads) void fused_down_kernel(const FusedMoeArgs
                            here ? L.s_base + std::size_t(eid) * std::size_t(L.scale_stride_bytes) + L.down_scale_off
                                 : nullptr,
                            args.scratch_gate + std::size_t(threadIdx.x) * MOE_INTER,
-                           here ? L.down_scale2 * args.weights[threadIdx.x] : 0.0f};
+                           here ? L.down_scale2 * args.weights[threadIdx.x] : 0.0f,
+                           L.fp8};
   }
   __syncthreads();
 
@@ -234,6 +263,28 @@ __global__ __launch_bounds__(kThreads) void fused_down_kernel(const FusedMoeArgs
   for (int k = 0; k < MOE_TOP_K; ++k) {
     const DownSlot d = s_slot[k];
     if (d.w == nullptr) continue;  // expert hosted on the other card
+    if (d.fp8) {
+      // The unsloth down form: e4m3 bytes at row stride MOE_INTER, the BF16 row scale folded into the slot
+      // factor and multiplied per chunk, exactly as the tp-megatron split_down_kernel applies it (its
+      // down_scale2 is 1.0 there too, so the products are bit-for-bit the same).
+      const float scale = d.scale * __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(d.s)[row]);
+#pragma unroll
+      for (int base = 0; base < MOE_INTER; base += kWarpCols) {
+        const int cc = base + lane * kColChunk;
+        const uint2 word = *reinterpret_cast<const uint2*>(d.w + std::size_t(row) * MOE_INTER + cc);
+        const std::uint16_t pairs[4] = {std::uint16_t(word.x & 0xFFFFu), std::uint16_t(word.x >> 16),
+                                        std::uint16_t(word.y & 0xFFFFu), std::uint16_t(word.y >> 16)};
+        const float2* hp = reinterpret_cast<const float2*>(d.h + cc);
+        float acc = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          const float2 wv = e4m3x2_decode(pairs[i]);
+          acc += wv.x * hp[i].x + wv.y * hp[i].y;
+        }
+        total += scale * acc;
+      }
+      continue;
+    }
     const uint2 code = *reinterpret_cast<const uint2*>(d.w + std::size_t(row) * (MOE_INTER / 2) + col / 2);
     const float2 sc = e4m3x2_decode(
         reinterpret_cast<const std::uint16_t*>(d.s)[std::size_t(row) * (MOE_INTER / 32) + ((col / 16) >> 1)]);
@@ -289,6 +340,20 @@ void fused_moe_apply_cpu(const FusedMoeArgs& args) {
       y[r] = acc * scale;
     }
   };
+  // The unsloth fp8 form: e4m3 bytes at row stride `cols`, one BF16 scale per output row in `s`.
+  auto gemv_fp8 = [](const std::uint8_t* w, const std::uint8_t* s, double scale, const float* x, double* y, int rows,
+                     int cols) {
+    for (int r = 0; r < rows; ++r) {
+      const std::uint8_t* wr = w + std::size_t(r) * cols;
+      const std::uint32_t sbits = std::uint32_t(s[2 * r]) | (std::uint32_t(s[2 * r + 1]) << 8);
+      const std::uint32_t fbits = sbits << 16;
+      float rsc = 0.0f;
+      std::memcpy(&rsc, &fbits, 4);
+      double acc = 0.0;
+      for (int c = 0; c < cols; ++c) acc += double(quant::fp8_e4m3_to_float(wr[c])) * double(x[c]);
+      y[r] = acc * scale * double(rsc);
+    }
+  };
 
   double g[MOE_INTER], u[MOE_INTER];
   for (int k = 0; k < MOE_TOP_K; ++k) {
@@ -304,8 +369,10 @@ void fused_moe_apply_cpu(const FusedMoeArgs& args) {
     }
     const std::uint8_t* wb = L.w_base + std::size_t(eid) * std::size_t(L.stride_bytes);
     const std::uint8_t* sb = L.s_base + std::size_t(eid) * std::size_t(L.scale_stride_bytes);
-    gemv(wb + L.gate_weight_off, sb + L.gate_scale_off, double(L.gate_scale2), args.x, g, MOE_INTER, MOE_HIDDEN);
-    gemv(wb + L.up_weight_off, sb + L.up_scale_off, double(L.up_scale2), args.x, u, MOE_INTER, MOE_HIDDEN);
+    auto (*proj)(const std::uint8_t*, const std::uint8_t*, double, const float*, double*, int, int) =
+        L.fp8 ? +gemv_fp8 : +gemv;
+    proj(wb + L.gate_weight_off, sb + L.gate_scale_off, double(L.gate_scale2), args.x, g, MOE_INTER, MOE_HIDDEN);
+    proj(wb + L.up_weight_off, sb + L.up_scale_off, double(L.up_scale2), args.x, u, MOE_INTER, MOE_HIDDEN);
 
     float h[MOE_INTER];
     for (int i = 0; i < MOE_INTER; ++i) {
@@ -316,7 +383,7 @@ void fused_moe_apply_cpu(const FusedMoeArgs& args) {
     }
     // The CUDA down kernel keeps this step in registers; materialising it is what scratch_down is for.
     double d[MOE_HIDDEN];
-    gemv(wb + L.down_weight_off, sb + L.down_scale_off, double(L.down_scale2), h, d, MOE_HIDDEN, MOE_INTER);
+    proj(wb + L.down_weight_off, sb + L.down_scale_off, double(L.down_scale2), h, d, MOE_HIDDEN, MOE_INTER);
     const double wk = args.weights[k];
     for (int i = 0; i < MOE_HIDDEN; ++i) {
       args.scratch_down[std::size_t(k) * MOE_HIDDEN + i] = float(wk * d[i]);

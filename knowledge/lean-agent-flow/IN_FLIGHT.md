@@ -42,17 +42,21 @@ gpu-window: none held; supra gates via short flock runs, never held.
 ```
 
 ```
-## agent: qwen35moe-chunkpipe   since: 2026-12-08T~now (ruling landed, plan demoted)
-landed:  Everything through 2b-5 + the DB-corrected campaign (28901ea). D-20261208-01 recorded: no
-         TP on turbo-class; pipeline plan DEMOTED (2b-4 unfunded, ~1% on x8/x8); T-20261208-01
-         filed with the three measured layer-mode gaps (FP8-experts guard, 238 MiB fit, spec-on-
-         layer never landed).
-next:    T-20261208-01 gap 1: FP8 experts in layer mode (feed the PR-1' tiles + fp8 decode gemv
-         full planes; gate bitwise vs tp-megatron arm). Then gap 3 (spec/MTP layer mode), gap 2
-         (fit). STOP pending Isaak redirect - the turbo work is a new build order, not this plan.
-gpu-window: none held; turbo ob-mm = this checkout, built.
-released: all write-sets committed.
-aware:   qwen4-mtp + qwen4-slice5-engine active on qwen4; nemotron_h active; inkling-sealkv active.
+## agent: qwen35moe-chunkpipe   since: 2026-12-08T~now (gap 1: fp8 experts in ep/layer - landed, gating)
+writing: native/src/arch/qwen35moe/kernels/moe/fused_experts.{h,cu}, kernels/batch/batch_moe.{h,cu},
+         model/decoder.cu (guard out, tables carry the format flag, shared-expert fp8 arms x3),
+         knowledge/lean-agent-flow/{IN_FLIGHT,PROGRESS}.md + todo/20261208_layer-mode-turbo-gaps.md
+next:    commit here (canonical), sync to turbo.local, build there, gate: unsloth arm boots in ep mode
+         (QWEN35MOE_DEVICES=1,0 - GPU1 is the CPU-direct x16 card, headless now, both 16 GB clean),
+         greedy rows vs the tp-megatron arm at 105k, then the ep-vs-tp-vs-llama bench rows.
+why:     the "gated" framing was wrong (Isaak): engine coverage gap, not a checkpoint thing. inkling's own
+         turbo profile (decoder.cpp expert_split_hop + runtime.cpp kv_split) proves the ludicrous shape on
+         this topology is EP expert-residency + spec, NOT layer mode - and EP's fit on turbo is comfortable
+         where layer mode missed 238 MiB. Released the chunk-pipeline claim; this is its successor step.
+gpu-window: none held; honor /tmp/turbo-gpu.lock; turbo runs are ssh turbo.local only (this box is NOT
+         turbo - single 4070 SUPER, owner's work on it).
+aware:   qwen4-mtp + qwen4-slice5-engine active on qwen4; nemotron_h active; inkling-sealkv active;
+         qwen38 files dirty in the tree are the crashed qwen38-ctx-step01 session's parked work - not mine.
 ```
 
 ```

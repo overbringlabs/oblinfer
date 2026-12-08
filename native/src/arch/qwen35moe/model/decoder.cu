@@ -2137,15 +2137,10 @@ bool Decoder::init(const TextArena& arena, int max_pos, std::string* error) {
       if (arena.spans.size() > 1) head_bytes += plane("lm_head.weight", 1)->bytes;
       head_fp8_ = head_bytes == std::uint64_t(VOCAB) * HIDDEN;
     }
-    // The expert-parallel and layer layouts decode experts through the NVFP4 fused tables only; the
-    // unsloth export's FP8 expert layers (32-39) would read nibble-packed garbage there. Refuse loudly.
-    if (arena.mode == PlacementMode::ExpertParallel || arena.mode == PlacementMode::LayerParallel)
-      for (int l = 0; l < LAYERS; ++l)
-        if (placed_.at(layer_name(l, "mlp.experts.0.gate_proj.weight"))->bytes ==
-            std::uint64_t(MOE_INTER) * HIDDEN)
-          throw std::runtime_error(
-              "qwen35moe: FP8 experts (the unsloth export's layers 32+) are supported only in the "
-              "tp-megatron layout; do not run this checkpoint with QWEN35MOE_MODE=ep/layer");
+    // The expert-parallel and layer layouts read the FP8 expert form through the same tables as NVFP4: the
+    // fused/batch decode kernels and the grouped chunk tile branch on FusedExpertLayer::fp8 (set in the table
+    // builder below from the plane's byte count). The unsloth export's layers 32+ run here exactly as the
+    // tp-megatron layout runs them - one BF16 scale per output row, full planes on the owning card.
 
     x_ = static_cast<float*>(alloc(HIDDEN * 4));
     h_ = static_cast<float*>(alloc(HIDDEN * 4));
@@ -2411,6 +2406,11 @@ bool Decoder::init(const TextArena& arena, int max_pos, std::string* error) {
         for (int d = 0; d < 2; ++d) off_span[d][proj][art] = int(slot.span_offset[d]);
       }
       const int stride = int(lp.experts.stride);
+      // The unsloth dialect: its FP8 layers' gate planes are MOE_INTER * HIDDEN e4m3 bytes, the NVFP4 packed
+      // form exactly half. The flag rides on every table entry of the layer; the fused/batch decode kernels
+      // and the chunk tile branch on it (the tp-megatron split kernels' fp8 arm, full planes here).
+      const bool lfp8 = placed_.at(layer_name(l, "mlp.experts.0.gate_proj.weight"))->bytes ==
+                        std::uint64_t(MOE_INTER) * HIDDEN;
       for (int e = 0; e < EXPERTS; ++e) {
         const std::string ebase = layer_name(l, "mlp.experts.") + std::to_string(e) + ".";
         const int span = placed_.at(ebase + "gate_proj.weight")->span;
@@ -2420,6 +2420,7 @@ bool Decoder::init(const TextArena& arena, int max_pos, std::string* error) {
         const float down2 = scalar(ebase + "down_proj.weight_scale_2", 1.0f);
         for (int d = 0; d < 2; ++d) {
           kernels::FusedExpertLayer& f = fused_[d].host[std::size_t(l) * EXPERTS + e];
+          f.fp8 = lfp8;
           if (span != d) {
             f.stride_bytes = 0;
             continue;
@@ -3011,6 +3012,22 @@ void Decoder::moe(int l) {
     std::printf("[moe dbg] id0=%d peer0=%d merged|max|=%.5g\n", ids[0], peer[0], amaxm);
     std::fflush(stdout);
   }
+  // The shared expert ships in the same dialect as the routed ones: NVFP4 with block scales, or the unsloth
+  // FP8 form (e4m3 planes, one BF16 scale per output row). The fp8 arm reuses the ep dense gemv helper, the
+  // generic silu and the sigmoid gate - the same sequence shared_expert.cu's fallback runs for NVFP4.
+  const std::string shb = layer_name(l, "mlp.shared_expert.");
+  const bool sh_fp8 = placed_.at(shb + "gate_proj.weight")->bytes == std::uint64_t(SHARED_INTER) * HIDDEN;
+  if (sh_fp8) {
+    fp8_gemv(shb + "gate_proj", h2_, shared_h_, SHARED_INTER, HIDDEN);
+    fp8_gemv(shb + "up_proj", h2_, shared_up_, SHARED_INTER, HIDDEN);
+    check(kernels::silu_mul_batch(shared_h_, shared_up_, SHARED_INTER, s_), "shared fp8 silu");
+    fp8_gemv(shb + "down_proj", shared_h_, shared_out_, HIDDEN, SHARED_INTER);
+    check(attn::scale_sigmoid_dot(shared_out_,
+                                  static_cast<const __nv_bfloat16*>(
+                                      ptr(layer_name(l, "mlp.shared_expert_gate.weight"))),
+                                  h2_, HIDDEN, s_),
+          "shared fp8 gate");
+  } else {
   attn::SharedExpertArgs shared;
   shared.gate = {static_cast<const std::uint8_t*>(ptr(layer_name(l, "mlp.shared_expert.gate_proj.weight"))),
                  static_cast<const std::uint8_t*>(ptr(layer_name(l, "mlp.shared_expert.gate_proj.weight_scale"))),
@@ -3030,6 +3047,7 @@ void Decoder::moe(int l) {
   shared.scratch_h = shared_h_;
   shared.scratch_up = shared_up_;
   check(attn::shared_expert(shared, s_), "shared expert");
+  }
   stage_hash("moe_out", moe_out_, HIDDEN * 4);
   stage_hash("shared_out", shared_out_, HIDDEN * 4);
 }
@@ -3321,6 +3339,7 @@ void Decoder::ensure_batch() {
       b.gate_scale2 = f.gate_scale2;
       b.up_scale2 = f.up_scale2;
       b.down_scale2 = f.down_scale2;
+      b.fp8 = f.fp8;
     }
     // Stream-ordered like the weight views: the verify block reads this table on the card's own stream, and a
     // legacy-stream copy is not ordered against the private non-blocking streams of the two-card modes.
@@ -4418,9 +4437,19 @@ void Decoder::batch_moe(int l, int n, bool captured) {
   }
 
   // The shared expert, four launches for the block: gate and up at verify width, the SiLU product, the down
-  // projection, then the bf16 scalar gate over the n rows.
+  // projection, then the bf16 scalar gate over the n rows. The unsloth layers' fp8 form rides the batched fp8
+  // gemv with its row scales - the same dialect the dense projections already use at this width.
+  const std::string sh_base = layer_name(l, "mlp.shared_expert.");
+  const bool sh_fp8 = placed_.at(sh_base + "gate_proj.weight")->bytes == std::uint64_t(SHARED_INTER) * HIDDEN;
   auto shared_gemv = [&](const char* proj, float* x, float* y, int r, int c) {
-    const std::string base = layer_name(l, "mlp.shared_expert.") + proj;
+    const std::string base = sh_base + proj;
+    if (sh_fp8) {
+      check(kernels::fp8_gemv_batch({static_cast<const std::uint8_t*>(ptr(base + "_proj.weight")), 1.0f, x, y, r, c,
+                                     n, 0, 0, row_scales_for(base, 0, r)},
+                                    s_),
+          "batch shared fp8 gemv");
+      return;
+    }
     check(kernels::nvfp4_gemv_batch({static_cast<const std::uint8_t*>(ptr(base + "_proj.weight")),
                                      static_cast<const std::uint8_t*>(ptr(base + "_proj.weight_scale")),
                                      scalar(base + "_proj.weight_scale_2", 1.0f), x, y, r, c, n},
@@ -5646,10 +5675,12 @@ void Decoder::chunk_moe(int l, int n) {
     args.scratch_down = c.down;
     args.plan = c.plan;
     args.m = n;
-    // The EP chunk only ever runs NVFP4 experts: init refuses FP8 expert layers under ep/layer outright
-    // (:2147). The grouped tile's Fp8Mma arm (PR-1') exists for the megatron profile, where the SIMT form
-    // remains the default (equal wall time, better numerics — see tp_chunk_moe).
-    const bool layer_fp8 = tp_ ? tp_layers_[l].experts_fp8 : false;
+    // The tile's arithmetic follows the layer's expert form: the tp-megatron tables carry the flag on TpLayer,
+    // the EP/layer tables on FusedExpertLayer (fused_[d].host is the mirror the batch table copies from). The
+    // grouped tile's Fp8Mma arm takes full planes natively (INTER = MOE_INTER is its original EP shape); the
+    // SIMT fp8 form remains the megatron default (equal wall time, better numerics — see tp_chunk_moe).
+    const bool layer_fp8 = tp_ ? tp_layers_[l].experts_fp8
+                               : fused_[0].host[std::size_t(l) * EXPERTS].fp8;
     args.gemm = layer_fp8 ? kernels::PrefillGemm::Fp8Mma
                           : (chunk_fp4_ ? kernels::PrefillGemm::Fp4Mma
                                         : chunk_mma_ ? kernels::PrefillGemm::MmaF16 : kernels::PrefillGemm::Ffma);
@@ -5712,9 +5743,13 @@ void Decoder::chunk_moe(int l, int n) {
   }
 
   // The shared expert: the same dense tile, one shard a card, then the silu product and the bf16 scalar gate.
+  // The tile's weight format follows the checkpoint's dialect per layer (unsloth: fp8 planes + row scales).
   check(cudaSetDevice(dev0_), "chunk device 0");
   prof_mark(10);
   const std::string base = layer_name(l, "mlp.shared_expert.");
+  const auto shwt = placed_.at(base + "gate_proj.weight")->bytes == std::uint64_t(SHARED_INTER) * HIDDEN
+                      ? kernels::PrefillWeight::Fp8
+                      : kernels::PrefillWeight::Nvfp4;
   for (int d = 0; d < 2; ++d) {
     const Shard s = d == 0 ? s0 : s1;
     if (s.empty()) continue;
@@ -5722,13 +5757,13 @@ void Decoder::chunk_moe(int l, int n) {
     const cudaStream_t st = d == 0 ? s_ : s1_;
     ChunkActs& a = ca_[chunk_set(d)];
     const std::size_t at = std::size_t(s.row_begin);
-    chunk_gemm(d, chunk_dense(d, base + "gate_proj", SHARED_INTER, HIDDEN, kernels::PrefillWeight::Nvfp4), a.h2,
+    chunk_gemm(d, chunk_dense(d, base + "gate_proj", SHARED_INTER, HIDDEN, shwt), a.h2,
                HIDDEN, a.sh, SHARED_INTER, s.row_begin, s.rows);
-    chunk_gemm(d, chunk_dense(d, base + "up_proj", SHARED_INTER, HIDDEN, kernels::PrefillWeight::Nvfp4), a.h2,
+    chunk_gemm(d, chunk_dense(d, base + "up_proj", SHARED_INTER, HIDDEN, shwt), a.h2,
                HIDDEN, a.su, SHARED_INTER, s.row_begin, s.rows);
     check(kernels::silu_mul_batch(a.sh + at * SHARED_INTER, a.su + at * SHARED_INTER, s.rows * SHARED_INTER, st),
           "chunk shared silu");
-    chunk_gemm(d, chunk_dense(d, base + "down_proj", HIDDEN, SHARED_INTER, kernels::PrefillWeight::Nvfp4), a.sh,
+    chunk_gemm(d, chunk_dense(d, base + "down_proj", HIDDEN, SHARED_INTER, shwt), a.sh,
                SHARED_INTER, a.shared, HIDDEN, s.row_begin, s.rows);
     chunk_scale_sigmoid_kernel<<<s.rows, 256, 0, st>>>(
         a.shared + at * HIDDEN,

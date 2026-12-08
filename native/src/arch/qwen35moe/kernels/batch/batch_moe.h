@@ -53,6 +53,9 @@ struct BatchExpertBlock {
   std::int64_t gate_w = 0, up_w = 0, down_w = 0;
   std::int64_t gate_s = 0, up_s = 0, down_s = 0;
   float gate_scale2 = 1.0f, up_scale2 = 1.0f, down_scale2 = 1.0f;
+  // The unsloth fp8 form (e4m3 planes, one BF16 row scale addressed by the *_s fields); mirrors
+  // FusedExpertLayer::fp8, which the batch table copies from.
+  bool fp8 = false;
 };
 
 struct BatchMoeArgs {

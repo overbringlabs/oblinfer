@@ -101,14 +101,18 @@ get here".
   qwen4-mtp for step_batch (contract: lm_head_ids N<=8, ids-only, capture-safe). Open coord item: my
   absolute flag-OFF hash differs from qwen4-mtp's recorded canary — their between-tree state to
   reconcile (my commits cannot move the flag-OFF path; OFF==ON is the contract and it holds).
-- `qwen35moe` **TURBO PROFILE RULING (D-20261208-01): no TP on non-bifurcated topologies - turbo
-  runs LAYER MODE; the chunk-pipeline plan is demoted** (agent qwen35moe-chunkpipe). The 50 ms/block
-  wire tax was TP-on-x4 - a topology we must never ship that way. All landed pipeline work stays
-  (ring fixes f9b1eb8/6d8ff59, trunk split, role-slots - correct and reusable); 2b-4 deferred-consume
-  is unfunded (~1% on the only TP-allowed class). The turbo path to ludicrous is T-20261208-01:
-  (1) FP8 experts in layer mode (guard blocks the unsloth arm today), (2) spec/MTP on layer mode
-  (Phase 4 step 5, never landed), (3) the 238 MiB fit gap at 262144. Campaign table must be
-  re-baselined in layer mode when it runs.
+- `qwen35moe` **TURBO PROFILE RULING (D-20261208-01, amended same day): no TP on non-bifurcated
+  topologies - turbo ships EP expert-residency, the inkling precedent** (agent qwen35moe-chunkpipe).
+  The 50 ms/block wire tax was TP-on-x4 - a topology we must never ship that way. The first amendment
+  read "turbo runs layer mode"; inkling's own shipped turbo profile (expert_split_hop + kv_split + spec,
+  no allreduce) shows the better shape, and it fits: EP splits the 22.5 GB experts 64/64 and replicates
+  only ~2.2 GB/card dense - comfortable at 262k where layer mode missed 238 MiB - and spec/MTP already
+  ships on EP. Gap 1 (fp8 experts in ep/layer decode + chunk + shared arms, guard OUT) landed in code;
+  gating on turbo next: boot ep with the unsloth arm (QWEN35MOE_DEVICES=1,0 - GPU1 is the CPU-direct
+  x16 card; headless now, no desktop tax), greedy vs the tp-megatron arm, then ep-vs-tp-vs-llama rows.
+  All landed pipeline work stays (ring fixes f9b1eb8/6d8ff59, trunk split, role-slots - correct and
+  reusable); 2b-4 deferred-consume is unfunded (~1% on the only TP-allowed class). Campaign table must
+  be re-baselined on turbo EP when it runs.
 - `qwen4` **slice 5 anchor live; bug #1 (router) fixed; engine still red** (agent qwen4-slice5-engine,
   2026-12-07). Anchor engine: llama.cpp is OUT (no safetensors loader; the GGUF repos are LFS pointers
   or lossy UD-Q4_K_XL requants) - BASALT converts the RadixArk checkpoint bit-exactly for the experts
@@ -459,6 +463,18 @@ get here".
   scale on the finished dot); the chunk selection at :5652 hardcodes `tp_ ? experts_fp8 : false`
   while the Fp8Mma grouped tile already takes full planes; guard comes out when both land. Then
   spec-on-layer (Phase 4 step 5), then the 238 MiB fit decision.
+- 2026-12-08: `qwen35moe` **gap 1 landed in code + the inkling lesson redirects the turbo target to EP**
+  (agent qwen35moe-chunkpipe): fp8 arms in fused_experts.cu + batch_moe.cu (full planes, the meg split
+  kernels' math, FP64 refs), format flag on both decode tables from the plane byte count, chunk selection
+  reads it, shared-expert fp8 arms at all three widths, the guard is OUT. Isaak: "look at what inkling
+  does on turbo's topology" - and inkling's SHIPPED turbo profile is EP expert-residency (expert_split_hop:
+  small payloads, FP32 partial return, hop as a captured child graph overlapping attention; kv_split rides
+  on EP; no allreduce). EP fits 262k on turbo with room (experts split, dense only ~2.2 GB/card replicated)
+  AND already ships spec/MTP - both things layer mode lacked. Turbo product = EP + fp8 + spec. Live
+  topology measured: HEADLESS, both cards 16311 MiB / 2 MiB used - no desktop tax; GPU1 = CPU-direct x16,
+  GPU0 = chipset x4, no bifurcation; primary must be PINNED (QWEN35MOE_DEVICES=1,0 - the auto rule is a
+  no-op now). Next: build+gate on turbo (boot ep with the unsloth arm, greedy vs the tp-megatron arm,
+  parity), then the ep-vs-tp-vs-llama bench rows.
 
 - 2026-12-08: `qwen35moe` **campaign verdicts re-derived against the llama-swap ACTIVITY DBs
   (Isaak) - the reference of record is now real-usage curves, not sweeps** (agent
