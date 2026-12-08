@@ -1,9 +1,7 @@
-// Host mirrors for the PR-5f exact-argmax lm_head (lmhead_jmeans.cu): the reference-order logits
+// Host mirrors for the exact-argmax lm_head (lmhead_jmeans.cu): the reference-order logits
 // (the exactness contract), a bit-exact transcription of the MXFP6 build kernel, and the bound audit.
 // Independent of the device code on purpose - these are what the ctest compares the pipeline against.
-#include "arch/qwen4/kernels/head/lmhead_jmeans.h"
-
-#include "arch/qwen4/model/model_data.h"
+#include "kernels/lmhead/lmhead_jmeans.h"
 
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
@@ -12,10 +10,10 @@
 #include <cstring>
 #include <cstdlib>
 
-namespace oblinfer::arch::qwen4::kernels {
+namespace oblinfer::kernels::lmhead {
 namespace {
 
-constexpr int kH = HIDDEN;
+constexpr int kH = 2048;
 
 float bf2f(__nv_bfloat16 v) {
   return __bfloat162float(v);
@@ -348,4 +346,4 @@ double lmhead_bound_audit_cpu(const LmheadMxfp6& t, const __nv_bfloat16* w, cons
   return worst;
 }
 
-}  // namespace oblinfer::arch::qwen4::kernels
+}  // namespace oblinfer::kernels::lmhead

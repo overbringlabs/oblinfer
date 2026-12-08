@@ -1,25 +1,25 @@
 // PR-5f jmeans-MXFP6 exact-argmax lm_head. Ported from chenwainuo/qwen4_fast (Apache-2.0);
-// see lmhead_jmeans.h for the scheme, the adaptations, and the exactness contract.
+// see lmhead_jmeans.h (shared home, kernels/lmhead/) for the scheme, the adaptations, and the
+// exactness contract.
 // The scan + repack are transcribed from the SHIPPED v2 pair (csrc/kernels_w16.cuh: k_quantize_-
 // lmhead_bf16_to_mxfp6_v2 + k_tc_lmhead_jmeans_mxfp6_v2), which engine.cu wires at every call site;
 // preseed/converters from csrc/kernels_w15.cuh, survivor verify from csrc/kernels_tc.cuh §16. Validated
 // against the FP64/dequant host oracle in test_qwen4_lmhead.cpp: real lm_head dump, flat+peaked pools,
 // 256/256 bit-exact on both 2x16 GB topologies (2026-12-08) - do not "tidy" it.
-#include "arch/qwen4/kernels/head/lmhead_jmeans.h"
+#include "kernels/lmhead/lmhead_jmeans.h"
 
-#include "arch/qwen4/kernels/common/pdl.cuh"
-#include "arch/qwen4/model/model_data.h"
+#include "kernels/common/pdl.cuh"
 
 #include <cuda_fp8.h>
 
-namespace oblinfer::arch::qwen4::kernels {
+namespace oblinfer::kernels::lmhead {
 
 __constant__ const int c_jm_common_ids[kJmSeedCount] = {11,  13,  198, 220, 262, 279, 315, 323,
                                                         369, 374, 389, 25,  284, 304, 311, 90};
 
 namespace {
 
-constexpr int kH = HIDDEN;  // 2048; the chunk-64 layout bakes it
+constexpr int kH = 2048;  // the chunk-64 layout bakes the width; see the header's portability note
 static_assert(kH == 2048, "the MXFP6 interleaved layout is defined for HIDDEN = 2048");
 
 // --- helpers (qwen4_fast kernels_gemm.cuh / kernels_w15.cuh, verbatim) -------------------------
@@ -707,10 +707,10 @@ void lmhead_jm_scratch_free(LmheadJmScratch& s) {
 
 cudaError_t lmhead_exact_argmax(const LmheadMxfp6& t, const __nv_bfloat16* w, const float* x, int B,
                                 int* out_ids, LmheadJmScratch& s, int grid, cudaStream_t stream,
-                                const int* seed_ids) {
+                                const int* seed_ids, const char* pdl_env) {
   if (!w || !x || B < 1 || B > 8 || t.rows <= 0 || grid < 1) return cudaErrorInvalidValue;
   if ((t.rows % 16) != 0) return cudaErrorInvalidValue;  // the mma tile takes 16 rows
-  const bool pdl = pdl::enabled();
+  const bool pdl = pdl::enabled(pdl_env);
   cudaError_t e = pdl::launch(k_jm_quant_preseed, dim3(B), dim3(256), pdl, stream, x, w, seed_ids,
                               s.x_fp8, s.x_sc, s.x_hat_norm, s.x_err_norm, s.tau_ord, s.seed_tau,
                               s.seed_id, s.surv_cnt, t.rows, B, 0u);
@@ -727,4 +727,4 @@ cudaError_t lmhead_exact_argmax(const LmheadMxfp6& t, const __nv_bfloat16* w, co
                     kJmPartBlocks, 0u);
 }
 
-}  // namespace oblinfer::arch::qwen4::kernels
+}  // namespace oblinfer::kernels::lmhead

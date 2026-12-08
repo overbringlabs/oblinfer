@@ -72,10 +72,12 @@ endfunction()
 
 oblinfer_add_component(src/text)
 oblinfer_add_component(src/image)
-# Shared kernels whose shapes more than one pack publishes (currently the Qwen3.x GDN step).
+# Shared kernels whose shapes more than one pack publishes (currently the Qwen3.x GDN step and
+# the jmeans-MXFP6 exact-argmax head).
 oblinfer_add_component(src/kernels/gdn)
 oblinfer_add_component(src/kernels/quant)
 oblinfer_add_component(src/kernels/dense)
+oblinfer_add_component(src/kernels/lmhead)
 # Shared vision tower of the Qwen3.5-family packs (qwen35moe, qwen38).
 oblinfer_add_component(src/vision/qwen3vl)
 

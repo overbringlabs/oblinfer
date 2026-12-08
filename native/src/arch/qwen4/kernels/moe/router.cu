@@ -1,6 +1,6 @@
 #include "arch/qwen4/kernels/moe/router.h"
 
-#include "arch/qwen4/kernels/common/pdl.cuh"
+#include "arch/qwen4/kernels/common/pdl.h"
 
 #include <cmath>
 #include <cstddef>
@@ -91,7 +91,7 @@ cudaError_t route(const RouterArgs& args, cudaStream_t stream) {
   if (!args.weight || !args.x || !args.ids || !args.weights) return cudaErrorInvalidValue;
   if (!args.logits) return cudaErrorInvalidValue;
   const auto grid = (ROUTER_EXPERTS + kExpertsPerBlock - 1) / kExpertsPerBlock;
-  const bool pdl = pdl::enabled();
+  const bool pdl = pdl::enabled("QWEN4_PDL");
   cudaError_t err = pdl::launch(router_logits_kernel, dim3(grid), dim3(kRouterThreads), pdl, stream,
                                 args.weight, args.x, args.logits, 0u);
   if (err != cudaSuccess) return err;

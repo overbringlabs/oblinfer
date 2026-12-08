@@ -344,6 +344,20 @@ get here".
 
 ## Last completed
 
+- 2026-12-08: `qwen4` **jmeans head port funded (D-20261208-03) + shared-home extraction lands
+  (P-20261208-02 step 1).** `arch/qwen4/kernels/head/` -> `kernels/lmhead/` (namespace
+  `oblinfer::kernels::lmhead`), PDL helper -> `kernels/common/pdl.cuh` with a per-pack `pdl_env`
+  gate param; qwen4 keeps working through a forwarding header (using-directive) + an alias header
+  (`arch/qwen4/kernels/common/pdl.h` - distinct filename, the identical-name forwarding
+  self-resolved through the pack include root) + a `qwen4_head` INTERFACE alias in CMake - so
+  decoder.{h,cu} and every test file need ZERO edits while qwen4-mtp holds them. STATIC (not
+  OBJECT) for the shared lib: OBJECTs do not re-export through an INTERFACE chain on this cmake.
+  Gates on supra: kernels_qwen4_{lmhead,gr,qsa,ple} PASS with QWEN4_PDL unset AND =1, lmhead
+  bit-exact 256/256 intact; model_qwen4_decoder + qwen4_batch link through the alias. Targets:
+  qwen35moe first (HIDDEN 2048 = byte-portable; wiring blocked on 856836's decoder release,
+  reference-order contract to confirm with them), inkling second (HIDDEN 2304 needs the chunk-64
+  layout parameterized + its FP8-head exact-order ruling), qwen38/nemotron conditional on an
+  anchor flip.
 - 2026-12-08: `inkling` **SealKV S3c-1+2: the read arm decodes - and the RAW-RING ruling made it
   a resolver, not a rewrite.** Ring/sink/codes all reach attention as true-frame bf16 rows
   (rotation codec-internal: pack rotates in-register via rotate_src, decode unrotates; byte-

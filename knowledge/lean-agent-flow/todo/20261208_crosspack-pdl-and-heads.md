@@ -9,8 +9,9 @@ question: Port the two proven-in-tree levers the per-pack maps never unionized -
 
 # Cross-pack PDL + jmeans head (R-20261208-01 §2)
 
-**Update 2026-12-08: half A funded** (D-20261208-02, plan `plans/20261208_pdl-port.md`). Half B
-(jmeans head to qwen35moe/inkling) still awaits its fund call.
+**Update 2026-12-08: half A funded** (D-20261208-02, plan `plans/20261208_pdl-port.md`).
+**Half B funded too** (D-20261208-03, plan `plans/20261208_jmeans-head-port.md`): shared home
+`kernels/lmhead/` extracted (step 1 landed), qwen35moe wiring queued behind the decoder.cu release.
 
 ## A. PDL chain — the highest-confidence gap
 

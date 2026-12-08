@@ -12,7 +12,7 @@
 // QWEN4_PDL unset the launches are plain and the device helpers are no-ops: the pre-PDL behaviour.
 #include "arch/qwen4/kernels/gr/gr.h"
 
-#include "arch/qwen4/kernels/common/pdl.cuh"
+#include "arch/qwen4/kernels/common/pdl.h"
 
 #include <cuda_bf16.h>
 
@@ -157,7 +157,7 @@ cudaError_t gr_read(GrReadArgs args, cudaStream_t stream) {
     return cudaErrorInvalidValue;
   if (args.ws->bytes < gr_workspace_bytes(s)) return cudaErrorInvalidValue;
 
-  const bool pdl = pdl::enabled();
+  const bool pdl = pdl::enabled("QWEN4_PDL");
   cudaError_t err = pdl::launch(gr_norm_kernel, dim3(int(hc)), dim3(kNormThreads), pdl, stream, args.R,
                                 args.w_norm, args.eps, n, args.ws->xn, 0u);
   if (err != cudaSuccess) return err;
@@ -179,7 +179,7 @@ cudaError_t gr_read(GrReadArgs args, cudaStream_t stream) {
 cudaError_t gr_write(GrWriteArgs args, cudaStream_t stream) {
   const long long hn = args.shapes.hc * args.shapes.n_embd;
   return pdl::launch(gr_write_kernel, dim3(int(ceil_div(hn, kMixThreads))), dim3(kMixThreads),
-                     pdl::enabled(), stream, args.R, args.block_out, args.inject, args.shapes.n_embd,
+                     pdl::enabled("QWEN4_PDL"), stream, args.R, args.block_out, args.inject, args.shapes.n_embd,
                      args.shapes.hc, args.R_out, 0u);
 }
 

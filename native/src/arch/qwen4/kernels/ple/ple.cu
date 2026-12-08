@@ -7,7 +7,7 @@
 // Argument errors return cudaErrorInvalidValue instead of throwing. QWEN4_PDL unset = plain launches.
 #include "arch/qwen4/kernels/ple/ple.h"
 
-#include "arch/qwen4/kernels/common/pdl.cuh"
+#include "arch/qwen4/kernels/common/pdl.h"
 
 #include <cuda_fp8.h>
 
@@ -309,7 +309,7 @@ cudaError_t ple_dequant(const std::uint8_t* rows, std::int32_t T, float weight_s
     return cudaErrorInvalidValue;
   }
   return pdl::launch(ple_dequant_fp8_kernel, dim3(static_cast<unsigned>(T)), dim3(kDequantThreads),
-                     pdl::enabled(), stream, rows, weight_scale, E, 0u);
+                     pdl::enabled("QWEN4_PDL"), stream, rows, weight_scale, E, 0u);
 }
 
 cudaError_t ple_gather_dequant(const PleDeviceTable& table, const std::int32_t* tokens,
@@ -323,7 +323,7 @@ cudaError_t ple_gather_dequant(const PleDeviceTable& table, const std::int32_t* 
     return cudaErrorInvalidValue;
   }
   return pdl::launch(ple_gather_dequant_fp8_kernel, dim3(static_cast<unsigned>(T)),
-                     dim3(kDequantThreads), pdl::enabled(), stream, table, tokens, history_dev,
+                     dim3(kDequantThreads), pdl::enabled("QWEN4_PDL"), stream, table, tokens, history_dev,
                      prev1_host, prev2_host, E, 0u);
 }
 
@@ -346,7 +346,7 @@ cudaError_t ple_mix(float* X, const __nv_bfloat16* K, const __nv_bfloat16* V,
   if ((reinterpret_cast<std::uintptr_t>(workspace) % 16) != 0) return cudaErrorInvalidValue;
   if (workspace_bytes < ple_mix_workspace_bytes(T)) return cudaErrorInvalidValue;
   auto* gate_sig = static_cast<float*>(workspace);
-  const bool pdl = pdl::enabled();
+  const bool pdl = pdl::enabled("QWEN4_PDL");
   cudaError_t e = pdl::launch(ple_gate_kernel, dim3(PLE_STREAMS, static_cast<unsigned>(T)),
                               dim3(kMixThreads), pdl, stream, X, K, V, w, c_record, gate_sig, 0u);
   if (e != cudaSuccess) return e;
@@ -369,7 +369,7 @@ cudaError_t ple_fold(__nv_bfloat16* conv_state, const __nv_bfloat16* c_record,
   if (conv_state == nullptr || c_record == nullptr || n_commit == nullptr)
     return cudaErrorInvalidValue;
   return pdl::launch(ple_fold_kernel<true>, dim3(div_up(kChunksPerToken, kFoldThreads)),
-                     dim3(kFoldThreads), pdl::enabled(), stream, conv_state, c_record, n_commit, 0,
+                     dim3(kFoldThreads), pdl::enabled("QWEN4_PDL"), stream, conv_state, c_record, n_commit, 0,
                      max_commit, 0u);
 }
 

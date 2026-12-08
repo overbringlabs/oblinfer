@@ -98,10 +98,11 @@ target_link_libraries(qwen4_decoder PUBLIC qwen4_qsa qwen4_gr qwen4_ple qwen4_pl
 # Cauchy-Schwarz scan on the native sm_120a block-scaled mma, exact survivor verify in the
 # dense::gemv_bf16 order. Ported from chenwainuo/qwen4_fast (Apache-2.0); the host mirrors live in
 # lmhead_ref.cpp; the kernels_qwen4_lmhead test links it.
-add_library(qwen4_head OBJECT kernels/head/lmhead_jmeans.cu kernels/head/lmhead_ref.cpp)
-oblinfer_cuda_target(qwen4_head)
-target_include_directories(qwen4_head PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
-target_link_libraries(qwen4_head PRIVATE qwen4_data CUDA::cudart)
+# Moved to the shared home kernels/lmhead/ by the funded cross-pack port (D-20261208-03,
+# P-20261208-02 step 1); this INTERFACE alias keeps every `qwen4_head` consumer (tests/kernels,
+# tests/model) unchanged - the forwarding header keeps their includes and namespace working too.
+add_library(qwen4_head INTERFACE)
+target_link_libraries(qwen4_head INTERFACE oblinfer_kernels_lmhead)
 
 # PR-5c-ii step_batch increment 2: the verify-width (n-row) batched GEMV kernels - fp8 / nvfp4 / bf16, one
 # weight read serves all n positions of a speculative verify block. Pack copy of qwen38's batch_gemv (the same

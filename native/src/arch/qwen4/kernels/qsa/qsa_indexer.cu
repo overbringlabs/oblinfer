@@ -6,7 +6,7 @@
 // only the invariant indexer weights. QWEN4_PDL unset = plain launches, device helpers no-op.
 #include "arch/qwen4/kernels/qsa/qsa.h"
 
-#include "arch/qwen4/kernels/common/pdl.cuh"
+#include "arch/qwen4/kernels/common/pdl.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -323,7 +323,7 @@ __global__ __launch_bounds__(256) void qsa_attend_kernel(QsaAttendArgs args, uin
 
 cudaError_t qsa_q_norm_rope(QsaQNormRopeArgs args, cudaStream_t stream) {
   if (!args.q || !args.q_weight) return cudaErrorInvalidValue;
-  return pdl::launch(qsa_q_norm_rope_kernel, dim3(IDX_HEADS), dim3(IDX_DIM), pdl::enabled(), stream,
+  return pdl::launch(qsa_q_norm_rope_kernel, dim3(IDX_HEADS), dim3(IDX_DIM), pdl::enabled("QWEN4_PDL"), stream,
                      args, 0u);
 }
 
@@ -332,7 +332,7 @@ cudaError_t qsa_score(QsaScoreArgs args, cudaStream_t stream) {
     return cudaErrorInvalidValue;
   const int n_complete = args.n_kv / IDX_R;
   if (n_complete <= 0) return cudaSuccess;  // no complete block: nothing to score
-  return pdl::launch(qsa_score_kernel, dim3((n_complete + 7) / 8), dim3(256), pdl::enabled(), stream,
+  return pdl::launch(qsa_score_kernel, dim3((n_complete + 7) / 8), dim3(256), pdl::enabled("QWEN4_PDL"), stream,
                      args, 0u);
 }
 
@@ -340,14 +340,14 @@ cudaError_t qsa_select(QsaSelectArgs args, cudaStream_t stream) {
   if (!args.sel_blocks || !args.n_sel || (args.n_complete > 0 && !args.scores))
     return cudaErrorInvalidValue;
   // The kernel's identity path covers n_complete <= IDX_TOPK_BLOCKS, including 0.
-  return pdl::launch(qsa_select_kernel, dim3(1), dim3(256), pdl::enabled(), stream, args, 0u);
+  return pdl::launch(qsa_select_kernel, dim3(1), dim3(256), pdl::enabled("QWEN4_PDL"), stream, args, 0u);
 }
 
 cudaError_t qsa_attend(QsaAttendArgs args, cudaStream_t stream) {
   if (!args.q || !args.gate || !args.k_cache || !args.v_cache || !args.sel_blocks || !args.n_sel ||
       !args.out || args.n_kv < 1)
     return cudaErrorInvalidValue;
-  return pdl::launch(qsa_attend_kernel, dim3(HEADS), dim3(256), pdl::enabled(), stream, args, 0u);
+  return pdl::launch(qsa_attend_kernel, dim3(HEADS), dim3(256), pdl::enabled("QWEN4_PDL"), stream, args, 0u);
 }
 
 }  // namespace oblinfer::arch::qwen4::kernels

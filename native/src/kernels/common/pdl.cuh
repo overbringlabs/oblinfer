@@ -1,10 +1,13 @@
 #pragma once
-// Programmatic Dependent Launch (PDL) for the qwen4 decode chains.
+// Programmatic Dependent Launch (PDL) shared by every pack's decode chains.
 // Attribution: adapted from oblinfer inkling's arch/inkling/kernels/common/pdl.cuh and the fenced
 // wait + launch_ex in arch/inkling/kernels/dense/cluster.cuh (fngine-derived, Apache-2.0; see
 // knowledge/lean-agent-flow/reviews/20261127_fngine-scout.md and
-// plans/20261204_inkling-ludicrous3.md). Port rationale + funding:
-// knowledge/lean-agent-flow/decisions/20261208_pdl-port-funded.md.
+// plans/20261204_inkling-ludicrous3.md). Landed for qwen4 in kernels/common/pdl.cuh (0a4d913),
+// moved to this shared home by the jmeans-head port (D-20261208-03, P-20261208-02 step 1) when
+// arch/qwen4/kernels/head/ became kernels/lmhead/. qwen4 call sites include the alias header
+// arch/qwen4/kernels/common/pdl.h (named .h, not .cuh: with identical names the pack include root
+// resolved the quoted include back onto the forwarding file itself); decoder.cu never included it.
 //
 // Chain semantics:
 //   - trigger() releases the next PSS-launched kernel early: it becomes resident and runs its
@@ -22,11 +25,12 @@
 //     compiler — pass it as a kernel argument.
 //
 // Both device helpers are no-ops in kernels launched WITHOUT the PSS attribute, so kernels carry
-// them unconditionally and the gate lives in the launcher: QWEN4_PDL=1 sets the attribute; unset
-// = plain launches = the pre-PDL call graph, byte-identical scheduling.
+// them unconditionally and the gate lives in the launcher: enabled("<PACK>_PDL") reads the env
+// once; unset = plain launches = the pre-PDL call graph, byte-identical scheduling.
 //
 // A PSS launch inside stream capture is recorded as a programmatic graph edge (CUDA >= 12.3), so
-// the decode graph keeps the overlap.
+// the decode graph keeps the overlap. det2's P3 probe (plans/20261204_det2-probe-plan.md §P3)
+// cleared the determinism objection for this class under capture.
 
 #include <cstdint>
 #include <cstdlib>
@@ -34,7 +38,7 @@
 
 #include <cuda_runtime.h>
 
-namespace oblinfer::arch::qwen4::kernels::pdl {
+namespace oblinfer::kernels::pdl {
 
 __device__ __forceinline__ void trigger() {
   asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
@@ -78,10 +82,13 @@ __device__ __forceinline__ T coherent_load(const T* p) {
   return v;
 }
 
-// Env gate, read once per process. Default OFF: plain launches, byte-identical pre-PDL call graph.
-inline bool enabled() {
-  static const bool on = [] {
-    const char* e = std::getenv("QWEN4_PDL");
+// Per-pack env gate, read once per process. Default OFF: plain launches, byte-identical pre-PDL
+// call graph. Call sites pass their own pack's variable ("QWEN4_PDL", "QWEN35MOE_PDL", ...);
+// QWEN4_PDL=1 enables, unset or =0 keeps the plain path. One gate per process: the first caller's
+// name is the one remembered.
+inline bool enabled(const char* env) {
+  static const bool on = [env] {
+    const char* e = std::getenv(env);
     return e != nullptr && e[0] == '1';
   }();
   return on;
@@ -109,4 +116,4 @@ inline cudaError_t launch(void (*kernel)(Exp...), dim3 grid, dim3 block, bool pd
   return cudaLaunchKernelEx(&cfg, kernel, std::forward<Act>(args)...);
 }
 
-}  // namespace oblinfer::arch::qwen4::kernels::pdl
+}  // namespace oblinfer::kernels::pdl
