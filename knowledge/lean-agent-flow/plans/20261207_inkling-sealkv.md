@@ -22,7 +22,7 @@ flip is a separate ruling after the battery.
 |---|---|---|---|---|
 | S1 | seal area: format header (constants, region geometry, boundary math host+device, block record layout, `Spec` byte calc), codebook (fp16 patterns + values from the paper's construction, independently derived and property-verified), FP32/FP64 host reference codec (rotate, pairwise-tree mean, INT4 record, tail-biting Viterbi via padded forward-window DP to a proven fixed point), tests host half | `native/src/arch/inkling/kernels/seal/{seal.h,seal_kernels.h,seal_kernels.cu,seal_ref.h,CMakeLists.txt}`, `native/CMakeLists.txt` (+seal area), `native/tests/kernels/test_seal.cpp` + CMake | — | **DONE** — `kernels_seal` PASS via ctest (this host); eff-bits 3.72/2.70/1.82 (paper 3.79/–/–), block rel-rms 4.7%, codebook 127-distinct/std 2.000764/±6.75 all asserted |
 | S2 | device codec kernels: `seal_pack_block` (16-token block -> codes+scales+aux from ring rows), `seal_step` (one position per step, batched over visits x sides x heads, device-pos, graph-clean), `seal_lut_fill`, fwht128 device helpers — same tests' CUDA halves green | same as S1 | S1 | **DONE** — `291538dabf` + gate GREEN on supra sm_120 (`/tmp/seal-gate.log`): device pack BIT-IDENTICAL to reference (0 bad bytes), idempotent, seal_step silent off-boundary / exact on-boundary; `kernels_seal PASS` RC=0 |
-| S3 | attn integration: State allocation (blocks/aux/sink/ring beside k_full; heads-split 4+4 unchanged), prefill pack path (write ring BF16-rotated + pack completed blocks), `attn.cu` seal decode arm (LutMode 1 for M<=2 = 64 KiB packed-pair, mode 0 fallback; sink/ring BF16 direct; nb_seal_far rel-skip; one online softmax; M=1..8) | `native/src/arch/inkling/model/{state.cpp,runtime.cpp,runtime.h,decoder.cpp,prefill.cpp,model_data.h,generator.cpp}`, `native/src/arch/inkling/kernels/attn/{attn.cu,attn.h}` | S2 | pending |
+| S3 | attn integration: State allocation (blocks/aux/sink/ring beside k_full; heads-split 4+4 unchanged), prefill pack path (write ring BF16-rotated + pack completed blocks), `attn.cu` seal decode arm (LutMode 1 for M<=2 = 64 KiB packed-pair, mode 0 fallback; sink/ring BF16 direct; nb_seal_far rel-skip; one online softmax; M=1..8) | `native/src/arch/inkling/model/{state.cpp,runtime.cpp,runtime.h,decoder.cpp,prefill.cpp,model_data.h,generator.cpp}`, `native/src/arch/inkling/kernels/attn/{attn.cu,attn.h}` | S2 | **partial** — S3a 64f3b7c8 (regions+flag), b0 7b9fdc6158 (counter trigger + boundary truth, L-20261208-02), b1 55093c070a (decode mirror+step, both devices), b2 baaeab03c9 (prefill mirror + scratch pack + ctr), S3c-1/2 (this commit): RAW-RING ruling + read arm (resolver M=1/M>1, decode helpers, KS=1 pin, per-device tables) - all gated on supra sm_120. REMAINING: S3c-3 k_full shrink + prefill-attention resolver + store guard (the capacity win), S3d CLI + park/restore. The LutMode-1 packed-pair table is NOT needed for correctness (direct decode per row, gated bit-exact); it stays a perf lever for S5. |
 | S4 | gates battery: codec self-consistency + MSE-vs-FP64 (eff-bits >= 3.7 Gaussian @b=4) + idempotence; model: PPL/KL envelope vs fp8 reference (bar: seal4 <= today's next-tier-prefill gate class, |dPPL| <= 1.5%, meanKL <= 3.2e-2, top1 >= 96.5%), ids anchors re-baselined (tolerance regime, first-divergence recorded), spec-violation count vs BF16 (bar 0 at m<=8), EP 4+4 bit-identical vs single-card, graph replay with growing pos, park/restore byte-exact | `native/tests/model/test_inkling_seal_quality.cpp` (+ CMake), gate scripts in supra/turbo `/tmp/…` (tree files only) | S3 + GPU window | pending |
 | S5 | capacity rows + docs: 262k/512k/1M boot+tg/pp rows both hosts vs fp8, `--kv seal4` in README env table + runtime-manifest note, PROGRESS | `README.md`, `native/src/arch/inkling/README.md`, ledgers | S4 | pending |
 
@@ -34,38 +34,27 @@ only) steps further; circle back.
 
 ## Status notes
 
-- 2026-12-08 S3c DESIGN (settled this session from the attn.cu design header; the arm is one new
-  template dimension on the FULL path, reading sink/ring BF16 + sealed codes instead of k_full):
-  * Frame math (the whole arm stands on this): a sealed row is xhat = mu + R^-1(a*C) with R the
-    signed Hadamard (R^-1 = R/128, seal.h bit order + CPTC Eq. 9). For a query q:
-    q . xhat = q . mu + (R q) . (a C) / 128 - so K-scores use the ROTATED query (one FWHT per q
-    row per head, into smem/fragments) against the codebook values a*C, plus a cheap per-block
-    SIMT dot q.mu (128 MACs per block, shared by the block's 16 keys).
-    V-side: sum_j p_j xhat_j = (sum_j in block p_j) mu_block + R(acc_rot)/128 where
-    acc_rot = sum_j p_j (a_j C_j) - the mma shape is IDENTICAL to today's, only the accumulator
-    splits (direct rows -> acc, sealed rows -> acc_rot); one FWHT over acc_rot at the end + the
-    per-block (l_block . mu) SIMT adds. mu_block = aux INT4 record x m (bf16) - decode once per
-    (block, head) into smem.
-  * Code -> value: C_L[w] via the packed-pair LUT (LutMode 1): index = (6-bit state << 8) | byte
-    (two 4-bit codes), 16384 entries x 2 f16 = 64 KiB in smem/const -> one __ldg per 2 dims;
-    state chain per row is sequential in dim order (lane-mapping must keep the 10-bit window
-    reads: w_i spans bytes at bit 4i, two unaligned loads + hash Eq. 9 - mode 0 fallback =
-    per-element window compute, no big table, for M > 2 if 64 KiB smem does not fit occupancy).
-  * Insertion points: M=1 - the compute lambda's kf[8] unpack (half-warp owns key j, dims 8c..8c+7):
-    sealed keys decode there, direct keys (sink/ring) read BF16 rows as today; ring is now the
-    seal ring (rotated!) - ring rows are ROTATED frame too, so they score against Rq directly with
-    NO mu term (they are pre-mean... NO: the ring holds full rotated keys x' = R x, not residual:
-    q.x = (Rq).(Rx)/128 - ring rows score as (Rq . ring_row)/128, same frame as sealed, no mu.
-    SINK rows are real-frame: score with plain q. Two q variants live in smem (q, Rq) - the
-    per-tile frame pick is uniform.)
-  * M>1 - tile loader decodes (or copies for sink/ring) into the existing swizzled bf16 smem
-    layout; the mma path is untouched; epilogue adds the mu/128 terms per block-range.
-  * rel-skip: nb_seal_far = blocks whose distance > EXT: their rel bias is 0 (skip the rel_proj
-    window), scores still needed - no key skipping (exactness bar).
-  * Capacity: with the arm live, k_full/v_full shrink to ZERO rows for seal (S3a left them
-    full-size; flip in S3c) - the row-count math sites are runtime.cpp:473+ (park/restore) and
-    DecodeArgs::cache_rows; park/restore of the seal regions is S3d (save/restore_full_rows
-    gain a seal branch: codes+aux+sink+ring+ctr, the hi shard through pinned staging as today).
+- 2026-12-08 S3c-1 RULING (RAW-RING) + LANDED: the ring stores PLAIN BF16 (seppia stores it
+  pre-rotated; we do not). Rotation is codec-internal: pack rotates in-register (rotate_src,
+  byte-identity gated both ways), decode unrotates in-register. Consequence: sink, ring, and
+  decoded sealed rows all reach attention as TRUE-FRAME bf16 rows, so the read arm is a row
+  RESOLVER over the existing bf16 machinery - the frame split (Rq variant, per-block q.mu SIMT
+  dots, split V accumulators + final FWHT) is NOT needed and the softmax loop stays untouched.
+  Landed with this ruling: seal_unrotate_warp4/halfwarp8 (seal_rotate.cuh, transcribing
+  seal_ref::unrotate_row), seal_decode.cuh (row decode: window bits -> C1024 __ldg -> *a ->
+  unrotate -> + m*(u-8) -> bf16; half-warp 16x8 = the M=1 mapping, warp 32x4 = the tile mapping),
+  kCptc1024_dev global fp32 table (upload_codebook) + cptc1024_dev(), seal_decode_test launcher,
+  mirror kernel + attn.cu store simplified to raw copies, seal_step rotate_src=true. Gates:
+  decode == host mirror bit-identical + round-trip rel-rms < 0.08 + all S2/b2 gates re-green on
+  supra (raw ring is now the storage truth).
+  S3c-2 SURFACE (next): in attn.cu FULL bf16 path (F8=false instantiations - the bf16 tile
+  machinery already exists), a per-key resolver: pos < kSink -> seal_sink row; kSink <= pos <
+  seal_boundary(p0) -> decode (seal_decode_row_halfwarp in the M=1 load path, seal_decode_row_warp
+  in the M>1 tile loader writing the swizzled smem rows); pos >= boundary -> seal_ring slot.
+  Params gains the code/aux/cptc pointers + boundary is a device constexpr of p0. k_full/v_full
+  shrink to zero rows when seal is on (S3a deferred it; sites: state.cpp alloc, runtime.cpp
+  full_rows_bytes/save/restore (S3d), DecodeArgs::cache_rows at decoder.cpp/prefill.cpp ->
+  sink+ring geometry instead). rel-bias, softmax, mma, epilogue: untouched.
 - 2026-12-07: plan opened, S1 started (this session).
 - 2026-12-07 S1 CLOSED on both ISAs: kernels_seal PASS locally (host halves) AND on supra
   (sm_120a, device halves executed: codebook constant read-back == host, geometry mirror ==

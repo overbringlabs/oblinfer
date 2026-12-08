@@ -9,6 +9,7 @@
 #include "kernels/seal/seal.h"
 #include "kernels/seal/seal_kernels.h"
 #include "kernels/seal/seal_rotate.cuh"
+#include "kernels/seal/seal_decode.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -17,6 +18,7 @@ namespace oblinfer::arch::inkling::kernels::seal {
 
 __constant__ double kCptcTab64_dev[kTab64N];
 __device__ SealDeviceConsts g_consts_dev;
+__device__ float kCptc1024_dev[1024];  // full-window codebook (read side, __ldg; S3c-1)
 
 namespace {
 
@@ -309,6 +311,20 @@ __global__ void __launch_bounds__(256, 1) seal_pack_kernel(const __grid_constant
 void upload_codebook(cudaStream_t stream) {
   cudaMemcpyToSymbolAsync(kCptcTab64_dev, kCptcTab64.data(), kTab64N * sizeof(double), 0,
                           cudaMemcpyHostToDevice, stream);
+  static float host_c1024[1024];
+  for (uint32_t w = 0; w < 1024; ++w) {
+    const int h = cptc_h(w);
+    const float v = static_cast<float>(kCptcTab64[h < 64 ? static_cast<std::size_t>(h)
+                                                        : static_cast<std::size_t>(126 - h)]);
+    host_c1024[w] = h < 64 ? v : -v;  // seal_ref::codebook1024's sign rule, fp16-exact in fp32
+  }
+  cudaMemcpyToSymbolAsync(kCptc1024_dev, host_c1024, sizeof host_c1024, 0, cudaMemcpyHostToDevice, stream);
+}
+
+const float* cptc1024_dev() {
+  void* p = nullptr;
+  cudaGetSymbolAddress(&p, kCptc1024_dev);
+  return static_cast<const float*>(p);
 }
 
 bool verify_codebook(double* host_back, cudaStream_t stream) {
@@ -370,9 +386,9 @@ void seal_rotate_rows(cudaStream_t stream, const float* raw, uint16_t* out, int 
 }
 
 namespace {
-// prefill mirror (S3b-b2): chunk rows [pos0, pos0+nrows) of bf16 scratch [nrows][heads][128] ->
-// sink (positions < kSink, raw copy) and rotated ring (slot (pos-kSink)&(kRing-1)). One warp per
-// (row, head, side); later chunks overwrite older ring slots, the final state is the ring truth.
+// prefill mirror (S3b-b2, RAW-RING since S3c-1): chunk rows [pos0, pos0+nrows) of bf16 scratch
+// [nrows][heads][128] -> sink (positions < kSink) and ring slot ((pos-kSink)&(kRing-1)). Plain
+// bf16 scatter - the rotation is codec-internal (pack's rotate_src). One warp per (row, head, side).
 __global__ void seal_mirror_kernel(const uint16_t* src_k, const uint16_t* src_v, int pos0, int nrows,
                                    uint16_t* sink_k, uint16_t* sink_v, uint16_t* ring_k, uint16_t* ring_v,
                                    int heads) {
@@ -384,22 +400,12 @@ __global__ void seal_mirror_kernel(const uint16_t* src_k, const uint16_t* src_v,
   const uint2 raw = *reinterpret_cast<const uint2*>(
       (side ? src_v : src_k) + (static_cast<int64_t>(t) * heads + g) * kHeadDim + 4 * lane);
   uint16_t* dst;
-  if (pos < kSink) {
+  if (pos < kSink)
     dst = (side ? sink_v : sink_k) + (static_cast<int64_t>(pos) * heads + g) * kHeadDim + 4 * lane;
-    *reinterpret_cast<uint2*>(dst) = raw;  // real frame, bf16 as stored
-  } else {
-    float v[4];
-    v[0] = f32_bf16(static_cast<uint16_t>(raw.x & 0xFFFFu));
-    v[1] = f32_bf16(static_cast<uint16_t>(raw.x >> 16));
-    v[2] = f32_bf16(static_cast<uint16_t>(raw.y & 0xFFFFu));
-    v[3] = f32_bf16(static_cast<uint16_t>(raw.y >> 16));
-    uint16_t bits[4];
-    seal_rotate_warp_bits(v, lane, bits);
-    const int slot = (pos - kSink) & (kRing - 1);
-    dst = (side ? ring_v : ring_k) + (static_cast<int64_t>(slot) * heads + g) * kHeadDim + 4 * lane;
-    *reinterpret_cast<uint2*>(dst) = make_uint2(unsigned(bits[0]) | (unsigned(bits[1]) << 16),
-                                                unsigned(bits[2]) | (unsigned(bits[3]) << 16));
-  }
+  else
+    dst = (side ? ring_v : ring_k) + (static_cast<int64_t>((pos - kSink) & (kRing - 1)) * heads + g) * kHeadDim +
+          4 * lane;
+  *reinterpret_cast<uint2*>(dst) = raw;
 }
 }  // namespace
 
@@ -409,6 +415,36 @@ void seal_mirror_rows(cudaStream_t stream, const uint16_t* src_k, const uint16_t
   const dim3 block(32, 8);
   const dim3 grid((nrows + 7) / 8, heads, 2);
   seal_mirror_kernel<<<grid, block, 0, stream>>>(src_k, src_v, pos0, nrows, sink_k, sink_v, ring_k, ring_v, heads);
+}
+
+namespace {
+// gate helper (S3c-1): half-warp decode of every stored row, out[bi][side][head][16][128]
+__global__ void seal_decode_test_kernel(const uint8_t* k_blk, const uint8_t* v_blk, const uint8_t* aux,
+                                        uint16_t* out, int heads, const float* cptc1024) {
+  const int bi = static_cast<int>(blockIdx.x) >> 1;
+  const int t = (static_cast<int>(blockIdx.x) & 1) * 8 + static_cast<int>(threadIdx.x >> 4);
+  const int g = static_cast<int>(blockIdx.y), side = static_cast<int>(blockIdx.z);
+  const unsigned lane = threadIdx.x & 15u;   // dims 8*lane (logical, within the half-warp)
+  const unsigned phys = threadIdx.x & 31u;   // physical lane - the helper's shuffles need it
+  const uint8_t* obase = (side ? v_blk : k_blk) + (static_cast<int64_t>(bi) * heads + g) * spec(4, 4).k_bytes;
+  const uint16_t a_bits = reinterpret_cast<const uint16_t*>(obase + kBlock * code_bytes(4))[t];
+  uint16_t bits[8];
+  seal_decode_row_halfwarp(obase + t * code_bytes(4), lane, a_bits,
+                           aux + (static_cast<int64_t>(bi) * heads + g) * kAuxBytes, static_cast<unsigned>(side),
+                           cptc1024, bits, phys);
+  uint16_t* dst =
+      out + ((((static_cast<int64_t>(bi) * 2 + side) * heads + g) * kBlock) + t) * kHeadDim + 8 * static_cast<int>(lane);
+  reinterpret_cast<uint4*>(dst)[0] = make_uint4(unsigned(bits[0]) | (unsigned(bits[1]) << 16),
+                                                unsigned(bits[2]) | (unsigned(bits[3]) << 16),
+                                                unsigned(bits[4]) | (unsigned(bits[5]) << 16),
+                                                unsigned(bits[6]) | (unsigned(bits[7]) << 16));
+}
+}  // namespace
+
+void seal_decode_test(cudaStream_t stream, const uint8_t* k_blk, const uint8_t* v_blk, const uint8_t* aux,
+                      uint16_t* out, int heads, int nblk) {
+  const dim3 grid(nblk * 2, heads, 2);
+  seal_decode_test_kernel<<<grid, 128, 0, stream>>>(k_blk, v_blk, aux, out, heads, cptc1024_dev());
 }
 
 }  // namespace oblinfer::arch::inkling::kernels::seal

@@ -344,6 +344,19 @@ get here".
 
 ## Last completed
 
+- 2026-12-08: `inkling` **SealKV S3c-1+2: the read arm decodes - and the RAW-RING ruling made it
+  a resolver, not a rewrite.** Ring/sink/codes all reach attention as true-frame bf16 rows
+  (rotation codec-internal: pack rotates in-register via rotate_src, decode unrotates; byte-
+  identity of both framings gated). attn.cu M=1 resolves rows in load_kv (sink | sealed half-warp
+  decode | ring slot; uniform-participation clamp for the shuffle path), M>1 fills the swizzled
+  tile synchronously (V widened in-loader, rel window staged as before); with seal: cache_fp8=
+  false, ks=1 pinned, per-device CPTC tables, no key-split graph captured. The round-trip gate
+  caught a frame bug no same-spec test could: muhat lives in the ROTATED frame (add BEFORE the
+  unrotate) - mirror-vs-device passes a shared wrong formula; only decode(pack(raw)) ~= raw
+  sees it. Gates on supra sm_120: kernels_seal PASS (decode==mirror bit-identical + envelope),
+  kernels_attn / model_inkling_seal_state / model_runtime PASS (flag-off byte-identical).
+  Remaining for S3: capacity shrink (k_full -> 0 rows + prefill-attention resolver + store
+  guard), then S3d CLI + park/restore, then the S4 battery on BOTH hosts.
 - 2026-12-08: `qwen4` **PDL port step 3 lands (P-20261208-01): ple, router, and the lm_head jmeans chain
   are PDL-linked.** Same discipline as increment 1 (`0a4d913`): trigger first, invariant data before the
   fenced wait (PLE table metadata + 3x8 norm floats/thread in gate; router row head in registers; head

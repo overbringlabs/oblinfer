@@ -37,12 +37,12 @@ namespace sealn = arch::inkling::kernels::seal;
 namespace {
 
 // SealKV prefill mirror + bulk pack for one chunk of one full visit (P-20261207-05 S3b-b2):
-// rows go to sink/rotated-ring, and every block complete inside the chunk is packed straight
-// from the bf16 scratch (rotate_src - the ring cannot hold a 3072-row chunk and segment-wise
-// ring packing leaks blocks across segment edges). ctr := blocks packed, so the decode step
-// continues from here; pre-sealed blocks (end inside kDelta of the frontier) hold the same
-// bytes the step would write - prefill rows are accepted, never rolled back. One instance per
-// device shard (the split's second device passes its own regions and hop stream).
+// rows go to sink/ring (plain bf16, RAW-RING), and every block complete inside the chunk is
+// packed straight from the bf16 scratch (rotate_src - the ring cannot hold a 3072-row chunk and
+// segment-wise ring packing leaks blocks across segment edges). ctr := blocks packed, so the
+// decode step continues from here; pre-sealed blocks (end inside kDelta of the frontier) hold
+// the same bytes the step would write - prefill rows are accepted, never rolled back. One
+// instance per device shard (the split's second device passes its own regions and hop stream).
 void seal_prefill_chunk(const void* krows, const void* vrows, int pos0, int T, int heads, void* sink_k,
                         void* sink_v, void* ring_k, void* ring_v, void* k_blk, void* v_blk, void* aux, int* ctr,
                         cudaStream_t s) {

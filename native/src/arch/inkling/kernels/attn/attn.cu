@@ -91,7 +91,7 @@
 #include "core/device.h"
 
 #include "kernels/seal/seal.h"
-#include "kernels/seal/seal_rotate.cuh"
+#include "kernels/seal/seal_decode.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -234,6 +234,9 @@ struct Params {
     // SealKV store mirror (S3b): non-null sink/ring = write BF16 rows there too (device pointers,
     // flattened from DecodeArgs::seal at launch - the kernel cannot deref host memory).
     uint16_t *seal_sink_k, *seal_sink_v, *seal_ring_k, *seal_ring_v;
+    // SealKV read arm (S3c-2): non-null k_blk = full-visit rows resolve from sink/ring/codes.
+    const uint8_t *seal_k_blk, *seal_v_blk, *seal_aux;
+    const float* seal_cptc;
     long long* kpos;
     const long long* pos;
     int* counter;
@@ -427,6 +430,8 @@ __global__ void __launch_bounds__(MAXWARPS * 32, 2) attn_decode_kernel(const Par
     if (FULL && p0 + M > p.cap) return;  // out of cache capacity (uniform: no block reaches a barrier)
     const int L_old = FULL ? p0 : WIN;
     const int P = p0 + tok;
+    // SealKV read arm (S3c-2): full rows resolve sink [0,kSink) | sealed [kSink, bnd) | ring [bnd, p0)
+    const int seal_bnd = (FULL && p.seal_k_blk) ? sl::seal_boundary(p0) : 0;
 
     // ---- K/V streaming: two register buffers; the first two are issued now, K/V before the rel_proj
     // columns (whose addresses wait for `pos`). Keys go to the blocks in tiles of 2 STEP, round robin, so
@@ -440,16 +445,50 @@ __global__ void __launch_bounds__(MAXWARPS * 32, 2) attn_decode_kernel(const Par
             const int j = base + (kw * U + u) * 2 + half;
             b.k[u] = b.v[u] = KV{};
             b.kp[u] = -1;
-            if (j < old_end) {
-                const size_t off = (size_t(j) * p.cache_heads + g_local) * D + c * 8;
-                if constexpr (F8) {
-                    b.k[u] = ld_kv8(kc + off, kvpol);
-                    b.v[u] = ld_kv8(vc + off, kvpol);
-                } else {
+            if constexpr (!F8) {
+                if (FULL && p.seal_k_blk) {  // SealKV read arm (S3c-2): region resolver. Runs for
+                    // every lane (the decode's half-warp shuffles need uniform participation); a
+                    // past-the-end key clamps to the last valid row and stays invalid through kp = -1.
+                    const int jj = j < old_end ? j : old_end - 1;
+                    const size_t off = (size_t(jj) * p.cache_heads + g_local) * D + c * 8;
+                    if (jj >= seal_bnd) {  // ring: true-frame bf16, slot (j-kSink) mod kRing
+                        const size_t roff = (size_t(sl::ring_slot(jj)) * p.cache_heads + g_local) * D + c * 8;
+                        b.k[u] = ld_kv(reinterpret_cast<const CT*>(p.seal_ring_k) + roff, kvpol);
+                        b.v[u] = ld_kv(reinterpret_cast<const CT*>(p.seal_ring_v) + roff, kvpol);
+                    } else if (jj >= sl::kSink) {  // sealed: half-warp decode (lane c owns dims 8c..8c+7)
+                        const int bi = sl::sealed_block(jj), t = (jj - sl::kSink) & (sl::kBlock - 1);
+                        const size_t krec = (size_t(bi) * p.cache_heads + g_local) * sl::spec(4, 4).k_bytes;
+                        const uint8_t *ok = p.seal_k_blk + krec, *ov = p.seal_v_blk + krec;
+                        const uint8_t* rec = p.seal_aux + (size_t(bi) * p.cache_heads + g_local) * sl::kAuxBytes;
+                        uint16_t kb[8], vb[8];
+                        sl::seal_decode_row_halfwarp(ok + t * sl::code_bytes(4), c,
+                                                     reinterpret_cast<const uint16_t*>(ok + sl::kBlock * sl::code_bytes(4))[t],
+                                                     rec, 0u, p.seal_cptc, kb, half * 16u + c);
+                        sl::seal_decode_row_halfwarp(ov + t * sl::code_bytes(4), c,
+                                                     reinterpret_cast<const uint16_t*>(ov + sl::kBlock * sl::code_bytes(4))[t],
+                                                     rec, 1u, p.seal_cptc, vb, half * 16u + c);
+                        b.k[u] = make_uint4(unsigned(kb[0]) | (unsigned(kb[1]) << 16), unsigned(kb[2]) | (unsigned(kb[3]) << 16),
+                                            unsigned(kb[4]) | (unsigned(kb[5]) << 16), unsigned(kb[6]) | (unsigned(kb[7]) << 16));
+                        b.v[u] = make_uint4(unsigned(vb[0]) | (unsigned(vb[1]) << 16), unsigned(vb[2]) | (unsigned(vb[3]) << 16),
+                                            unsigned(vb[4]) | (unsigned(vb[5]) << 16), unsigned(vb[6]) | (unsigned(vb[7]) << 16));
+                    } else {  // sink: true-frame bf16 at the linear position
+                        b.k[u] = ld_kv(reinterpret_cast<const CT*>(p.seal_sink_k) + off, kvpol);
+                        b.v[u] = ld_kv(reinterpret_cast<const CT*>(p.seal_sink_v) + off, kvpol);
+                    }
+                    b.kp[u] = j < old_end ? jj : -1;
+                } else if (j < old_end) {
+                    const size_t off = (size_t(j) * p.cache_heads + g_local) * D + c * 8;
                     b.k[u] = ld_kv(kc + off, kvpol);
                     b.v[u] = ld_kv(vc + off, kvpol);
+                    b.kp[u] = FULL ? j : int(ld_s64(p.kpos + j));
                 }
-                b.kp[u] = FULL ? j : int(ld_s64(p.kpos + j));
+            } else {
+                if (j < old_end) {
+                    const size_t off = (size_t(j) * p.cache_heads + g_local) * D + c * 8;
+                    b.k[u] = ld_kv8(kc + off, kvpol);
+                    b.v[u] = ld_kv8(vc + off, kvpol);
+                    b.kp[u] = FULL ? j : int(ld_s64(p.kpos + j));
+                }
             }
         }
     };
@@ -581,7 +620,8 @@ __global__ void __launch_bounds__(MAXWARPS * 32, 2) attn_decode_kernel(const Par
         asm volatile("cp.async.wait_all;" ::: "memory");
         __syncthreads();
         if constexpr (M > 1) {
-            if (rank * KT < L_old) issue(0, rank * KT);  // in flight during q / rel and the owner's work
+            if (rank * KT < L_old && !(p.seal_k_blk && FULL)) issue(0, rank * KT);  // in flight during
+            // q / rel and the owner's work (the seal arm loads synchronously in its own loop, S3c-2)
         }
     }
     // dependents (proj_conv) may launch now: their weight stream queues behind this block's K/V requests
@@ -710,23 +750,16 @@ __global__ void __launch_bounds__(MAXWARPS * 32, 2) attn_decode_kernel(const Par
             const uint2 v = make_uint2(pack2(y[0], y[1]), pack2(y[2], y[3]));
             reinterpret_cast<uint2*>(&s_nkv[kv][m][0])[lane] = v;
         }
-        if (p.seal_sink_k) {  // SealKV store mirror (P-20261207-05 S3b): the BF16 values from nkf (before
-                              // the e4m3 round) - sink rows real-frame, ring rows rotated
-                              // (seal_rotate_warp_bits, bit-identical to seal_ref::rotate_row + bf16
-                              // round; gate in kernels_seal).
+        if (p.seal_sink_k) {  // SealKV store mirror (P-20261207-05 S3b, RAW-RING since S3c-1): the
+                              // BF16 values from nkf (before the e4m3 round) as plain true-frame
+                              // rows - sink by position, ring by slot; rotation is codec-internal.
           for (int pr = warp; pr < 2 * M; pr += NT / 32) {
             const int kv = pr / M, m = pr % M, row = p0 + m;
-            float rv[4];
             uint16_t bits[4];
 #pragma unroll
-            for (int e = 0; e < 4; ++e) rv[e] = nkf[pr * D + 4 * lane + e];
+            for (int e = 0; e < 4; ++e)
+              bits[e] = __bfloat16_as_ushort(__float2bfloat16_rn(nkf[pr * D + 4 * lane + e]));
             const bool ring_area = row >= sl::kSink;
-            if (ring_area) {
-              sl::seal_rotate_warp_bits(rv, lane, bits);
-            } else {
-#pragma unroll
-              for (int e = 0; e < 4; ++e) bits[e] = __bfloat16_as_ushort(__float2bfloat16_rn(rv[e]));
-            }
             uint16_t* base = ring_area ? (kv ? p.seal_ring_v : p.seal_ring_k) : (kv ? p.seal_sink_v : p.seal_sink_k);
             const int slot = ring_area ? sl::ring_slot(row) : row;
             reinterpret_cast<uint2*>(base + (size_t(slot) * p.cache_heads + g_local) * D)[lane] =
@@ -930,6 +963,59 @@ __global__ void __launch_bounds__(MAXWARPS * 32, 2) attn_decode_kernel(const Par
                         o[e] = half2_of(f.x, f.y);
                     }
                     *reinterpret_cast<uint4*>(wv + roff(key, 2 * ch + h)) = make_uint4(o[0], o[1], o[2], o[3]);
+                }
+            }
+        };
+
+        // SealKV tile fill (S3c-2): synchronous row resolver into the swizzled bf16 stage. K rows
+        // bf16, V rows widened to fp16 HERE (the chunk/thread mapping differs from cp.async, so
+        // convert_v must not run on this stage); rel_proj window staged with the same rule.
+        auto issue_seal = [&](const int st, const int base) {
+            for (int r = warp; r < 2 * KT; r += NT / 32) {
+                const int key = r % KT, kv = r / KT, j = base + key;
+                uint16_t bits[4];
+                if (j >= L_old) {
+                    bits[0] = bits[1] = bits[2] = bits[3] = 0u;
+                } else if (j >= seal_bnd) {
+                    const uint2 raw = *reinterpret_cast<const uint2*>(
+                        (kv ? p.seal_ring_v : p.seal_ring_k) +
+                        (size_t(sl::ring_slot(j)) * p.cache_heads + g_local) * D + 4 * lane);
+                    bits[0] = uint16_t(raw.x & 0xFFFFu);
+                    bits[1] = uint16_t(raw.x >> 16);
+                    bits[2] = uint16_t(raw.y & 0xFFFFu);
+                    bits[3] = uint16_t(raw.y >> 16);
+                } else if (j >= sl::kSink) {
+                    const int bi = sl::sealed_block(j), t = (j - sl::kSink) & (sl::kBlock - 1);
+                    const size_t krec = (size_t(bi) * p.cache_heads + g_local) * sl::spec(4, 4).k_bytes;
+                    const uint8_t* ob = (kv ? p.seal_v_blk : p.seal_k_blk) + krec;
+                    sl::seal_decode_row_warp(ob + t * sl::code_bytes(4), lane,
+                                             reinterpret_cast<const uint16_t*>(ob + sl::kBlock * sl::code_bytes(4))[t],
+                                             p.seal_aux + (size_t(bi) * p.cache_heads + g_local) * sl::kAuxBytes,
+                                             unsigned(kv), p.seal_cptc, bits);
+                } else {
+                    const uint2 raw = *reinterpret_cast<const uint2*>(
+                        (kv ? p.seal_sink_v : p.seal_sink_k) + (size_t(j) * p.cache_heads + g_local) * D + 4 * lane);
+                    bits[0] = uint16_t(raw.x & 0xFFFFu);
+                    bits[1] = uint16_t(raw.x >> 16);
+                    bits[2] = uint16_t(raw.y & 0xFFFFu);
+                    bits[3] = uint16_t(raw.y >> 16);
+                }
+                const unsigned hi = unsigned(bits[0]) | (unsigned(bits[1]) << 16), lo = unsigned(bits[2]) | (unsigned(bits[3]) << 16);
+                if (kv == 0)
+                    *reinterpret_cast<uint2*>(kvs + kv_off(st, key, 0, lane >> 1) + (lane & 1) * 4) = make_uint2(hi, lo);
+                else {  // fp16 rows (exact widening of the bf16 values, as convert_v does)
+                    const float f[4] = {__bfloat162float(__ushort_as_bfloat16(bits[0])), __bfloat162float(__ushort_as_bfloat16(bits[1])),
+                                        __bfloat162float(__ushort_as_bfloat16(bits[2])), __bfloat162float(__ushort_as_bfloat16(bits[3]))};
+                    *reinterpret_cast<uint2*>(kvs + kv_off(st, key, 1, lane >> 1) + (lane & 1) * 4) =
+                        make_uint2(half2_of(f[0], f[1]), half2_of(f[2], f[3]));
+                }
+            }
+            const int dbase = dbase_of(base);
+            if (dbase < EXT) {
+                for (int i = tid; i < DREL * NE; i += NT) {
+                    const int c2 = i / NE, e = i % NE, d = dbase + e;
+                    const bool ok = d >= 0 && d < EXT;
+                    srp[(st * DREL + c2) * (KT + MAXM) + e] = ok ? __ldg(p.rel_proj + c2 * EXT + d) : 0.f;
                 }
             }
         };
@@ -1138,15 +1224,25 @@ __global__ void __launch_bounds__(MAXWARPS * 32, 2) attn_decode_kernel(const Par
             }
         } else {
             int st = 0;
-            for (int base = rank * KT; base < L_old; base += CSK * KT, st ^= 1) {
-                asm volatile("cp.async.wait_group 0;" ::: "memory");  // tile `base` (the only one in flight)
-                convert_v(st);
-                __syncthreads();  // tile landed for everyone; the previous tile's P V is done
-                if (base + CSK * KT < L_old) issue(st ^ 1, base + CSK * KT);
-                consume([&](int key, int ch) { return kvs + kv_off(st, key, 0, ch); },
-                        [&](int key, int ch) { return kvs + kv_off(st, key, 1, ch); }, SmemK{}, nullptr, st, base, false,
-                        nothing);
-            }
+            if (p.seal_k_blk && FULL) {  // SealKV tile loop (S3c-2): synchronous loader, no cp.async
+                for (int base = rank * KT; base < L_old; base += CSK * KT, st ^= 1) {
+                    __syncthreads();  // the previous iteration's P V is done with this stage
+                    issue_seal(st, base);
+                    __syncthreads();  // tile landed for everyone
+                    consume([&](int key, int ch) { return kvs + kv_off(st, key, 0, ch); },
+                            [&](int key, int ch) { return kvs + kv_off(st, key, 1, ch); }, SmemK{}, nullptr, st, base,
+                            false, nothing);
+                }
+            } else
+                for (int base = rank * KT; base < L_old; base += CSK * KT, st ^= 1) {
+                    asm volatile("cp.async.wait_group 0;" ::: "memory");  // tile `base` (the only one in flight)
+                    convert_v(st);
+                    __syncthreads();  // tile landed for everyone; the previous tile's P V is done
+                    if (base + CSK * KT < L_old) issue(st ^ 1, base + CSK * KT);
+                    consume([&](int key, int ch) { return kvs + kv_off(st, key, 0, ch); },
+                            [&](int key, int ch) { return kvs + kv_off(st, key, 1, ch); }, SmemK{}, nullptr, st, base, false,
+                            nothing);
+                }
         }
 
         // this block's partial (unnormalised o, then max and sum per row) to the workspace (L2)
@@ -1727,11 +1823,15 @@ void attn_decode(const DecodeArgs& a, cudaStream_t stream) {
     p.conv_v = a.conv_v_state;
     p.k_cache = a.k_cache;
     p.v_cache = a.v_cache;
-    if (a.seal) {  // flattened: the kernel reads the four device pointers, never the host struct
+    if (a.seal) {  // flattened: the kernel reads the device pointers, never the host struct
       p.seal_sink_k = static_cast<uint16_t*>(a.seal->sink_k);
       p.seal_sink_v = static_cast<uint16_t*>(a.seal->sink_v);
       p.seal_ring_k = static_cast<uint16_t*>(a.seal->ring_k);
       p.seal_ring_v = static_cast<uint16_t*>(a.seal->ring_v);
+      p.seal_k_blk = a.seal->k_blk;
+      p.seal_v_blk = a.seal->v_blk;
+      p.seal_aux = a.seal->aux;
+      p.seal_cptc = a.seal->cptc1024;
     }
     p.kpos = full ? nullptr : reinterpret_cast<long long*>(a.kpos);
     p.pos = reinterpret_cast<const long long*>(a.pos);

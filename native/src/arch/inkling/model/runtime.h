@@ -129,6 +129,8 @@ class Decoder {
   State& st_;
   bool pdl_;
   DeviceBuffer attn_ws_;  // attn workspace for up to 8 rows (zeroed once)
+  const float* seal_cptc_ = nullptr;     // CPTC C1024 table pointer, primary device (S3c-2 read arm)
+  const float* seal_cptc_hi_ = nullptr;  // ... and the second device's (per-device symbol address)
   std::map<std::vector<const float*>, DeviceBuffer> tables_;  // device pointer tables for mix
   std::array<DeviceBuffer, 2> segments_;  // proj segment tables: [single-input sliding, three-input]
   DeviceBuffer full_segments_;

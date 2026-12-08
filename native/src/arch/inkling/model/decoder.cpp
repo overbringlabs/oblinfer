@@ -47,8 +47,9 @@ DeviceBuffer upload_ints(const std::vector<int>& v) {
 }
 
 // SealKV step seal for one full visit (P-20261207-05 S3b): packs the blocks the frontier
-// (pos + m) just made sealable, from the rotated ring the attn kernel mirrored. Fixed launch
-// shape; the frontier and the per-(head, side) counters live on device, so it captures.
+// (pos + m) just made sealable from the ring's plain bf16 rows (rotate_src - the codec rotates
+// in-register). Fixed launch shape; the frontier and the per-(head, side) counters live on
+// device, so it captures.
 void seal_step_visit(void* ring_k, void* ring_v, void* k_blk, void* v_blk, void* aux, int* ctr, int heads,
                      int m, const std::int64_t* pos, cudaStream_t stream) {
   sealn::SealPackArgs pa{};
@@ -61,6 +62,7 @@ void seal_step_visit(void* ring_k, void* ring_v, void* k_blk, void* v_blk, void*
   pa.heads = heads;
   pa.pos_dev = pos;
   pa.step_m = m;
+  pa.rotate_src = true;  // RAW-RING (S3c-1): the ring holds plain bf16; pack rotates in-register
   sealn::seal_step(stream, pa);
 }
 
@@ -113,6 +115,7 @@ Decoder::Decoder(const Weights& w, const Ablation& abl, State& st, bool pdl, con
   segments_[1] = upload_ints(proj_layout(false, false));
   full_segments_ = upload_ints(proj_layout(true, false));
   kv_split_ = st_.kv_heads_hi > 0 && second_ != nullptr;
+  if (st_.kv_seal_b != 0) seal_cptc_ = sealn::cptc1024_dev();  // device 0's CPTC table (read arm)
   if (kv_split_) {
     int nfull = 0;
     for (const Layer& l : w.layers) nfull += l.full ? 1 : 0;
@@ -138,6 +141,8 @@ Decoder::Decoder(const Weights& w, const Ablation& abl, State& st, bool pdl, con
       // counters: the kernel resets its own. fill() settles device 1's legacy stream (a bare
       // cudaMemset here never completed before kv_.stream's first kernel - L-20261203-02 class).
       kv_hi_.buffers[4].fill(0);
+      if (st_.kv_seal_b != 0) seal_cptc_hi_ = sealn::cptc1024_dev();  // device 1's table (symbol
+                                                                      // addresses are per-device)
     }
     kv_.proj = kv_hi_.buffers[0].p;
     kv_.conv = kv_hi_.buffers[1].p;
@@ -427,12 +432,18 @@ void Decoder::decode(Buffers& b, const std::int64_t* pos, bool history, cudaStre
       a.cache_heads = st.kv_heads;
       a.out_head0 = 0;
       a.out_stride = HEADS * HEAD_DIM;
-      if (st.kv_seal_b != 0) {  // SealKV store mirror (P-20261207-05 S3b)
+      if (st.kv_seal_b != 0) {  // SealKV store mirror + read arm (P-20261207-05 S3b/S3c-2)
         seal_store.sink_k = st.seal_sink_k_at(fi);
         seal_store.sink_v = st.seal_sink_v_at(fi);
         seal_store.ring_k = st.seal_ring_k_at(fi);
         seal_store.ring_v = st.seal_ring_v_at(fi);
+        seal_store.k_blk = static_cast<const uint8_t*>(st.seal_k_at(fi));
+        seal_store.v_blk = static_cast<const uint8_t*>(st.seal_v_at(fi));
+        seal_store.aux = static_cast<const uint8_t*>(st.seal_aux_at(fi));
+        seal_store.cptc1024 = seal_cptc_;
         a.seal = &seal_store;
+        a.cache_fp8 = false;  // the seal read runs the bf16 instantiations (true-frame rows)
+        a.ks = 1;             // S3c: the key-split arms are not seal-aware yet - pin the cluster path
       }
     } else {
       const int ri = RING_INDEX[v];
@@ -867,7 +878,13 @@ void Decoder::full_attn_split(const Layer& layer, Buffers& b, int m, int v, attn
       seal_hi.sink_v = st_.seal_sink_v_hi_at(fi);
       seal_hi.ring_k = st_.seal_ring_k_hi_at(fi);
       seal_hi.ring_v = st_.seal_ring_v_hi_at(fi);
+      seal_hi.k_blk = static_cast<const uint8_t*>(st_.seal_k_hi_at(fi));
+      seal_hi.v_blk = static_cast<const uint8_t*>(st_.seal_v_hi_at(fi));
+      seal_hi.aux = static_cast<const uint8_t*>(st_.seal_aux_hi_at(fi));
+      seal_hi.cptc1024 = seal_cptc_hi_;  // device 1's codebook pointer (bound at Decoder init)
       a1.seal = &seal_hi;
+      a1.cache_fp8 = false;
+      a1.ks = 1;  // must match a0's pinned arm (seal is never on the key-split path, S3c)
     }
     attn::attn_decode(a1, kv_.stream);
     if (seal_on) {

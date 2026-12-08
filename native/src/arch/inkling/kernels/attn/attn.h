@@ -18,14 +18,20 @@
 namespace oblinfer::kernels::attn {
 
 // SealKV store mirror (P-20261207-05 S3b): with a full-visit DecodeArgs::seal, the owner block
-// additionally writes each new row as BF16 - positions < kSink to the sink arrays (real frame),
-// positions >= kSink to the rotated ring (slot (pos - kSink) mod kRing). The linear cache write
-// stays until the read arm lands (S3c), so outputs remain bit-identical to fp8 meanwhile.
+// additionally writes each new row as BF16 - positions < kSink to the sink arrays, positions >=
+// kSink to the ring (slot (pos - kSink) mod kRing). Since S3c-2 the same struct carries the READ
+// arm's regions (k_blk/v_blk/aux/cptc1024): with those set, full-visit rows resolve from
+// sink/ring/codes instead of the linear cache - the caller must set cache_fp8 = false (the bf16
+// instantiations run) and pin ks = 1. RAW-RING: all three regions are true-frame bf16.
 struct SealStore {
   void* sink_k = nullptr;  // bf16 [kSink, cache_heads, 128]
   void* sink_v = nullptr;
-  void* ring_k = nullptr;  // bf16 [kRing, cache_heads, 128] (rotated frame)
+  void* ring_k = nullptr;  // bf16 [kRing, cache_heads, 128] (plain true-frame, RAW-RING S3c-1)
   void* ring_v = nullptr;
+  const uint8_t* k_blk = nullptr;  // sealed records [nblk, cache_heads, k_bytes] (read arm)
+  const uint8_t* v_blk = nullptr;
+  const uint8_t* aux = nullptr;    // [nblk, cache_heads, 144] mean records
+  const float* cptc1024 = nullptr;  // this device's C_L table (seal::cptc1024_dev())
 };
 
 struct DecodeArgs {

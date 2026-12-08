@@ -197,7 +197,8 @@ void Runtime::init() {
   // width with that arm and run_step picks between them on the host depth (R-20261204-05 §1a: KS = 2 is
   // +18.75% tg at 250k, -2.69% at 8k).
   const bool gated = kernels::attn::ks_gate_live() &&
-                     std::int64_t(options_.max_ctx) >= kernels::attn::ks_min_ctx();
+                     std::int64_t(options_.max_ctx) >= kernels::attn::ks_min_ctx() &&
+                     state_.kv_seal_b == 0;  // S3c: the key-split arms are not seal-aware; seal pins KS = 1
   for (const auto& [m, history] : history_) {
     try {
       capture(m, history, 0);

@@ -316,8 +316,8 @@ struct State {
   int seal_kbytes = 0, seal_vbytes = 0;  // block-record bytes per (block, head), incl. scales
   int seal_auxbytes = 0;                 // mean-record bytes per (block, head)
   int seal_sink_rows = 0, seal_ring_rows = 0;  // kSink / kRing at allocation time
-  Tensor seal_sink_k, seal_sink_v;       // bf16 [8, kSink, kv_heads, 128] (real frame)
-  Tensor seal_ring_k, seal_ring_v;       // bf16 [8, kRing, kv_heads, 128] (rotated frame)
+  Tensor seal_sink_k, seal_sink_v;       // bf16 [8, kSink, kv_heads, 128] (true frame)
+  Tensor seal_ring_k, seal_ring_v;       // bf16 [8, kRing, kv_heads, 128] (true frame, RAW-RING S3c-1)
   Tensor seal_k, seal_v;                 // u8 [8, seal_nblk, kv_heads, seal_k/vbytes]
   Tensor seal_aux;                       // u8 [8, seal_nblk, kv_heads, kAuxBytes] (shared K+V mean)
   Tensor seal_ctr;                       // i32 [8, kv_heads, 2] sealed-block counters (seal_step)

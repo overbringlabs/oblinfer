@@ -30,8 +30,9 @@ bool verify_codebook(double* host_back, cudaStream_t stream);
 // Geometry mirror (test gate: device == header).
 void fill_device_consts(SealDeviceConsts* host_out, cudaStream_t stream);
 
-// One (visit, side) bufferset. Ring is the rotated BF16 region [kRing][heads][kHeadDim];
-// k_blk/v_blk/aux are [block][head] major with spec(b,b) strides (seal.h comment).
+// One (visit, side) bufferset. Ring is the PLAIN BF16 region [kRing][heads][kHeadDim] (RAW-RING,
+// S3c-1); with rotate_src the pack rotates rows in-register, so the codes match the ring's true-
+// frame rows byte-for-byte. k_blk/v_blk/aux are [block][head] major with spec(b,b) strides.
 struct SealPackArgs {
   const uint16_t* ring_k = nullptr;
   const uint16_t* ring_v = nullptr;
@@ -81,5 +82,13 @@ void seal_rotate_rows(cudaStream_t stream, const float* raw, uint16_t* out, int 
 // scratch with rotate_src=true (byte-identical to packing the mirrored ring).
 void seal_mirror_rows(cudaStream_t stream, const uint16_t* src_k, const uint16_t* src_v, int pos0, int nrows,
                       uint16_t* sink_k, uint16_t* sink_v, uint16_t* ring_k, uint16_t* ring_v, int heads);
+
+// Device pointer of the full-window codebook table (fp32 C_L, 1024 entries; uploaded by
+// upload_codebook). Read-side kernels take it as a parameter (test launcher + attn.cu S3c-2).
+const float* cptc1024_dev();
+
+// Gate helper (S3c-1): half-warp decode of every stored row -> out[bi][side][head][16][128] bf16.
+void seal_decode_test(cudaStream_t stream, const uint8_t* k_blk, const uint8_t* v_blk, const uint8_t* aux,
+                      uint16_t* out, int heads, int nblk);
 
 }  // namespace oblinfer::arch::inkling::kernels::seal

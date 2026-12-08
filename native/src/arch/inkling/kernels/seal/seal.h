@@ -1,6 +1,6 @@
 // SealKV: trellis-coded KV cache for the Inkling full-attention caches.
 //
-// Implementation of arXiv 2612.02036 (SealKV: Accurate Low-Bit KV Compression for Faster LLM
+// Implementation of arXiv 2612.02036 (SealKV: Accurate Low-Bit KV Cache Compression for Faster LLM
 // Inference; CC-BY 4.0) for this engine - clean-room from the paper; decisions on our hardware
 // and rollback shapes are documented per constant. Each KV head's full cache is three disjoint
 // regions: a BF16 sink of the first kSink tokens (positions whose error attention amplifies), a
@@ -9,6 +9,13 @@
 // per-channel mean (BMS), subtracts it, scales each row to the codebook's standard deviation, and
 // writes b payload bits per value; reconstruction is exact-on-the-stored-code, so the attention
 // kernel needs no dequantized round trip (S2/S3).
+//
+// FRAME (S3c-1 ruling, RAW-RING): the sink AND the ring store PLAIN BF16 rows in the true frame
+// (seppia stores the ring pre-rotated; we do not). The Hadamard rotation is codec-internal:
+// pack rotates in-register (SealPackArgs::rotate_src, byte-identity gated vs pre-rotated input),
+// decode unrotates in-register (seal_decode.cuh). Consequence: all three regions read to
+// attention as true-frame bf16 rows - the read arm is a row resolver over the existing bf16
+// machinery, with no frame split in the softmax and no per-block mu bookkeeping.
 //
 // Layout per sealed block (head_dim d = 128, h = d/128 = 1 here; a later arm adds d = 256):
 //   k block: [kBlock tokens][k bits * d] + [16 * bf16 scale a_t]        = k*k*d/8 + 2*kBlock B

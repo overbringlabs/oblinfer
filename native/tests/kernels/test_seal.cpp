@@ -336,8 +336,8 @@ void test_device_pack(int dev_index) {
                         (static_cast<std::size_t>(t - kSink) * heads + h) * kHeadDim;
         for (int c = 0; c < kHeadDim; ++c) {
           const uint16_t rb = static_cast<uint16_t>(std::bit_cast<uint32_t>(bf16r(raw[c])) >> 16);
-          scr[c] = rb;  // what attn_prep's bf16 scratch would hold
-          dst[c] = static_cast<uint16_t>(std::bit_cast<uint32_t>(bf16r(rot[c])) >> 16);
+          scr[c] = rb;
+          dst[c] = rb;  // RAW-RING (S3c-1): the ring holds plain bf16 rows; rotation is codec-internal
         }
       }
     }
@@ -357,7 +357,13 @@ void test_device_pack(int dev_index) {
           const int slot = (bi * kBlock + t) & (kRing - 1);
           const uint16_t* src = ring.data() + (static_cast<std::size_t>(slot) * heads + h) * kHeadDim;
           rows_store[t].resize(kHeadDim);
-          for (int c = 0; c < kHeadDim; ++c) rows_store[t][c] = half_decode_bits(src[c]);
+          float raw_row[kHeadDim];
+          for (int c = 0; c < kHeadDim; ++c) raw_row[c] = half_decode_bits(src[c]);
+          rotate_row(raw_row, rows_store[t].data());
+          // the codec's frame truth is bf16(rot(bf16(raw))): the device rotates the ring's bf16
+          // rows in-register and rounds to bf16 before coding (seal_rotate_warp_bits) - the
+          // reference must see the same values
+          for (int c = 0; c < kHeadDim; ++c) rows_store[t][c] = bf16r(rows_store[t][c]);
           rp[t] = rows_store[t].data();
         }
         SideCodes codes;
@@ -402,6 +408,7 @@ void test_device_pack(int dev_index) {
   a.heads = heads;
   a.blk_first = 0;
   a.nblk = nblk;
+  a.rotate_src = true;  // RAW-RING: the ring holds plain bf16; pack rotates in-register
   seal_pack_blocks(0, a);
   const cudaError_t le = cudaGetLastError();
   const cudaError_t se = cudaDeviceSynchronize();
@@ -538,8 +545,8 @@ void test_device_pack(int dev_index) {
   cudaMemcpy(got_ring.data(), drk2, ring_k.size() * 2, cudaMemcpyDeviceToHost);
   bool ring_ok = true;
   for (std::size_t i = 0; i < static_cast<std::size_t>(nref) * kBlock * heads * kHeadDim; ++i)
-    ring_ok = ring_ok && got_ring[i] == ring_k[i];  // slots 0..nref*16-1 vs host rotation
-  expect(ring_ok, "mirror ring bits == host rotate_row + bf16");
+    ring_ok = ring_ok && got_ring[i] == ring_k[i];  // slots 0..nref*16-1 vs the raw host ring
+  expect(ring_ok, "mirror ring bits == raw bf16 rows (RAW-RING scatter)");
   cudaMalloc(&pk_, exp_k.size());
   cudaMalloc(&pv_, exp_v.size());
   cudaMalloc(&pa_, exp_aux.size());
@@ -569,6 +576,58 @@ void test_device_pack(int dev_index) {
   std::snprintf(msg, sizeof msg, "rotate_src pack == ring pack, bit-identical (bad = %d)", p2bad);
   expect(p2bad == 0, msg);
   cudaFree(dsk); cudaFree(dsv); cudaFree(drk2); cudaFree(drv2); cudaFree(pk_); cudaFree(pv_); cudaFree(pa_);
+
+  // S3c-1 read side: the half-warp decode reproduces the host mirror bit-for-bit, and the
+  // round-trip decode(pack(raw)) stays inside the seal4 error envelope. dk/dv/da hold the
+  // step-sealed blocks 0..2 (bit-identical to exp, asserted above).
+  uint16_t* dout = nullptr;
+  const std::size_t dout_n = static_cast<std::size_t>(nref) * 2 * heads * kBlock * kHeadDim;
+  cudaMalloc(&dout, dout_n * 2);
+  seal_decode_test(0, dk, dv, da, dout, heads, nref);
+  expect(cudaGetLastError() == cudaSuccess && cudaDeviceSynchronize() == cudaSuccess, "seal_decode_test launches clean");
+  std::vector<uint16_t> got_dec(dout_n);
+  cudaMemcpy(got_dec.data(), dout, dout_n * 2, cudaMemcpyDeviceToHost);
+  auto bf2f = [](uint16_t h) { return std::bit_cast<float>(static_cast<uint32_t>(h) << 16); };
+  const std::vector<double>& Ctab = codebook1024();
+  int dbad = 0;
+  double worst = 0.0;
+  for (int bi = 0; bi < nref; ++bi)
+    for (int side = 0; side < 2; ++side)
+      for (int h = 0; h < heads; ++h)
+        for (int t = 0; t < kBlock; ++t) {
+          const uint8_t* ob = (side ? exp_v.data() : exp_k.data()) + (bi * heads + h) * sp.k_bytes;
+          const uint8_t* rec = exp_aux.data() + (bi * heads + h) * kAuxBytes;
+          const uint16_t a_bits = *reinterpret_cast<const uint16_t*>(ob + kBlock * code_bytes(4) + 2 * t);
+          const float a_f = bf2f(a_bits);
+          const uint32_t* words = reinterpret_cast<const uint32_t*>(ob + t * code_bytes(4));
+          const float m_f = bf2f(*reinterpret_cast<const uint16_t*>(rec + 128 + 2 * side));
+          float rowv[kHeadDim], tmp[kHeadDim];
+          for (int i = 0; i < kHeadDim; ++i) {
+            const uint64_t comb = (static_cast<uint64_t>(words[((i / 8) + 1) & 15]) << 32) | words[i / 8];
+            const uint32_t w = (comb >> (4 * (i % 8))) & 0x3FFu;
+            const uint32_t u = (rec[(i / 2) + (side ? 64 : 0)] >> (4 * (i & 1))) & 0xFu;
+            // rotated basis: a * C_L[w] + muhat, then the caller unrotates (seal_ref::unseal_side)
+            rowv[i] = static_cast<float>(Ctab[w]) * a_f + m_f * static_cast<float>(static_cast<int>(u) - 8);
+          }
+          unrotate_row(rowv, tmp);
+          double se = 0.0, sx = 0.0;
+          for (int i = 0; i < kHeadDim; ++i) {
+            const float xh = tmp[i];
+            const uint16_t want = static_cast<uint16_t>(std::bit_cast<uint32_t>(bf16r(xh)) >> 16);
+            dbad += got_dec[(((bi * 2 + side) * heads + h) * kBlock + t) * kHeadDim + i] != want;
+            const float orig =
+                bf2f((side ? scratch_v : scratch_k)[static_cast<std::size_t>((bi * kBlock + t) * heads + h) *
+                                                       kHeadDim + i]);
+            se += double(xh - orig) * (xh - orig);
+            sx += double(orig) * orig;
+          }
+          worst = std::max(worst, std::sqrt(se / (sx > 0 ? sx : 1.0)));
+        }
+  std::snprintf(msg, sizeof msg, "decode == host mirror, bit-identical (bad = %d of %zu)", dbad, dout_n);
+  expect(dbad == 0, msg);
+  std::snprintf(msg, sizeof msg, "round-trip decode(pack(raw)) rel-rms worst block %.4f < 0.08", worst);
+  expect(worst < 0.08, msg);
+  cudaFree(dout);
 
   cudaFree(drk); cudaFree(drv); cudaFree(dk); cudaFree(dv); cudaFree(da); cudaFree(dpos); cudaFree(dctr);
 }
