@@ -8,6 +8,7 @@
 // expressions carry the same single-rounded semantics. test_seal memcmps the outputs on sm_120.
 #include "kernels/seal/seal.h"
 #include "kernels/seal/seal_kernels.h"
+#include "kernels/seal/seal_rotate.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -309,23 +310,51 @@ void fill_device_consts(SealDeviceConsts* host_out, cudaStream_t stream) {
   cudaMemcpyFromSymbol(host_out, g_consts_dev, sizeof *host_out);
 }
 
+namespace {
+// dynamic-smem attribute per (kernel, device): constant memory and func attrs are per-device state;
+// the KV-head split runs the same launcher on both cards, and a graph capture can precede any bulk pack
+template <bool STEP>
+inline void ensure_pack_attr() {
+  static unsigned done = 0;
+  int dev = 0;
+  cudaGetDevice(&dev);
+  if (done & (1u << unsigned(dev))) return;
+  cudaFuncSetAttribute(seal_pack_kernel<4, STEP>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes<4>());
+  done |= 1u << unsigned(dev);
+}
+}  // namespace
+
 void seal_pack_blocks(cudaStream_t stream, const SealPackArgs& a) {
-  static bool attr_set = false;
-  if (!attr_set) {
-    cudaFuncSetAttribute(seal_pack_kernel<4, false>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                         smem_bytes<4>());
-    cudaFuncSetAttribute(seal_pack_kernel<4, true>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                         smem_bytes<4>());
-    attr_set = true;
-  }
+  ensure_pack_attr<false>();
   const dim3 grid(static_cast<unsigned>(a.nblk), static_cast<unsigned>(a.heads), 2);
   seal_pack_kernel<4, false><<<grid, 256, smem_bytes<4>(), stream>>>(a);
 }
 
 void seal_step(cudaStream_t stream, const SealPackArgs& a) {
-  // fixed launch: one block per (head, side); STEP_MODE derives the block index from device pos
+  // fixed launch: one block per (head, side); STEP_MODE derives the frontier from device pos
+  ensure_pack_attr<true>();
   const dim3 grid(1, static_cast<unsigned>(a.heads), 2);
   seal_pack_kernel<4, true><<<grid, 256, smem_bytes<4>(), stream>>>(a);
+}
+
+namespace {
+__global__ void seal_rotate_kernel(const float* raw, uint16_t* out, int n_rows) {
+  const int row = static_cast<int>(blockIdx.x) * blockDim.y + static_cast<int>(threadIdx.y);
+  if (row >= n_rows) return;
+  const unsigned lane = threadIdx.x;
+  float v[4];
+  uint16_t bits[4];
+#pragma unroll
+  for (int e = 0; e < 4; ++e) v[e] = raw[static_cast<std::size_t>(row) * kHeadDim + 4 * lane + e];
+  seal_rotate_warp_bits(v, lane, bits);
+#pragma unroll
+  for (int e = 0; e < 4; ++e) out[static_cast<std::size_t>(row) * kHeadDim + 4 * lane + e] = bits[e];
+}
+}  // namespace
+
+void seal_rotate_rows(cudaStream_t stream, const float* raw, uint16_t* out, int n_rows) {
+  const dim3 block(32, 8);
+  seal_rotate_kernel<<<(n_rows + 7) / 8, block, 0, stream>>>(raw, out, n_rows);
 }
 
 }  // namespace oblinfer::arch::inkling::kernels::seal

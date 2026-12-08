@@ -140,9 +140,9 @@ inline constexpr uint64_t make_sign_lo() {
 }
 inline constexpr uint64_t kSignLo = make_sign_lo();
 
-// nvcc treats unadorned constexpr/inline functions as __host__ __device__, so this stays
-// qualifier-free (the header is also compiled by plain C++ in the tests).
-inline float seal_sign(int c) {
+// nvcc gives implicit __host__ __device__ only to constexpr unadorned functions (the S3b rotate
+// helper calls this from device code), and constexpr inline is plain-C++ legal too (tests).
+inline constexpr float seal_sign(int c) {
   const uint64_t m = (c < 64) ? kSignLo : ~kSignLo;
   return ((m >> (c & 63)) & 1ull) ? 1.0f : -1.0f;
 }

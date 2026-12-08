@@ -7,6 +7,7 @@
 #include "kernels/attn/attn.h"
 #include "kernels/dense/dense.h"
 #include "kernels/moe/moe.h"
+#include "kernels/seal/seal_kernels.h"
 
 #include <cstdlib>
 #include <algorithm>
@@ -16,6 +17,7 @@ namespace oblinfer::model {
 namespace dense = kernels::dense;
 namespace moe = kernels::moe;
 namespace attn = kernels::attn;
+namespace sealn = arch::inkling::kernels::seal;
 
 namespace {
 
@@ -42,6 +44,24 @@ DeviceBuffer upload_ints(const std::vector<int>& v) {
   DeviceBuffer b(v.size() * sizeof(int));
   b.copy_from_host(v.data(), v.size() * sizeof(int));
   return b;
+}
+
+// SealKV step seal for one full visit (P-20261207-05 S3b): packs the blocks the frontier
+// (pos + m) just made sealable, from the rotated ring the attn kernel mirrored. Fixed launch
+// shape; the frontier and the per-(head, side) counters live on device, so it captures.
+void seal_step_visit(void* ring_k, void* ring_v, void* k_blk, void* v_blk, void* aux, int* ctr, int heads,
+                     int m, const std::int64_t* pos, cudaStream_t stream) {
+  sealn::SealPackArgs pa{};
+  pa.ring_k = static_cast<uint16_t*>(ring_k);
+  pa.ring_v = static_cast<uint16_t*>(ring_v);
+  pa.k_blk = static_cast<uint8_t*>(k_blk);
+  pa.v_blk = static_cast<uint8_t*>(v_blk);
+  pa.aux = static_cast<uint8_t*>(aux);
+  pa.ctr = ctr;
+  pa.heads = heads;
+  pa.pos_dev = pos;
+  pa.step_m = m;
+  sealn::seal_step(stream, pa);
 }
 
 // The expert hop's staging is sized for the widest call width, not per width: the device streams run one hop
@@ -377,6 +397,7 @@ void Decoder::decode(Buffers& b, const std::int64_t* pos, bool history, cudaStre
                 f32m(proj_out), pdl, stream);
     // b.hist_k/hist_v[v] (K and V segments of proj_out) are copied by the MLP-side mix below
     attn::DecodeArgs a;
+    attn::SealStore seal_store{};  // full visits with kv_seal_b: sink/ring mirror targets (S3b)
     a.proj = f32p(proj_out);
     a.M = m;
     a.q_scale = f32p(layer.q_scale);
@@ -406,6 +427,13 @@ void Decoder::decode(Buffers& b, const std::int64_t* pos, bool history, cudaStre
       a.cache_heads = st.kv_heads;
       a.out_head0 = 0;
       a.out_stride = HEADS * HEAD_DIM;
+      if (st.kv_seal_b != 0) {  // SealKV store mirror (P-20261207-05 S3b)
+        seal_store.sink_k = st.seal_sink_k_at(fi);
+        seal_store.sink_v = st.seal_sink_v_at(fi);
+        seal_store.ring_k = st.seal_ring_k_at(fi);
+        seal_store.ring_v = st.seal_ring_v_at(fi);
+        a.seal = &seal_store;
+      }
     } else {
       const int ri = RING_INDEX[v];
       a.k_conv = f32p(layer.k_conv);
@@ -420,6 +448,11 @@ void Decoder::decode(Buffers& b, const std::int64_t* pos, bool history, cudaStre
     }
     if (layer.full && kv_split_) full_attn_split(layer, b, m, v, a, stream);
     else attn::attn_decode(a, stream);
+    if (layer.full && st.kv_seal_b != 0 && !kv_split_) {  // SealKV step seal (S3b): graph-safe fixed
+      const int fi = FULL_INDEX[v];                       // launch, frontier from device pos
+      seal_step_visit(st.seal_ring_k_at(fi), st.seal_ring_v_at(fi), st.seal_k_at(fi), st.seal_v_at(fi),
+                      st.seal_aux_at(fi), st.seal_ctr_at(fi), st.kv_heads, m, pos, stream);
+    }
     dense::proj_conv(bf16m(b.attn_out), m, matrix(layer.wo), f32p(layer.attn_conv), st.conv_attn_at(v), f32m(b.y),
                      history ? f32m(b.hist_attn) + std::size_t(v) * m * H : nullptr, pdl, stream);
     // ---- MLP read: this visit's attention write, ablated, on top of hid (or a fresh block)
@@ -826,7 +859,23 @@ void Decoder::full_attn_split(const Layer& layer, Buffers& b, int m, int v, attn
     a1.cache_heads = there;
     a1.out_head0 = 0;
     a1.out_stride = q_count * HEAD_DIM;
+    const bool seal_on = st_.kv_seal_b != 0 && v < NUM_VISITS;  // the LoopCD coda keeps the linear cache
+    attn::SealStore seal_hi{};
+    if (seal_on) {
+      const int fi = FULL_INDEX[v];
+      seal_hi.sink_k = st_.seal_sink_k_hi_at(fi);
+      seal_hi.sink_v = st_.seal_sink_v_hi_at(fi);
+      seal_hi.ring_k = st_.seal_ring_k_hi_at(fi);
+      seal_hi.ring_v = st_.seal_ring_v_hi_at(fi);
+      a1.seal = &seal_hi;
+    }
     attn::attn_decode(a1, kv_.stream);
+    if (seal_on) {
+      const int fi = FULL_INDEX[v];
+      seal_step_visit(st_.seal_ring_k_hi_at(fi), st_.seal_ring_v_hi_at(fi), st_.seal_k_hi_at(fi),
+                      st_.seal_v_hi_at(fi), st_.seal_aux_hi_at(fi), st_.seal_ctr_hi_at(fi), st_.kv_heads_hi, m,
+                      static_cast<const std::int64_t*>(kv_.pos), kv_.stream);
+    }
   };
   auto rows_back = [&] {
     CUDA_CHECK(cudaMemcpy2DAsync(out_host, std::size_t(q_count) * HEAD_DIM * 2, kv_.out,

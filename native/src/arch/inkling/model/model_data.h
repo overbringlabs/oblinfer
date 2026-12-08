@@ -369,6 +369,27 @@ struct State {
   int* seal_ctr_at(int full) const {
     return ptr<int>(seal_ctr) + std::size_t(full) * kv_heads * 2;
   }
+  // the second device's shard views (heads_second heads, same [visit][block][head] order)
+  std::size_t seal_visit_hi() const { return std::size_t(seal_nblk) * kv_heads_hi * seal_kbytes; }
+  std::size_t seal_aux_visit_hi() const { return std::size_t(seal_nblk) * kv_heads_hi * seal_auxbytes; }
+  void* seal_k_hi_at(int full) const { return ptr<char>(seal_k_hi) + std::size_t(full) * seal_visit_hi(); }
+  void* seal_v_hi_at(int full) const { return ptr<char>(seal_v_hi) + std::size_t(full) * seal_visit_hi(); }
+  void* seal_aux_hi_at(int full) const { return ptr<char>(seal_aux_hi) + std::size_t(full) * seal_aux_visit_hi(); }
+  void* seal_sink_k_hi_at(int full) const {
+    return ptr<char>(seal_sink_k_hi) + std::size_t(full) * std::size_t(seal_sink_rows) * kv_heads_hi * HEAD_DIM * 2;
+  }
+  void* seal_sink_v_hi_at(int full) const {
+    return ptr<char>(seal_sink_v_hi) + std::size_t(full) * std::size_t(seal_sink_rows) * kv_heads_hi * HEAD_DIM * 2;
+  }
+  void* seal_ring_k_hi_at(int full) const {
+    return ptr<char>(seal_ring_k_hi) + std::size_t(full) * std::size_t(seal_ring_rows) * kv_heads_hi * HEAD_DIM * 2;
+  }
+  void* seal_ring_v_hi_at(int full) const {
+    return ptr<char>(seal_ring_v_hi) + std::size_t(full) * std::size_t(seal_ring_rows) * kv_heads_hi * HEAD_DIM * 2;
+  }
+  int* seal_ctr_hi_at(int full) const {
+    return ptr<int>(seal_ctr_hi) + std::size_t(full) * kv_heads_hi * 2;
+  }
 };
 
 // ----------------------------------------------------------------------------------------------- buffers

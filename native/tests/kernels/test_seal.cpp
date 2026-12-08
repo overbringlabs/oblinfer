@@ -510,6 +510,37 @@ void test_device_pack(int dev_index) {
   cudaFree(drk); cudaFree(drv); cudaFree(dk); cudaFree(dv); cudaFree(da); cudaFree(dpos); cudaFree(dctr);
 }
 
+void test_device_rotate() {  // S3b store mirror: the warp FWHT == seal_ref::rotate_row + bf16 round
+  const int nrows = 64;
+  Rng r;
+  std::vector<float> raw(static_cast<std::size_t>(nrows) * kHeadDim);
+  for (float& x : raw) x = bf16r(static_cast<float>(3.5 * r.normal()));  // model-like bf16 values
+  std::vector<uint16_t> want(raw.size());
+  for (int i = 0; i < nrows; ++i) {
+    float rot[kHeadDim];
+    rotate_row(raw.data() + static_cast<std::size_t>(i) * kHeadDim, rot);
+    for (int c = 0; c < kHeadDim; ++c)
+      want[static_cast<std::size_t>(i) * kHeadDim + c] =
+          static_cast<uint16_t>(std::bit_cast<uint32_t>(bf16r(rot[c])) >> 16);
+  }
+  float* draw = nullptr;
+  uint16_t* dout = nullptr;
+  cudaMalloc(&draw, raw.size() * sizeof(float));
+  cudaMalloc(&dout, want.size() * 2);
+  cudaMemcpy(draw, raw.data(), raw.size() * sizeof(float), cudaMemcpyHostToDevice);
+  seal_rotate_rows(0, draw, dout, nrows);
+  expect(cudaGetLastError() == cudaSuccess && cudaDeviceSynchronize() == cudaSuccess, "seal_rotate_rows launches clean");
+  std::vector<uint16_t> got(want.size());
+  cudaMemcpy(got.data(), dout, got.size() * 2, cudaMemcpyDeviceToHost);
+  int bad = 0;
+  for (std::size_t i = 0; i < got.size(); ++i) bad += got[i] != want[i];
+  char msg[96];
+  std::snprintf(msg, sizeof msg, "device rotate bit-identical to reference (%d of %zu differ)", bad, got.size());
+  expect(bad == 0, msg);
+  cudaFree(draw);
+  cudaFree(dout);
+}
+
 void test_device_mirror() {
   int dev = -1;
   if (cudaGetDevice(&dev) != cudaSuccess) {
@@ -534,6 +565,7 @@ void test_device_mirror() {
              c.sigma_c == kSigmaC && c.a0 == kCptcA0 && c.a1 == kCptcA1,
          "device geometry mirror == header");
   test_device_pack(dev);
+  test_device_rotate();
 }
 
 }  // namespace

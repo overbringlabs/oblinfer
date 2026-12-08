@@ -90,6 +90,9 @@
 
 #include "core/device.h"
 
+#include "kernels/seal/seal.h"
+#include "kernels/seal/seal_rotate.cuh"
+
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
@@ -105,6 +108,8 @@
 
 namespace oblinfer::kernels::attn {
 namespace {
+
+namespace sl = oblinfer::arch::inkling::kernels::seal;  // seal.h geometry + seal_rotate.cuh helpers
 
 constexpr int HKV = 8, D = 128, DREL = 16, EXT = 1024, WIN = 1024, GQA = 3;
 constexpr int OFF_GATE = 3072, OFF_REL = 6144, OFF_SINK = 6528, OFF_K = 6552, OFF_V = 7576, OFF_KDYN = 8600,
@@ -226,6 +231,9 @@ struct Params {
     float* conv_v;
     void* k_cache;  // __nv_bfloat16, or E4M3 bytes (F8)
     void* v_cache;
+    // SealKV store mirror (S3b): non-null sink/ring = write BF16 rows there too (device pointers,
+    // flattened from DecodeArgs::seal at launch - the kernel cannot deref host memory).
+    uint16_t *seal_sink_k, *seal_sink_v, *seal_ring_k, *seal_ring_v;
     long long* kpos;
     const long long* pos;
     int* counter;
@@ -701,6 +709,29 @@ __global__ void __launch_bounds__(MAXWARPS * 32, 2) attn_decode_kernel(const Par
             }
             const uint2 v = make_uint2(pack2(y[0], y[1]), pack2(y[2], y[3]));
             reinterpret_cast<uint2*>(&s_nkv[kv][m][0])[lane] = v;
+        }
+        if (p.seal_sink_k) {  // SealKV store mirror (P-20261207-05 S3b): the BF16 values from nkf (before
+                              // the e4m3 round) - sink rows real-frame, ring rows rotated
+                              // (seal_rotate_warp_bits, bit-identical to seal_ref::rotate_row + bf16
+                              // round; gate in kernels_seal).
+          for (int pr = warp; pr < 2 * M; pr += NT / 32) {
+            const int kv = pr / M, m = pr % M, row = p0 + m;
+            float rv[4];
+            uint16_t bits[4];
+#pragma unroll
+            for (int e = 0; e < 4; ++e) rv[e] = nkf[pr * D + 4 * lane + e];
+            const bool ring_area = row >= sl::kSink;
+            if (ring_area) {
+              sl::seal_rotate_warp_bits(rv, lane, bits);
+            } else {
+#pragma unroll
+              for (int e = 0; e < 4; ++e) bits[e] = __bfloat16_as_ushort(__float2bfloat16_rn(rv[e]));
+            }
+            uint16_t* base = ring_area ? (kv ? p.seal_ring_v : p.seal_ring_k) : (kv ? p.seal_sink_v : p.seal_sink_k);
+            const int slot = ring_area ? sl::ring_slot(row) : row;
+            reinterpret_cast<uint2*>(base + (size_t(slot) * p.cache_heads + g_local) * D)[lane] =
+                make_uint2(unsigned(bits[0]) | (unsigned(bits[1]) << 16), unsigned(bits[2]) | (unsigned(bits[3]) << 16));
+          }
         }
         __syncthreads();
     }
@@ -1696,6 +1727,12 @@ void attn_decode(const DecodeArgs& a, cudaStream_t stream) {
     p.conv_v = a.conv_v_state;
     p.k_cache = a.k_cache;
     p.v_cache = a.v_cache;
+    if (a.seal) {  // flattened: the kernel reads the four device pointers, never the host struct
+      p.seal_sink_k = static_cast<uint16_t*>(a.seal->sink_k);
+      p.seal_sink_v = static_cast<uint16_t*>(a.seal->sink_v);
+      p.seal_ring_k = static_cast<uint16_t*>(a.seal->ring_k);
+      p.seal_ring_v = static_cast<uint16_t*>(a.seal->ring_v);
+    }
     p.kpos = full ? nullptr : reinterpret_cast<long long*>(a.kpos);
     p.pos = reinterpret_cast<const long long*>(a.pos);
     p.counter = static_cast<int*>(a.workspace);

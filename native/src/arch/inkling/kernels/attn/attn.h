@@ -17,6 +17,17 @@
 
 namespace oblinfer::kernels::attn {
 
+// SealKV store mirror (P-20261207-05 S3b): with a full-visit DecodeArgs::seal, the owner block
+// additionally writes each new row as BF16 - positions < kSink to the sink arrays (real frame),
+// positions >= kSink to the rotated ring (slot (pos - kSink) mod kRing). The linear cache write
+// stays until the read arm lands (S3c), so outputs remain bit-identical to fp8 meanwhile.
+struct SealStore {
+  void* sink_k = nullptr;  // bf16 [kSink, cache_heads, 128]
+  void* sink_v = nullptr;
+  void* ring_k = nullptr;  // bf16 [kRing, cache_heads, 128] (rotated frame)
+  void* ring_v = nullptr;
+};
+
 struct DecodeArgs {
   const float* proj = nullptr;  // fp32 [M, R]: R = 8600 (sliding) or 8664 (full), SEG order
   int M = 1;                    // 1..8
@@ -29,6 +40,7 @@ struct DecodeArgs {
   float* conv_v_state = nullptr;
   void* k_cache = nullptr;          // [rows, 8, 128] bf16, or float8_e4m3fn (full layers only)
   void* v_cache = nullptr;
+  const SealStore* seal = nullptr;  // full visits: mirror the new rows to sink/ring (S3b); null = off
   bool cache_fp8 = false;
   std::int64_t cache_rows = 0;      // 1024 (sliding) or max_ctx (full), at most 2^30
   std::int64_t* kpos = nullptr;     // sliding: int64 [1024] slot positions (-1 = empty); full: unused

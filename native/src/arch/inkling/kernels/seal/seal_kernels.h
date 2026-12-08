@@ -59,4 +59,8 @@ void seal_pack_blocks(cudaStream_t stream, const SealPackArgs& a);
 // constant launch shape.
 void seal_step(cudaStream_t stream, const SealPackArgs& a);
 
+// Gate helper: rotate n_rows fp32 rows of 128 (one warp each) to the ring's bf16 bits - the
+// same transcription attn.cu's store uses; test_seal compares it against seal_ref::rotate_row.
+void seal_rotate_rows(cudaStream_t stream, const float* raw, uint16_t* out, int n_rows);
+
 }  // namespace oblinfer::arch::inkling::kernels::seal

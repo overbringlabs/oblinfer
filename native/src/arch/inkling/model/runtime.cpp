@@ -139,8 +139,16 @@ void Runtime::init() {
   }
   state_ = make_state(options.max_ctx, options.kv_fp8, options.kv_split ? second_device_.get() : nullptr,
                       options.kv_split ? KV_SPLIT_SECOND_HEADS : 0, lc_logits, options.kv_seal_b);
-  if (options.kv_seal_b != 0)  // the CPTC codebook into constant memory (idempotent; init-path pattern)
+  if (options.kv_seal_b != 0) {  // the CPTC codebook into constant memory (idempotent; per-device)
     arch::inkling::kernels::seal::upload_codebook(stream_);
+    if (second_device_) {  // constant memory is per-device: the split's shard card needs it too
+      int cur = 0;
+      CUDA_CHECK(cudaGetDevice(&cur));
+      second_device_->bind_to_current_thread();
+      arch::inkling::kernels::seal::upload_codebook(second_device_->stream);
+      CUDA_CHECK(cudaSetDevice(cur));
+    }
+  }
   loopcd_answer_ = DeviceBuffer(sizeof(std::int32_t));
   loopcd_answer_.fill(0);
   decoder_ = std::make_unique<Decoder>(weights_, ablation_, state_, true, second_device_.get(), lc,
