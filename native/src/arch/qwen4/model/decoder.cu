@@ -1552,6 +1552,13 @@ bool Decoder::step_batch(const int* ids, int n, int pos, int* next_tokens, std::
       if (error) *error = "step_batch position out of range";
       return false;
     }
+    // step_batch's head is the batched exact-argmax scan (lm_head_ids, B<=8). That needs the jmeans side
+    // table, built at init only under QWEN4_LM_JMEANS (3859771 left it default-OFF until the trunk canary
+    // passed). Fail loudly rather than run lm_head_ids against an empty table.
+    if (!lm_jmeans_ready()) {
+      if (error) *error = "step_batch needs the jmeans exact-argmax head: run with QWEN4_LM_JMEANS=1";
+      return false;
+    }
     check(cudaSetDevice(dev0_), "step_batch device");
     st_ = nullptr;
     for (int i = 0; i < n; ++i) {
