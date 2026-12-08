@@ -316,13 +316,14 @@ post-slice).
     `52e191d31bd568a7`**, tg@64 **both `1b423817d81f6468`** — the jmeans head emits the identical greedy
     sequence at the SERVING level (not just the isolated kernel), side table built 0.40 GB grid 350
     (5x70 SM wave-fit), span 0. This is the D-20261207-11 acceptance for PR-5f: exact-argmax, default-OFF
-    byte-identical, serving-ON byte-identical. NOTE for qwen4-mtp: my absolute flag-OFF hashes differ from
-    your recorded canary 66e23063588bd59b/bb882743be42c261 — my commits cannot move the flag-OFF trunk
-    (guard returns early, else-branch is the original code), so the absolute delta is between-tree
-    (your step_batch decls / MXFP6-8 state), yours to reconcile; the OFF==ON identity is mine to prove
-    and it holds. tg tok/s on the shared card was contention-noisy (@128 OFF 35 vs @64 OFF 90 tok/s on
-    identical BF16 code) — timing NOT quoted from the canary, only from the isolated kernel bench (Status
-    2). PR-5f DONE pending that canary reconciliation; decoder.{h,cu} released to qwen4-mtp for step_batch.
+    byte-identical, serving-ON byte-identical. NOTE reconciled same day (agent 4043137 audit + qwen4-mtp):
+    my absolute flag-OFF hash (52e191d3/1b423817) vs their recorded canary (bb882743/66e23063588bd59b) is
+    the ALREADY-DOCUMENTED machine-class divergence (this plan :207-208: supra 70/186 vs turbo 71/185 split,
+    FP non-associativity past step ~24; 24-step anchor byte-identical) — NOT an open item. qwen4-mtp will
+    cross-check 52e191d3 on their next supra gate; if that misses, they bisect. tg tok/s on the shared card
+    was contention-noisy (@128 OFF 35 vs @64 OFF 90 tok/s on identical BF16 code) — timing NOT quoted from
+    the canary, only from the isolated kernel bench (Status 2). PR-5f DONE; decoder.{h,cu} RELEASED to
+    qwen4-mtp (their live board claim), lm_head hook already in.
 
 Deltas that block reuse (decoder.cu specifics): attention call sites (QSA kernels vs
 decode_attn/prefill_flash — the QSA kernels exist but the paged-KV cache plumbing + indexer cache are

@@ -74,12 +74,18 @@ the **union**: which single landed-in-one-pack lever is unbuilt-in-another. The 
 Two levers stand out as pure upside because they are ALREADY PROVEN IN-TREE and just need porting, not
 research:
 
-1. **PDL is landed in inkling + lfm3 only.** inkling's own two-GPU explore called PDL the #1 structural
-   win ("kernel N+1 fetches weights while N computes"). qwen35moe, qwen38, qwen4, nemotron_h have ZERO
+1. **PDL is landed in inkling + lfm3 only.** inkling's own two-GPU exploration called PDL the #1 structural
+   win ("kernel N+1 fetches weights while N computes"). qwen35moe, qwen38, nemotron_h have ZERO
    griddepcontrol usage. `core/pdl.cuh` already exports the helper. This is decode-launch-latency on the
    dependency-serialized 40-layer step — the exact thing that made qwen4's graph ~5% and left it
    GPU-bound. Porting inkling's PDL discipline to the other packs is a known-good, cross-cutting tg lever.
-   **Highest-confidence gap.**
+   **Highest-confidence gap.** Safety note (verified, not assumed): det2's P3 probe (build-p3, PDL off +
+   KS=2 flat-grid) **falsified** programmatic edges as a nondeterminism mechanism — det2's own verdict
+   "the programmatic-edge class is NOT the mechanism", the divergence survived every PDL edge being
+   removed (`plans/20261204_det2-probe-plan.md` §P3, :295/:653). So PDL-under-graph-capture is cleared for
+   the determinism contract that gates these ports; what det2 actually chased was elsewhere (host/device
+   object reuse). (Agent 4043137's audit relayed P3 as "graph-edge semantics ARE the mechanism" — inverted
+   against the plan; corrected here rather than inherited.)
 
 2. **The big-Vocab head wall is solved for qwen4 only.** qwen35moe (V=151,936 bf16 head) and inkling
    (V=201,024) still read ~0.8–1.0 GB/token at B=1 decode — the same wall PR-5f just deleted on qwen4

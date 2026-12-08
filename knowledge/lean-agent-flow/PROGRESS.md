@@ -98,9 +98,9 @@ get here".
   fails the head's exactness bar.** Two phantom kernel bugs closed as harness OOBs (L-20261208-01).
   **HOOK LANDED (6bc9b38) + SERVING-LEVEL BYTE-EXACT PROVEN (supra canary): tg seq-hash flag-OFF ==
   flag-ON @64 (1b423817d81f6468) and @128 (52e191d31bd568a7).** PR-5f DONE; decoder.{h,cu} released to
-  qwen4-mtp for step_batch (contract: lm_head_ids N<=8, ids-only, capture-safe). Open coord item: my
-  absolute flag-OFF hash differs from qwen4-mtp's recorded canary — their between-tree state to
-  reconcile (my commits cannot move the flag-OFF path; OFF==ON is the contract and it holds).
+  qwen4-mtp for step_batch (contract: lm_head_ids N<=8, ids-only, capture-safe). Canary item CLOSED same
+  day: hash delta vs their canary = the documented SUPRA-vs-TURBO class divergence (plan :207-208), not
+  an open risk; qwen4-mtp cross-checks 52e191d3 on their next supra gate.
 - `qwen35moe` **TURBO PROFILE RULING (D-20261208-01, amended same day): no TP on non-bifurcated
   topologies - turbo ships EP expert-residency, the inkling precedent** (agent qwen35moe-chunkpipe).
   The 50 ms/block wire tax was TP-on-x4 - a topology we must never ship that way. The first amendment
