@@ -92,18 +92,27 @@ aware:   supra warm tg 71.67 > turbo 59.5 (I was wrong earlier - cold page cache
 ```
 
 ```
-## agent: nemotron-depth   since: 2026-12-07T~now
+## agent: nemotron-depth   since: 2026-12-07T~now (updated 2026-12-08: B0 correction + T0a expiry)
 landed:  B1 split-K decode `a9455ff` (32768 14.0->67.6, 8192 39.2->88.0, 1024 82.2->96.3 tok/s).
          G0 `d5f14fa`: chunked==step delta is amplification (seed 1.6e-6, x10/attention layer).
-         B0 `7009a1f`: 32 KB staged round 10.9 us supra / 20.7 turbo -> EP is off the decode path,
-         span split stays, B7 cancelled. Report tools/nemotron_h/reports/20261207_fabric_probe.md.
-running: T0a on supra (four 258048 rows under flock /tmp/supra-gpu.lock) -> /tmp/t0a.log.
-         T0b setup on turbo: llama bin + GGUFs + HF snapshots -> /TANK/nh-data, build-nh building.
-next:    write plans/20261207_nemotron_h-depth-bars.md from the eight rows; then B2 tiled prefill attention.
-writing: tools/nemotron_h/fabric_probe.cu|.sh (committed 7009a1f),
-         knowledge/lean-agent-flow/{IN_FLIGHT,TODO,PROGRESS,DECISIONS}.md, plans/*, decisions/*, lessons_learned/*
+         B0 `7009a1f`: 32 KB staged round 10.9 us supra / 20.7 turbo. Report
+         tools/nemotron_h/reports/20261207_fabric_probe.md.
+         B0 correction (5dad2a7): baseline is the shipping span split (1.17 ms supra /
+         2.78 ms turbo); EP = 1.06 ms (943 tok/s) / 2.09 ms (478) -> EP +10%/+26%,
+         so B7 stays open; B7 first step is a zero-copy ring round (per-round threshold
+         15.6 us supra / 50 us turbo; staged arm 10.9/20.7 us clears it; in-tree serialized
+         hop 27.1 us does not). TP stays prefill-only.
+running: none (T0a expired; llama light 258048 spec0 (42.53 s) + spec1 (51.65 s) rc=0 in
+         /tmp/t0a.log; oblinfer light 258048 spec0/spec1 produced no output).
+T0b:    turbo setup incomplete: HF data copied to /TANK/nh-data (22.76 GB), GGUF entries
+         broken symlinks (rsync -a did not follow), llama bin missing libnccl.so.2; ob-nh
+         tree built (oblinfer + oblinfer-bench 100%).
+next:    rerun the two oblinfer light 258048 rows individually (per-run lock, /tmp/gpu-run.sh
+         pattern); then write plans/20261207_nemotron_h-depth-bars.md from the eight rows;
+         then B2 tiled prefill attention.
+writing: plans/20261207_nemotron_h-depth-bars.md (next), this block.
 released: native/tests/*, native/src/arch/nemotron_h/model/decoder.cu, native/src/arch/nemotron_h/kernels/attn/*
-gpu-window: supra cards held by T0a under the flock; turbo cards idle (build only).
+gpu-window: none held (lock free; other agents hold it now and then).
 ```
 ## agent: qwen38-ctx-step01   since: 2026-12-05T19:0xZ (resumed after interruption)
 writing: native/src/arch/qwen38/model/{placement.cpp,decoder.cu|.h,chunk.cu,mtp.cu,uploader.cpp,decode_graph.cu|.h}
