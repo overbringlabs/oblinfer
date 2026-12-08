@@ -73,7 +73,8 @@ int main() {
   check(std::size_t(st.seal_sink_k.bytes()) == visit * sl::kSink * 8 * sl::kHeadDim * 2, "seal_sink_k bytes");
   check(std::size_t(st.seal_ring_k.bytes()) == visit * sl::kRing * 8 * sl::kHeadDim * 2, "seal_ring_k bytes");
   check(std::size_t(st.seal_ctr.bytes()) == visit * 8 * 2 * 4, "seal_ctr bytes");
-  check(std::size_t(st.k_full.bytes()) == off_kfull, "linear cache unchanged until the read arm (S3c)");
+  check(st.k_full.data == nullptr && st.k_full_hi.data == nullptr,
+        "linear full cache replaced (S3c-3: unallocated with the flag)");
 
   // 3) views: per-visit strides are the contract the pack/read arms index by
   const auto* k0 = static_cast<char*>(st.seal_k_at(0));
@@ -93,7 +94,6 @@ int main() {
   check(st.seal_ctr_at(3) - st.seal_ctr_at(0) == 3 * 8 * 2, "seal_ctr_at stride");
 
   // 4) invalid configurations are rejected loudly
-  rejects([&] { model::make_state(1024, false, nullptr, 0, false, 4); }, "bf16 full cache + seal rejected");
   rejects([&] { model::make_state(256, true, nullptr, 0, false, 4); }, "max_ctx < kSink + kTail rejected");
   rejects([&] { model::make_state(1024, true, nullptr, 0, false, 5); }, "b = 5 rejected");
   rejects([&] { model::make_state(1024, true, nullptr, 0, false, 1); }, "b = 1 rejected");
@@ -116,11 +116,13 @@ int main() {
   // 6) capacity arithmetic for the S5 rows (8192 allocated; the 262144 figure is derived, not
   //    allocated - the sizes are linear in nblk, and the derived check below pins the ratio)
   model::State mid = model::make_state(8192, true, nullptr, 0, false, 4);
+  model::State fp8mid = model::make_state(8192, true);  // flag-off baseline for the ratio (S3c-3: the
+  // seal state no longer allocates k_full/v_full at all - that is the capacity win)
   const sl::Spec sp44 = sp;
   const std::size_t seal_here = std::size_t(mid.seal_k.bytes()) + mid.seal_v.bytes() + mid.seal_aux.bytes() +
                                 mid.seal_sink_k.bytes() + mid.seal_sink_v.bytes() + mid.seal_ring_k.bytes() +
                                 mid.seal_ring_v.bytes();
-  const std::size_t fp8_here = std::size_t(mid.k_full.bytes()) + mid.v_full.bytes();
+  const std::size_t fp8_here = std::size_t(fp8mid.k_full.bytes()) + fp8mid.v_full.bytes();
   const int nblk8 = (8192 - sl::kSink) / sl::kBlock;
   check(std::size_t(mid.seal_k.bytes()) == visit * nblk8 * 8 * std::size_t(mid.seal_kbytes),
         "seal_k scales with nblk");

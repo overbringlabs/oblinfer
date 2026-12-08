@@ -11,6 +11,8 @@
 #include "kernels/seal/seal_rotate.cuh"
 #include "kernels/seal/seal_decode.cuh"
 
+#include "core/device.h"
+
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 
@@ -319,6 +321,10 @@ void upload_codebook(cudaStream_t stream) {
     host_c1024[w] = h < 64 ? v : -v;  // seal_ref::codebook1024's sign rule, fp16-exact in fp32
   }
   cudaMemcpyToSymbolAsync(kCptc1024_dev, host_c1024, sizeof host_c1024, 0, cudaMemcpyHostToDevice, stream);
+  // synchronous (init path): the static host_c1024 must stay alive until the copy retires even if
+  // the caller's stream is non-blocking and never synced, and the read arm's first __ldg must see
+  // the table - the Decoder fetches the symbol pointer right after this call
+  CUDA_CHECK(cudaStreamSynchronize(stream));
 }
 
 const float* cptc1024_dev() {

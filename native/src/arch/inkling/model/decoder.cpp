@@ -420,8 +420,10 @@ void Decoder::decode(Buffers& b, const std::int64_t* pos, bool history, cudaStre
       const int fi = FULL_INDEX[v];
       a.k_conv = f32p(layer.k_static);
       a.v_conv = f32p(layer.v_static);
-      a.k_cache = st.k_full_at(fi).data;
-      a.v_cache = st.v_full_at(fi).data;
+      if (st.kv_seal_b == 0) {
+        a.k_cache = st.k_full_at(fi).data;
+        a.v_cache = st.v_full_at(fi).data;
+      }  // seal (S3c-3): the linear cache is gone; the resolver reads the regions
       a.cache_fp8 = st.kv_fp8;
       a.cache_rows = st.max_ctx;
       a.kpos = nullptr;
@@ -853,8 +855,11 @@ void Decoder::full_attn_split(const Layer& layer, Buffers& b, int m, int v, attn
     a1.v_conv = wl.v_w;
     a1.conv_k_state = static_cast<float*>(kv_.conv);
     a1.conv_v_state = static_cast<float*>(kv_.conv) + std::size_t(K) * CC;
-    a1.k_cache = v >= NUM_VISITS ? st_.ref_k_full_hi.data : st_.k_full_hi_at(FULL_INDEX[v]).data;
-    a1.v_cache = v >= NUM_VISITS ? st_.ref_v_full_hi.data : st_.v_full_hi_at(FULL_INDEX[v]).data;
+    a1.k_cache = v >= NUM_VISITS
+                     ? st_.ref_k_full_hi.data
+                     : (st_.kv_seal_b ? nullptr : st_.k_full_hi_at(FULL_INDEX[v]).data);  // seal: regions
+    a1.v_cache = v >= NUM_VISITS ? st_.ref_v_full_hi.data
+                                 : (st_.kv_seal_b ? nullptr : st_.v_full_hi_at(FULL_INDEX[v]).data);
     a1.cache_fp8 = st_.kv_fp8;
     a1.cache_rows = st_.max_ctx;
     a1.kpos = nullptr;

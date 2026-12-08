@@ -73,6 +73,7 @@ int main(int argc, char** argv) {
   std::string remote_layers;
   bool engine = false, fake = false, dense_fp8 = false, kv_fp8 = false, spec = false, no_vision = false;
   bool vision_vram = false;
+  int kv_seal_b = 0;  // SealKV payload bits/value (4 = seal4); 0 = the linear cache
   int image_max_tokens = 4096, max_images = 16, max_image_tokens = 32768;
   double spec_threshold = 0.8, fake_delay = 0.02;
   std::string loopcd_mode = "off";
@@ -113,6 +114,11 @@ int main(int argc, char** argv) {
   ap.flag("--spec", "DSpark speculative decoding (mtp.safetensors drafter)", &spec);
   ap.flag("--kv-fp8", "FP8 E4M3 full-attention KV caches (half the memory; needed for 262144 positions on 32 GB)",
           &kv_fp8);
+  ap.option("--kv-seal", "",
+            "SealKV: CPTC trellis-coded full-attention KV at this payload bits/value (4 = seal4: sink + ring + "
+            "sealed blocks replace the linear cache, ~1.8x fewer KV bytes; 0 = off). Decode reads resolve the "
+            "three regions; the key-split arm is not seal-aware (KS = 1 pinned).",
+            &kv_seal_b);
   ap.option("--spec-threshold", "", "verify the leading drafts whose draft probability exceeds this (0 = always all 7)",
             &spec_threshold);
   ap.option("--loopcd", "{off,hidden,logits,recommended}",
@@ -241,6 +247,7 @@ int main(int argc, char** argv) {
       options.prefill_chunk = prefill_chunk;
       options.dense_fp8 = dense_fp8;
       options.kv_fp8 = kv_fp8;
+      options.kv_seal_b = kv_seal_b;
       options.spec = spec;
       options.spec_threshold = float(spec_threshold);
       options.park_mb = park_mb;

@@ -143,6 +143,7 @@ int main(int argc, char** argv) {
   bool remote_experts = false, kv_split = false;
   std::string remote_layers;
   bool dense_fp8 = false, kv_fp8 = false, spec = false;
+  int kv_seal_b = 0;  // SealKV payload bits/value (4 = seal4); 0 = the linear cache
   double spec_threshold = 0.8, temperature = 0.0;
   std::string loopcd_mode = "off";
   double loopcd_omega = 0.5, loopcd_plausibility = 0.0;
@@ -174,6 +175,8 @@ int main(int argc, char** argv) {
   ap.option("--effort", "", "", &effort);
   ap.flag("--dense-fp8", "", &dense_fp8);
   ap.flag("--kv-fp8", "FP8 full-attention KV caches", &kv_fp8);
+  ap.option("--kv-seal", "", "SealKV payload bits/value for the full-attention caches (4 = seal4; 0 = off)",
+            &kv_seal_b);
   ap.flag("--spec", "DSpark speculative decoding", &spec);
   ap.option("--spec-threshold", "", "verify the leading drafts whose draft probability exceeds this (0 = always all 7)",
             &spec_threshold);
@@ -262,6 +265,7 @@ int main(int argc, char** argv) {
     options.max_ctx = max_ctx;
     options.dense_fp8 = dense_fp8;
     options.kv_fp8 = kv_fp8;
+    options.kv_seal_b = kv_seal_b;
     options.spec = spec;
     options.spec_threshold = float(spec_threshold);
     options.device = device;

@@ -22,6 +22,9 @@
 #include "kernels/prefill/common.cuh"
 #include "kernels/prefill/prefill.h"
 
+#include "kernels/seal/seal.h"
+#include "kernels/seal/seal_decode.cuh"
+
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -96,19 +99,57 @@ __device__ __forceinline__ void load_tile(const AttnParams& p, int g, int j0, Kv
   } else {
     const uint16_t* K = static_cast<const uint16_t*>(p.k);
     const uint16_t* V = static_cast<const uint16_t*>(p.v);
+    const bool seal_on = p.seal_k_blk != nullptr;  // SealKV read arm (S3c-3): rows resolve from regions
+    namespace sl = oblinfer::arch::inkling::kernels::seal;
+    const int bnd = seal_on ? sl::seal_boundary(p.L) : 0;
 #pragma unroll
     for (int i = 0; i < r.N; ++i) {
       const int id = tid + i * NT, row = id >> 4, c = id & 15;
       if constexpr (r.N * NT > r.NVEC)
         if (id >= r.NVEC) continue;
       const int j = j0 + row;
-      if (j < p.L) {
-        const size_t off = size_t(j) * CC + g * D + c * 8;
-        r.k[i] = __ldg(reinterpret_cast<const uint4*>(K + off));
-        r.v[i] = __ldg(reinterpret_cast<const uint4*>(V + off));
-      } else {
-        r.k[i] = r.v[i] = make_uint4(0, 0, 0, 0);
+      if (!seal_on) {
+        if (j < p.L) {
+          const size_t off = size_t(j) * CC + g * D + c * 8;
+          r.k[i] = __ldg(reinterpret_cast<const uint4*>(K + off));
+          r.v[i] = __ldg(reinterpret_cast<const uint4*>(V + off));
+        } else {
+          r.k[i] = r.v[i] = make_uint4(0, 0, 0, 0);
+        }
+        continue;
       }
+      // uniform shuffle participation: past-the-end rows decode the last valid row, zeroed below
+      const int jj = j < p.L ? j : p.L - 1;
+      uint4 kr, vr;
+      if (jj >= bnd) {  // ring: true-frame bf16 at slot (jj-kSink) mod kRing
+        const size_t ro = size_t(sl::ring_slot(jj)) * CC + g * D + c * 8;
+        kr = __ldg(reinterpret_cast<const uint4*>(reinterpret_cast<const uint16_t*>(p.seal_ring_k) + ro));
+        vr = __ldg(reinterpret_cast<const uint4*>(reinterpret_cast<const uint16_t*>(p.seal_ring_v) + ro));
+      } else if (jj >= sl::kSink) {  // sealed: half-warp decode (16 threads x 8 dims = this mapping)
+        const int bi = sl::sealed_block(jj), t = (jj - sl::kSink) & (sl::kBlock - 1);
+        const size_t krec = (size_t(bi) * p.cache_heads + g) * sl::spec(4, 4).k_bytes;
+        const uint8_t* ok = p.seal_k_blk + krec;
+        const uint8_t* ov = p.seal_v_blk + krec;
+        const uint8_t* rec = p.seal_aux + (size_t(bi) * p.cache_heads + g) * sl::kAuxBytes;
+        uint16_t kb[8], vb[8];
+        sl::seal_decode_row_halfwarp(ok + t * sl::code_bytes(4), c,
+                                     reinterpret_cast<const uint16_t*>(ok + sl::kBlock * sl::code_bytes(4))[t],
+                                     rec, 0u, p.seal_cptc, kb, (row & 1) * 16 + c);
+        sl::seal_decode_row_halfwarp(ov + t * sl::code_bytes(4), c,
+                                     reinterpret_cast<const uint16_t*>(ov + sl::kBlock * sl::code_bytes(4))[t],
+                                     rec, 1u, p.seal_cptc, vb, (row & 1) * 16 + c);
+        kr = make_uint4(unsigned(kb[0]) | (unsigned(kb[1]) << 16), unsigned(kb[2]) | (unsigned(kb[3]) << 16),
+                        unsigned(kb[4]) | (unsigned(kb[5]) << 16), unsigned(kb[6]) | (unsigned(kb[7]) << 16));
+        vr = make_uint4(unsigned(vb[0]) | (unsigned(vb[1]) << 16), unsigned(vb[2]) | (unsigned(vb[3]) << 16),
+                        unsigned(vb[4]) | (unsigned(vb[5]) << 16), unsigned(vb[6]) | (unsigned(vb[7]) << 16));
+      } else {  // sink: true-frame bf16 at the linear position
+        const size_t so = size_t(jj) * CC + g * D + c * 8;
+        kr = __ldg(reinterpret_cast<const uint4*>(reinterpret_cast<const uint16_t*>(p.seal_sink_k) + so));
+        vr = __ldg(reinterpret_cast<const uint4*>(reinterpret_cast<const uint16_t*>(p.seal_sink_v) + so));
+      }
+      if (j >= p.L) kr = vr = make_uint4(0, 0, 0, 0);
+      r.k[i] = kr;
+      r.v[i] = vr;
     }
   }
   if constexpr (EXPLICIT) {
@@ -487,7 +528,7 @@ void dispatch(const AttnParams& p, bool expl, cudaStream_t stream) {
 }  // namespace
 
 void attention(const AttnParams& p, cudaStream_t stream) {
-  if (p.T <= 0 || p.L <= 0 || !p.q || !p.k || !p.v || !p.rel || !p.proj || !p.out)
+  if (p.T <= 0 || p.L <= 0 || !p.q || (!p.seal_k_blk && (!p.k || !p.v)) || !p.rel || !p.proj || !p.out)
     throw std::invalid_argument("prefill attention: missing argument");
   if (p.head_begin < 0 || p.head_count < 1 || p.head_begin + p.head_count > kKvHeads ||
       p.cache_heads < p.head_count)

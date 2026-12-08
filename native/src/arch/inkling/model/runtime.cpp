@@ -455,11 +455,27 @@ namespace {
 std::array<const Tensor*, 7> checkpoint_tensors(const State& st) {
   return {&st.k_ring, &st.v_ring, &st.ring_pos, &st.conv_k, &st.conv_v, &st.conv_attn, &st.conv_mlp};
 }
+// SealKV (S3d): a checkpoint also carries the true-frame regions + counters, both devices. The
+// sealed blocks need nothing: a block sealed at frontier P has rows ending <= P - kDelta (never
+// rewritten by a prefill from P), and blocks at or above sealed_blocks_at(P) are read from the
+// ring by the boundary formula - stale bytes there are ignored until they are re-packed.
+std::vector<const Tensor*> seal_checkpoint_tensors(const State& st) {
+  if (st.kv_seal_b == 0) return {};
+  std::vector<const Tensor*> t = {&st.seal_sink_k, &st.seal_sink_v, &st.seal_ring_k, &st.seal_ring_v, &st.seal_ctr};
+  // the shard's regions only when there IS a shard: a default Tensor is not empty (numel 1,
+  // bytes 2, data null) - listing it unconditionally would stage from nullptr with no second device
+  if (st.kv_heads_hi != 0)
+    for (const Tensor* h : {&st.seal_sink_k_hi, &st.seal_sink_v_hi, &st.seal_ring_k_hi, &st.seal_ring_v_hi,
+                            &st.seal_ctr_hi})
+      t.push_back(h);
+  return t;
+}
 }  // namespace
 
 std::size_t Runtime::checkpoint_bytes() const {
   std::size_t n = 0;
   for (const Tensor* t : checkpoint_tensors(state_)) n += carved(t->bytes());
+  for (const Tensor* t : seal_checkpoint_tensors(state_)) n += carved(t->bytes());
   return n;
 }
 
@@ -469,6 +485,29 @@ void Runtime::save_checkpoint(void* dst) {
     CUDA_CHECK(cudaMemcpyAsync(p, t->data, t->bytes(), cudaMemcpyDefault, stream_));
     p += carved(t->bytes());
   }
+  const auto seal = seal_checkpoint_tensors(state_);
+  for (std::size_t i = 0; i < seal.size(); ++i) {
+    const Tensor* t = seal[i];
+    const std::size_t bytes = t->bytes();
+    if (i < 5) {  // device 0
+      if (bytes) CUDA_CHECK(cudaMemcpyAsync(p, t->data, bytes, cudaMemcpyDeviceToDevice, stream_));
+      p += carved(bytes);
+      continue;
+    }
+    if (!full_rows_host_.data()) full_rows_host_ = MappedHostBuffer(4u << 20);
+    char* chunk = static_cast<char*>(full_rows_host_.data());
+    second_device_->bind_to_current_thread();
+    CUDA_CHECK(cudaStreamSynchronize(second_device_->stream));
+    for (std::size_t o = 0; o < bytes; o += full_rows_host_.size()) {
+      const std::size_t c = std::min(full_rows_host_.size(), bytes - o);
+      CUDA_CHECK(cudaMemcpy(chunk, static_cast<char*>(t->data) + o, c, cudaMemcpyDeviceToHost));
+      CUDA_CHECK(cudaSetDevice(device_));
+      CUDA_CHECK(cudaMemcpy(p + o, chunk, c, cudaMemcpyHostToDevice));
+      second_device_->bind_to_current_thread();
+    }
+    CUDA_CHECK(cudaSetDevice(device_));
+    p += carved(bytes);
+  }
 }
 
 void Runtime::restore_checkpoint(const void* src) {
@@ -477,12 +516,52 @@ void Runtime::restore_checkpoint(const void* src) {
     CUDA_CHECK(cudaMemcpyAsync(t->data, p, t->bytes(), cudaMemcpyDefault, stream_));
     p += carved(t->bytes());
   }
+  const auto seal = seal_checkpoint_tensors(state_);
+  for (std::size_t i = 0; i < seal.size(); ++i) {
+    const Tensor* t = seal[i];
+    const std::size_t bytes = t->bytes();
+    if (i < 5) {
+      if (bytes) CUDA_CHECK(cudaMemcpyAsync(t->data, p, bytes, cudaMemcpyDeviceToDevice, stream_));
+      p += carved(bytes);
+      continue;
+    }
+    p += carved(bytes);
+    if (!bytes) continue;
+    const char* s = p - carved(bytes);
+    if (!full_rows_host_.data()) full_rows_host_ = MappedHostBuffer(4u << 20);
+    char* chunk = static_cast<char*>(full_rows_host_.data());
+    CUDA_CHECK(cudaStreamSynchronize(stream_));
+    for (std::size_t o = 0; o < bytes; o += full_rows_host_.size()) {
+      const std::size_t c = std::min(full_rows_host_.size(), bytes - o);
+      CUDA_CHECK(cudaMemcpy(chunk, s + o, c, cudaMemcpyDefault));  // parked rows live on device 0
+      second_device_->bind_to_current_thread();
+      CUDA_CHECK(cudaMemcpy(static_cast<char*>(t->data) + o, chunk, c, cudaMemcpyHostToDevice));
+      CUDA_CHECK(cudaSetDevice(device_));
+    }
+  }
 }
 
 std::size_t Runtime::full_rows_bytes(int n) const {
   if (n < 0 || n > options_.max_ctx)
     throw std::invalid_argument("full_rows_bytes: n = " + std::to_string(n) + " outside [0, max_ctx = " +
                                 std::to_string(options_.max_ctx) + "]");
+  if (state_.kv_seal_b != 0) {  // SealKV (S3d): sink + ring (full, position-gated) + sealed prefix
+    namespace sl = arch::inkling::kernels::seal;
+    const int nb = sl::sealed_blocks_at(n);
+    // per-block-plane bytes: seal_k.bytes()/nblk ALREADY spans the visits - do not re-multiply
+    const std::size_t blk = std::size_t(nb) * (std::size_t(state_.seal_k.bytes()) / std::size_t(state_.seal_nblk) +
+                                               std::size_t(state_.seal_v.bytes()) / std::size_t(state_.seal_nblk) +
+                                               std::size_t(state_.seal_aux.bytes()) / std::size_t(state_.seal_nblk));
+    const std::size_t blk_hi =
+        state_.kv_heads_hi
+            ? std::size_t(nb) * (std::size_t(state_.seal_k_hi.bytes()) / std::size_t(state_.seal_nblk) +
+                                 std::size_t(state_.seal_v_hi.bytes()) / std::size_t(state_.seal_nblk) +
+                                 std::size_t(state_.seal_aux_hi.bytes()) / std::size_t(state_.seal_nblk))
+            : 0;
+    return std::size_t(state_.seal_sink_k.bytes()) + state_.seal_sink_v.bytes() + state_.seal_ring_k.bytes() +
+           state_.seal_ring_v.bytes() + blk + state_.seal_sink_k_hi.bytes() + state_.seal_sink_v_hi.bytes() +
+           state_.seal_ring_k_hi.bytes() + state_.seal_ring_v_hi.bytes() + blk_hi;
+  }
   const std::size_t row = (state_.k_full.bytes() + state_.k_full_hi.bytes()) / NUM_FULL_VISITS /
                           std::size_t(options_.max_ctx);
   return 2 * std::size_t(NUM_FULL_VISITS) * row * std::size_t(n);
@@ -492,6 +571,64 @@ std::size_t Runtime::full_rows_bytes(int n) const {
 // copy (k visits, then v visits, every head in head order: this device's heads first, then the second
 // device's shard)
 void Runtime::save_full_rows(void* dst, int n) {
+  if (state_.kv_seal_b != 0) {  // SealKV park (S3d): [sink k|v][ring k|v][blk k|v|aux][hi same order]
+    namespace sl = arch::inkling::kernels::seal;
+    if (n == 0) return;
+    const int nb = sl::sealed_blocks_at(n);
+    char* p = static_cast<char*>(dst);
+    auto cont = [&](const Tensor& t) {
+      if (t.bytes()) CUDA_CHECK(cudaMemcpyAsync(p, t.data, t.bytes(), cudaMemcpyDeviceToDevice, stream_));
+      p += t.bytes();
+    };
+    cont(state_.seal_sink_k);
+    cont(state_.seal_sink_v);
+    cont(state_.seal_ring_k);
+    cont(state_.seal_ring_v);
+    auto blocks = [&](const Tensor& t, std::size_t vstride, std::size_t w) {
+      for (int f = 0; f < NUM_FULL_VISITS; ++f) {
+        CUDA_CHECK(cudaMemcpyAsync(p, static_cast<char*>(t.data) + std::size_t(f) * vstride, w,
+                                   cudaMemcpyDeviceToDevice, stream_));
+        p += w;
+      }
+    };
+    blocks(state_.seal_k, state_.seal_visit(), std::size_t(nb) * state_.kv_heads * state_.seal_kbytes);
+    blocks(state_.seal_v, state_.seal_visit(), std::size_t(nb) * state_.kv_heads * state_.seal_vbytes);
+    blocks(state_.seal_aux, state_.seal_aux_visit(), std::size_t(nb) * state_.kv_heads * state_.seal_auxbytes);
+    if (state_.kv_heads_hi == 0) return;
+    // the shard: staged through pinned host memory (no peer access), chunked (L-20261203-02 discipline)
+    if (!full_rows_host_.data()) full_rows_host_ = MappedHostBuffer(4u << 20);
+    char* chunk = static_cast<char*>(full_rows_host_.data());
+    const std::size_t cap = full_rows_host_.size();
+    second_device_->bind_to_current_thread();
+    CUDA_CHECK(cudaStreamSynchronize(second_device_->stream));
+    auto stage = [&](const Tensor& t, std::size_t vstride, std::size_t w) {
+      for (int f = 0; f < NUM_FULL_VISITS; ++f) {
+        const char* src = static_cast<const char*>(t.data) + std::size_t(f) * vstride;
+        for (std::size_t o = 0; o < w; o += cap) {
+          const std::size_t c = std::min(cap, w - o);
+          CUDA_CHECK(cudaMemcpy(chunk, src + o, c, cudaMemcpyDeviceToHost));
+          CUDA_CHECK(cudaSetDevice(device_));
+          CUDA_CHECK(cudaMemcpy(p + o, chunk, c, cudaMemcpyHostToDevice));
+          second_device_->bind_to_current_thread();
+        }
+        p += w;
+      }
+    };
+    stage(state_.seal_sink_k_hi, state_.seal_sink_k_hi.bytes() / NUM_FULL_VISITS,
+          state_.seal_sink_k_hi.bytes() / NUM_FULL_VISITS);
+    stage(state_.seal_sink_v_hi, state_.seal_sink_v_hi.bytes() / NUM_FULL_VISITS,
+          state_.seal_sink_v_hi.bytes() / NUM_FULL_VISITS);
+    stage(state_.seal_ring_k_hi, state_.seal_ring_k_hi.bytes() / NUM_FULL_VISITS,
+          state_.seal_ring_k_hi.bytes() / NUM_FULL_VISITS);
+    stage(state_.seal_ring_v_hi, state_.seal_ring_v_hi.bytes() / NUM_FULL_VISITS,
+          state_.seal_ring_v_hi.bytes() / NUM_FULL_VISITS);
+    stage(state_.seal_k_hi, state_.seal_visit_hi(), std::size_t(nb) * state_.kv_heads_hi * state_.seal_kbytes);
+    stage(state_.seal_v_hi, state_.seal_visit_hi(), std::size_t(nb) * state_.kv_heads_hi * state_.seal_vbytes);
+    stage(state_.seal_aux_hi, state_.seal_aux_visit_hi(),
+          std::size_t(nb) * state_.kv_heads_hi * state_.seal_auxbytes);
+    CUDA_CHECK(cudaSetDevice(device_));
+    return;
+  }
   const std::size_t bytes = full_rows_bytes(n) / 2, width = bytes / NUM_FULL_VISITS;
   if (n == 0) return;
   const std::size_t row_all = width / std::size_t(n);
@@ -534,6 +671,70 @@ void Runtime::save_full_rows(void* dst, int n) {
 }
 
 void Runtime::restore_full_rows(const void* src, int n) {
+  if (state_.kv_seal_b != 0) {  // SealKV restore (S3d): the inverse of the park layout, then ctr := nb
+    namespace sl = arch::inkling::kernels::seal;
+    if (n == 0) return;
+    const int nb = sl::sealed_blocks_at(n);
+    const char* p = static_cast<const char*>(src);
+    auto cont = [&](const Tensor& t) {
+      if (t.bytes()) CUDA_CHECK(cudaMemcpyAsync(t.data, p, t.bytes(), cudaMemcpyDeviceToDevice, stream_));
+      p += t.bytes();
+    };
+    cont(state_.seal_sink_k);
+    cont(state_.seal_sink_v);
+    cont(state_.seal_ring_k);
+    cont(state_.seal_ring_v);
+    auto blocks = [&](const Tensor& t, std::size_t vstride, std::size_t w) {
+      for (int f = 0; f < NUM_FULL_VISITS; ++f) {
+        CUDA_CHECK(cudaMemcpyAsync(static_cast<char*>(t.data) + std::size_t(f) * vstride, p, w,
+                                   cudaMemcpyDeviceToDevice, stream_));
+        p += w;
+      }
+    };
+    blocks(state_.seal_k, state_.seal_visit(), std::size_t(nb) * state_.kv_heads * state_.seal_kbytes);
+    blocks(state_.seal_v, state_.seal_visit(), std::size_t(nb) * state_.kv_heads * state_.seal_vbytes);
+    blocks(state_.seal_aux, state_.seal_aux_visit(), std::size_t(nb) * state_.kv_heads * state_.seal_auxbytes);
+    if (state_.kv_heads_hi != 0) {
+      if (!full_rows_host_.data()) full_rows_host_ = MappedHostBuffer(4u << 20);
+      char* chunk = static_cast<char*>(full_rows_host_.data());
+      const std::size_t cap = full_rows_host_.size();
+      CUDA_CHECK(cudaStreamSynchronize(stream_));  // the parked rows may still be in flight
+      auto stage = [&](const Tensor& t, std::size_t vstride, std::size_t w) {
+        for (int f = 0; f < NUM_FULL_VISITS; ++f) {
+          char* dst = static_cast<char*>(t.data) + std::size_t(f) * vstride;
+          for (std::size_t o = 0; o < w; o += cap) {
+            const std::size_t c = std::min(cap, w - o);
+            CUDA_CHECK(cudaMemcpy2D(chunk, cap, p + o, cap, c, 1, cudaMemcpyDefault));
+            second_device_->bind_to_current_thread();
+            CUDA_CHECK(cudaMemcpy(dst + o, chunk, c, cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaSetDevice(device_));
+          }
+          p += w;
+        }
+      };
+      const auto hi_plane = [&](const Tensor& t) { return t.bytes() / NUM_FULL_VISITS; };
+      stage(state_.seal_sink_k_hi, hi_plane(state_.seal_sink_k_hi), hi_plane(state_.seal_sink_k_hi));
+      stage(state_.seal_sink_v_hi, hi_plane(state_.seal_sink_v_hi), hi_plane(state_.seal_sink_v_hi));
+      stage(state_.seal_ring_k_hi, hi_plane(state_.seal_ring_k_hi), hi_plane(state_.seal_ring_k_hi));
+      stage(state_.seal_ring_v_hi, hi_plane(state_.seal_ring_v_hi), hi_plane(state_.seal_ring_v_hi));
+      stage(state_.seal_k_hi, state_.seal_visit_hi(), std::size_t(nb) * state_.kv_heads_hi * state_.seal_kbytes);
+      stage(state_.seal_v_hi, state_.seal_visit_hi(), std::size_t(nb) * state_.kv_heads_hi * state_.seal_vbytes);
+      stage(state_.seal_aux_hi, state_.seal_aux_visit_hi(),
+            std::size_t(nb) * state_.kv_heads_hi * state_.seal_auxbytes);
+    }
+    // ctr := sealed_blocks_at(n): the sync copies below drain the restore stream, so the counters
+    // land after the bytes they count (park/restore is host-paced, never on a token's path)
+    const std::vector<int32_t> ctr(state_.kv_heads * 2, nb);
+    CUDA_CHECK(cudaMemcpy(state_.seal_ctr.data, ctr.data(), ctr.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+    if (state_.kv_heads_hi != 0) {
+      const std::vector<int32_t> ctr_hi(state_.kv_heads_hi * 2, nb);
+      second_device_->bind_to_current_thread();
+      CUDA_CHECK(cudaMemcpy(state_.seal_ctr_hi.data, ctr_hi.data(), ctr_hi.size() * sizeof(int32_t),
+                            cudaMemcpyHostToDevice));
+      CUDA_CHECK(cudaSetDevice(device_));
+    }
+    return;
+  }
   const std::size_t bytes = full_rows_bytes(n) / 2, width = bytes / NUM_FULL_VISITS;
   if (n == 0) return;
   const std::size_t row_all = width / std::size_t(n);

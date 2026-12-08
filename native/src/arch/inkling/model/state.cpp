@@ -71,7 +71,6 @@ State make_state(int max_ctx, bool kv_fp8, const DeviceContext* second, int head
   if (kv_seal_b != 0) {
     if (kv_seal_b != 2 && kv_seal_b != 3 && kv_seal_b != 4)
       throw std::invalid_argument("kv_seal_b must be 0, 2, 3 or 4");
-    if (!kv_fp8) throw std::invalid_argument("kv_seal_b needs the fp8 full caches (seal replaces them)");
     if (max_ctx < sl::kSink + sl::kTail)
       throw std::invalid_argument("kv_seal_b needs max_ctx >= kSink + kTail = 384");
   }
@@ -85,12 +84,15 @@ State make_state(int max_ctx, bool kv_fp8, const DeviceContext* second, int head
   st.k_ring = zeros(st.storage, DType::BF16, {NUM_SLIDING_VISITS, WINDOW, KV_HEADS, HEAD_DIM});
   st.v_ring = zeros(st.storage, DType::BF16, {NUM_SLIDING_VISITS, WINDOW, KV_HEADS, HEAD_DIM});
   st.ring_pos = zeros(st.storage, DType::I64, {NUM_SLIDING_VISITS, WINDOW}, 0xff);  // -1 sentinel
-  st.k_full = zeros(st.storage, full, {NUM_FULL_VISITS, max_ctx, st.kv_heads, HEAD_DIM});
-  st.v_full = zeros(st.storage, full, {NUM_FULL_VISITS, max_ctx, st.kv_heads, HEAD_DIM});
+  if (kv_seal_b == 0) {
+    st.k_full = zeros(st.storage, full, {NUM_FULL_VISITS, max_ctx, st.kv_heads, HEAD_DIM});
+    st.v_full = zeros(st.storage, full, {NUM_FULL_VISITS, max_ctx, st.kv_heads, HEAD_DIM});
+  }
   if (kv_seal_b != 0) {
-    // SealKV regions (P-20261207-05 S3a): the linear k_full/v_full above stay full-size until the
-    // read arm lands (S3c shrinks them); these arrays hold the sink/rotated-ring/sealed-block
-    // layout the seal pack and attention arm use. [block][head] major, Spec strides (seal.h).
+    // SealKV regions (P-20261207-05 S3a/S3c-3): these REPLACE the linear k_full/v_full (unallocated
+    // with the flag - the capacity win). true-frame sink [0,kSink) + true-frame ring + sealed
+    // blocks (rotation is codec-internal, RAW-RING ruling). [block][head] major, Spec strides
+    // (seal.h). The LoopCD-Logits coda keeps its linear cache.
     const sl::Spec sp = sl::spec(kv_seal_b, kv_seal_b);
     st.kv_seal_b = kv_seal_b;
     st.seal_nblk = (max_ctx - sl::kSink) / sl::kBlock;
@@ -133,8 +135,10 @@ State make_state(int max_ctx, bool kv_fp8, const DeviceContext* second, int head
       throw;
     }
     st.storage_hi.device = second->device;
-    st.k_full_hi = zeros(st.storage_hi.buffers, full, {NUM_FULL_VISITS, max_ctx, heads_second, HEAD_DIM});
-    st.v_full_hi = zeros(st.storage_hi.buffers, full, {NUM_FULL_VISITS, max_ctx, heads_second, HEAD_DIM});
+    if (kv_seal_b == 0) {
+      st.k_full_hi = zeros(st.storage_hi.buffers, full, {NUM_FULL_VISITS, max_ctx, heads_second, HEAD_DIM});
+      st.v_full_hi = zeros(st.storage_hi.buffers, full, {NUM_FULL_VISITS, max_ctx, heads_second, HEAD_DIM});
+    }
     if (kv_seal_b != 0) {  // the shard mirrors the seal layout with heads_second heads
       st.seal_sink_k_hi = zeros(st.storage_hi.buffers, DType::BF16, {NUM_FULL_VISITS, sl::kSink, heads_second, HEAD_DIM});
       st.seal_sink_v_hi = zeros(st.storage_hi.buffers, DType::BF16, {NUM_FULL_VISITS, sl::kSink, heads_second, HEAD_DIM});

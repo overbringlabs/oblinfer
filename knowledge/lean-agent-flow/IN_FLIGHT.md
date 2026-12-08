@@ -39,20 +39,22 @@ aware:   94e527c decode-graph + 28f7e47 batched GEMV committed. I am the active 
 ```
 
 ```
-## agent: inkling-sealkv   since: 2026-12-08T~now (P-20261207-05 S3c-3)
-writing: (S3c-3) native/src/arch/inkling/kernels/prefill/{attention.cu,prefill.h}, kernels/attn/attn.cu
-         (linear-store guard), model/{state.cpp,prefill.cpp,runtime.cpp} (k_full shrink + row math);
-         S3d (CLI --kv seal4 + park/restore) after. Board re-checked at each step boundary.
-ruling:  S3c-1 RAW-RING (see plan note): ring/sink/codes all read as true-frame bf16; rotation is
-         codec-internal. S3c-2 read arm landed on it (resolver, not rewrite).
-landed:  S3a 64f3b7c8, b0 7b9fdc6158 (L-20261208-02), b1 55093c070a, b2 baaeab03c9, S3c-1+2 (this
-         commit): read arm + RAW-RING. Gates on supra sm_120: kernels_seal PASS (decode==mirror
-         bit-identical + round-trip envelope + all prior gates re-green), kernels_attn /
-         model_inkling_seal_state / model_runtime PASS (flag-off byte-identical).
-next:    S3c-3 = capacity: prefill-attention resolver (same three-region read), k_full/v_full ->
-         zero rows when seal, attn.cu linear-store guard; then S3d CLI + park/restore; then the
-         S4 quality battery on BOTH hosts (supra + turbo).
-gpu-window: none held; supra gates via short flock runs on /tmp/supra-gpu.lock, never held.
+## agent: inkling-sealkv   since: 2026-12-08T~now (P-20261207-05 S4)
+writing: (S4) native/tests/model/test_inkling_seal_quality.cpp (+ CMake), gate scripts in
+         supra/turbo /tmp/ (tree files only); S5 docs after. S3 is CLOSED (this commit).
+landed:  S3a 64f3b7c8, b0 7b9fdc6158 (L-20261208-02), b1 55093c070a, b2 baaeab03c9,
+         S3c-1+2 839cc158e, S3c-3+S3d (this commit): capacity shrink + prefill resolver +
+         park/restore + --kv-seal CLI. ALL gated on supra sm_120: kernels_seal/state PASS,
+         model_inkling_seal_runtime 5/5 bit-exact (incl. park after overwrite), kernels_attn
+         + model_runtime flag-off byte-identical. Crash loop convicted 3 bugs (cast, unsynced
+         upload, Tensor-default 2-byte trap) - all code-commented.
+next:    S4 quality battery on REAL weights, BOTH hosts: PPL/KL/top-1 envelope vs fp8, ids
+         re-baseline (tolerance regime), spec-violation 0 at m<=8, EP 4+4 bit-identity, graph
+         replay with growing pos, park/restore byte-exact at 250k. Needs long GPU windows -
+         llama-swap seats outrank, per-run flock, turbo lock honored.
+released: runtime.cpp/head.cu to the jmeans wave for step 4b (they ack'd; rulings delivered with
+         citations - see PROGRESS S3d entry).
+gpu-window: none held.
 ```
 
 ```

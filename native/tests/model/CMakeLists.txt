@@ -60,6 +60,11 @@ oblinfer_add_test(NAME model_ks_gate SOURCES test_ks_gate.cpp LIBS oblinfer_mode
 # seal.h and rejects invalid configs; cudaMalloc only, no kernels, < 3 GB, no model files
 oblinfer_add_test(NAME model_inkling_seal_state SOURCES test_inkling_seal_state.cpp
                 LIBS oblinfer_model GPU TIMEOUT 300)
+# SealKV runtime gate (P-20261207-05 S3c-3/S3d): synthetic model, seal4 ON - graph==eager,
+# determinism, checkpoint + park/restore round trips bit for bit, snapshot rollback under the
+# kDelta guard; < 2 GB, no model files
+oblinfer_add_test(NAME model_inkling_seal_runtime SOURCES test_inkling_seal_runtime.cpp
+                LIBS oblinfer_model GPU TIMEOUT 900)
 # the cross-process determinism canary: the binary re-executes itself with --child twice, and the parent
 # compares the sha256 of the two fresh processes' greedy id streams on the synthetic model (single device,
 # < 2 GB; no model files, no env pins - it runs in the default ctest set; exit 77 only without a GPU)

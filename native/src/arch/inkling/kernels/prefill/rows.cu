@@ -140,12 +140,14 @@ __global__ void __launch_bounds__(256) attn_prep_kernel(const AttnPrepParams p) 
       for (int q = 0; q < 4; ++q) y[q] = round_bf16(y[q] * r);
     }
     void* dst = kv == 0 ? p.k_out : p.v_out;
+    if (dst) {  // SealKV (S3c-3): null when the linear cache is replaced - the scratch store below carries the rows
     if (p.out_fp8) {  // State.full_store: saturate to +-448, E4M3 round to nearest even
       const uint32_t b = uint32_t(f2e4m3(y[0])) | (uint32_t(f2e4m3(y[1])) << 8) | (uint32_t(f2e4m3(y[2])) << 16) |
                          (uint32_t(f2e4m3(y[3])) << 24);
       *reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(dst) + size_t(t) * CC + c) = b;
     } else {
       store_bf16x4(static_cast<uint16_t*>(dst) + size_t(t) * CC + c, y);
+    }
     }
     if (void* dst2 = kv == 0 ? p.k_bf16 : p.v_bf16)  // SealKV scratch (S3b-b2): the BF16 truth
       store_bf16x4(static_cast<uint16_t*>(dst2) + size_t(t) * CC + c, y);
@@ -565,8 +567,9 @@ __global__ void __launch_bounds__(256) scale_bf16_rows_cols_kernel(uint16_t* __r
 }  // namespace
 
 void attn_prep(const AttnPrepParams& p, cudaStream_t stream) {
-  if (p.T <= 0 || !p.proj || !p.q || !p.rel || !p.k_out || !p.v_out || !p.conv_k || !p.conv_v)
-    throw std::invalid_argument("attn_prep: missing argument");
+  if (p.T <= 0 || !p.proj || !p.q || !p.rel || (!p.k_out && !p.k_bf16) || (!p.v_out && !p.v_bf16) || !p.conv_k ||
+      !p.conv_v)
+    throw std::invalid_argument("attn_prep: missing argument");  // seal (S3c-3): k_bf16 alone is enough
   if (p.head_begin < 0 || p.head_count < 1 || p.head_begin + p.head_count > kKvHeads ||
       p.cache_heads < p.head_count)
     throw std::invalid_argument("attn_prep: KV-head range outside the 8 or wider than its cache shard");

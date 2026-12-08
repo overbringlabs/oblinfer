@@ -104,6 +104,13 @@ struct AttnParams {
   const void* k = nullptr;           // key rows [L, cache_heads, 128]: bf16, or fp8 e4m3 (kv_fp8)
   const void* v = nullptr;
   bool kv_fp8 = false;
+  // SealKV read arm (S3c-3): with seal_k_blk set (full attention, kv_fp8 false), key/value rows
+  // resolve from the true-frame regions instead of k/v: sink [0,kSink), sealed
+  // [kSink, seal_boundary(L)), ring [boundary, L). Value fields (AttnParams passes by value to
+  // the kernel - a host struct pointer would be dereferenced on device).
+  const void *seal_sink_k = nullptr, *seal_sink_v = nullptr, *seal_ring_k = nullptr, *seal_ring_v = nullptr;
+  const uint8_t *seal_k_blk = nullptr, *seal_v_blk = nullptr, *seal_aux = nullptr;
+  const float* seal_cptc = nullptr;
   const int* kpos = nullptr;         // positions of the L keys (padded to tiles with -1), or null: key j at j
   const int4* bounds = nullptr;      // key_tile_bounds of kpos (with kpos)
   int L = 0;

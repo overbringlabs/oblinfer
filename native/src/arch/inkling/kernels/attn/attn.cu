@@ -451,10 +451,10 @@ __global__ void __launch_bounds__(MAXWARPS * 32, 2) attn_decode_kernel(const Par
                     // past-the-end key clamps to the last valid row and stays invalid through kp = -1.
                     const int jj = j < old_end ? j : old_end - 1;
                     const size_t off = (size_t(jj) * p.cache_heads + g_local) * D + c * 8;
-                    if (jj >= seal_bnd) {  // ring: true-frame bf16, slot (j-kSink) mod kRing
+                    if (jj >= seal_bnd) {  // ring: true-frame bf16 at slot (jj-kSink) mod kRing
                         const size_t roff = (size_t(sl::ring_slot(jj)) * p.cache_heads + g_local) * D + c * 8;
-                        b.k[u] = ld_kv(reinterpret_cast<const CT*>(p.seal_ring_k) + roff, kvpol);
-                        b.v[u] = ld_kv(reinterpret_cast<const CT*>(p.seal_ring_v) + roff, kvpol);
+                        b.k[u] = ld_kv(reinterpret_cast<const uint16_t*>(p.seal_ring_k) + roff, kvpol);
+                        b.v[u] = ld_kv(reinterpret_cast<const uint16_t*>(p.seal_ring_v) + roff, kvpol);
                     } else if (jj >= sl::kSink) {  // sealed: half-warp decode (lane c owns dims 8c..8c+7)
                         const int bi = sl::sealed_block(jj), t = (jj - sl::kSink) & (sl::kBlock - 1);
                         const size_t krec = (size_t(bi) * p.cache_heads + g_local) * sl::spec(4, 4).k_bytes;
@@ -472,8 +472,8 @@ __global__ void __launch_bounds__(MAXWARPS * 32, 2) attn_decode_kernel(const Par
                         b.v[u] = make_uint4(unsigned(vb[0]) | (unsigned(vb[1]) << 16), unsigned(vb[2]) | (unsigned(vb[3]) << 16),
                                             unsigned(vb[4]) | (unsigned(vb[5]) << 16), unsigned(vb[6]) | (unsigned(vb[7]) << 16));
                     } else {  // sink: true-frame bf16 at the linear position
-                        b.k[u] = ld_kv(reinterpret_cast<const CT*>(p.seal_sink_k) + off, kvpol);
-                        b.v[u] = ld_kv(reinterpret_cast<const CT*>(p.seal_sink_v) + off, kvpol);
+                        b.k[u] = ld_kv(reinterpret_cast<const uint16_t*>(p.seal_sink_k) + off, kvpol);
+                        b.v[u] = ld_kv(reinterpret_cast<const uint16_t*>(p.seal_sink_v) + off, kvpol);
                     }
                     b.kp[u] = j < old_end ? jj : -1;
                 } else if (j < old_end) {
@@ -1310,6 +1310,7 @@ __global__ void __launch_bounds__(MAXWARPS * 32, 2) attn_decode_kernel(const Par
     // overwritten slots were still being read). Runs in A at KS > 1 too (b == 0): the rows it writes are
     // outside every block's read range [0, p0) this call, and B never reads the cache.
     if (owner) {
+        if (!(FULL && p.seal_k_blk))  // S3c-3: with seal the linear cache is gone; the mirror wrote sink/ring
         for (int idx = tid; idx < 2 * M * 16; idx += NT) {  // new K/V rows
             const int kv = idx / (M * 16), m = (idx / 16) % M, c8 = idx % 16;
             const int row = FULL ? p0 + m : (p0 + m) & (WIN - 1);
@@ -1791,8 +1792,10 @@ void attn_decode(const DecodeArgs& a, cudaStream_t stream) {
     const bool full = a.window == 0;
     const int M = a.M;
     require(M >= 1 && M <= MAXM, "M must be in 1..8");
+    const bool seal_read = full && a.seal && a.seal->k_blk;  // S3c-3: regions replace the linear cache
     require(a.proj && a.q_scale && a.r_scale && a.rel_proj && a.k_conv && a.v_conv && a.conv_k_state &&
-                a.conv_v_state && a.k_cache && a.v_cache && a.pos && a.workspace && a.out,
+                a.conv_v_state && (a.k_cache || seal_read) && (a.v_cache || seal_read) && a.pos && a.workspace &&
+                a.out,
             "null argument");
     require(full || !a.cache_fp8, "float8_e4m3fn caches are supported on full layers (window = 0) only");
     // device positions and loop bounds are int32; 2^30 leaves headroom for the tile strides

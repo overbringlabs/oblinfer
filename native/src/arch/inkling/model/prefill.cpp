@@ -603,12 +603,26 @@ void Prefiller::run(State& st, const std::int32_t* tokens, int T, int pos0, floa
     at.head_count = kv, at.cache_heads = kv;
     if (layer.full) {
       const int fi = FULL_INDEX[v];
+      const bool seal_read = st.kv_seal_b != 0;  // S3c-3: the linear cache is gone; rows resolve
       const std::size_t es = st.kv_fp8 ? 1 : 2, off = std::size_t(pos0) * kv * HEAD_DIM * es;
-      void* kc = st.k_full_at(fi).data;
-      void* vc = st.v_full_at(fi).data;
-      ap.k_out = static_cast<char*>(kc) + off, ap.v_out = static_cast<char*>(vc) + off, ap.out_fp8 = st.kv_fp8;
-      at.k = kc, at.v = vc, at.kv_fp8 = st.kv_fp8, at.kpos = nullptr, at.bounds = nullptr, at.L = pos0 + T;
+      void* kc = seal_read ? nullptr : st.k_full_at(fi).data;
+      void* vc = seal_read ? nullptr : st.v_full_at(fi).data;
+      if (!seal_read) {
+        ap.k_out = static_cast<char*>(kc) + off, ap.v_out = static_cast<char*>(vc) + off;
+      }
+      ap.out_fp8 = st.kv_fp8 && !seal_read;
+      at.k = kc, at.v = vc, at.kv_fp8 = st.kv_fp8 && !seal_read, at.kpos = nullptr, at.bounds = nullptr,
+      at.L = pos0 + T;
       at.window = 0;
+      if (seal_read) {
+        if (!seal_cptc_) seal_cptc_ = sealn::cptc1024_dev();  // device 0's table (lazy, stable)
+        at.seal_sink_k = st.seal_sink_k_at(fi), at.seal_sink_v = st.seal_sink_v_at(fi);
+        at.seal_ring_k = st.seal_ring_k_at(fi), at.seal_ring_v = st.seal_ring_v_at(fi);
+        at.seal_k_blk = static_cast<const uint8_t*>(st.seal_k_at(fi));
+        at.seal_v_blk = static_cast<const uint8_t*>(st.seal_v_at(fi));
+        at.seal_aux = static_cast<const uint8_t*>(st.seal_aux_at(fi));
+        at.seal_cptc = seal_cptc_;
+      }
       if (st.kv_heads_hi != 0) {
         full_attn_split(st, layer, ap, at, T, pos0, v, s);
       } else {
@@ -1241,8 +1255,10 @@ void Prefiller::full_attn_split(State& st, const Layer& layer, pk::AttnPrepParam
   const int fi = ref_coda ? 0 : FULL_INDEX[v];
   float* ck_state = ref_coda ? st.ref_conv_k_at(v) : st.conv_k_at(v);
   float* cv_state = ref_coda ? st.ref_conv_v_at(v) : st.conv_v_at(v);
-  void* k_hi_base = ref_coda ? st.ref_k_full_hi.data : st.k_full_hi_at(fi).data;
-  void* v_hi_base = ref_coda ? st.ref_v_full_hi.data : st.v_full_hi_at(fi).data;
+  void* k_hi_base = ref_coda
+                        ? st.ref_k_full_hi.data
+                        : (st.kv_seal_b ? nullptr : st.k_full_hi_at(fi).data);  // seal: the shard resolves
+  void* v_hi_base = ref_coda ? st.ref_v_full_hi.data : (st.kv_seal_b ? nullptr : st.v_full_hi_at(fi).data);
   const std::size_t es = st.kv_fp8 ? 1 : 2;
   char* in = static_cast<char*>(kv_in_.data());
   char* back = static_cast<char*>(kv_out_.data());
@@ -1288,9 +1304,10 @@ void Prefiller::full_attn_split(State& st, const Layer& layer, pk::AttnPrepParam
     CUDA_CHECK(cudaEventRecord(kv_loaded_, hop_stream_));
 
     const KvLayer& wl = kv_layer_[layer.idx];
+    const bool seal_here = st.kv_seal_b != 0 && !ref_coda;  // S3c-3: shard rows resolve too
     const std::size_t koff = std::size_t(pos0) * CC * es;
-    void* kc1 = static_cast<char*>(k_hi_base) + koff;
-    void* vc1 = static_cast<char*>(v_hi_base) + koff;
+    void* kc1 = seal_here ? nullptr : static_cast<char*>(k_hi_base) + koff;
+    void* vc1 = seal_here ? nullptr : static_cast<char*>(v_hi_base) + koff;
     pk::AttnPrepParams a1 = ap;
     a1.proj = reinterpret_cast<const __nv_bfloat16*>(proj1), a1.ld = R;
     a1.q_scale = wl.q_scale, a1.r_scale = wl.r_scale;
@@ -1319,6 +1336,16 @@ void Prefiller::full_attn_split(State& st, const Layer& layer, pk::AttnPrepParam
     b1.q = q1, b1.rel = rel_1, b1.proj = a1.proj, b1.ld = R, b1.out = out1;
     b1.k = k_hi_base, b1.v = v_hi_base;
     b1.head_begin = here, b1.head_count = there, b1.cache_heads = there;
+    if (seal_on) {  // S3c-3: the shard resolves from its own regions (device 1's table pointer)
+      if (!seal_cptc_hi_) seal_cptc_hi_ = sealn::cptc1024_dev();  // bound here (per-device symbol)
+      b1.kv_fp8 = false;
+      b1.seal_sink_k = st.seal_sink_k_hi_at(fi), b1.seal_sink_v = st.seal_sink_v_hi_at(fi);
+      b1.seal_ring_k = st.seal_ring_k_hi_at(fi), b1.seal_ring_v = st.seal_ring_v_hi_at(fi);
+      b1.seal_k_blk = static_cast<const uint8_t*>(st.seal_k_hi_at(fi));
+      b1.seal_v_blk = static_cast<const uint8_t*>(st.seal_v_hi_at(fi));
+      b1.seal_aux = static_cast<const uint8_t*>(st.seal_aux_hi_at(fi));
+      b1.seal_cptc = seal_cptc_hi_;
+    }
     pk::attention(b1, hop_stream_);
     pk::conv_state_update(conv1, a1.proj + SEG_BEGIN[SEG_K] + here * HEAD_DIM, R, T, int(CC), hop_stream_);
     pk::conv_state_update(conv1 + std::size_t(CONV_K - 1) * CC, a1.proj + SEG_BEGIN[SEG_V] + here * HEAD_DIM, R, T,

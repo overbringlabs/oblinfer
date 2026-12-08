@@ -137,6 +137,8 @@ class Prefiller {
   SecondStorage hop_hi_;  // x, tiles_n, tiles, pair_token, pair_dst, wts, act, down, sum, idx on the second device
   // KV-head split (allocated only with kv_split_): the packet in (proj slices + conv state) and the rows back
   cudaEvent_t kv_ready_ = nullptr;     // recorded here, waited on the second device
+  const float* seal_cptc_ = nullptr;   // SealKV C1024 table, device 0 (lazy; S3c-3)
+  const float* seal_cptc_hi_ = nullptr;  // ... device 1 (bound fetch in full_attn_split)
   cudaEvent_t kv_loaded_ = nullptr;    // recorded there, waited here (the packet may be rewritten)
   cudaEvent_t kv_consumed_ = nullptr;  // recorded here, waited there (the result staging may be rewritten)
   cudaEvent_t kv_back_ = nullptr;      // recorded there, waited here

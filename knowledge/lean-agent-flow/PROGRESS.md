@@ -344,6 +344,27 @@ get here".
 
 ## Last completed
 
+- 2026-12-08: `inkling` **SealKV S3c-3 + S3d: the capacity win lands and the flag ships.** With
+  `--kv-seal 4` the linear k_full/v_full are no longer allocated at all (main and shard) - the
+  true-frame sink/ring + sealed blocks ARE the full cache; the prefill flash kernel reads through
+  the same three-region resolver (its 16-threads-per-row mapping is exactly the half-warp decode
+  mapping); park/restore and prompt checkpoints carry the seal layout (blocks provably need no
+  checkpoint: a block sealed at P has rows <= P-kDelta, and blocks above the restored boundary
+  are read from the ring). Gates on supra sm_120, all PASS: model_inkling_seal_runtime (graph==
+  eager bit-exact, two-chain determinism, snapshot rollback past sealed blocks continues the
+  never-rolled-back chain, checkpoint round trip bit-exact, parked conversation restores
+  bit-exact after another overwrote every region), kernels_attn + model_runtime flag-off
+  byte-identical, kernels_seal/state re-green. Three crash-loop convictions, each now a code
+  comment: bf16 element-vs-byte cast in the resolver; unsynced codebook upload racing the
+  symbol-address fetch; and the Tensor-default trap - an unallocated shard Tensor is NOT empty
+  (numel 1, bytes 2, data null), which made the checkpoint stage from nullptr through a null
+  second_device_ and made full_rows_bytes double-count the visits (park would have over-reserved
+  ~3.5x per conversation). Coordination: jmeans-head agent (3859771) got three cited rulings
+  (no BF16 unembed at runtime under dense_fp8; the head arithmetic is decoder.cpp:519/:616 ->
+  kernels/dense/gemv.cu, scale-last fp32, ties to lower index; sampling needs FULL logits, so
+  their jmeans gate must be m==1 AND greedy) - all recorded in their plan.
+  NEXT: S4 quality battery on real weights, BOTH hosts (supra + turbo): PPL/KL/top-1 envelope vs
+  fp8, ids re-baseline, spec-violation 0, EP 4+4 bit-identity, then S5 capacity rows.
 - 2026-12-08: `qwen4` **head port step 4a lands: the jmeans lm_head width is RUNTIME
   (P-20261208-02).** `LmheadMxfp6::hidden` (%256==0, <=2560, default 2048 - source-compatible API,
   decoder call sites unchanged); the chunk-64 interleaved layout turned out chunk-local, so 2048
