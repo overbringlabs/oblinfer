@@ -19,8 +19,9 @@ __constant__ const int c_jm_common_ids[kJmSeedCount] = {11,  13,  198, 220, 262,
 
 namespace {
 
-constexpr int kH = 2048;  // the chunk-64 layout bakes the width; see the header's portability note
-static_assert(kH == 2048, "the MXFP6 interleaved layout is defined for HIDDEN = 2048");
+constexpr int kJmMaxHidden = 2560;  // smem/scratch bound; the real width is runtime (hidden % 256 == 0)
+constexpr int kH = 2048;            // the DEFAULT width (qwen4/qwen35moe); layout arithmetic uses `hidden`
+static_assert(kJmMaxHidden % 256 == 0 && kH % 256 == 0, "widths must be whole 8-warp block-32 groups");
 
 // --- helpers (qwen4_fast kernels_gemm.cuh / kernels_w15.cuh, verbatim) -------------------------
 
@@ -93,20 +94,23 @@ __device__ __forceinline__ void mma_m16n8k32_mxfp6_e2m3_e4m3(float& d0, float& d
 // Grid: (rows), Block: (128 = 4 warps x 16 block-32s). Ported from k_quantize_lmhead_bf16_to_mxfp6_bounds.
 __global__ __launch_bounds__(128) void k_mxfp6_quant_bounds(
     const __nv_bfloat16* __restrict__ W, uint8_t* __restrict__ W_lo4, uint8_t* __restrict__ W_hi2,
-    uint8_t* __restrict__ W_sc, float* __restrict__ out_w_norm, float* __restrict__ out_fp6_eps, int rows) {
+    uint8_t* __restrict__ W_sc, float* __restrict__ out_w_norm, float* __restrict__ out_fp6_eps, int rows,
+    int hidden) {
   const int r = blockIdx.x;
   if (r >= rows) return;
   const int tid = threadIdx.x;
   const int wid = tid >> 5;
   const int lane = tid & 31;
+  const int nblk32 = hidden / 32;   // block-32 groups per row (64 at 2048)
+  const int per_warp = nblk32 / 4;  // 16 at 2048
 
-  __shared__ uint8_t s_q[kH];  // 2 KB linear e2m3 [5:0]
+  __shared__ uint8_t s_q[kJmMaxHidden];  // linear e2m3 [5:0]
   float w2 = 0.0f, e2 = 0.0f;
 
-  for (int it = 0; it < 16; ++it) {
-    const int blk = wid * 16 + it;  // 0..63
+  for (int it = 0; it < per_warp; ++it) {
+    const int blk = wid * per_warp + it;
     const int k = blk * 32 + lane;
-    const float v = __bfloat162float(W[static_cast<size_t>(r) * kH + k]);
+    const float v = __bfloat162float(W[static_cast<size_t>(r) * hidden + k]);
     w2 = fmaf(v, v, w2);
 
     float amax = fabsf(v);
@@ -118,7 +122,7 @@ __global__ __launch_bounds__(128) void k_mxfp6_quant_bounds(
     const float inv_sc = ue8m0_to_f32(static_cast<uint8_t>(254 - e_i));
     const uint8_t q6 = f32_to_e2m3(v * inv_sc);
     s_q[k] = q6;
-    if (lane == 0) W_sc[static_cast<size_t>(r) * 64 + blk] = static_cast<uint8_t>(e_i);
+    if (lane == 0) W_sc[static_cast<size_t>(r) * nblk32 + blk] = static_cast<uint8_t>(e_i);
 
     const float df = v - e2m3_to_f32(q6) * sc;
     e2 = fmaf(df, df, e2);
@@ -137,11 +141,14 @@ __global__ __launch_bounds__(128) void k_mxfp6_quant_bounds(
     out_fp6_eps[r] = sqrtf(se[0] + se[1] + se[2] + se[3]);
   }
 
-  // Repack (qwen4_fast kernels_w16.cuh v2 layout): 16 chunks of 128 elems, threads 0..63; each thread
-  // packs four 8-element windows (chunk offsets +0/+32/+64/+96) into uint4 lo-nibbles + uint2 hi-pairs.
-  // This is the layout the shipped v2 scan reads (uint4 LDG.128 / uint2 LDG.64 / uint32 LDG.32).
-  if (tid < 64) {
-    const int c128 = tid >> 2;  // 0..15
+  // Repack (qwen4_fast kernels_w16.cuh v2 layout): hidden/128 chunks of 128 elems, 4 threads per
+  // chunk (0..63 at 2048); each thread packs four 8-element windows (chunk offsets +0/+32/+64/+96)
+  // into uint4 lo-nibbles + uint2 hi-pairs. This is the layout the shipped v2 scan reads (uint4
+  // LDG.128 / uint2 LDG.64 / uint32 LDG.32). The layout is CHUNK-LOCAL, so it generalizes to any
+  // hidden % 128 == 0 (2304 = 18 chunks, 72 threads).
+  const int nchunk = hidden / 128;
+  if (tid < 4 * nchunk) {
+    const int c128 = tid >> 2;  // 0..nchunk-1
     const int t4 = tid & 3;     // 0..3
     auto pack8 = [&](const uint8_t* p, uint32_t& lo_out, uint32_t& hi_out, int hi_shift) {
       uint32_t lo = 0, hi = 0;
@@ -160,8 +167,9 @@ __global__ __launch_bounds__(128) void k_mxfp6_quant_bounds(
     pack8(base + 32, lo1, hi01, 16);
     pack8(base + 64, lo2, hi23, 0);
     pack8(base + 96, lo3, hi23, 16);
-    reinterpret_cast<uint4*>(W_lo4 + static_cast<size_t>(r) * 1024)[tid] = make_uint4(lo0, lo1, lo2, lo3);
-    reinterpret_cast<uint2*>(W_hi2 + static_cast<size_t>(r) * 512)[tid] = make_uint2(hi01, hi23);
+    reinterpret_cast<uint4*>(W_lo4 + static_cast<size_t>(r) * (hidden / 2))[tid] =
+        make_uint4(lo0, lo1, lo2, lo3);
+    reinterpret_cast<uint2*>(W_hi2 + static_cast<size_t>(r) * (hidden / 4))[tid] = make_uint2(hi01, hi23);
   }
 }
 
@@ -172,20 +180,22 @@ __global__ __launch_bounds__(256) void k_jm_quant_preseed(
     const float* __restrict__ X, const __nv_bfloat16* __restrict__ W, const int* __restrict__ seed_ids,
     uint8_t* __restrict__ X_fp8, uint8_t* __restrict__ X_sc, float* __restrict__ x_hat_norm,
     float* __restrict__ x_err_norm, int* __restrict__ tau_ord, float* __restrict__ seed_tau,
-    int64_t* __restrict__ seed_id, int* __restrict__ surv_cnt, int rows, int B, uint32_t zero) {
+    int64_t* __restrict__ seed_id, int* __restrict__ surv_cnt, int rows, int B, int hidden,
+    uint32_t zero) {
   pdl::trigger();
   pdl::wait_fenced(zero);  // X is the step's final hidden vector: predecessor-written
   const int b = blockIdx.x;
   const int tid = threadIdx.x;
   const int wid = tid >> 5;
   const int lane = tid & 31;
+  const int nblk32 = hidden / 32;
+  const int per_warp = nblk32 / 8;  // 64/8 = 8 at 2048
 
   float h2 = 0.0f, e2 = 0.0f;
-#pragma unroll
-  for (int it = 0; it < 8; ++it) {
-    const int blk = wid * 8 + it;
+  for (int it = 0; it < per_warp; ++it) {
+    const int blk = wid * per_warp + it;
     const int k = blk * 32 + lane;
-    const float v = pdl::coherent_load(X + static_cast<size_t>(b) * kH + k);
+    const float v = pdl::coherent_load(X + static_cast<size_t>(b) * hidden + k);
     float amax = fabsf(v);
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
@@ -195,8 +205,8 @@ __global__ __launch_bounds__(256) void k_jm_quant_preseed(
     const float inv_sc = ue8m0_to_f32(static_cast<uint8_t>(254 - e_i));
     const uint8_t q8 =
         static_cast<uint8_t>(__nv_cvt_float_to_fp8(v * inv_sc, __NV_SATFINITE, __NV_E4M3));
-    X_fp8[static_cast<size_t>(b) * kH + k] = q8;
-    if (lane == 0) X_sc[static_cast<size_t>(b) * 64 + blk] = static_cast<uint8_t>(e_i);
+    X_fp8[static_cast<size_t>(b) * hidden + k] = q8;
+    if (lane == 0) X_sc[static_cast<size_t>(b) * nblk32 + blk] = static_cast<uint8_t>(e_i);
     const float xh = fp8_e4m3_to_f32(q8) * sc;
     const float df = v - xh;
     h2 = fmaf(xh, xh, h2);
@@ -212,7 +222,7 @@ __global__ __launch_bounds__(256) void k_jm_quant_preseed(
   if (tid == 0) surv_cnt[b] = 0;
 
   // 16 seed candidates, two per warp, exact dots in the gemv_bf16 order; ties -> smaller id.
-  const float* x_row = X + static_cast<size_t>(b) * kH;
+  const float* x_row = X + static_cast<size_t>(b) * hidden;
   float bv = -1e30f;
   int bi = 0;
 #pragma unroll
@@ -226,9 +236,9 @@ __global__ __launch_bounds__(256) void k_jm_quant_preseed(
       cand = c_jm_common_ids[c];
     }
     if (cand < 0 || cand >= rows) cand = 0;  // rows < id: the seed is inert, tau stays valid
-    const __nv_bfloat16* wrow = W + static_cast<size_t>(cand) * kH;
+    const __nv_bfloat16* wrow = W + static_cast<size_t>(cand) * hidden;
     float acc = 0.0f;
-    for (int cv = lane; cv < kH; cv += 32)
+    for (int cv = lane; cv < hidden; cv += 32)
       acc += __bfloat162float(wrow[cv]) * pdl::coherent_load(x_row + cv);
     const float s = warp_reduce_sum(acc);
     if (lane == 0 && (s > bv || (s == bv && cand < bi))) {
@@ -270,17 +280,24 @@ __global__ __launch_bounds__(128) void k_tc_lmhead_jmeans_mxfp6(
     const float* __restrict__ w_norm, const float* __restrict__ fp6_eps, const float* __restrict__ x_hat_norm,
     const float* __restrict__ x_err_norm, int* __restrict__ tau_ord, const int64_t* __restrict__ seed_ids,
     int* __restrict__ surv_ids, float* __restrict__ surv_ub, int* __restrict__ surv_cnt, int rows, int B,
-    uint32_t zero) {
-  __shared__ __align__(16) uint8_t s_x[8][kH];
-  __shared__ __align__(16) uint8_t s_xsc[8][kH / 32];
+    int hidden, uint32_t zero) {
+  __shared__ __align__(16) uint8_t s_x[8][kJmMaxHidden];
+  __shared__ __align__(16) uint8_t s_xsc[8][kJmMaxHidden / 32];
 
   pdl::trigger();
   pdl::wait_fenced(zero);  // X_fp8/X_sc/norms/tau/seed come from the preseed kernel
   const int tid = threadIdx.x;
-  for (int i = tid; i < (B * kH) >> 4; i += 128)
-    reinterpret_cast<uint4*>(&s_x[0][0])[i] =
+  const int n16 = hidden >> 4;    // uint4 words per token row
+  const int n32 = hidden >> 5;    // scale bytes per token row
+  for (int i = tid; i < B * n16; i += 128) {
+    const int t = i / n16, j = i - t * n16;  // at 2048 this maps i*16 -> the same address as the packed copy
+    reinterpret_cast<uint4*>(&s_x[0][0])[static_cast<size_t>(t) * kJmMaxHidden / 16 + j] =
         pdl::coherent_load(reinterpret_cast<const uint4*>(X_fp8) + i);
-  for (int i = tid; i < B * (kH >> 5); i += 128) s_xsc[0][i] = pdl::coherent_load(X_sc + i);
+  }
+  for (int i = tid; i < B * n32; i += 128) {
+    const int t = i / n32, j = i - t * n32;
+    s_xsc[t][j] = pdl::coherent_load(X_sc + i);
+  }
   __syncthreads();
 
   const int warp_id = tid >> 5;
@@ -317,16 +334,16 @@ __global__ __launch_bounds__(128) void k_tc_lmhead_jmeans_mxfp6(
     const int r_hi_c = min(r_hi, rows - 1);
 
     // v2 layout: uint4 lo words (4 x 8-elem windows per 128-chunk), uint2 hi words, uint32 scale words.
-    const uint4* lo4_l = reinterpret_cast<const uint4*>(W_lo4 + static_cast<size_t>(r_lo_c) * 1024);
-    const uint4* lo4_h = reinterpret_cast<const uint4*>(W_lo4 + static_cast<size_t>(r_hi_c) * 1024);
-    const uint2* hi2_l = reinterpret_cast<const uint2*>(W_hi2 + static_cast<size_t>(r_lo_c) * 512);
-    const uint2* hi2_h = reinterpret_cast<const uint2*>(W_hi2 + static_cast<size_t>(r_hi_c) * 512);
-    const uint32_t* sl = reinterpret_cast<const uint32_t*>(W_sc + static_cast<size_t>(r_lo_c) * 64);
-    const uint32_t* sh = reinterpret_cast<const uint32_t*>(W_sc + static_cast<size_t>(r_hi_c) * 64);
+    const uint4* lo4_l = reinterpret_cast<const uint4*>(W_lo4 + static_cast<size_t>(r_lo_c) * (hidden / 2));
+    const uint4* lo4_h = reinterpret_cast<const uint4*>(W_lo4 + static_cast<size_t>(r_hi_c) * (hidden / 2));
+    const uint2* hi2_l = reinterpret_cast<const uint2*>(W_hi2 + static_cast<size_t>(r_lo_c) * (hidden / 4));
+    const uint2* hi2_h = reinterpret_cast<const uint2*>(W_hi2 + static_cast<size_t>(r_hi_c) * (hidden / 4));
+    const uint32_t* sl = reinterpret_cast<const uint32_t*>(W_sc + static_cast<size_t>(r_lo_c) * n32);
+    const uint32_t* sh = reinterpret_cast<const uint32_t*>(W_sc + static_cast<size_t>(r_hi_c) * n32);
 
     float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
 #pragma unroll 4
-    for (int c128 = 0; c128 < kH / 128; ++c128) {
+    for (int c128 = 0; c128 < hidden / 128; ++c128) {
       const int idx = c128 * 4 + t4;
       const uint4 l0 = lo4_l[idx], l1 = lo4_h[idx];
       const uint2 h0 = hi2_l[idx], h1 = hi2_h[idx];
@@ -455,7 +472,7 @@ __global__ __launch_bounds__(128) void k_jm_exact_verify(
     const float* __restrict__ X, const __nv_bfloat16* __restrict__ W, const int* __restrict__ surv_ids,
     const float* __restrict__ surv_ub, const int* __restrict__ surv_cnt, const float* __restrict__ tau_arr,
     const int* __restrict__ tau_ord, const int64_t* __restrict__ seed_ids, float* __restrict__ part_val,
-    int* __restrict__ part_id, int rows, uint32_t zero) {
+    int* __restrict__ part_id, int rows, int hidden, uint32_t zero) {
   pdl::trigger();
   pdl::wait_fenced(zero);  // survivors/tau/seed come from the scan and preseed kernels
   const int b = blockIdx.x;
@@ -475,7 +492,7 @@ __global__ __launch_bounds__(128) void k_jm_exact_verify(
       (blk == 0 && warp_id == 0) ? static_cast<int>(pdl::coherent_load(seed_ids + b)) : 0;
 
   if (limit > 0) {
-    const float* x_row = X + static_cast<size_t>(b) * kH;
+    const float* x_row = X + static_cast<size_t>(b) * hidden;
     const int* s_ids = surv_ids + static_cast<size_t>(b) * kJmMaxSurv;
     const float* s_ub = surv_ub + static_cast<size_t>(b) * kJmMaxSurv;
     const int total_w = gridDim.y * 4;
@@ -484,9 +501,9 @@ __global__ __launch_bounds__(128) void k_jm_exact_verify(
     for (int idx = gw; idx < limit; idx += total_w) {
       if (!ovf && pdl::coherent_load(s_ub + idx) < f_tau) continue;  // provably cannot win: skip, 1 cycle
       const int row = ovf ? idx : pdl::coherent_load(s_ids + idx);
-      const __nv_bfloat16* wrow = W + static_cast<size_t>(row) * kH;
+      const __nv_bfloat16* wrow = W + static_cast<size_t>(row) * hidden;
       float acc = 0.0f;
-      for (int cv = lane; cv < kH; cv += 32)
+      for (int cv = lane; cv < hidden; cv += 32)
         acc += __bfloat162float(wrow[cv]) * pdl::coherent_load(x_row + cv);
       const float s = warp_reduce_sum(acc);
       if (lane == 0 && (s > best_v || (s == best_v && row < best_i))) {
@@ -570,13 +587,14 @@ __global__ __launch_bounds__(256) void k_jm_merge(const float* __restrict__ part
 __global__ __launch_bounds__(128) void k_jm_debug_scores(
     const uint8_t* __restrict__ X_fp8, const uint8_t* __restrict__ X_sc,
     const uint8_t* __restrict__ W_lo4, const uint8_t* __restrict__ W_hi2, const uint8_t* __restrict__ W_sc,
-    float* __restrict__ y, int rows) {
-  __shared__ __align__(16) uint8_t s_x[kH];
-  __shared__ __align__(16) uint8_t s_xsc[kH / 32];
+    float* __restrict__ y, int rows, int hidden) {
+  __shared__ __align__(16) uint8_t s_x[kJmMaxHidden];
+  __shared__ __align__(16) uint8_t s_xsc[kJmMaxHidden / 32];
   const int tid = threadIdx.x;
-  for (int i = tid; i < kH >> 4; i += 128)
+  const int n32 = hidden >> 5;
+  for (int i = tid; i < hidden >> 4; i += 128)
     reinterpret_cast<uint4*>(&s_x[0])[i] = reinterpret_cast<const uint4*>(X_fp8)[i];
-  for (int i = tid; i < kH >> 5; i += 128) s_xsc[i] = X_sc[i];
+  for (int i = tid; i < n32; i += 128) s_xsc[i] = X_sc[i];
   __syncthreads();
 
   const int warp_id = tid >> 5, lane = tid & 31, grp = lane >> 2, t4 = lane & 3;
@@ -586,15 +604,15 @@ __global__ __launch_bounds__(128) void k_jm_debug_scores(
   for (int row0 = global_warp * 16; row0 < rows; row0 += total_warps * 16) {
     const int r_lo = row0 + grp, r_hi = row0 + grp + 8;
     const int r_lo_c = min(r_lo, rows - 1), r_hi_c = min(r_hi, rows - 1);
-    const uint4* lo4_l = reinterpret_cast<const uint4*>(W_lo4 + static_cast<size_t>(r_lo_c) * 1024);
-    const uint4* lo4_h = reinterpret_cast<const uint4*>(W_lo4 + static_cast<size_t>(r_hi_c) * 1024);
-    const uint2* hi2_l = reinterpret_cast<const uint2*>(W_hi2 + static_cast<size_t>(r_lo_c) * 512);
-    const uint2* hi2_h = reinterpret_cast<const uint2*>(W_hi2 + static_cast<size_t>(r_hi_c) * 512);
-    const uint32_t* sl = reinterpret_cast<const uint32_t*>(W_sc + static_cast<size_t>(r_lo_c) * 64);
-    const uint32_t* sh = reinterpret_cast<const uint32_t*>(W_sc + static_cast<size_t>(r_hi_c) * 64);
+    const uint4* lo4_l = reinterpret_cast<const uint4*>(W_lo4 + static_cast<size_t>(r_lo_c) * (hidden / 2));
+    const uint4* lo4_h = reinterpret_cast<const uint4*>(W_lo4 + static_cast<size_t>(r_hi_c) * (hidden / 2));
+    const uint2* hi2_l = reinterpret_cast<const uint2*>(W_hi2 + static_cast<size_t>(r_lo_c) * (hidden / 4));
+    const uint2* hi2_h = reinterpret_cast<const uint2*>(W_hi2 + static_cast<size_t>(r_hi_c) * (hidden / 4));
+    const uint32_t* sl = reinterpret_cast<const uint32_t*>(W_sc + static_cast<size_t>(r_lo_c) * n32);
+    const uint32_t* sh = reinterpret_cast<const uint32_t*>(W_sc + static_cast<size_t>(r_hi_c) * n32);
     float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
 #pragma unroll 4
-    for (int c128 = 0; c128 < kH / 128; ++c128) {
+    for (int c128 = 0; c128 < hidden / 128; ++c128) {
       const int idx = c128 * 4 + t4;
       const uint4 l0 = lo4_l[idx], l1 = lo4_h[idx];
       const uint2 h0 = hi2_l[idx], h1 = hi2_h[idx];
@@ -640,18 +658,20 @@ cudaError_t lmhead_get_seed_ids(int out[kJmSeedCount]) {
 cudaError_t lmhead_debug_scores(const LmheadMxfp6& t, const LmheadJmScratch& s, float* y, int grid,
                                 cudaStream_t stream) {
   if (t.rows <= 0 || grid < 1 || !y) return cudaErrorInvalidValue;
-  k_jm_debug_scores<<<grid, 128, 0, stream>>>(s.x_fp8, s.x_sc, t.lo4, t.hi2, t.sc, y, t.rows);
+  k_jm_debug_scores<<<grid, 128, 0, stream>>>(s.x_fp8, s.x_sc, t.lo4, t.hi2, t.sc, y, t.rows, t.hidden);
   return cudaGetLastError();
 }
 
-cudaError_t lmhead_mxfp6_alloc(LmheadMxfp6& t, int rows) {
+cudaError_t lmhead_mxfp6_alloc(LmheadMxfp6& t, int rows, int hidden) {
   if (rows <= 0 || (rows % 16) != 0) return cudaErrorInvalidValue;
-  if (cudaMalloc(&t.lo4, static_cast<size_t>(rows) * 1024) != cudaSuccess) return cudaErrorMemoryAllocation;
-  if (cudaMalloc(&t.hi2, static_cast<size_t>(rows) * 512) != cudaSuccess) return cudaErrorMemoryAllocation;
-  if (cudaMalloc(&t.sc, static_cast<size_t>(rows) * 64) != cudaSuccess) return cudaErrorMemoryAllocation;
+  if (hidden % 256 != 0 || hidden < 256 || hidden > kJmMaxHidden) return cudaErrorInvalidValue;
+  if (cudaMalloc(&t.lo4, static_cast<size_t>(rows) * (hidden / 2)) != cudaSuccess) return cudaErrorMemoryAllocation;
+  if (cudaMalloc(&t.hi2, static_cast<size_t>(rows) * (hidden / 4)) != cudaSuccess) return cudaErrorMemoryAllocation;
+  if (cudaMalloc(&t.sc, static_cast<size_t>(rows) * (hidden / 32)) != cudaSuccess) return cudaErrorMemoryAllocation;
   if (cudaMalloc(&t.w_norm, static_cast<size_t>(rows) * 4) != cudaSuccess) return cudaErrorMemoryAllocation;
   if (cudaMalloc(&t.fp6_eps, static_cast<size_t>(rows) * 4) != cudaSuccess) return cudaErrorMemoryAllocation;
   t.rows = rows;
+  t.hidden = hidden;
   return cudaSuccess;
 }
 
@@ -666,7 +686,8 @@ void lmhead_mxfp6_free(LmheadMxfp6& t) {
 
 cudaError_t lmhead_mxfp6_build(LmheadMxfp6& t, const __nv_bfloat16* w, cudaStream_t stream) {
   if (!w || t.rows <= 0) return cudaErrorInvalidValue;
-  k_mxfp6_quant_bounds<<<t.rows, 128, 0, stream>>>(w, t.lo4, t.hi2, t.sc, t.w_norm, t.fp6_eps, t.rows);
+  k_mxfp6_quant_bounds<<<t.rows, 128, 0, stream>>>(w, t.lo4, t.hi2, t.sc, t.w_norm, t.fp6_eps, t.rows,
+                                                   t.hidden);
   return cudaGetLastError();
 }
 
@@ -677,7 +698,8 @@ cudaError_t lmhead_jm_scratch_alloc(LmheadJmScratch& s) {
     off += (bytes + 255) & ~size_t(255);
     return at;
   };
-  const size_t a_x8 = take(8 * kH), a_xsc = take(8 * 64), a_norms = take(8 * 8 * 4), a_surv =
+  const size_t a_x8 = take(8 * kJmMaxHidden), a_xsc = take(8 * (kJmMaxHidden / 32)), a_norms =
+      take(8 * 8 * 4), a_surv =
       take(static_cast<size_t>(8) * kJmMaxSurv * 4), a_ub = take(static_cast<size_t>(8) * kJmMaxSurv * 4),
       a_part = take(8 * kJmPartBlocks * 4 * 2);
   void* base = nullptr;
@@ -713,15 +735,15 @@ cudaError_t lmhead_exact_argmax(const LmheadMxfp6& t, const __nv_bfloat16* w, co
   const bool pdl = pdl::enabled(pdl_env);
   cudaError_t e = pdl::launch(k_jm_quant_preseed, dim3(B), dim3(256), pdl, stream, x, w, seed_ids,
                               s.x_fp8, s.x_sc, s.x_hat_norm, s.x_err_norm, s.tau_ord, s.seed_tau,
-                              s.seed_id, s.surv_cnt, t.rows, B, 0u);
+                              s.seed_id, s.surv_cnt, t.rows, B, t.hidden, 0u);
   if (e != cudaSuccess) return e;
   e = pdl::launch(k_tc_lmhead_jmeans_mxfp6, dim3(grid), dim3(128), pdl, stream, s.x_fp8, s.x_sc,
                   t.lo4, t.hi2, t.sc, t.w_norm, t.fp6_eps, s.x_hat_norm, s.x_err_norm, s.tau_ord,
-                  s.seed_id, s.surv_ids, s.surv_ub, s.surv_cnt, t.rows, B, 0u);
+                  s.seed_id, s.surv_ids, s.surv_ub, s.surv_cnt, t.rows, B, t.hidden, 0u);
   if (e != cudaSuccess) return e;
   e = pdl::launch(k_jm_exact_verify, dim3(B, kJmPartBlocks), dim3(128), pdl, stream, x, w, s.surv_ids,
                   s.surv_ub, s.surv_cnt, s.seed_tau, s.tau_ord, s.seed_id, s.part_val, s.part_id,
-                  t.rows, 0u);
+                  t.rows, t.hidden, 0u);
   if (e != cudaSuccess) return e;
   return pdl::launch(k_jm_merge, dim3(B), dim3(256), pdl, stream, s.part_val, s.part_id, out_ids, B,
                     kJmPartBlocks, 0u);

@@ -344,6 +344,17 @@ get here".
 
 ## Last completed
 
+- 2026-12-08: `qwen4` **head port step 4a lands: the jmeans lm_head width is RUNTIME
+  (P-20261208-02).** `LmheadMxfp6::hidden` (%256==0, <=2560, default 2048 - source-compatible API,
+  decoder call sites unchanged); the chunk-64 interleaved layout turned out chunk-local, so 2048
+  reduces to exactly the PR-5f constants and 2304 (inkling: 18 chunks, 72 block-32s) needed only
+  stride/bound generalization in the kernels + host mirrors. Gates on supra: kernels_qwen4_lmhead
+  ALL PASS OFF+ON - 2048 arms byte-identical (build mirror, fragment pairing 1e-5, exact ids
+  B=1/2/8 x2 vs host-ref AND dense path, tie rule) + NEW width2304 arm (build mirror byte-exact,
+  bound audit 0.039, preseed byte-identical, exact ids B=1/8 x2). Compile race with qwen4-mtp's
+  STEPBATCH re-run resolved same-hour (they built mid-edit-sequence; lancer in-tree build green
+  after). Inkling step 4b still blocked on sealkv S3d + their two rulings; qwen35moe step 2 blocked
+  on 856836's FIT release.
 - 2026-12-08: **LUDICROUS idea x architecture matrix (R-20261208-02) — the "what exists / what is
   landed / what nobody has looked at" map, read-only.** 81 levers: 67 over 10 groups in-tree (decode
   structure, weight bytes, attention, prefill, speculation, topology, capacity, safety machinery,

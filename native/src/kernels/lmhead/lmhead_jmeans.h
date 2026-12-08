@@ -43,9 +43,11 @@
 //      exact full-vocabulary scan - slow, but correct.
 //
 // Portability across packs:
-//   - HIDDEN must stay 2048: the chunk-64 interleaved layout bakes the width (static_assert in the
-//     .cu). qwen35moe (HIDDEN 2048) is byte-portable; inkling (HIDDEN 2304) needs the layout
-//     parameterized first - P-20261208-02 step 4, a kernel change, not plumbing.
+//   - Width is RUNTIME (LmheadMxfp6::hidden): the chunk-64 interleaved layout is chunk-local
+//     (hidden/128 independent 128-element chunks), so any hidden % 256 == 0 <= 2560 works and 2048
+//     reduces to exactly the PR-5f constants (2048 = 16 chunks, 64 block-32s; 2304 = 18, 72).
+//     qwen4/qwen35moe: 2048. inkling: 2304 - the arithmetic generalizes; the pack's own reference
+//     head order is the remaining inkling question (P-20261208-02 step 4).
 //   - Rows (vocabulary) are a runtime parameter, so the ctest can gate on a reduced table and any
 //     V works today (V % 16 == 0 for the mma tile).
 //   - The 16 seed ids are the most common short-ASCII tokens of the Qwen BPE family (shared by
@@ -78,20 +80,25 @@ inline constexpr int kJmCommonIds[kJmSeedCount] = {11,  13,  198, 220, 262, 279,
 // the host table via this accessor so the two cannot drift.
 cudaError_t lmhead_get_seed_ids(int out[kJmSeedCount]);
 
-// Device side table over the BF16 lm_head weights [rows, 2048]. Built once after upload.
+// Device side table over the BF16 lm_head weights [rows, hidden]. Built once after upload.
+// hidden must satisfy hidden % 256 == 0 and hidden <= 2560 (kJmMaxHidden); 2048 (qwen4,
+// qwen35moe) and 2304 (inkling) are the shapes in play. The chunk-64 interleaved layout is
+// CHUNK-LOCAL (hidden/128 independent 128-element chunks), so the width is runtime arithmetic,
+// not a template: 2048 reduces to exactly the PR-5f constants.
 struct LmheadMxfp6 {
-  uint8_t* lo4 = nullptr;   // [rows, 1024] low nibbles, MMA-interleaved
-  uint8_t* hi2 = nullptr;   // [rows, 512] high 2-bit pairs, same interleave
-  uint8_t* sc = nullptr;    // [rows, 64] UE8M0 scale per block-32
+  uint8_t* lo4 = nullptr;   // [rows, hidden/2] low nibbles, MMA-interleaved
+  uint8_t* hi2 = nullptr;   // [rows, hidden/4] high 2-bit pairs, same interleave
+  uint8_t* sc = nullptr;    // [rows, hidden/32] UE8M0 scale per block-32
   float* w_norm = nullptr;  // [rows] ||w_v||_2
   float* fp6_eps = nullptr; // [rows] ||w_v - w6_v||_2
   int rows = 0;
+  int hidden = 2048;
 };
 
-// Per-step scratch, B <= 8 sized once.
+// Per-step scratch, B <= 8 sized once (rows stride kJmMaxHidden; the real width is in the table).
 struct LmheadJmScratch {
-  uint8_t* x_fp8 = nullptr;   // [8, 2048]
-  uint8_t* x_sc = nullptr;    // [8, 64]
+  uint8_t* x_fp8 = nullptr;   // [8, kJmMaxHidden]
+  uint8_t* x_sc = nullptr;    // [8, kJmMaxHidden/32]
   float* x_hat_norm = nullptr;  // [8]
   float* x_err_norm = nullptr;  // [8]
   int* tau_ord = nullptr;     // [8] ordered-int online lower bound
@@ -104,8 +111,8 @@ struct LmheadJmScratch {
   int* part_id = nullptr;     // [8, 64]
 };
 
-// Allocate/release the side table (device). rows % 16 must be 0.
-cudaError_t lmhead_mxfp6_alloc(LmheadMxfp6& t, int rows);
+// Allocate/release the side table (device). rows % 16 must be 0; hidden % 256 == 0, <= 2560.
+cudaError_t lmhead_mxfp6_alloc(LmheadMxfp6& t, int rows, int hidden = 2048);
 cudaError_t lmhead_mxfp6_build(LmheadMxfp6& t, const __nv_bfloat16* w, cudaStream_t stream);
 void lmhead_mxfp6_free(LmheadMxfp6& t);
 cudaError_t lmhead_jm_scratch_alloc(LmheadJmScratch& s);
@@ -121,23 +128,25 @@ cudaError_t lmhead_exact_argmax(const LmheadMxfp6& t, const __nv_bfloat16* w, co
                                 const int* seed_ids = nullptr, const char* pdl_env = "QWEN4_PDL");
 
 // Host mirrors (lmhead_ref.cpp) - the ctest compares these against the device pipeline:
-// reference-order logits + argmax over [0, rows), and the byte-exact build mirror.
-void lmhead_reference_argmax_cpu(const __nv_bfloat16* w, const float* x, int B, int rows, int* out_ids);
-void lmhead_mxfp6_build_cpu(LmheadMxfp6& t, const __nv_bfloat16* w, int rows);  // mallocs t members
+// reference-order logits + argmax over [0, rows), and the byte-exact build mirror. hidden defaults
+// to 2048; audit/ideal-dot read t.hidden.
+void lmhead_reference_argmax_cpu(const __nv_bfloat16* w, const float* x, int B, int rows, int* out_ids,
+                                 int hidden = 2048);
+void lmhead_mxfp6_build_cpu(LmheadMxfp6& t, const __nv_bfloat16* w, int rows, int hidden = 2048);  // mallocs t members
 void lmhead_mxfp6_free_host(LmheadMxfp6& t);
 // Audit helper: worst |approx - exact| over all rows vs the kernel's dm for one token (fp32 dequant
 // of the side table, exact-order dot). Returns worst ratio (must be <= 1.0 for the bounds to hold).
 double lmhead_bound_audit_cpu(const LmheadMxfp6& t, const __nv_bfloat16* w, const float* x, int rows);
 
 // Bisection surface for the ctest (PR-5f fragment debugging, 2026-12-08):
-// Host mirror of the preseed activation quantizer: x_fp8 [2048] codes, x_sc [64] bytes, norms.
+// Host mirror of the preseed activation quantizer: x_fp8 [hidden] codes, x_sc [hidden/32] bytes, norms.
 void lmhead_quant_act_cpu(const float* x, uint8_t* x_fp8, uint8_t* x_sc, float* x_hat_norm,
-                          float* x_err_norm);
+                          float* x_err_norm, int hidden = 2048);
 // Ideal dequant dot for ONE row from the HOST-mirror side table: sum_k deq(W6[r,k])*deq(x̂[k]) in fp64.
 double lmhead_ideal_dot_cpu(const LmheadMxfp6& t, int row, const uint8_t* x_fp8, const uint8_t* x_sc);
 // Ordered-int inverse (host) and the reference single-row fp32 chain (host) for dump diagnostics.
 float ordered_int_to_float_cpu(int i);
-double gemv_row_reference_cpu(const __nv_bfloat16* wrow, const float* x);
+double gemv_row_reference_cpu(const __nv_bfloat16* wrow, const float* x, int hidden = 2048);
 // Device debug: full approximate-score vector y[r] = the scan's mma result for the token already in
 // the scratch (run lmhead_exact_argmax once first to populate x̂). No bounds, no pruning - this is
 // the raw pairing the prune consumes, for fragment-bisection against lmhead_ideal_dot_cpu. B=1.

@@ -13,7 +13,8 @@
 namespace oblinfer::kernels::lmhead {
 namespace {
 
-constexpr int kH = 2048;
+constexpr int kH = 2048;   // the DEFAULT width; exported mirrors shadow it with the runtime hidden
+constexpr int kMaxH = 2560;  // host-array bound (kJmMaxHidden in the device file)
 
 float bf2f(__nv_bfloat16 v) {
   return __bfloat162float(v);
@@ -23,11 +24,11 @@ float bf2f(__nv_bfloat16 v) {
 // tree v[l] += v[l+16]; v[l] += v[l+8]; ... - character-for-character the kernel's order. The
 // device contracts acc += a*b to FFMA (nvcc fmad is on), so the host chain spells fmaf explicitly
 // and is contraction-flag independent.
-float gemv_row_reference(const __nv_bfloat16* wrow, const float* x) {
+float gemv_row_reference(const __nv_bfloat16* wrow, const float* x, int hidden) {
   float lane[32];
   for (int l = 0; l < 32; ++l) {
     float acc = 0.0f;
-    for (int c = l; c < kH; c += 32) acc = std::fmaf(bf2f(wrow[c]), x[c], acc);
+    for (int c = l; c < hidden; c += 32) acc = std::fmaf(bf2f(wrow[c]), x[c], acc);
     lane[l] = acc;
   }
   for (int off = 16; off > 0; off >>= 1)
@@ -96,13 +97,14 @@ void warp_sum_tree(float* v) {  // 32 floats -> v[0]
 
 }  // namespace
 
-void lmhead_reference_argmax_cpu(const __nv_bfloat16* w, const float* x, int B, int rows, int* out_ids) {
+void lmhead_reference_argmax_cpu(const __nv_bfloat16* w, const float* x, int B, int rows, int* out_ids,
+                                 int hidden) {
   for (int b = 0; b < B; ++b) {
-    const float* xb = x + static_cast<size_t>(b) * kH;
+    const float* xb = x + static_cast<size_t>(b) * hidden;
     float best = -1e30f;
     int best_i = 0;
     for (int r = 0; r < rows; ++r) {
-      const float v = gemv_row_reference(w + static_cast<size_t>(r) * kH, xb);
+      const float v = gemv_row_reference(w + static_cast<size_t>(r) * hidden, xb, hidden);
       if (v > best || (v == best && r < best_i)) {
         best = v;
         best_i = r;
@@ -112,39 +114,42 @@ void lmhead_reference_argmax_cpu(const __nv_bfloat16* w, const float* x, int B, 
   }
 }
 
-void lmhead_mxfp6_build_cpu(LmheadMxfp6& t, const __nv_bfloat16* w, int rows) {
+void lmhead_mxfp6_build_cpu(LmheadMxfp6& t, const __nv_bfloat16* w, int rows, int hidden) {
+  const int kH = hidden;  // shadow: every width site below reads the runtime value
+  const int nblk32 = kH / 32, per_warp4 = kH / 128, repack_threads = kH / 32;
   t.rows = rows;
-  t.lo4 = static_cast<uint8_t*>(std::malloc(static_cast<size_t>(rows) * 1024));
-  t.hi2 = static_cast<uint8_t*>(std::malloc(static_cast<size_t>(rows) * 512));
-  t.sc = static_cast<uint8_t*>(std::malloc(static_cast<size_t>(rows) * 64));
+  t.hidden = hidden;
+  t.lo4 = static_cast<uint8_t*>(std::malloc(static_cast<size_t>(rows) * (kH / 2)));
+  t.hi2 = static_cast<uint8_t*>(std::malloc(static_cast<size_t>(rows) * (kH / 4)));
+  t.sc = static_cast<uint8_t*>(std::malloc(static_cast<size_t>(rows) * nblk32));
   t.w_norm = static_cast<float*>(std::malloc(static_cast<size_t>(rows) * 4));
   t.fp6_eps = static_cast<float*>(std::malloc(static_cast<size_t>(rows) * 4));
   for (int r = 0; r < rows; ++r) {
     const __nv_bfloat16* wrow = w + static_cast<size_t>(r) * kH;
-    uint8_t codes[kH];
+    uint8_t codes[kMaxH];
     float sw[4] = {0, 0, 0, 0}, se[4] = {0, 0, 0, 0};
-    for (int blk = 0; blk < 64; ++blk) {
+    for (int blk = 0; blk < nblk32; ++blk) {
       float a0 = 0.0f;
       for (int lane = 0; lane < 32; ++lane) a0 = std::fmax(a0, std::fabs(bf2f(wrow[blk * 32 + lane])));
       const float ratio = std::fmax(a0 * (1.0f / 7.5f), 1e-30f);
       const int e_i = std::max(1, std::min(253, static_cast<int>((as_uint(ratio) + 0x007FFFFFu) >> 23)));
       const float inv_sc = ue8m0_to_f32_h(static_cast<uint8_t>(254 - e_i));
-      t.sc[static_cast<size_t>(r) * 64 + blk] = static_cast<uint8_t>(e_i);
+      t.sc[static_cast<size_t>(r) * nblk32 + blk] = static_cast<uint8_t>(e_i);
       for (int lane = 0; lane < 32; ++lane)
         codes[blk * 32 + lane] = f32_to_e2m3_h(bf2f(wrow[blk * 32 + lane]) * inv_sc);
     }
-    // Exact per-lane chains over the warp's 16 blocks (blk = wid*16 + it, same order).
+    // Exact per-lane chains over the warp's blocks (blk = wid*per_warp4 + it, device order).
     for (int wid = 0; wid < 4; ++wid) {
       float lw[32], le[32];
       for (int lane = 0; lane < 32; ++lane) {
         float w2 = 0.0f, e2 = 0.0f;
-        for (int it = 0; it < 16; ++it) {
-          const int blk = wid * 16 + it;
+        for (int it = 0; it < per_warp4; ++it) {
+          const int blk = wid * per_warp4 + it;
           const int k = blk * 32 + lane;
           const float v = bf2f(wrow[k]);
           w2 = std::fmaf(v, v, w2);
           const float df = v - e2m3_to_f32_h(codes[k]) *
-                           ue8m0_to_f32_h(t.sc[static_cast<size_t>(r) * 64 + blk]);
+                           ue8m0_to_f32_h(t.sc[static_cast<size_t>(r) * nblk32 + blk]);
           e2 = std::fmaf(df, df, e2);
         }
         lw[lane] = w2;
@@ -158,9 +163,10 @@ void lmhead_mxfp6_build_cpu(LmheadMxfp6& t, const __nv_bfloat16* w, int rows) {
     t.w_norm[r] = std::sqrt(sw[0] + sw[1] + sw[2] + sw[3]);
     t.fp6_eps[r] = std::sqrt(se[0] + se[1] + se[2] + se[3]);
 
-    // Repack (v2 layout, mirrors k_mxfp6_quant_bounds): 16 chunks of 128, threads 0..63, four
-    // 8-element windows at chunk offsets +0/+32/+64/+96 -> uint4 lo nibbles + uint2 hi pairs.
-    for (int tid = 0; tid < 64; ++tid) {
+    // Repack (v2 layout, mirrors k_mxfp6_quant_bounds): kH/128 chunks of 128, four threads per
+    // chunk, four 8-element windows at chunk offsets +0/+32/+64/+96 -> uint4 lo nibbles + uint2
+    // hi pairs.
+    for (int tid = 0; tid < repack_threads; ++tid) {
       const int c128 = tid >> 2;
       const int t4 = tid & 3;
       uint32_t lo[4] = {0, 0, 0, 0}, hi01 = 0, hi23 = 0;
@@ -178,9 +184,9 @@ void lmhead_mxfp6_build_cpu(LmheadMxfp6& t, const __nv_bfloat16* w, int rows) {
         if (slot == 2) hi23 |= hi_bits << 0;
         if (slot == 3) hi23 |= hi_bits << 16;
       }
-      std::memcpy(t.lo4 + (static_cast<size_t>(r) * 1024) + static_cast<size_t>(tid) * 16, lo, 16);
+      std::memcpy(t.lo4 + (static_cast<size_t>(r) * (kH / 2)) + static_cast<size_t>(tid) * 16, lo, 16);
       const uint32_t hiws[2] = {hi01, hi23};
-      std::memcpy(t.hi2 + (static_cast<size_t>(r) * 512) + static_cast<size_t>(tid) * 8, hiws, 8);
+      std::memcpy(t.hi2 + (static_cast<size_t>(r) * (kH / 4)) + static_cast<size_t>(tid) * 8, hiws, 8);
     }
   }
 }
@@ -197,12 +203,13 @@ void lmhead_mxfp6_free_host(LmheadMxfp6& t) {
 // Preseed activation-quantizer mirror (block-32 amax -> UE8M0 -> e4m3), byte-exact contract for the
 // ctest; norms follow the device warp-tree order.
 void lmhead_quant_act_cpu(const float* x, uint8_t* x_fp8, uint8_t* x_sc, float* x_hat_norm,
-                          float* x_err_norm) {
+                          float* x_err_norm, int hidden) {
+  const int per_warp8 = hidden / 256;  // 8 at 2048; device order blk = wid*per_warp8 + it
   float sh[8], se[8];
   for (int wid = 0; wid < 8; ++wid) {
     float h2[32] = {0}, e2[32] = {0};
-    for (int it = 0; it < 8; ++it) {
-      const int blk = wid * 8 + it;
+    for (int it = 0; it < per_warp8; ++it) {
+      const int blk = wid * per_warp8 + it;
       float amax = 0.0f;
       for (int lane = 0; lane < 32; ++lane) amax = std::fmax(amax, std::fabs(x[blk * 32 + lane]));
       const float ratio = std::fmax(amax * (1.0f / 448.0f), 1e-30f);
@@ -239,13 +246,14 @@ float ordered_int_to_float_cpu(int i) {
   std::memcpy(&out, &f, 4);
   return out;
 }
-double gemv_row_reference_cpu(const __nv_bfloat16* wrow, const float* x) {
-  return double(gemv_row_reference(wrow, x));
+double gemv_row_reference_cpu(const __nv_bfloat16* wrow, const float* x, int hidden) {
+  return double(gemv_row_reference(wrow, x, hidden));
 }
 double lmhead_ideal_dot_cpu(const LmheadMxfp6& t, int row, const uint8_t* x_fp8, const uint8_t* x_sc) {
-  const uint8_t* lo4 = t.lo4 + static_cast<size_t>(row) * 1024;
-  const uint8_t* hi2 = t.hi2 + static_cast<size_t>(row) * 512;
-  const uint8_t* scb = t.sc + static_cast<size_t>(row) * 64;
+  const int kH = t.hidden;
+  const uint8_t* lo4 = t.lo4 + static_cast<size_t>(row) * (kH / 2);
+  const uint8_t* hi2 = t.hi2 + static_cast<size_t>(row) * (kH / 4);
+  const uint8_t* scb = t.sc + static_cast<size_t>(row) * (kH / 32);
   double dot = 0.0;
   for (int e = 0; e < kH; ++e) {
     const int c128 = e >> 7, slot = (e >> 5) & 3, t4 = (e >> 3) & 3, i = e & 7;
@@ -266,12 +274,14 @@ double lmhead_ideal_dot_cpu(const LmheadMxfp6& t, int row, const uint8_t* x_fp8,
 }
 
 double lmhead_bound_audit_cpu(const LmheadMxfp6& t, const __nv_bfloat16* w, const float* x, int rows) {
-  // One token, x[2048]. Emulates the device activation quantizer, then checks for every row that
+  // One token, x[hidden]. Emulates the device activation quantizer, then checks for every row that
   // |fp64( dequant(w6) . x ) - reference_logit| <= dm - the empirical bound the scan prunes with.
-  uint8_t xq[kH];
-  uint8_t xsc[64];
+  const int kH = t.hidden;
+  const int nblk32 = kH / 32;
+  uint8_t xq[kMaxH];
+  uint8_t xsc[kMaxH / 32];
   float lane_h[8], lane_e[8];
-  for (int blk = 0; blk < 64; ++blk) {
+  for (int blk = 0; blk < nblk32; ++blk) {
     float amax = 0.0f;
     for (int lane = 0; lane < 32; ++lane) amax = std::fmax(amax, std::fabs(x[blk * 32 + lane]));
     const float ratio = std::fmax(amax * (1.0f / 448.0f), 1e-30f);
@@ -285,14 +295,15 @@ double lmhead_bound_audit_cpu(const LmheadMxfp6& t, const __nv_bfloat16* w, cons
       xq[k] = q8;
     }
   }
-  // Per-warp chains over the warp's 8 blocks (blk = wid*8 + it), device order.
+  // Per-warp chains over the warp's blocks (blk = wid*(nblk32/8) + it), device order.
   float sh[8], se[8];
+  const int per_warp8 = nblk32 / 8;
   for (int wid = 0; wid < 8; ++wid) {
     float lw[32], le[32];
     for (int lane = 0; lane < 32; ++lane) {
       float h2 = 0.0f, e2 = 0.0f;
-      for (int it = 0; it < 8; ++it) {
-        const int blk = wid * 8 + it;
+      for (int it = 0; it < per_warp8; ++it) {
+        const int blk = wid * per_warp8 + it;
         const int k = blk * 32 + lane;
         const float xh = fp8_to_f32_h(xq[k]) * ue8m0_to_f32_h(xsc[blk]);
         const float df = x[k] - xh;
@@ -316,9 +327,9 @@ double lmhead_bound_audit_cpu(const LmheadMxfp6& t, const __nv_bfloat16* w, cons
   for (int r = 0; r < rows; ++r) {
     // Dequantize the v2-planar row back to linear order (inverse of the c128 repack).
     double dot = 0.0;
-    const uint8_t* lo4 = t.lo4 + static_cast<size_t>(r) * 1024;
-    const uint8_t* hi2 = t.hi2 + static_cast<size_t>(r) * 512;
-    const uint8_t* scb = t.sc + static_cast<size_t>(r) * 64;
+    const uint8_t* lo4 = t.lo4 + static_cast<size_t>(r) * (kH / 2);
+    const uint8_t* hi2 = t.hi2 + static_cast<size_t>(r) * (kH / 4);
+    const uint8_t* scb = t.sc + static_cast<size_t>(r) * nblk32;
     for (int e = 0; e < kH; ++e) {
       const int c128 = e >> 7;                        // 128-elem chunk
       const int slot = (e >> 5) & 3;                  // 32-elem block window (+0/32/64/96)
@@ -336,7 +347,7 @@ double lmhead_bound_audit_cpu(const LmheadMxfp6& t, const __nv_bfloat16* w, cons
                                  ue8m0_to_f32_h(scb[e >> 5])) *
              static_cast<double>(fp8_to_f32_h(xq[e]) * ue8m0_to_f32_h(xsc[e >> 5]));
     }
-    const float ref = gemv_row_reference(w + static_cast<size_t>(r) * kH, x);
+    const float ref = gemv_row_reference(w + static_cast<size_t>(r) * kH, x, kH);
     const float dm = xhn * static_cast<double>(t.fp6_eps[r]) +
                      static_cast<double>(xen) * t.w_norm[r] +
                      (2e-3f * xhn) * t.w_norm[r] + 0.05f;

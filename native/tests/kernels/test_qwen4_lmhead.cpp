@@ -695,12 +695,132 @@ static int real_weights_arm(const char* wpath) {
   return exact ? 0 : 1;
 }
 
+// P-20261208-02 step 4a: runtime-width gate. The inkling shape (hidden=2304 = 18 chunks of 128,
+// 72 block-32s) must run the SAME pipeline against the host mirrors: build byte-identical, bound
+// audit, preseed byte-identical, and exact ids B=1/8 twice vs the host reference. Synthetic table
+// with the same planted structure as the 2048 arms (row 300 dominant for token 0, rows 17/400
+// exactly equal for the tie rule).
+static bool width2304_arm() {
+  bool ok = true;
+  const int hidden = 2304, rows = 512, B = 8;
+  Lcg g{2304};
+  std::vector<__nv_bfloat16> w(static_cast<size_t>(rows) * hidden);
+  for (auto& v : w) v = __float2bfloat16(g.next() * 0.05f);
+  std::vector<float> x(static_cast<size_t>(B) * hidden);
+  for (auto& v : x) v = g.next() * 0.6f;
+  Lcg h{99};
+  std::vector<__nv_bfloat16> tie(hidden);
+  for (int k = 0; k < hidden; ++k) tie[k] = __float2bfloat16(h.next());
+  for (int k = 0; k < hidden; ++k) {
+    w[static_cast<size_t>(17) * hidden + k] = tie[k];
+    w[static_cast<size_t>(400) * hidden + k] = tie[k];
+  }
+  const float scale = 4.0f / std::sqrt(float(hidden));
+  for (int k = 0; k < hidden; ++k)
+    w[static_cast<size_t>(300) * hidden + k] = __float2bfloat16(x[k] * scale);
+
+  __nv_bfloat16* d_w = nullptr;
+  float* d_x = nullptr;
+  int* d_ids = nullptr;
+  const size_t wb = static_cast<size_t>(rows) * hidden * 2;
+  if (cudaMalloc(&d_w, wb) != cudaSuccess || cudaMalloc(&d_x, x.size() * 4) != cudaSuccess ||
+      cudaMalloc(&d_ids, B * sizeof(int)) != cudaSuccess) {
+    std::printf("FAIL width2304: device alloc\n");
+    return false;
+  }
+  cudaMemcpy(d_w, w.data(), wb, cudaMemcpyHostToDevice);
+  cudaMemcpy(d_x, x.data(), x.size() * 4, cudaMemcpyHostToDevice);
+
+  lm::LmheadMxfp6 t{};
+  lm::LmheadJmScratch scr{};
+  bool rok = lm::lmhead_mxfp6_alloc(t, rows, hidden) == cudaSuccess;
+  rok = rok && lm::lmhead_mxfp6_build(t, d_w, 0) == cudaSuccess;
+  rok = rok && lm::lmhead_jm_scratch_alloc(scr) == cudaSuccess;
+  if (!rok) {
+    std::printf("FAIL width2304: side table / scratch\n");
+    ok = false;
+  }
+  if (ok) {
+    cudaDeviceProp p{};
+    cudaGetDeviceProperties(&p, 0);
+    const int grid = 5 * p.multiProcessorCount;
+
+    {  // build mirror + bound audit at 2304
+      lm::LmheadMxfp6 th{};
+      lm::lmhead_mxfp6_build_cpu(th, w.data(), rows, hidden);
+      std::vector<uint8_t> dlo(size_t(rows) * (hidden / 2)), dhi(size_t(rows) * (hidden / 4)),
+          dsc(size_t(rows) * (hidden / 32));
+      std::vector<float> dn(rows), de(rows);
+      cudaMemcpy(dlo.data(), t.lo4, dlo.size(), cudaMemcpyDeviceToHost);
+      cudaMemcpy(dhi.data(), t.hi2, dhi.size(), cudaMemcpyDeviceToHost);
+      cudaMemcpy(dsc.data(), t.sc, dsc.size(), cudaMemcpyDeviceToHost);
+      cudaMemcpy(dn.data(), t.w_norm, size_t(rows) * 4, cudaMemcpyDeviceToHost);
+      cudaMemcpy(de.data(), t.fp6_eps, size_t(rows) * 4, cudaMemcpyDeviceToHost);
+      const bool bytes_ok = std::memcmp(dlo.data(), th.lo4, dlo.size()) == 0 &&
+                            std::memcmp(dhi.data(), th.hi2, dhi.size()) == 0 &&
+                            std::memcmp(dsc.data(), th.sc, dsc.size()) == 0;
+      const bool norms_ok = std::memcmp(dn.data(), th.w_norm, dn.size() * 4) == 0 &&
+                            std::memcmp(de.data(), th.fp6_eps, de.size() * 4) == 0;
+      std::printf("%s width2304 build mirror: bytes %s, norms %s\n",
+                  (bytes_ok && norms_ok) ? "PASS" : "FAIL", bytes_ok ? "ok" : "MISMATCH",
+                  norms_ok ? "ok" : "MISMATCH");
+      ok = ok && bytes_ok && norms_ok;
+      const double worst = lm::lmhead_bound_audit_cpu(th, w.data(), x.data(), rows);
+      std::printf("%s width2304 bound audit: worst |approx-exact|/dm = %.3f\n",
+                  worst <= 1.0 ? "PASS" : "FAIL", worst);
+      ok = ok && worst <= 1.0;
+      lm::lmhead_mxfp6_free_host(th);
+    }
+
+    {  // preseed mirror at 2304
+      lm::lmhead_exact_argmax(t, d_w, d_x, 1, d_ids, scr, grid, 0);
+      std::vector<uint8_t> qx(hidden), qs(hidden / 32), dxq(hidden), dxs(hidden / 32);
+      float qhn = 0, qen = 0, dh0 = 0, de0 = 0;
+      lm::lmhead_quant_act_cpu(x.data(), qx.data(), qs.data(), &qhn, &qen, hidden);
+      cudaMemcpy(dxq.data(), scr.x_fp8, hidden, cudaMemcpyDeviceToHost);
+      cudaMemcpy(dxs.data(), scr.x_sc, hidden / 32, cudaMemcpyDeviceToHost);
+      cudaMemcpy(&dh0, scr.x_hat_norm, 4, cudaMemcpyDeviceToHost);
+      cudaMemcpy(&de0, scr.x_err_norm, 4, cudaMemcpyDeviceToHost);
+      const bool act_ok = std::memcmp(dxq.data(), qx.data(), hidden) == 0 &&
+                          std::memcmp(dxs.data(), qs.data(), hidden / 32) == 0 &&
+                          std::memcmp(&dh0, &qhn, 4) == 0 && std::memcmp(&de0, &qen, 4) == 0;
+      std::printf("%s width2304 preseed act mirror: %s\n", act_ok ? "PASS" : "FAIL",
+                  act_ok ? "codes/scales/norms byte-identical" : "MISMATCH");
+      ok = ok && act_ok;
+    }
+
+    for (int trial = 0; trial < 2; ++trial) {
+      for (int bb : {1, 8}) {
+        if (lm::lmhead_exact_argmax(t, d_w, d_x, bb, d_ids, scr, grid, 0) != cudaSuccess) {
+          std::printf("FAIL width2304 exact_argmax launch (B=%d)\n", bb);
+          ok = false;
+          continue;
+        }
+        std::vector<int> got(bb), want(bb);
+        cudaMemcpy(got.data(), d_ids, bb * sizeof(int), cudaMemcpyDeviceToHost);
+        lm::lmhead_reference_argmax_cpu(w.data(), x.data(), bb, rows, want.data(), hidden);
+        const bool same = got == want;
+        std::printf("%s width2304 exact ids B=%d trial%d: got[0]=%d want[0]=%d%s\n",
+                    same ? "PASS" : "FAIL", bb, trial, got[0], want[0], same ? "" : " MISMATCH");
+        ok = ok && same;
+      }
+    }
+  }
+  lm::lmhead_mxfp6_free(t);
+  lm::lmhead_jm_scratch_free(scr);
+  cudaFree(d_w);
+  cudaFree(d_x);
+  cudaFree(d_ids);
+  return ok;
+}
+
 int main(int argc, char** argv) {
   if (argc > 2 && std::strcmp(argv[1], "--real-weights") == 0)
     return have_sm120() ? real_weights_arm(argv[2]) : 77;
   bool ok = host_only_checks();
   if (have_sm120()) {
     ok &= device_arm(4096, 0);
+    ok &= width2304_arm();
     if (const char* full = std::getenv("QWEN4_LMHEAD_FULL"); full && full[0] == '1') {
       std::printf("QWEN4_LMHEAD_FULL=1: production table row\n");
       ok &= device_arm(VOCAB, 50);
